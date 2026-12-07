@@ -784,7 +784,7 @@ fn watchEql(a: Watch, b: Watch) bool {
         },
         .sessions => |ids| switch (b) {
             .all => false,
-            .sessions => |other| std.mem.eql(line_wire.Id, ids.slice(), other.slice()),
+            .sessions => |other| std.mem.eql(u8, std.mem.sliceAsBytes(ids.slice()), std.mem.sliceAsBytes(other.slice())),
         },
     };
 }

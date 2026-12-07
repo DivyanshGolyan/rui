@@ -204,18 +204,20 @@ fn run(case: Case) !void {
         if (case == .two_calls and ordinal == 0) try std.testing.expectEqual(work.mcp.action_id + 1, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id);
         const Context = struct {
             active: *mcp.Calls,
+            parts: action_attempt.Parts,
+            servers: @import("server_mcp_settings.zig").Connections,
             results: tool_result.Results,
             script: *Script,
             fn done(self: @This()) bool {
-                _ = self.active.service(self.results);
+                _ = self.active.service(self.parts, self.results, self.servers);
                 return !self.active.any();
             }
             fn sent(self: @This()) bool {
-                _ = self.active.service(self.results);
+                _ = self.active.service(self.parts, self.results, self.servers);
                 return self.script.request_received.load(.acquire);
             }
         };
-        const context: Context = .{ .active = &active, .results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, .script = script };
+        const context: Context = .{ .active = &active, .parts = parts, .servers = host.mcp_servers, .results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, .script = script };
         if (case == .image_stop_race) {
             try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), context, Context.sent);
             const stopped_binding = active.entries[0].?.attempt.binding;
@@ -249,14 +251,16 @@ fn run(case: Case) !void {
             try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, active.admit(parts, .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, host.mcp_servers, other_work.mcp));
             const Other = struct {
                 active: *mcp.Calls,
+                parts: action_attempt.Parts,
+                servers: @import("server_mcp_settings.zig").Connections,
                 results: tool_result.Results,
                 action: u64,
                 fn done(self: @This()) bool {
-                    _ = self.active.service(self.results);
+                    _ = self.active.service(self.parts, self.results, self.servers);
                     return !self.active.contains(self.action);
                 }
             };
-            try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), Other{ .active = &active, .results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, .action = other_work.mcp.action_id }, Other.done);
+            try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), Other{ .active = &active, .parts = parts, .servers = host.mcp_servers, .results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, .action = other_work.mcp.action_id }, Other.done);
             try expectHere(@src(), active.contains(work.mcp.action_id));
             try expectHere(@src(), !script.connection_closed.load(.acquire));
             const other_report = try store.testingSessionReportWithProfile(storage, &tmp, other_session.slice(), 1024 * 1024, .full);
@@ -444,6 +448,174 @@ fn run(case: Case) !void {
     try std.testing.expectEqual(count, found);
     view.close();
     try expectNextRequest(storage, &tmp, continuation, expected, count, false, null);
+}
+
+const task_created = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"task\",\"taskId\":\"t-1\",\"status\":\"working\",\"ttlMs\":600000,\"pollIntervalMs\":1000}}");
+const task_done = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"completed\",\"ttlMs\":600000,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"task payload\"}]}}}");
+const task_asks = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"input_required\",\"ttlMs\":600000}}");
+const task_proxy_error = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 9\r\n\r\n<h1>503\n";
+const task_cancelled = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+const TaskCase = enum { completed, unreadable_poll, restart, stop, question, server_gone };
+
+test "Host MCP task the server holds is polled until its result settles the call once" {
+    try runTask(.completed);
+}
+
+test "Host MCP task outlives a poll answered without the task's state" {
+    try runTask(.unreadable_poll);
+}
+
+test "Host MCP task survives a Host restart and is polled from the Store" {
+    try runTask(.restart);
+}
+
+test "Host MCP Session stop settles a held task and asks the server to cancel it" {
+    try runTask(.stop);
+}
+
+test "Host MCP task that asks a question settles outcome unknown and is cancelled" {
+    try runTask(.question);
+}
+
+test "Host MCP task whose server is no longer configured settles outcome unknown" {
+    try runTask(.server_gone);
+}
+
+fn runTask(case: TaskCase) !void {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const storage = try allocator.create(store.Store);
+    defer allocator.destroy(storage);
+    try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
+    defer storage.close() catch unreachable;
+    const workspace_buffer = try allocator.create([protocol.max_workspace_bytes]u8);
+    defer allocator.destroy(workspace_buffer);
+    const workspace = try store.testingCanonicalCwd(std.testing.io, workspace_buffer);
+    const command = try allocator.create(wire_request.ConfigureCommand);
+    defer allocator.destroy(command);
+    command.* = try store.testingCompleteConfiguration("mcp-config", "", workspace, "model-a");
+    command.configuration.tools = try .of(&.{"fetch_page"});
+    command.configuration.permission_mode.state = .value;
+    try command.configuration.permission_mode.value.set("bypass");
+    const configured = try storage.configure(command, .{});
+    try expectHere(@src(), configured == .accepted);
+    const session = configured.accepted.session;
+    try store.testingSubmitMessage(storage, &tmp, "mcp-message", "mcp-message", session.slice(), "fetch");
+    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try store.settleCallsForTesting(storage, &tmp, binding, "mcp-calls", &.{.{ .item_id = "item-1", .name = "fetch_page", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"q\\\":\\\"second\\\",\\\"rui_call_description\\\":\\\"Read next\\\"}", .decoded_arguments = second_arguments }});
+
+    const script = try allocator.create(Script);
+    defer allocator.destroy(script);
+    script.* = .{ .reply = task_created, .more = switch (case) {
+        .completed, .restart => &.{task_done},
+        .unreadable_poll => &.{ task_proxy_error, task_done },
+        .stop => &.{task_cancelled},
+        .question => &.{ task_asks, task_cancelled },
+        .server_gone => &.{},
+    } };
+    try script.start();
+    defer script.stop();
+    var url_buffer: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
+    var servers = [_]mcp.Server{try mcp.Server.testingHttp("docs", url, "secret", 5_000)};
+    const retention = @import("output_retention.zig");
+    const root_buffer = try allocator.create([protocol.max_store_bytes]u8);
+    defer allocator.destroy(root_buffer);
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, root_buffer)];
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained: [2]retention.Entry = @splat(.{});
+    var queue = retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = 8 * 1024 * 1024 }, &retained);
+    defer queue.cleanupAll();
+    var custody: [1]execution.CustodyRecord = @splat(.{});
+    const host = try allocator.create(Fixture);
+    defer allocator.destroy(host);
+    host.* = .{ .io = std.testing.io, .allocator = allocator, .lease = undefined, .store = storage, .mcp_servers = .{ .servers = &servers }, .retention = &queue };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(host, undefined);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&custody, null, &host_parts.lifecycle, &host.scratch_used, null);
+    const parts: action_attempt.Parts = .{ .store = storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
+    const results: tool_result.Results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention };
+    var active: mcp.Calls = .{};
+    defer active.shutdown(results);
+    const work = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?;
+    try expectHere(@src(), work == .mcp);
+    try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, active.admit(parts, results, host.mcp_servers, work.mcp));
+
+    const Drive = struct {
+        active: *mcp.Calls,
+        parts: action_attempt.Parts,
+        results: tool_result.Results,
+        servers: @import("server_mcp_settings.zig").Connections,
+        script: *Script,
+        requests: usize,
+        fn held(self: @This()) bool {
+            _ = self.active.service(self.parts, self.results, self.servers);
+            return !self.active.any() and self.active.tasks.any();
+        }
+        fn done(self: @This()) bool {
+            _ = self.active.service(self.parts, self.results, self.servers);
+            return !self.active.any() and !self.active.tasks.any() and self.script.requests.load(.acquire) == self.requests;
+        }
+    };
+    const requests: usize = switch (case) {
+        .completed, .restart, .stop => 2,
+        .question, .unreadable_poll => 3,
+        .server_gone => 1,
+    };
+    var drive: Drive = .{ .active = &active, .parts = parts, .results = results, .servers = host.mcp_servers, .script = script, .requests = requests };
+    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), drive, Drive.held);
+    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+    const sql = store.testing.sqlite_only;
+    try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_task", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
+    switch (case) {
+        .restart => {
+            active.shutdown(results);
+            try storage.close();
+            try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
+            // The Store holds the task; recovery leaves it to the server.
+            try expectHere(@src(), !try storage.recoverOneUncertainAction(.empty()));
+        },
+        .stop => {
+            var stop: protocol.SessionStopCommand = .{};
+            try stop.key.set("mcp-task-stop");
+            stop.session = session;
+            try expectHere(@src(), storage.stopSession(&stop, .{}) == .accepted);
+        },
+        // The server left the settings while it held the task.
+        .server_gone => drive.servers = .{ .servers = &.{} },
+        .completed, .unreadable_poll, .question => {},
+    }
+    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), drive, Drive.done);
+    try expectHere(@src(), !storage.isFenced());
+    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+    const seen = script.seen[0..script.seen_len];
+    const body_start = (std.mem.indexOf(u8, seen, "\r\n\r\n") orelse return error.MissingHttpBody) + 4;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, seen[body_start..], .{});
+    defer parsed.deinit();
+    const last = parsed.value.object;
+    try std.testing.expectEqualStrings(switch (case) {
+        .completed, .unreadable_poll, .restart => "tasks/get",
+        .stop, .question => "tasks/cancel",
+        .server_gone => "tools/call",
+    }, last.get("method").?.string);
+    if (case != .server_gone) try std.testing.expectEqualStrings("t-1", last.get("params").?.object.get("taskId").?.string);
+    const code = switch (case) {
+        .completed, .unreadable_poll, .restart => "succeeded",
+        .stop, .question, .server_gone => "indeterminate",
+    };
+    try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1", .{code}));
+    const report = try store.testingSessionReportWithProfile(storage, &tmp, session.slice(), 1024 * 1024, .full);
+    defer allocator.free(report);
+    try expectHere(@src(), std.mem.indexOf(u8, report, switch (case) {
+        .completed, .unreadable_poll, .restart => "task payload",
+        .stop => "stopped",
+        .question => "asked a question",
+        .server_gone => "no longer configured",
+    }) != null);
+    if (case == .completed) try expectHere(@src(), (try storage.admitNextModelAttempt(.{})) != null);
 }
 
 fn settleImageParts(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store.ActionAttemptBinding) !store.ActionSettlement {

@@ -32,9 +32,10 @@ Delivery when due needs no rule of its own: in the code and the model, a backgro
 | `Settle`, `Recover` | `src/store/domain/action.zig` `SettleAttempt` (`settle_facts`) and `RecoverUncertain` (`uncertain_facts`), then `sourced_input.Final.admit`; the permission `deny` in `src/store/domain/command.zig` `DecidePermission` takes the same path |
 | `UserStops`, `OwedStopSettles` | `src/store/domain/command.zig` `StopSession`, with `admission_cutoff` and `action_cutoff`; owed settlement sets `session_stop_owed.settled=1` |
 | `ParentStops` | `src/store/domain/turn.zig` inserts `session_stop_owed` (settled=0) for attached children |
+| `HandToServer`, `SettleHeld` | `src/store/domain/action_task.zig` `HandToServer` (handle + background in one transaction, custody ends); `src/server_mcp_tasks.zig` polls and settles without custody; `RecoverUncertain` skips Actions with an `action_task` row |
 | `StartTurn`, `InputBoundary` | `src/store/domain/model_admission.zig` `queued_input_sql` |
 
-Every Store write is one serialized transaction, so each model action is one transaction. Left out: several Sessions, MCP/Bash differences, core tools (never Actions), the auto-background threshold (it calls the same promotion owner), and content.
+Every Store write is one serialized transaction, so each model action is one transaction. Left out: several Sessions, MCP/Bash differences other than a server-held task, core tools (never Actions), the auto-background threshold (it calls the same promotion owner), and content.
 
 ## A violation
 

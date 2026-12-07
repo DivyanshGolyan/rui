@@ -290,6 +290,7 @@ const cores = .{
     .{ "tool_record.zig", @import("tool_record.zig") },
     .{ "tool_schema.zig", @import("tool_schema.zig") },
     .{ "transport_policy.zig", @import("transport_policy.zig") },
+    .{ "tui_settle.zig", @import("tui_settle.zig") },
     .{ "turn_ending.zig", @import("turn_ending.zig") },
     .{ "turn_policy.zig", @import("turn_policy.zig") },
     .{ "unit_test_partition.zig", @import("unit_test_partition.zig") },
