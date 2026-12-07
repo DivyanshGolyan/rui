@@ -12,14 +12,14 @@ const wire_request = @import("../../wire_request.zig");
 const Message = struct { key: []const u8, text: []const u8, capture: skills_domain.MessageCapture };
 
 fn submit(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, message: Message) !void {
-    try std.testing.expect(try offer(storage, tmp, session, message) == .accepted);
+    try std.testing.expect(try offer(storage, tmp, session, message, .{}) == .accepted);
 }
 
-fn offer(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, message: Message) !command_domain.MessageReply {
+fn offer(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, message: Message, faults: store_core.Faults) !command_domain.MessageReply {
     var command = try store_testing.completeMessage(message.key, session, try tmp.dir.createFile(std.testing.io, message.key, .{ .read = true }), message.text);
     try command.text.file.?.writeStreamingAll(std.testing.io, message.text);
     defer command.removeTemporaryContent(std.testing.io) catch unreachable;
-    return storage.submitMessageCapturedSkills(&command, null, null, &message.capture, .{});
+    return storage.submitMessageCapturedSkills(&command, null, null, &message.capture, faults);
 }
 
 /// Asks the Store which of up to four directories a Session captured.
@@ -133,7 +133,7 @@ test "agents md files read beside a skill that failed are saved only where the M
             } };
 
             // A Message door refuses the whole Message, so it saves none of the files read beside the skill.
-            try std.testing.expect(try offer(&storage, &tmp, parent.slice(), .{ .key = "agents-failed-message", .text = "use /demo", .capture = failed }) != .accepted);
+            try std.testing.expect(try offer(&storage, &tmp, parent.slice(), .{ .key = "agents-failed-message", .text = "use /demo", .capture = failed }, .{}) != .accepted);
             try std.testing.expectEqual(@as(u64, 0), try captures(&storage, parent.slice()));
 
             // A child's ending answer is delivered whatever its skills did, so the parent still captures its files.
@@ -374,7 +374,7 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
                 .door, .reload => {
                     const again: []const agents_md_domain.Candidate = &.{.{ .directory = "/repo", .text = root }};
                     if (reader == .door) {
-                        const reply = try offer(&storage, &tmp, session.slice(), .{ .key = "agents-gone-again", .text = "again", .capture = .{ .bound = .{ .agents_md = again } } });
+                        const reply = try offer(&storage, &tmp, session.slice(), .{ .key = "agents-gone-again", .text = "again", .capture = .{ .bound = .{ .agents_md = again } } }, .{});
                         if (damage == .private) return expectFenced(&storage, if (reply == .accepted) {} else error.CorruptStore);
                         try std.testing.expect(reply == .accepted);
                     } else {
@@ -396,6 +396,40 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
         fn expectFenced(storage: *Store, result: anytype) !void {
             try std.testing.expectError(error.CorruptStore, result);
             try std.testing.expect(storage.isFenced());
+        }
+    }.run);
+}
+
+test "a content row a database team deleted keeps its identity when the Store reloads its identities, so its capture never shows another text" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const session = try store_testing.configureTestSession(&storage, "agents-reissue-config");
+            const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
+            const later = "a later Message's text";
+            try submit(&storage, &tmp, session.slice(), .{ .key = "agents-reissue-first", .text = "first", .capture = .{ .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} } } });
+            // The capture is the newest content row, so deleting it lowers the content table's highest identity.
+            const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM agents_md_capture WHERE session_ref=?1", .{session.slice()});
+            try std.testing.expectEqual(content_id, try store_testing.queryU64(&storage, "SELECT max(content_id) FROM content", .{}));
+            var before_buffer: [1024]u8 = undefined;
+            const projected = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const before = try shared_fixtures.renderTestingRequest(&storage, projected, &before_buffer);
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+
+            // A rollback or a reconnect reloads the Store's identities from its tables, as this does.
+            try store_core.reloadIdentitiesForTesting(&storage);
+            try submit(&storage, &tmp, session.slice(), .{ .key = "agents-reissue-later", .text = later, .capture = .{ .bound = .{} } });
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{content_id}));
+
+            var rendered: [1024]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, arena.allocator(), before, root, ""), try shared_fixtures.renderTestingRequest(&storage, projected, &rendered));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

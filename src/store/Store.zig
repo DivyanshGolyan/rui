@@ -2352,6 +2352,7 @@ const BatchExecutor = struct {
     pub fn verifyIdentities(executor: *BatchExecutor) void {
         const values = executor.store.identities();
         std.debug.assert(values.taken.count() == 0 and values.second == 0);
+        values.issued = values.next;
     }
 
     pub fn resetIdentities(executor: *BatchExecutor) void {
@@ -2624,6 +2625,9 @@ pub const HostTools = struct {
 
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
+    /// Each column's next identity when the open transaction began: every identity below it was committed or given
+    /// back, so a reload never hands out one below it again.
+    issued: std.EnumArray(Identity, u64) = .initFill(0),
     taken: std.EnumSet(Identity) = .empty,
     second: u32 = 0,
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
@@ -2697,6 +2701,9 @@ fn IdentityCeiling(comptime column: Identity) type {
     });
 }
 
+/// Sets each column's next identity past its table's highest row, giving back what a rolled-back transaction took. It
+/// never gives back one issued before that transaction began: a database team may delete the newest row (#2371), and the
+/// rows that still name its identity must not come to name another row's.
 fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     if (self.engine.batches()) {
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
@@ -2714,7 +2721,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;
         try self.engine.decodeRow(Ceiling.Row, statement, &row);
-        self.identities().next.set(column, row.ceiling + 1);
+        self.identities().next.set(column, @max(self.identities().issued.get(column), row.ceiling + 1));
     };
     try self.engine.finishPass();
     self.identities().taken = .empty;
