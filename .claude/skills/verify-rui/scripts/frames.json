@@ -3939,7 +3939,7 @@
     },
     {
       "name": "chat-draft-images",
-      "note": "chat composer holding the most pasted images a draft takes, one tile and ✕ each, after a sixth paste is refused",
+      "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and ✕ each where they fit, +N for the rest",
       "open": "Fix retry deadline",
       "clipboard_image": true,
       "steps": [
@@ -3980,12 +3980,16 @@
          ]
         },
         {
-         "wait": "A message holds at most 5 images"
+         "keys": [
+          "C-v"
+         ]
+        },
+        {
+         "wait": "✕"
         }
       ],
       "expect": [
-        "Compare these screenshots",
-        "A message holds at most 5 images"
+        "Compare these screenshots"
       ],
       "absent_sidebar_regex": [
         "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
