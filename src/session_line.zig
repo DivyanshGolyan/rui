@@ -167,15 +167,14 @@ pub const Line = struct {
     background: u64 = 0,
 
     pub const First = struct { position: u64, content: content_value.Available };
-    pub const Route = struct { provider: ?connection.Name, model: Bounded(protocol.max_model_bytes), effort: ?protocol.ReasoningEffort };
     /// `read`: a current read's line replaces this one. `created`: the chat was created on a route.
-    pub const Event = union(enum) { read: Line, created: Route };
+    pub const Event = union(enum) { read: Line, created: @import("chat_choice.zig").Choice };
 
     pub fn update(self: *Line, event: Event) void {
         switch (event) {
             .read => |line| self.* = line,
             .created => |created| {
-                self.provider = created.provider;
+                self.provider = created.connection;
                 self.model = created.model;
                 self.effort = created.effort;
             },
@@ -269,7 +268,7 @@ test "a chat's line takes a created route, then each read whole, and says what i
     var model: Bounded(protocol.max_model_bytes) = .{};
     try model.set("gpt");
     const provider = connection.Name.parse("codex").?;
-    const created: Line.Event = .{ .created = .{ .provider = provider, .model = model, .effort = .high } };
+    const created: Line.Event = .{ .created = .{ .connection = provider, .model = model, .effort = .high } };
     var folder: Bounded(protocol.max_workspace_bytes) = .{};
     try folder.set("/w");
     var label: Bounded(protocol.max_label_bytes) = .{};
@@ -457,7 +456,7 @@ test "the footer names a connection when more than one is served or the served o
         var model: Bounded(protocol.max_model_bytes) = .{};
         try model.set("gpt");
         var line: Line = .{};
-        line.update(.{ .created = .{ .provider = codex, .model = model, .effort = .high } });
+        line.update(.{ .created = .{ .connection = codex, .model = model, .effort = .high } });
         const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false }).?;
         try std.testing.expectEqualStrings("gpt", shown.model);
         try std.testing.expectEqual(@as(?ReasoningEffort, .high), shown.effort);
@@ -472,7 +471,7 @@ test "a created chat's footer waits for its route, and says Updating while a sav
     var model: Bounded(protocol.max_model_bytes) = .{};
     try model.set("gpt");
     var line: Line = .{};
-    line.update(.{ .created = .{ .provider = connection.Name.parse("codex").?, .model = model, .effort = .high } });
+    line.update(.{ .created = .{ .connection = connection.Name.parse("codex").?, .model = model, .effort = .high } });
     const updating = line.footer(.{ .home = "/h", .served = &served, .updating = true }).?;
     try std.testing.expectEqualStrings("Updating…", updating.model);
     try std.testing.expectEqual(@as(?ReasoningEffort, null), updating.effort);

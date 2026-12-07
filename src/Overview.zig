@@ -980,6 +980,12 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     }
 }
 
+fn appListEntered(raw: *anyopaque) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const next = try self.event(.list_entered);
+    std.debug.assert(next == null);
+}
+
 fn openOrReturn(self: *Self, ctx: *vxfw.EventContext, reference: view.Reference) !void {
     self.opened = reference;
     self.ops.open(self, ctx) catch |err| {
@@ -1776,7 +1782,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
-    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
+    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled };
     self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
@@ -6195,7 +6201,8 @@ test "pending model discovery yields to queued Session work and list reads" {
     Stub.overtook = false;
     const overview = rig.overview;
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
+    view.checkConnection(&overview.state, @import("connection.zig").Name.parse("work").?);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -6211,7 +6218,7 @@ test "pending model discovery yields to queued Session work and list reads" {
     try std.testing.expect(!Stub.overtook);
 }
 
-test "new account moves supersede pending refreshes and expiry preserves the last menu" {
+test "new connection checks supersede pending refreshes and expiry preserves the last menu" {
     const Stub = struct {
         var requests: usize = 0;
         fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
@@ -6228,24 +6235,20 @@ test "new account moves supersede pending refreshes and expiry preserves the las
     Stub.requests = 0;
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}) } });
-    const moved: view.Event = .{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } };
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(moved);
+    const account = @import("connection.zig").Name.parse("work").?;
+    view.checkConnection(&overview.state, account);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 1), Stub.requests);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(moved);
+    view.checkConnection(&overview.state, account);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 2), Stub.requests);
     try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(moved);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(moved);
+    view.checkConnection(&overview.state, account);
+    view.checkConnection(&overview.state, account);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -6271,7 +6274,8 @@ test "model refresh worker installs a successful reply" {
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
+    view.checkConnection(&overview.state, @import("connection.zig").Name.parse("work").?);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -11582,4 +11586,71 @@ test "search opens exact Activity and preserves a prospective composer" {
         try std.testing.expectEqualStrings("unsent draft", fixture.frontend().input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), fixture.frontend().input.composition().cursor);
     }
+}
+
+test "Left from a chat archived while open lands on a list row" {
+    const Files = struct {
+        var dir: std.Io.Dir = undefined;
+        var count: u8 = 0;
+        var archived = false;
+        fn scratch(init: std.process.Init) !std.Io.File {
+            count += 1;
+            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+        }
+        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            const failure = try fake_operations.list(self, requests, cursor, archive, page);
+            if (archived) {
+                page.rows[0].archive_state = .archived;
+                page.rows[0].archive_seq = 5;
+            }
+            return failure;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    Files.dir = tmp.dir;
+    Files.count = 0;
+    Files.archived = false;
+    var ops = fake_operations;
+    ops.open = openSession;
+    ops.list = Files.list;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-5.5" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.hooks.scratch = Files.scratch;
+    Seen.now.listed = listed_references.len;
+    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
+    try std.testing.expect(try rig.settle() == null);
+    const open = listed_references[0][0..6].*;
+    try std.testing.expect(try rig.next(.{ .open = .{ .reference = open } }) == null);
+    defer {
+        if (overview.app_session) |left| {
+            left.frontend.?.stop();
+            overview.disposeSession(left);
+            overview.app_session = null;
+        }
+    }
+    try std.testing.expect(try rig.settle() == null);
+    overview.app_session.?.frontend.?.reading.opening.on(.{ .landed = .opening });
+    overview.state.cursor.selected = .{ .session = open };
+    var shown = try rig.shown(140, 30);
+    shown.deinit();
+
+    try std.testing.expect(try rig.press("\x1ba") == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqualStrings(&open, &Seen.now.archive_session);
+    Files.archived = true;
+    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqualStrings(&open, &overview.opened);
+    try std.testing.expect(overview.state.cursor.selected == .none);
+
+    try std.testing.expect(!overview.root.input.listFocused());
+    try std.testing.expect(try rig.press("\x1b[D") == null);
+    try std.testing.expect(overview.root.input.listFocused());
+    try std.testing.expectEqual(view.Selection{ .session = shownRow(rig, 0) }, overview.state.cursor.selected);
+    try std.testing.expect(view.Lines.highlighted(&overview.state, true) != null);
 }

@@ -24,6 +24,7 @@ const change_ring = @import("../change_ring.zig");
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
+const import_open = @import("domain/import_open.zig");
 const app_call_domain = @import("domain/app_call.zig");
 const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
@@ -95,6 +96,7 @@ const SessionRetryReply = @import("../command_reply.zig").SessionRetryReply;
 const SupersedingControl = action_domain.SupersedingControl;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
+const Syncer = @import("syncer.zig").Syncer;
 
 pub const Observed = command_reply.Observed;
 
@@ -206,6 +208,8 @@ pub const Store = struct {
         opening = &self.engine;
         self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
         const owned = @as(*OutOfLine, @fieldParentPtr("ring", changes));
+        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed });
+        errdefer owned.syncer.stop();
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
         try self.engine.serve(self.servedSet(), &owned.gate);
@@ -356,41 +360,75 @@ pub const Store = struct {
             if (read == 0) return error.CorruptStore;
             filled += read;
         }
+        const texts = try allocator.alloc([2]StoredToolText, count);
+        defer allocator.free(texts);
         var text_bytes: usize = 0;
-        for (rows, 0..) |*row, ordinal| {
-            if (row.ordinal != ordinal or row.description_private or row.schema_private) return error.CorruptStore;
+        for (rows, texts, 0..) |*row, *text, ordinal| {
+            if (row.ordinal != ordinal) return error.CorruptStore;
+            text.* = .{ try .of(row, .description), try .of(row, .input_schema) };
             text_bytes += row.name.slice().len + row.remote_name.slice().len + row.server.slice().len;
-            text_bytes += std.math.cast(usize, row.description_length) orelse return error.CorruptStore;
-            text_bytes += std.math.cast(usize, row.schema_length) orelse return error.CorruptStore;
+            for (text) |each| text_bytes += try each.length();
         }
         var saved: SavedHostToolSet = .{
             .records = try allocator.alloc(tool_record.Record, count),
             .digests = &.{},
+            .unavailable = &.{},
             .texts = &.{},
         };
         errdefer saved.deinit(allocator);
         saved.digests = try allocator.alloc([32]u8, count);
+        saved.unavailable = try allocator.alloc(SavedHostToolSet.Unavailable, count);
         saved.texts = try allocator.alloc(u8, text_bytes);
         var used: usize = 0;
-        for (rows, saved.records, saved.digests) |*row, *out, *digest| {
+        for (rows, texts, saved.records, saved.digests, saved.unavailable) |*row, text, *out, *digest, *unavailable| {
             const name = take(saved.texts, &used, row.name.slice().len);
             @memcpy(name, row.name.slice());
             const remote = take(saved.texts, &used, row.remote_name.slice().len);
             @memcpy(remote, row.remote_name.slice());
             const server = take(saved.texts, &used, row.server.slice().len);
             @memcpy(server, row.server.slice());
-            const description = take(saved.texts, &used, @intCast(row.description_length));
-            const schema = take(saved.texts, &used, @intCast(row.schema_length));
-            try self.readHostToolSetText(row.description_id.get(), description);
-            try self.readHostToolSetText(row.schema_id.get(), schema);
-            if (!std.mem.eql(u8, &content_string.digest(description), &row.description_digest) or
-                !std.mem.eql(u8, &content_string.digest(schema), &row.schema_digest)) return error.CorruptStore;
+            const description = take(saved.texts, &used, try text[0].length());
+            const schema = take(saved.texts, &used, try text[1].length());
+            try self.readToolText(text[0], description);
+            try self.readToolText(text[1], schema);
+            unavailable.* = .{ .description = text[0] == .unavailable, .input_schema = text[1] == .unavailable };
             const app = (try tool_set_domain.storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms)) orelse tool_record.AppPolicy{};
             out.* = .{ .name = name, .remote_name = remote, .owner = row.owner, .server = server, .description = description, .input_schema = schema, .app = app };
             digest.* = tool_record.recordDigest(out);
         }
         if (!saved.toolSet().valid()) return error.CorruptStore;
         return saved;
+    }
+
+    /// A tool record's description or input schema: stored, or the stand-in for one a database team
+    /// deleted (#2371). Private text in a tool set is corruption.
+    const StoredToolText = union(enum) {
+        stored: content_domain.Field.Present,
+        unavailable: []const u8,
+
+        fn of(row: *const tool_set_domain.host_tool_records.Row, comptime text: tool_record.Text) error{CorruptStore}!StoredToolText {
+            return switch (try content_domain.Field.of(row, @tagName(text))) {
+                .present => |found| if (found.metadata.private) error.CorruptStore else .{ .stored = found },
+                .unavailable => .{ .unavailable = tool_record.unavailable(row.owner, text) },
+            };
+        }
+
+        fn length(self: StoredToolText) error{CorruptStore}!usize {
+            return switch (self) {
+                .stored => |found| std.math.cast(usize, found.metadata.byte_length) orelse error.CorruptStore,
+                .unavailable => |stand_in| stand_in.len,
+            };
+        }
+    };
+
+    fn readToolText(self: *Store, text: StoredToolText, destination: []u8) !void {
+        switch (text) {
+            .stored => |found| {
+                try self.readHostToolSetText(found.content_id, destination);
+                if (!std.mem.eql(u8, &content_string.digest(destination), &found.metadata.digest)) return error.CorruptStore;
+            },
+            .unavailable => |stand_in| @memcpy(destination, stand_in),
+        }
     }
 
     fn take(texts: []u8, used: *usize, length: usize) []u8 {
@@ -466,6 +504,7 @@ pub const Store = struct {
 
     pub fn close(self: *Store) !void {
         self.queue().closing();
+        self.syncer().stop();
         const closed = self.engine.close();
         destroyRing(self.changes);
         try closed;
@@ -543,20 +582,45 @@ pub const Store = struct {
     fn settleForObservation(self: *Store) Queue.Settlement {
         // A MySQL survey shares the COMMIT message, but its failure cannot undo an acknowledged COMMIT.
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
+        const ticket = self.requestDurable() orelse return .failed;
+        return if (self.syncer().wait(ticket)) .durable else .failed;
+    }
+
+    /// Asks for every commit so far to become durable, and answers the ticket to wait on.
+    /// Null when a sync failed; the Store is fenced then.
+    fn requestDurable(self: *Store) ?@import("syncer.zig").Ticket {
+        return self.syncer().request(&self.engine, self.commitGeneration());
+    }
+
+    pub fn syncerForTesting(self: *Store) *Syncer {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        return self.syncer();
+    }
+
+    fn syncer(self: *Store) *Syncer {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        self.engine.settle(&owned.synced_version) catch |err| {
-            stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
-            _ = @errorName(fence(self, err));
-            return .failed;
-        };
-        const generation = self.commitGeneration();
-        if (generation == self.settledGeneration()) return .durable;
+        return &owned.syncer;
+    }
+
+    fn landedDurable(context: *anyopaque, generation: u64) void {
+        const self: *Store = @ptrCast(@alignCast(context));
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         // Serialize publication with a new line choosing its starting cursor and joining the waker.
         self.lockChanges();
-        owned.settled_generation.store(generation, .release);
+        const moved = generation > owned.settled_generation.raw;
+        if (moved) owned.settled_generation.store(generation, .release);
         self.unlockChanges();
+        if (!moved) return;
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
-        return .durable;
+    }
+
+    fn landedFailed(context: *anyopaque, err: anyerror) void {
+        syncFailed(@ptrCast(@alignCast(context)), err);
+    }
+
+    fn syncFailed(self: *Store, err: anyerror) void {
+        stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
+        _ = @errorName(fence(self, err));
     }
 
     pub fn queue(self: *Store) *Queue {
@@ -1641,6 +1705,16 @@ pub const Store = struct {
         return transition.apply(self, history_import_domain.Seal, .{ .import_id = import_id, .items = items }, faults);
     }
 
+    /// Open the Operation of an assistant item of import `step.import_id`, or answer the one a
+    /// crash left open; see `import_open.OpenImported`.
+    pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
+        return self.queue().write(openImportedOperationHeld, .{ self, session, step, tool_set_id, faults });
+    }
+
+    fn openImportedOperationHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
+        return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
+    }
+
     /// Land a user item of import `step.import_id` as the Session's next Message. Its key must
     /// be `step.key`; a repeated item replays the Message it already landed.
     pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, step: history_import_domain.Step, faults: Faults) MessageReply {
@@ -2308,7 +2382,7 @@ const OutOfLine = struct {
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     changes_lock: std.Io.Mutex,
-    synced_version: u32,
+    syncer: Syncer,
     settled_generation: std.atomic.Value(u64),
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
     served: provider_route.Served,
@@ -2339,7 +2413,6 @@ fn createRing() error{OutOfMemory}!*change_ring.Ring {
     owned.commit_wake = .init(null);
     owned.commit_subscriber = .init(null);
     owned.changes_lock = .init;
-    owned.synced_version = 0;
     owned.settled_generation = .init(0);
     owned.served = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
@@ -2793,7 +2866,11 @@ comptime {
 pub const SavedHostToolSet = struct {
     records: []tool_record.Record,
     digests: [][32]u8,
+    /// Per record, which texts a database team deleted (#2371); the record holds their stand-ins.
+    unavailable: []Unavailable,
     texts: []u8,
+
+    pub const Unavailable = packed struct { description: bool = false, input_schema: bool = false };
 
     pub fn toolSet(self: *const SavedHostToolSet) tool_record.HostToolSet {
         return .{ .records = self.records, .digests = self.digests };
@@ -2802,6 +2879,7 @@ pub const SavedHostToolSet = struct {
     pub fn deinit(self: *SavedHostToolSet, allocator: std.mem.Allocator) void {
         allocator.free(self.records);
         allocator.free(self.digests);
+        allocator.free(self.unavailable);
         allocator.free(self.texts);
         self.* = undefined;
     }
