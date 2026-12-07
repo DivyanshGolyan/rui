@@ -16,6 +16,10 @@ pub fn settleMode(upgrade_requested: bool, command_queued: bool) departure.Mode 
 
 pub const Inspection = enum { copy, command, other };
 
+/// Where one tick of the chat screen left it: reading as usual, waiting on an update or a lost Host, or showing a
+/// failed update to retry; and whether the tick changed what the screen shows.
+pub const Progress = struct { phase: enum { active, waiting, retry }, changed: bool };
+
 const Shows = enum {
     none,
     message,
