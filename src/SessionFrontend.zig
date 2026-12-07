@@ -7,6 +7,7 @@ const host_endpoint = @import("host_endpoint.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const session_list = @import("session_list.zig");
 const vaxis = @import("vaxis");
+const image_tiles = @import("image_tiles.zig");
 const image_viewer = @import("image_viewer.zig");
 const vxfw = vaxis.vxfw;
 const AppScreen = @import("AppScreen.zig");
@@ -115,6 +116,8 @@ app_input: InputArea = undefined,
 thumbnails_shown: composer_thumbnails.Shown = @splat(null),
 /// The place of the draft image opened big, while one is.
 viewing: ?usize = null,
+/// The draft image tile the keyboard has selected, while one is; see image_tiles.zig.
+tile: ?usize = null,
 image_view: @import("ImageViewer.zig") = .{},
 app_screen: AppScreen.Session = undefined,
 app_preview: DocumentView = undefined,
@@ -1124,6 +1127,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
     const previous = self.app_consent.row;
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
+    const tiles_shown = self.app_input.composer.tilesDrawn();
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
         .quote_held = quote_held,
         .tools_open = self.tools.shown(),
@@ -1141,9 +1145,31 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .caret_at_start = self.input.composition().cursor == 0,
         .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
+        .tiles = .{
+            .shown = tiles_shown,
+            .selected = image_tiles.shown(self.tile, tiles_shown),
+            .first_line = self.input.editor().onFirstLine(),
+            .menu_pick = self.menu.drawnPick() != null,
+        },
     }, input);
-    if (take != .quote_ended) self.notice.update(.dismiss);
     switch (take) {
+        .tile_enter => {
+            self.tile = tiles_shown - 1;
+            ctx.consumeAndRedraw();
+            return;
+        },
+        .tile => |tile| {
+            try self.tileKey(ctx, tiles_shown, tile);
+            return;
+        },
+        else => {
+            // Any key the tiles do not take returns the caret to the draft, which clears the selection.
+            self.tile = null;
+            if (take != .quote_ended) self.notice.update(.dismiss);
+        },
+    }
+    switch (take) {
+        .tile_enter, .tile => unreachable,
         .quote_ended => {
             ctx.consumeEvent();
             return;
@@ -1350,7 +1376,7 @@ fn sessionKey(event: vxfw.Event) session_keys.Key {
     return switch (event) {
         .paste_start => .paste_start,
         .paste_end => .paste_end,
-        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else if (key.matchExact(vaxis.Key.backspace, .{})) .backspace else switch (keypress.selectKey(conversation_keys, key)) {
+        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else if (key.matchExact(vaxis.Key.backspace, .{})) .backspace else if (keypress.isDelete(key)) .delete else switch (keypress.selectKey(conversation_keys, key)) {
             .text => .text,
             else => .other,
         },
@@ -1397,6 +1423,7 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     self.notice.update(.withdraw);
     self.input.dropImage(index);
     self.viewing = null;
+    self.tile = null;
     ctx.consumeAndRedraw();
 }
 
@@ -1404,6 +1431,7 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
 fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.viewing = index;
+    self.tile = null;
     ctx.consumeAndRedraw();
 }
 
@@ -1437,6 +1465,18 @@ fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: usize)
     }
     self.viewing = outcome.shown;
     ctx.redraw = true;
+}
+
+/// The draft's tile route has already chosen the key; this applies it to the selected tile and sets the selection it leaves.
+fn tileKey(self: *Self, ctx: *vxfw.EventContext, shown: usize, tile: session_keys.Tile) !void {
+    const outcome = image_tiles.step(tile.at, shown, tile.key);
+    if (outcome.opened) |index| {
+        try imageOpened(self, ctx, index);
+    } else if (outcome.removed) |index| {
+        try imageRemoved(self, ctx, index);
+    }
+    self.tile = outcome.selected;
+    ctx.consumeAndRedraw();
 }
 
 /// A notification may have been made by a reader already settled by a tick or departure.
@@ -1556,12 +1596,14 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
     // A place the draft no longer holds closes the viewer for good, so a later paste cannot reopen it without a click.
     self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
+    self.tile = image_tiles.shown(self.tile, self.app_input.composer.tilesDrawn());
     self.app_input.composer.present(.{
         .caps = caps,
         .images = self.input.images().len,
         // Only the first images get thumbnails; the composer shows the rest as labels.
         .thumbnails = self.thumbnails_shown[0..@min(self.input.images().len, self.thumbnails_shown.len)],
         .on_images = .{ .userdata = self, .removed = imageRemoved, .opened = imageOpened },
+        .selected = self.tile,
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or self.line.empty()) "What shall we work on?" else "",
@@ -2281,6 +2323,140 @@ test "an opened draft image takes the viewer's keys, and a place left by removal
     try std.testing.expectEqual(@as(?usize, null), held.self.viewing);
     try held.keys("z");
     try std.testing.expectEqualStrings("yz", held.self.input.composition().bytes);
+}
+
+fn fakeThumbnails(_: *anyopaque, images: []const Input.Image) composer_thumbnails.Shown {
+    var shown: composer_thumbnails.Shown = @splat(null);
+    for (images, 0..) |_, index| {
+        if (index < shown.len) shown[index] = vaxis.Image.init(@intCast(index + 1), 100, 100);
+    }
+    return shown;
+}
+
+/// Draws the session with a cell size, so the composer pictures its images as tiles.
+fn drawPictured(held: *HeldFrontend) !vxfw.Surface {
+    testEnsureQueue(&held.self);
+    return held.self.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{ .width = 10, .height = 20 } });
+}
+
+fn shownPictured(held: *HeldFrontend) ![]const u8 {
+    return held.rendered(try drawPictured(held));
+}
+
+test "up on the draft's first line selects the last image tile, and only with tiles pictured" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.self.app_hooks.thumbnails = fakeThumbnails;
+    // With no images, up is the draft's own key and no tile is selected.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tile);
+    held.self.input.restore(.{ .bytes = "one\ntwo", .cursor = 1 });
+    for (0..3) |_| try held.self.input.addImage(image);
+    // Without a cell size the composer draws no tiles, so up has no tile to select.
+    _ = try held.draw();
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tile);
+    try std.testing.expectEqual(@as(usize, 1), held.self.input.editor().cursor());
+    _ = try drawPictured(held);
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tile);
+    try std.testing.expectEqual(@as(usize, 1), held.self.input.editor().cursor());
+    try std.testing.expect(std.mem.indexOf(u8, try shownPictured(held), "choose") != null);
+}
+
+test "up on a draft line below the first moves the caret, and up on a selected image tile returns to the draft" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.self.app_hooks.thumbnails = fakeThumbnails;
+    held.self.input.restore(.{ .bytes = "one\ntwo", .cursor = 7 });
+    for (0..3) |_| try held.self.input.addImage(image);
+    _ = try drawPictured(held);
+    // The caret is on the second line, so the first up moves it to the first line and selects nothing.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tile);
+    try std.testing.expectEqual(@as(usize, 3), held.self.input.editor().cursor());
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tile);
+    // A second up while the tile is selected is the draft's key again, not a reselection of the tile.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tile);
+}
+
+test "image tile keys move between tiles and stop at the ends, then open, remove or leave" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.self.app_hooks.thumbnails = fakeThumbnails;
+    held.self.input.restore(.{ .bytes = "one\ntwo", .cursor = 1 });
+    for (0..3) |_| try held.self.input.addImage(image);
+    _ = try drawPictured(held);
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tile);
+    // Left and right stop at the first and last tile.
+    try held.keys("\x1b[D");
+    try std.testing.expectEqual(@as(?usize, 1), held.self.tile);
+    try held.keys("\x1b[D\x1b[D");
+    try std.testing.expectEqual(@as(?usize, 0), held.self.tile);
+    try held.keys("\x1b[C");
+    try std.testing.expectEqual(@as(?usize, 1), held.self.tile);
+    try held.keys("\x1b[C\x1b[C");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tile);
+    // Enter opens the selected image and clears the selection.
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, null), held.self.tile);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?usize, null), held.self.viewing);
+    // Down returns to the draft with the caret where it was.
+    _ = try drawPictured(held);
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tile);
+    try held.keys("\x1b[B");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tile);
+    try std.testing.expectEqual(@as(usize, 1), held.self.input.editor().cursor());
+    // Escape returns to the draft too.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tile);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tile);
+    // Backspace removes the selected tile and selects the one now in its place.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tile);
+    try held.keys("\x7f");
+    try std.testing.expectEqual(@as(usize, 2), held.self.input.images().len);
+    try std.testing.expectEqual(@as(?usize, 1), held.self.tile);
+    // Delete removes the tile at the selection, and the last tile left takes the selection at the end.
+    _ = try drawPictured(held);
+    try held.keys("\x1b[3~");
+    try std.testing.expectEqual(@as(usize, 1), held.self.input.images().len);
+    try std.testing.expectEqual(@as(?usize, 0), held.self.tile);
+    // Removing the last image returns to the draft.
+    _ = try drawPictured(held);
+    try held.keys("\x7f");
+    try std.testing.expectEqual(@as(usize, 0), held.self.input.images().len);
+    try std.testing.expectEqual(@as(?usize, null), held.self.tile);
+}
+
+test "a typed letter leaves the image tile for the draft and is inserted there" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.self.app_hooks.thumbnails = fakeThumbnails;
+    held.self.input.restore(.{ .bytes = "", .cursor = 0 });
+    for (0..3) |_| try held.self.input.addImage(image);
+    _ = try drawPictured(held);
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tile);
+    try held.keys("y");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tile);
+    try std.testing.expectEqualStrings("y", held.self.input.composition().bytes);
+    try std.testing.expectEqual(@as(usize, 3), held.self.input.images().len);
 }
 
 test "Root paste delivery keeps a pending recall from replacing the pasted draft" {
