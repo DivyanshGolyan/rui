@@ -17,6 +17,66 @@ pub fn importingSql(comptime session_ref: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM history_import i WHERE i.session_ref=" ++ session_ref ++ " AND i.sealed_at IS NULL)";
 }
 
+/// One `transcript/1` item landing as ordinary input of the import's Session. Its command key
+/// names the import and the ordinal, so a repeated item replays instead of landing twice.
+pub const Step = struct {
+    import_id: u64,
+    ordinal: u64,
+
+    pub const max_key_bytes = "rui.core/import/".len + 2 * 20 + 1;
+
+    pub fn key(step: Step, buffer: *[max_key_bytes]u8) []const u8 {
+        return std.fmt.bufPrint(buffer, "rui.core/import/{d}/{d}", .{ step.import_id, step.ordinal }) catch unreachable;
+    }
+
+    pub const Next = next_item.Row;
+
+    /// Read whether `step` is the next item of `session`'s unsealed import.
+    pub fn queueNext(step: *const Step, a: anytype, session: []const u8, destination: *Next) void {
+        a.read(next_item, .{ .session = session, .import_id = step.import_id, .ordinal = step.ordinal }, destination);
+    }
+
+    /// Whether input keyed `command_key` may enter a Session: while the Session imports
+    /// (`importing`), only the import's own next item (`step`, with `next` read by `queueNext`),
+    /// keyed by `key`; otherwise only input that is no import item.
+    pub fn admits(step: ?*const Step, command_key: []const u8, importing: bool, next: bool) bool {
+        const own = step orelse return !importing;
+        if (!importing or !next) return false;
+        var buffer: [max_key_bytes]u8 = undefined;
+        return std.mem.eql(u8, command_key, own.key(&buffer));
+    }
+
+    pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead) void {
+        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + 1 });
+    }
+};
+
+const next_item = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM history_import WHERE session_ref=?1 AND import_id=?2 AND next_ordinal=?3 AND sealed_at IS NULL) AS fits",
+    .Args = struct { session: []const u8, import_id: u64, ordinal: u64 },
+    .Row = struct { fits: bool },
+    .cardinality = .one,
+});
+
+const advance = rsql.Write(.{
+    .sql = "UPDATE history_import SET next_ordinal=?4 WHERE import_id=?1 AND session_ref=@session(?2) AND next_ordinal=?3 AND sealed_at IS NULL",
+    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, next: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+test "an import step admits only its own next item, keyed by import and ordinal" {
+    const step: Step = .{ .import_id = 3, .ordinal = 7 };
+    try std.testing.expect(Step.admits(&step, "rui.core/import/3/7", true, true));
+    try std.testing.expect(!Step.admits(&step, "rui.core/import/3/8", true, true));
+    try std.testing.expect(!Step.admits(&step, "rui.core/import/3/7", true, false));
+    try std.testing.expect(!Step.admits(&step, "rui.core/import/3/7", false, false));
+    try std.testing.expect(Step.admits(null, "anything", false, false));
+    try std.testing.expect(!Step.admits(null, "anything", true, false));
+    var buffer: [Step.max_key_bytes]u8 = undefined;
+    const widest: Step = .{ .import_id = std.math.maxInt(u64), .ordinal = std.math.maxInt(u64) };
+    try std.testing.expectEqual(Step.max_key_bytes, widest.key(&buffer).len);
+}
+
 /// The foreign conversation, named so the lazy and eager paths of a reader converge on one
 /// Session: `system` and `id` key it, `version` records the format the reader read.
 pub const Source = struct {
