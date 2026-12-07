@@ -3421,6 +3421,60 @@
               "value"
             ],
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "position": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "ordinal": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "at": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "value": {
+                "type": "object",
+                "properties": {
+                  "reasoning": {
+                    "type": "object",
+                    "properties": {
+                      "operation": {
+                        "$ref": "#/components/schemas/Decimal"
+                      },
+                      "part": {
+                        "type": "string",
+                        "enum": [
+                          "summary",
+                          "text"
+                        ]
+                      },
+                      "content": {
+                        "$ref": "#/components/schemas/AvailableContent"
+                      }
+                    },
+                    "required": [
+                      "operation",
+                      "part",
+                      "content"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "reasoning"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "position",
+              "ordinal",
+              "at",
+              "value"
+            ],
+            "additionalProperties": false
           }
         ]
       },
@@ -3594,7 +3648,8 @@
                 "model_call",
                 "instruction",
                 "skill",
-                "agents_md"
+                "agents_md",
+                "reasoning"
               ]
             },
             "uniqueItems": true,
@@ -3706,7 +3761,8 @@
               "model_call",
               "instruction",
               "skill",
-              "agents_md"
+              "agents_md",
+              "reasoning"
             ]
           },
           "hits": {
@@ -3802,7 +3858,8 @@
                 "model_call",
                 "instruction",
                 "skill",
-                "agents_md"
+                "agents_md",
+                "reasoning"
               ]
             },
             "uniqueItems": true,

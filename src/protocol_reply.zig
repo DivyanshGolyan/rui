@@ -69,9 +69,10 @@ pub const ActivityPage = struct {
         const Instruction = struct { turn: ?JsonString(20), revision: ?JsonString(20), content: JsonAvailableContent };
         const Skill = struct { admission: JsonString(20), turn: JsonString(20), ordinal: JsonString(20), name: JsonString(skill_reference.max_name_bytes), content: JsonAvailableContent };
         const AgentsMd = struct { turn: JsonString(20), content: JsonAvailableContent };
+        const Reasoning = struct { operation: JsonString(20), part: JsonEnum(Fact.ReasoningPart), content: JsonAvailableContent };
         const ModelCall = struct { operation: JsonString(20), model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20) };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
-        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd } };
+        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
@@ -108,7 +109,7 @@ pub const ActivityPage = struct {
             if (fact.position > page.facts.end or (position != 0 and !(if (cursor.direction == .forward) after else before)) or
                 (switch (item.value) {
                     .approval_requested => fact.ordinal > 1,
-                    .session_changed => false,
+                    .session_changed, .reasoning => false,
                     else => (item.value == .tool_result) != (fact.ordinal != 0),
                 }) or !cursor.kinds.contains(std.meta.stringToEnum(protocol.ActivityItem.Kind, @tagName(item.value)).?)) return error.InvalidActivityPage;
             switch (item.value) {
@@ -144,6 +145,10 @@ pub const ActivityPage = struct {
                 .agents_md => |agents_md| {
                     if (!agents_md.content.isText()) return error.InvalidActivityPage;
                     fact.value = .{ .agents_md = .{ .turn = try id(agents_md.turn, false), .content = agents_md.content.value } };
+                },
+                .reasoning => |reasoning| {
+                    if (!reasoning.content.isText()) return error.InvalidActivityPage;
+                    fact.value = .{ .reasoning = .{ .operation = try id(reasoning.operation, false), .part = reasoning.part.value, .content = reasoning.content.value } };
                 },
                 .compacted => |compacted| fact.value = .{ .compacted = .{ .operation = try id(compacted.operation, false), .dropped = try id(compacted.dropped, true) } },
                 .model_call => |call| {
@@ -2890,7 +2895,7 @@ test "an assistant row's answer travels as text or as unavailable, and a parts a
     }
 }
 
-test "a tool result, instruction, skill or AGENTS.md row's content travels as its value or as unavailable, and only a tool result carries parts" {
+test "a tool result, instruction, skill, AGENTS.md or reasoning row's content travels as its value or as unavailable, and only a tool result carries parts" {
     const reference: content_value.Reference = .{ .length = 3, .digest = protocol.contentDigest("abc") };
     var skill: protocol.ActivityItem.Skill = .{ .admission = 4, .turn = 2, .ordinal = 1, .name = .{}, .content = undefined };
     try skill.name.set("release-notes");
@@ -2902,6 +2907,7 @@ test "a tool result, instruction, skill or AGENTS.md row's content travels as it
             .{ .instruction = .{ .turn = 2, .revision = 3, .content = content } },
             .{ .skill = skill },
             .{ .agents_md = .{ .turn = 2, .content = content } },
+            .{ .reasoning = .{ .operation = 3, .part = .text, .content = content } },
         }) |value| {
             errdefer std.debug.print("{s} with {s} content\n", .{ @tagName(value), @tagName(content) });
             var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
