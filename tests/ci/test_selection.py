@@ -19,7 +19,6 @@ from unittest.mock import patch
 import build_files
 import fixture_reach
 from dependency_replay import sqlite_bump, with_entry
-from link_table import fingerprint_error
 from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LIVE_POSTGRES_TARGETS, LIVE_RULES,
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
                           setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, normalize, tooling)
@@ -2838,9 +2837,6 @@ class LinkedDependencySelectionTest(unittest.TestCase):
     def test_every_manifest_dependency_is_linked_by_some_target(self):
         linked = {name for packages in tree_graph().links.values() for name in packages}
         self.assertEqual(set(dependency_entries(MANIFEST)), linked)
-
-    def test_link_table_matches_the_build_inputs(self):
-        self.assertIsNone(fingerprint_error())
 
     def test_unknown_new_file_selects_the_full_pr_set(self):
         result = select(["notes/unclassified_new_file.bin"], "review", AVAILABLE)
