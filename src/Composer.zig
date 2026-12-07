@@ -454,7 +454,7 @@ fn tilesShown(widths: []const u16, total: usize, room: usize) usize {
 
 /// The cells an image takes inside its tile_cols by thumbnail_rows slot, keeping its shape.
 fn fitted(image: vaxis.Image, cell: vxfw.Size) vxfw.Size {
-    return @import("image_viewer.zig").fitted(image, cell, .{ .width = tile_cols, .height = thumbnail_rows });
+    return @import("ImageViewer.zig").fitted(image, cell, .{ .width = tile_cols, .height = thumbnail_rows });
 }
 
 /// The most images that get a tile or a ✕ (and a terminal thumbnail); the rest show as labels or in "+N".
