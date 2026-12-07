@@ -14,7 +14,21 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
     const statements = rsqlTable(b);
     options.addOption([]const u8, "rsql_inputs", statements.inputs);
     options.addOption(bool, "rsql_collect", statements.collect);
+    options.addOption([]const u8, "wire_version", wireVersion(b));
     compile.root_module.addOptions("build_options", options);
+}
+
+var wire_version: ?[]const u8 = null;
+
+/// The wire identity (src/wire_version.zig): the first 4 bytes of SHA-256 over openapi.json, as 8 lowercase hex digits.
+pub fn wireVersion(b: *std.Build) []const u8 {
+    if (wire_version) |known| return known;
+    const contract = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "openapi.json" }), b.allocator, .limited(64 * 1024 * 1024)) catch
+        std.debug.panic("cannot read openapi.json", .{});
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(contract, &digest, .{});
+    wire_version = b.fmt("{x}", .{digest[0..4]});
+    return wire_version.?;
 }
 
 /// The files the comptime statement checks and schema rendering read: rsql.zig, schema.zig and their

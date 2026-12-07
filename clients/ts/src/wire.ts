@@ -3530,7 +3530,7 @@ export interface components {
             minutes: components["schemas"]["Decimal"];
             reset_at: components["schemas"]["Decimal"] | null;
         };
-        /** @description The Host's wire version. Any other version is refused. */
+        /** @description The first 8 hex digits of SHA-256 over this document's bytes. Any other version is refused. */
         WireVersion: string;
         WorkActionsJson: {
             stop: boolean;

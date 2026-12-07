@@ -20,9 +20,9 @@ import select_tests
 ROOT = prepush.ROOT
 
 SOURCE_CHECKS = {"tests/ci: test_import_architecture.py", "tests/ci: test_provider_locality.py",
-                 "tests/ci: test_wire_version.py", "tests/ci: test_flake_sources.py",
+                 "tests/ci: test_flake_sources.py",
                  "tests/ci: test_platform_boundary.py", "tests/ci: test_fixture_literals.py"}
-FIXTURE_CHECKS = {"tests/ci: test_wire_version.py", "tests/ci: test_flake_sources.py",
+FIXTURE_CHECKS = {"tests/ci: test_flake_sources.py",
                   "tests/ci: test_platform_boundary.py", "tests/ci: test_store_schema_fixtures.py",
                   "tests/ci: test_fixture_literals.py"}
 

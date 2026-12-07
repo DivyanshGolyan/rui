@@ -97,4 +97,4 @@ Dispatch a promotion by hand without asking once the merged batch holds a fix us
 Whoever dispatches a promotion watches it to the end and reports the result unprompted. A failed step means the promotion is red; report it at once, since its suspects are in the run's log.
 Fix forward through an ordinary PR, then promote again.
 A Promote run whose only failure is its `Fail a scheduled run whose main HEAD is red` step is a reminder, not a new red: triage the run its error names, file nothing, and leave it out of green-rate counts.
-Recover a red Release as [Release publication](../verification/release.md#release-publication) says; a red wire recheck there follows publication, not a failed one.
+Recover a red Release as [Release publication](../verification/release.md#release-publication) says.

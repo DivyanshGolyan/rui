@@ -111,6 +111,7 @@ pub fn build(b: *std.Build) void {
     openapi_emitter.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     openapi_emitter.root_module.addImport("transport_environment", product.addTransportEnvironment(b));
     _ = product.useOs(b, openapi_emitter.root_module);
+    product.configurePauses(b, openapi_emitter, false);
     const emit_openapi = b.addRunArtifact(openapi_emitter);
     const update_openapi = b.addUpdateSourceFiles();
     update_openapi.addCopyFileToSource(emit_openapi.addOutputFileArg("openapi.json"), "openapi.json");

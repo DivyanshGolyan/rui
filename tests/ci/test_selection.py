@@ -1443,7 +1443,7 @@ class SelectionTest(unittest.TestCase):
                 (["tests/ci/test_formal_models.py"], every - {"locality"}),
                 (["build.zig"], {"driver", "admission", "coverage", "imports", "flake", "harness"}),
                 ([".github/workflows/release.yml"], every - {"driver", "publication", "artifact", "locality", "formal"}),
-                (["src/wire_version.zig"], {"driver", "locality", "host_settings", "flake", "imports", "harness", "verify"}),
+                (["src/wire_version.zig"], {"locality", "host_settings", "flake", "imports", "harness", "verify"}),
                 (["tests/integration/check.sh"], {"driver", "harness", "verify"}),
                 (["tests/integration/host_process.py", "src/cli.zig"],
                  {"driver", "locality", "host_settings", "flake", "imports", "harness", "verify"}),
