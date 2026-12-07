@@ -7,22 +7,55 @@ pub const max_value_bytes = 1024;
 pub const max_params = 16;
 pub const max_param_name_bytes = 64;
 pub const max_path_key_bytes = 64;
+/// Accept, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name and Authorization, then the params.
+pub const max_fields = 6 + max_params;
 
 pub const sentinel_prefix = "=?base64?";
 pub const sentinel_suffix = "?=";
 
-pub const Error = http1.FieldError || std.Io.Writer.Error || error{HeaderValueTooLong};
+pub const Error = std.Io.Writer.Error || error{ InvalidField, HeaderValueTooLong };
 
-pub fn writeValue(writer: *std.Io.Writer, name: []const u8, value: []const u8) Error!void {
+pub const Field = struct { name: []const u8, value: []const u8, sensitive: bool = false };
+
+/// A request's header fields. Names are lowercase; names and values live in the
+/// writer's fixed buffer, ahead of the body written after them.
+pub const Head = struct {
+    fields: [max_fields]Field = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const Head) []const Field {
+        return self.fields[0..self.len];
+    }
+
+    pub fn find(self: *const Head, name: []const u8) ?[]const u8 {
+        for (self.slice()) |field| if (std.ascii.eqlIgnoreCase(field.name, name)) return field.value;
+        return null;
+    }
+
+    /// Adds a field whose value is sent as it is.
+    pub fn add(self: *Head, writer: *std.Io.Writer, name: []const u8, value: []const u8, sensitive: bool) Error!void {
+        if (!Parser.isToken(name) or !http1.isFieldValue(value)) return error.InvalidField;
+        if (self.len == self.fields.len) return error.InvalidField;
+        const name_at = writer.end;
+        for (name) |byte| try writer.writeByte(std.ascii.toLower(byte));
+        const value_at = writer.end;
+        try writer.writeAll(value);
+        self.fields[self.len] = .{ .name = writer.buffer[name_at..value_at], .value = writer.buffer[value_at..writer.end], .sensitive = sensitive };
+        self.len += 1;
+    }
+};
+
+/// Adds a field whose value is plain when header-safe, else base64 inside the sentinel.
+pub fn writeValue(head: *Head, writer: *std.Io.Writer, name: []const u8, value: []const u8) Error!void {
     if (value.len > max_value_bytes) return error.HeaderValueTooLong;
-    if (isPlain(value)) return http1.writeField(writer, .{ .name = name, .value = value });
+    if (isPlain(value)) return head.add(writer, name, value, false);
     const encoder = std.base64.standard.Encoder;
     var encoded: [sentinel_prefix.len + encoder.calcSize(max_value_bytes) + sentinel_suffix.len]u8 = undefined;
     @memcpy(encoded[0..sentinel_prefix.len], sentinel_prefix);
     const body = encoder.encode(encoded[sentinel_prefix.len..], value);
     const end = sentinel_prefix.len + body.len;
     @memcpy(encoded[end..][0..sentinel_suffix.len], sentinel_suffix);
-    return http1.writeField(writer, .{ .name = name, .value = encoded[0 .. end + sentinel_suffix.len] });
+    return head.add(writer, name, encoded[0 .. end + sentinel_suffix.len], false);
 }
 
 fn isPlain(value: []const u8) bool {
@@ -80,13 +113,14 @@ const Checker = struct {
     }
 };
 
-pub fn writeParams(writer: *std.Io.Writer, input_schema: []const u8, arguments: []const u8) Error!void {
-    var params: Params = .{ .writer = writer, .arguments = arguments };
+pub fn writeParams(head: *Head, writer: *std.Io.Writer, input_schema: []const u8, arguments: []const u8) Error!void {
+    var params: Params = .{ .head = head, .writer = writer, .arguments = arguments };
     walk(input_schema, &params) catch unreachable;
     if (params.failure) |failure| return failure;
 }
 
 const Params = struct {
+    head: *Head,
     writer: *std.Io.Writer,
     arguments: []const u8,
     failure: ?Error = null,
@@ -129,7 +163,7 @@ const Params = struct {
         var name_writer: std.Io.Writer = .fixed(&name);
         name_writer.writeAll("Mcp-Param-") catch unreachable;
         document.writeDecoded(&name_writer, found.name) catch unreachable;
-        try writeValue(self.writer, name_writer.buffered(), text_writer.buffered());
+        try writeValue(self.head, self.writer, name_writer.buffered(), text_writer.buffered());
     }
 };
 
@@ -270,16 +304,19 @@ test "values are written plain when header-safe, else base64 with the sentinel" 
     for (cases) |case| {
         var buffer: [128]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        try writeValue(&writer, "Mcp-Param-X", case[0]);
+        var head: Head = .{};
+        try writeValue(&head, &writer, "Mcp-Param-X", case[0]);
+        var rendered: [128]u8 = undefined;
         var expected: [128]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "Mcp-Param-X: {s}\r\n", .{case[1]}), writer.buffered());
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "mcp-param-x: {s}\r\n", .{case[1]}), try render(&head, &rendered));
     }
     var buffer: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
+    var head: Head = .{};
     const longest: [max_value_bytes]u8 = @splat(0xff);
-    try writeValue(&writer, "Mcp-Name", &longest);
+    try writeValue(&head, &writer, "Mcp-Name", &longest);
     const too_long: [max_value_bytes + 1]u8 = @splat('a');
-    try std.testing.expectError(error.HeaderValueTooLong, writeValue(&writer, "Mcp-Name", &too_long));
+    try std.testing.expectError(error.HeaderValueTooLong, writeValue(&head, &writer, "Mcp-Name", &too_long));
 }
 
 test "a call mirrors each annotated argument it has, by path" {
@@ -294,12 +331,12 @@ test "a call mirrors each annotated argument it has, by path" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{
             "{\"query\":\"select 1\",\"region\":\"us-w\\u0065st1\",\"n\":-7,\"nested\":{\"flag\":true}}",
-            "Mcp-Param-Region: us-west1\r\nMcp-Param-Count: -7\r\nMcp-Param-Flag: true\r\n",
+            "mcp-param-region: us-west1\r\nmcp-param-count: -7\r\nmcp-param-flag: true\r\n",
         },
-        .{ "{\"region\":\"caf\\u00e9\"}", "Mcp-Param-Region: =?base64?Y2Fmw6k=?=\r\n" },
+        .{ "{\"region\":\"caf\\u00e9\"}", "mcp-param-region: =?base64?Y2Fmw6k=?=\r\n" },
         .{ "{\"region\":5,\"n\":1.5,\"nested\":{\"flag\":\"yes\"}}", "" },
         .{ "{\"n\":9007199254740992}", "" },
-        .{ "{\"n\":9007199254740991,\"nested\":[1]}", "Mcp-Param-Count: 9007199254740991\r\n" },
+        .{ "{\"n\":9007199254740991,\"nested\":[1]}", "mcp-param-count: 9007199254740991\r\n" },
         .{ "{\"n\":1e3}", "" },
     };
     try std.testing.expectEqual(null, check(schema));
@@ -307,11 +344,22 @@ test "a call mirrors each annotated argument it has, by path" {
         try document.check(case[0]);
         var buffer: [512]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        try writeParams(&writer, schema, case[0]);
-        try std.testing.expectEqualStrings(case[1], writer.buffered());
+        var head: Head = .{};
+        try writeParams(&head, &writer, schema, case[0]);
+        var rendered: [512]u8 = undefined;
+        try std.testing.expectEqualStrings(case[1], try render(&head, &rendered));
     }
     var buffer: [512]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
+    var head: Head = .{};
     const long_argument = "{\"region\":\"" ++ @as([max_value_bytes + 1]u8, @splat('a')) ++ "\"}";
-    try std.testing.expectError(error.HeaderValueTooLong, writeParams(&writer, schema, long_argument));
+    try std.testing.expectError(error.HeaderValueTooLong, writeParams(&head, &writer, schema, long_argument));
+}
+
+/// The fields as HTTP/1.1 header lines, for tests to compare.
+pub fn render(head: *const Head, buffer: []u8) ![]const u8 {
+    if (!@import("builtin").is_test) @compileError("test-only rendering");
+    var writer: std.Io.Writer = .fixed(buffer);
+    for (head.slice()) |field| try writer.print("{s}: {s}\r\n", .{ field.name, field.value });
+    return writer.buffered();
 }

@@ -59,6 +59,7 @@ const Harness = struct {
         trust: ?http.Trust = null,
         io: std.Io = std.testing.io,
         cleartext: http.Cleartext = .h2_prior_knowledge,
+        http1_reuse: bool = true,
     };
 
     fn create(config: Config) !*Harness {
@@ -76,6 +77,7 @@ const Harness = struct {
             .liveness = config.liveness,
             .trust = config.trust orelse if (config.peer.tls == .none) .system else .{ .ca_file = self.peer.caPath() },
             .cleartext = config.cleartext,
+            .http1_reuse = config.http1_reuse,
         });
         errdefer self.client.deinit();
         self.endpoint = try self.client.addEndpoint(config.url orelse self.peer.url());
@@ -887,10 +889,17 @@ test "EXR-124 a cleartext peer that answers the h2c preface in HTTP/1 is rediall
     }
 }
 
-test "a cleartext-HTTP/1.1 client speaks HTTP/1.1 from the first connection" {
+test "a cleartext-HTTP/1.1 client speaks HTTP/1.1 from the first connection, reusing it only when allowed" {
     const keep_alive = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-    const harness = try Harness.create(.{ .peer = .{ .tls = .none, .http1_reply = keep_alive }, .cleartext = .http1 });
-    defer harness.destroy();
+    for ([_]bool{ true, false }) |reuse| {
+        const harness = try Harness.create(.{ .peer = .{ .tls = .none, .http1_reply = keep_alive }, .cleartext = .http1, .http1_reuse = reuse });
+        defer harness.destroy();
+        try twoRequests(harness);
+        try std.testing.expectEqual(@as(u32, if (reuse) 1 else 2), harness.peer.seen.connections);
+    }
+}
+
+fn twoRequests(harness: *Harness) !void {
     for (0..2) |_| {
         var stream: http.Stream = .idle;
         var sink: [8]u8 = undefined;
@@ -901,7 +910,6 @@ test "a cleartext-HTTP/1.1 client speaks HTTP/1.1 from the first connection" {
         try std.testing.expectEqualStrings("ok", sink[0..@intCast(stream.responseLength())]);
         stream.deinit();
     }
-    try std.testing.expectEqual(@as(u32, 1), harness.peer.seen.connections);
 }
 
 test "take drops a buffer sink's read bytes, so later bytes land at its start" {
