@@ -1,8 +1,10 @@
 const std = @import("std");
+const keymap = @import("keymap.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const Reference = @import("change_ring.zig").Id;
 
 pub const Query = Bounded(256);
+pub const placeholder = "Search messages and tool descriptions";
 pub const Cursor = Bounded(512);
 pub const Label = Bounded(@import("tool_presentation.zig").max_label_bytes);
 pub const Snippet = Bounded(160);
@@ -47,11 +49,21 @@ pub const Presentation = struct {
     limited: bool,
 };
 
+/// What a key does in search besides editing the query. The shell's editor, the one the chat box uses,
+/// owns editing and reports the query it holds as `typed`.
+pub const Action = enum { previous, next, enter, refresh };
+pub const keys: keymap.Keymap(Action) = blk: {
+    var map: keymap.Keymap(Action) = .{ .meanings = .initFill(null) };
+    for ([_]struct { keymap.Key, Action }{ .{ .up, .previous }, .{ .down, .next }, .{ .alt_up, .previous }, .{ .alt_down, .next }, .{ .ctrl_r, .refresh } }) |pair| map.meanings.set(pair[0], pair[1]);
+    break :blk map;
+};
+
 pub const Event = union(enum) {
     open: bool,
     close,
-    text: []const u8,
-    key: enum { left, right, home, end, backspace, delete, previous, next, enter, refresh },
+    /// The query and caret as the editor holds them after an edit or caret move.
+    typed: struct { text: []const u8, cursor: usize },
+    key: Action,
     choose: Choice,
     viewport: struct { top: usize, height: usize },
     page: struct { generation: u64, page: Page },
@@ -141,39 +153,17 @@ pub const Search = struct {
                 self.pending = null;
                 self.target = null;
             },
-            .text => |text| {
-                if (!self.opened or self.query.len + text.len > self.query.bytes.len or !std.unicode.utf8ValidateSlice(text)) return effect;
-                std.mem.copyBackwards(u8, self.query.bytes[self.cursor + text.len .. self.query.len + text.len], self.query.bytes[self.cursor..self.query.len]);
-                @memcpy(self.query.bytes[self.cursor..][0..text.len], text);
-                self.cursor += text.len;
-                self.query.len += text.len;
+            .typed => |typed| {
+                if (!self.opened or typed.text.len > self.query.bytes.len or typed.cursor > typed.text.len or !std.unicode.utf8ValidateSlice(typed.text)) return effect;
+                self.cursor = typed.cursor;
+                if (std.mem.eql(u8, self.query.slice(), typed.text)) return effect;
+                self.query.set(typed.text) catch unreachable;
                 self.phase = self.begin();
                 effect.follow = true;
             },
             .key => |key| {
                 if (!self.opened) return effect;
                 switch (key) {
-                    .left => self.cursor = previous(self.query.slice(), self.cursor),
-                    .right => self.cursor = following(self.query.slice(), self.cursor),
-                    .home => self.cursor = 0,
-                    .end => self.cursor = self.query.len,
-                    .backspace => {
-                        if (self.cursor == 0) return effect;
-                        const start = previous(self.query.slice(), self.cursor);
-                        std.mem.copyForwards(u8, self.query.bytes[start..], self.query.bytes[self.cursor..self.query.len]);
-                        self.query.len -= self.cursor - start;
-                        self.cursor = start;
-                        self.phase = self.begin();
-                        effect.follow = true;
-                    },
-                    .delete => {
-                        if (self.cursor == self.query.len) return effect;
-                        const end = following(self.query.slice(), self.cursor);
-                        std.mem.copyForwards(u8, self.query.bytes[self.cursor..], self.query.bytes[end..self.query.len]);
-                        self.query.len -= end - self.cursor;
-                        self.phase = self.begin();
-                        effect.follow = true;
-                    },
                     .previous, .next => {
                         if (self.count != 0) {
                             const index = self.selected orelse 0;
@@ -360,18 +350,18 @@ pub const Search = struct {
     }
 };
 
-fn previous(query: []const u8, at: usize) usize {
-    if (at == 0) return 0;
-    var cursor = at - 1;
-    while (cursor > 0 and query[cursor] & 0xc0 == 0x80) cursor -= 1;
-    return cursor;
+/// The query stays one line: a pasted line break or tab separates words like a space.
+pub fn oneLine(text: []u8) bool {
+    var changed = false;
+    for (text) |*byte| if (byte.* == '\n' or byte.* == '\r' or byte.* == '\t') {
+        byte.* = ' ';
+        changed = true;
+    };
+    return changed;
 }
 
-fn following(query: []const u8, at: usize) usize {
-    if (at == query.len) return at;
-    var cursor = at + 1;
-    while (cursor < query.len and query[cursor] & 0xc0 == 0x80) cursor += 1;
-    return cursor;
+fn typedAll(comptime text: []const u8) Event {
+    return .{ .typed = .{ .text = text, .cursor = text.len } };
 }
 
 test "overview search says searching until the Host has nothing more, for every page shape" {
@@ -385,7 +375,7 @@ test "overview search says searching until the Host has nothing more, for every 
     }) |case| {
         var search: Search = .{};
         _ = search.step(.{ .open = false });
-        _ = search.step(.{ .text = "match" });
+        _ = search.step(typedAll("match"));
         const work = search.step(.take_work).work.?;
         try std.testing.expectEqual(Status.loading, search.presentation().?.status);
         const next: ?Cursor = if (case.more) try Cursor.from("next") else null;
@@ -406,7 +396,7 @@ test "overview search says searching until the Host has nothing more, for every 
 test "overview search invalidates stale work and refreshes indexing snapshot" {
     var search: Search = .{};
     _ = search.step(.{ .open = true });
-    _ = search.step(.{ .text = "old" });
+    _ = search.step(typedAll("old"));
     const old = search.step(.take_work).work.?;
     _ = search.step(.{ .key = .refresh });
     const fresh = search.step(.take_work).work.?;
@@ -427,7 +417,7 @@ test "overview search invalidates stale work and refreshes indexing snapshot" {
 test "overview search keeps distinct sessions across evicted pages and caps results" {
     var search: Search = .{};
     _ = search.step(.{ .open = false });
-    _ = search.step(.{ .text = "match" });
+    _ = search.step(typedAll("match"));
     var work = search.step(.take_work).work.?;
     var rows: [16]Row = undefined;
     var first: Row = undefined;
@@ -461,11 +451,11 @@ test "overview search keeps distinct sessions across evicted pages and caps resu
 test "overview search edits unicode and retries a failed continuation" {
     var search: Search = .{};
     _ = search.step(.{ .open = false });
-    _ = search.step(.{ .text = "aéz" });
-    _ = search.step(.{ .key = .left });
-    _ = search.step(.{ .key = .backspace });
+    _ = search.step(typedAll("aéz"));
+    _ = search.step(.{ .typed = .{ .text = "az", .cursor = 1 } });
     try std.testing.expectEqualStrings("az", search.presentation().?.query);
-    _ = search.step(.{ .text = "é" });
+    try std.testing.expectEqual(@as(usize, 1), search.presentation().?.cursor);
+    _ = search.step(.{ .typed = .{ .text = "aéz", .cursor = 3 } });
     const start = search.step(.take_work).work.?;
     try std.testing.expect(search.step(.{ .page = .{ .generation = start.generation, .page = .{ .rows = &.{}, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
     const next = search.step(.take_work).work.?;
@@ -478,10 +468,9 @@ test "overview search edits unicode and retries a failed continuation" {
 test "overview search supersedes queued worker work" {
     var search: Search = .{};
     _ = search.step(.{ .open = false });
-    _ = search.step(.{ .text = "old" });
+    _ = search.step(typedAll("old"));
     try std.testing.expect(search.step(.{ .poll = .{ .busy = true, .upgrading = false, .at_ms = 0 } }).cancel);
-    _ = search.step(.{ .key = .home });
-    _ = search.step(.{ .text = "new " });
+    _ = search.step(.{ .typed = .{ .text = "new old", .cursor = 4 } });
     const next = search.step(.{ .poll = .{ .busy = false, .upgrading = false, .at_ms = 0 } }).work.?;
     try std.testing.expectEqualStrings("new old", next.request.start.slice());
 }
@@ -489,7 +478,7 @@ test "overview search supersedes queued worker work" {
 test "overview search keeps the selected target when paging evicts rows" {
     var search: Search = .{};
     _ = search.step(.{ .open = false });
-    _ = search.step(.{ .text = "match" });
+    _ = search.step(typedAll("match"));
     const work = search.step(.take_work).work.?;
     var rows: [capacity]Row = undefined;
     for (&rows, 0..) |*row, index| {
@@ -510,7 +499,7 @@ test "overview search keeps the selected target when paging evicts rows" {
 test "overview search rejects an obsolete drawn result rather than opening a newer witness" {
     var search: Search = .{};
     _ = search.step(.{ .open = false });
-    _ = search.step(.{ .text = "match" });
+    _ = search.step(typedAll("match"));
     const first = search.step(.take_work).work.?;
     var row: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
     _ = search.step(.{ .page = .{ .generation = first.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });

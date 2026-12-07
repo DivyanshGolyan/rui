@@ -5464,6 +5464,41 @@
       ]
     },
     {
+      "name": "search-open",
+      "note": "Search opened from its button: the box holds the only hint, the results area is empty, and the terminal cursor sits in the box.",
+      "open": "overview",
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"wait": "Schema migration"},
+        {"mouse": {"at": "⌕", "do": "click"}},
+        {"wait": "Search messages and tool descriptions"}
+      ],
+      "expect": ["Search messages and tool descriptions", "Settings"],
+      "absent": ["What shall we work on?", "No matching sessions"]
+    },
+    {
+      "name": "search-typed",
+      "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+      "open": "overview",
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"wait": "Schema migration"},
+        {"mouse": {"at": "⌕", "do": "click"}},
+        {"wait": "Search messages and tool descriptions"},
+        {"text": "schema migration"},
+        {"keys": ["M-Left"]},
+        {"wait": "schema migration"}
+      ],
+      "expect": ["schema migration", "Settings"],
+      "absent": ["What shall we work on?", "Search messages and tool descriptions"]
+    },
+    {
       "name": "overview-printable-ignored",
       "note": "The list ignores printable input and has no command path",
       "open": "overview",
