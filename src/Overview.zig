@@ -7969,7 +7969,7 @@ fn sidebarLateListing() !void {
         frontend.panel.open = mode == .info;
         if (mode == .notice) frontend.notice.update(.{ .show = .{ .say = @import("marks.zig").Say.quiet("Copied 3 lines"), .now_ms = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)) } });
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
-            frontend.submission.intent = .{ .decision = .{ .action = 19, .decision = .allow_once } };
+            frontend.submission.intent = .{ .decision = .{ .action = 19, .choice = .allow_once } };
             frontend.submission.progress.state = if (mode == .rejected) .rejected else .unconfirmed;
             frontend.submission.key = @splat('K');
         }
@@ -7994,7 +7994,7 @@ fn sidebarLateListing() !void {
     };
     frontend.panel.open = false;
     for ([_]bool{ false, true }) |decision| for (1..9) |h| {
-        frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .decision = .allow_once } } else null;
+        frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .choice = .allow_once } } else null;
         frontend.submission.progress.state = .unconfirmed;
         frontend.submission.key = @splat('K');
         const height: u16 = @intCast(h);
