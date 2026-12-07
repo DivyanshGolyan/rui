@@ -774,7 +774,7 @@ test "corpus search bounds dense linked calls on pages with no hits" {
     try std.testing.expectEqual(@as(u16, 16 * 3), storage.testing_content_work.rounds - before_next);
 }
 
-test "corpus search lists Sessions whose label holds every word ahead of Activity, on the first page only" {
+test "corpus search lists every Session whose label holds every word ahead of Activity, paging both" {
     const api = @import("../../session_search.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -823,10 +823,21 @@ test "corpus search lists Sessions whose label holds every word ahead of Activit
     try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema"), .archive = .active, .kinds = .initOne(.label) } }, out);
     try std.testing.expect(out.count == 1 and out.hits[0].session.eql(named.slice()) and out.next == null);
 
-    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema cleanup"), .limit = 1 } }, out);
-    try std.testing.expect(out.count == 1 and out.hits[0].kind == .label and out.next != null);
-    try storage.searchSessions(&.{ .continue_from = out.next.? }, out);
-    try std.testing.expect(out.count == 1 and out.hits[0].kind == .user);
+    // Pages of one list every match exactly once: both names, then the message, then nothing more.
+    for ([_]?api.Kinds{ null, .initOne(.label) }) |only| {
+        const expected: []const api.Kind = if (only == null) &.{ .label, .label, .user } else &.{ .label, .label };
+        var request: api.Request = .{ .start = .{ .query = try api.Query.from("schema cleanup"), .limit = 1, .kinds = only orelse .full } };
+        var listed: usize = 0;
+        while (true) {
+            try storage.searchSessions(&request, out);
+            for (out.hits[0..out.count]) |*hit| {
+                try std.testing.expect(listed < expected.len and hit.kind == expected[listed] and hit.session.eql(sessions[listed]));
+                listed += 1;
+            }
+            request = .{ .continue_from = out.next orelse break };
+        }
+        try std.testing.expectEqual(expected.len, listed);
+    }
 
     try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema"), .kinds = .initOne(.user) } }, out);
     try std.testing.expect(out.count == 1 and out.hits[0].kind == .user);

@@ -495,6 +495,8 @@ const Corpus = struct {
     const CursorState = struct {
         start: api.Start,
         before: i64,
+        /// Label matches still to list come from Sessions created before this `created_seq`; 0 once they are all listed.
+        labels_before: i64,
         generation: Bounded(32),
 
         fn decode(token: []const u8, state: *CursorState) !void {
@@ -508,6 +510,8 @@ const Corpus = struct {
             state.generation.set(generation) catch return error.InvalidCursor;
             state.before = std.fmt.parseInt(i64, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
             if (state.before < 1 or state.before > std.math.maxInt(i64) / stride) return error.InvalidCursor;
+            state.labels_before = std.fmt.parseInt(i64, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
+            if (state.labels_before < 0) return error.InvalidCursor;
             const kinds = std.fmt.parseInt(@FieldType(@FieldType(api.Kinds, "bits"), "mask"), fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
             const archive = std.meta.stringToEnum(api.Archive, fields.next() orelse return error.InvalidCursor) orelse return error.InvalidCursor;
             const limit = std.fmt.parseInt(u8, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
@@ -517,7 +521,7 @@ const Corpus = struct {
 
         fn encode(state: *const CursorState, out: *api.Cursor) !void {
             var buffer: [384]u8 = undefined;
-            const raw = try std.fmt.bufPrint(&buffer, "{s}:{d}:{d}:{s}:{d}:{s}", .{ state.generation.slice(), state.before, state.start.kinds.bits.mask, @tagName(state.start.archive), state.start.limit, state.start.query.slice() });
+            const raw = try std.fmt.bufPrint(&buffer, "{s}:{d}:{d}:{d}:{s}:{d}:{s}", .{ state.generation.slice(), state.before, state.labels_before, state.start.kinds.bits.mask, @tagName(state.start.archive), state.start.limit, state.start.query.slice() });
             out.len = std.base64.url_safe_no_pad.Encoder.encode(&out.bytes, raw).len;
         }
     };
@@ -582,9 +586,17 @@ const Corpus = struct {
         }
         out.reset(.ready);
         out.catching_up = current.indexed < current.latest;
-        if (request.* == .start) cursor.before = current.indexed + 1;
+        if (request.* == .start) {
+            cursor.before = current.indexed + 1;
+            cursor.labels_before = if (cursor.start.kinds.contains(.label)) std.math.maxInt(i64) else 0;
+        }
         const words = terms.words[0..terms.count];
-        if (request.* == .start and cursor.start.kinds.contains(.label)) try labelled(db, words, &cursor.start, out);
+        // Label matches come first and page like Activity; Activity starts once every label match is listed.
+        if (cursor.labels_before != 0) try labelled(db, words, &cursor, out);
+        if (cursor.labels_before != 0) {
+            out.next = .{};
+            return cursor.encode(&out.next.?);
+        }
         if (cursor.start.kinds.count() == @intFromBool(cursor.start.kinds.contains(.label))) return;
         const include_linked = cursor.start.kinds.contains(.call);
         var candidate_query_buffer: [max_match_query_bytes]u8 = undefined;
@@ -786,12 +798,20 @@ const Corpus = struct {
         return true;
     }
 
-    /// Sessions whose current label holds every word, newest Session first, ahead of Activity
-    /// on a query's first page. Labels are few and short, so this reads them all.
-    fn labelled(db: *c.sqlite3, words: []const []const u8, filter: *const api.Start, out: *api.Page) !void {
-        const stmt = try sqlite.prepare(db, "SELECT session_ref,label,next_position-1,archive_seq IS NOT NULL FROM session WHERE label IS NOT NULL AND next_position>1 ORDER BY created_seq DESC");
+    /// Lists Sessions whose current label holds every word, newest Session first, from
+    /// `cursor.labels_before` until the page is full; sets it to 0 once none are left.
+    /// Labels are few and short, so this reads them rather than index them.
+    fn labelled(db: *c.sqlite3, words: []const []const u8, cursor: *CursorState, out: *api.Page) !void {
+        const stmt = try sqlite.prepare(db, "SELECT session_ref,label,next_position-1,archive_seq IS NOT NULL,created_seq FROM session WHERE label IS NOT NULL AND next_position>1 AND created_seq<?1 ORDER BY created_seq DESC");
         defer _ = c.sqlite3_finalize(stmt);
-        while (out.count < filter.limit and try row(stmt)) {
+        try sqlite.bindI64(stmt, 1, cursor.labels_before);
+        const filter = &cursor.start;
+        while (out.count < filter.limit) {
+            if (!try row(stmt)) {
+                cursor.labels_before = 0;
+                return;
+            }
+            cursor.labels_before = c.sqlite3_column_int64(stmt, 4);
             const archived = c.sqlite3_column_int(stmt, 3) != 0;
             if ((filter.archive == .active and archived) or (filter.archive == .archived and !archived)) continue;
             const text = c.sqlite3_column_text(stmt, 1) orelse return error.CorruptStore;
@@ -812,6 +832,8 @@ const Corpus = struct {
             try sqlite.readText(stmt, 1, &hit.session_label.?);
             out.count += 1;
         }
+        // A full page leaves its last Session as the bound; an empty next page then ends the labels.
+        if (!try row(stmt)) cursor.labels_before = 0;
     }
 
     fn witness(db: *c.sqlite3, key: i64, word: []const u8, out: *api.Witness) !bool {

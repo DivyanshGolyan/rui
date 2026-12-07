@@ -1246,7 +1246,7 @@
     "/v1/session-search": {
       "post": {
         "operationId": "sessionSearch",
-        "summary": "Search public Session Activity, or continue from an opaque cursor.",
+        "summary": "Search Session labels and public Session Activity, or continue from an opaque cursor.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WireVersion"
