@@ -10,7 +10,7 @@ const c = sqlite.c;
 const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 111;
+pub const schema_version: u32 = 112;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -83,7 +83,8 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
     .{ .schema_version = 109, .digest = 0x5f4f0399a629e0e0 },
     .{ .schema_version = 110, .digest = 0x8526911bb90b95f5 },
-    .{ .schema_version = 111, .digest = 0x56db894c3d051914 },
+    .{ .schema_version = 111, .digest = 0x6a39c9735ee76e15 },
+    .{ .schema_version = 112, .digest = 0x270e3c6fbc009c38 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1648,15 +1649,24 @@ pub const migrations = [_]Migration{
             "CREATE TABLE session_compaction_instructions(\n session_ref VARCHAR(6) NOT NULL,\n revision BIGINT NOT NULL,\n content_id BIGINT,\n PRIMARY KEY(session_ref,revision),\n KEY(content_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
-    // An imported call keeps the tool its source named under the imported owner. SQLite keeps exact table SQL, so a strict
-    // Store rebuilds tool_record to take the wider owner CHECK; a plain one copies it unchanged. MySQL Stores are plain.
     .{
         .from = 110,
         .sqlite = &.{
-            "ALTER TABLE tool_record RENAME TO tool_record_before_111",
+            "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1",
+        },
+        .mysql = &.{
+            "ALTER TABLE model_output_item ADD COLUMN model_output_reasoning_history_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN item_kind=1 THEN session_ref END) STORED AFTER model_output_compaction_history_lead, ADD INDEX model_output_reasoning_history(model_output_reasoning_history_lead,session_position)",
+        },
+    },
+    // An imported call keeps the tool its source named under the imported owner. SQLite keeps exact table SQL, so a strict
+    // Store rebuilds tool_record to take the wider owner CHECK; a plain one copies it unchanged. MySQL Stores are plain.
+    .{
+        .from = 111,
+        .sqlite = &.{
+            "ALTER TABLE tool_record RENAME TO tool_record_before_112",
             "CREATE TABLE tool_record(\n tool_record_id INTEGER PRIMARY KEY NOT NULL,\n name TEXT NOT NULL,\n remote_name TEXT NOT NULL,\n owner TEXT NOT NULL,\n server TEXT NOT NULL,\n replay TEXT NOT NULL,\n restart_limit INTEGER NOT NULL,\n wait_ms INTEGER NOT NULL,\n description_content_id INTEGER NOT NULL,\n input_schema_content_id INTEGER NOT NULL,\n UNIQUE(name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id)\n) STRICT",
-            "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) SELECT tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record_before_111",
-            "DROP TABLE tool_record_before_111",
+            "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) SELECT tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record_before_112",
+            "DROP TABLE tool_record_before_112",
             "CREATE TABLE history_import_turn(\n turn_id INTEGER PRIMARY KEY NOT NULL,\n import_id INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
         },
         .mysql = &.{
@@ -3950,7 +3960,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, "DROP TABLE history_import_turn;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, "DROP INDEX model_output_reasoning_history;DROP TABLE history_import_turn;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -3958,7 +3968,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
     }
 }
 
-test "schema 111 migration keeps every tool record and lets a strict SQLite Store hold an imported one" {
+test "schema 112 migration keeps every tool record and lets a strict SQLite Store hold an imported one" {
     inline for (.{ Form.strict, Form.plain }) |form| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -3973,7 +3983,7 @@ test "schema 111 migration keeps every tool record and lets a strict SQLite Stor
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            "DROP TABLE history_import_turn;PRAGMA user_version=110;UPDATE store_meta SET meta_value='110' WHERE meta_key='format'");
+            "DROP TABLE history_import_turn;PRAGMA user_version=111;UPDATE store_meta SET meta_value='111' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000"));
