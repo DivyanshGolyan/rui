@@ -15,7 +15,8 @@ pub const Client = struct {
 
 /// How a client authenticates at the token endpoint: a public client sends only
 /// its id; a client with a secret uses Basic unless the server offers only the
-/// form (RFC 8414 §2: absent means `client_secret_basic`). Null when neither fits.
+/// form. Null when neither fits. `offered` is `discovery.Server.auth_methods`,
+/// which already reads an absent list as `client_secret_basic` (RFC 8414 §2).
 pub fn authMethod(has_secret: bool, offered: []const []const u8) ?AuthMethod {
     if (!has_secret) return .none;
     for (offered) |method| if (std.mem.eql(u8, method, "client_secret_basic")) return .client_secret_basic;
