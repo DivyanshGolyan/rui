@@ -439,7 +439,14 @@ const BashPreparedCleanupSlot = struct {
 
 const BashPreparingSlot = struct {
     attempt: action_attempt.Attempt,
+    /// Nonzero once the Bash is prepared and waits for this ticket's sync before it starts.
+    awaiting_sync: store_module.Ticket = 0,
 };
+
+/// What a preparing Bash holds: its preparation, or once prepared and waiting for its sync, the prepared Bash.
+fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.PreparedCleanup {
+    return if (slot.bash_preparing.awaiting_sync != 0) workspace.bash_prepared.takeCleanup() else workspace.bash_preparation.cancel();
+}
 
 const bash_labels: action_attempt.Labels = .{
     .admission = "Bash Attempt admission",
@@ -1185,7 +1192,7 @@ const NativeTurn = struct {
     pub noinline fn reconcileControls(self: *NativeTurn) void {
         self.workspace.model_admission.deinit();
         cancelSupersededTransfers(self.run, self.workspace);
-        stopSupersededBash(self.run, &self.workspace.bash_preparation);
+        stopSupersededBash(self.run, self.workspace);
     }
 
     pub noinline fn advanceDurableLaunches(self: *NativeTurn) bool {
@@ -2415,7 +2422,13 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
     const slot = run.slots.first(.bash_preparing) orelse return false;
     const preparation = &workspace.bash_preparation;
     if (!run.shared.lifecycle.launchAllowed()) {
-        discardBashResources(run, slot, preparation.cancel());
+        discardBashResources(run, slot, takeBashPreparing(slot, workspace));
+        return true;
+    }
+    const ticket = slot.bash_preparing.awaiting_sync;
+    if (ticket != 0) {
+        if (!run.shared.store.durable(ticket)) return false;
+        startDurableBash(run, slot, &workspace.bash_prepared, ticket);
         return true;
     }
     var progress = preparation.advance(&workspace.bash_prepared);
@@ -2467,7 +2480,6 @@ fn discardBashResources(
 }
 
 fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared) void {
-    const token = slot.bash_preparing.attempt.token;
     const action_binding = slot.bash_preparing.attempt.binding;
     if (comptime test_pause.enabled) reachAction(run, .action_before_handoff, action_binding);
     run.shared.probes.holdAt(.{ .action_launch = action_binding });
@@ -2480,9 +2492,24 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
+    const ticket = run.shared.store.durableTicket() catch |err| {
+        run.shared.lifecycle.fenceDispatch("Bash dispatch handoff", err);
+        discardBashResources(run, slot, prepared.takeCleanup());
+        return;
+    };
+    if (!run.shared.store.durable(ticket)) {
+        slot.bash_preparing.awaiting_sync = ticket;
+        return;
+    }
+    startDurableBash(run, slot, prepared, ticket);
+}
+
+fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
+    const token = slot.bash_preparing.attempt.token;
+    const action_binding = slot.bash_preparing.attempt.binding;
     const work = &run.bash_work[token.index];
     var refused: bash.ArgumentSizes = .{};
-    switch (slot.bash_preparing.attempt.launch(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), .{
+    switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, .{
         .shared = run.shared,
         .bash_facts = run.settings.bash_facts,
         .prepared = prepared,
@@ -2525,7 +2552,7 @@ fn startBash(context: anytype) !void {
     context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
 }
 
-fn stopSupersededBash(run: *Run, preparation: *bash.Preparation) void {
+fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
     inline for (.{ .bash_preparing, .bash }) |kind| {
         var walk = run.slots.each(kind);
         while (walk.next()) |slot| switch (slot.*) {
@@ -2536,7 +2563,7 @@ fn stopSupersededBash(run: *Run, preparation: *bash.Preparation) void {
                     .stopped => |control| control,
                 };
                 run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
-                var cleanup = preparation.cancel();
+                var cleanup = takeBashPreparing(slot, workspace);
                 settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
                 cleanup.cleanup(bashScratch(run)) catch |cleanup_err| {
                     retainBashPreparedCleanup(run, slot, cleanup, cleanup_err);
@@ -3526,7 +3553,7 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
                 active.deinit();
                 finishCustodyNow(run, slot);
             },
-            .bash_preparing => discardBashResources(run, slot, workspace.bash_preparation.cancel()),
+            .bash_preparing => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
             .bash => |*active| active.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
             .bash_prepared_cleanup, .named_scratch => {},
             .provider => |*active| {
