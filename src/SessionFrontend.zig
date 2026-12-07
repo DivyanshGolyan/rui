@@ -7,6 +7,7 @@ const host_endpoint = @import("host_endpoint.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const session_list = @import("session_list.zig");
 const vaxis = @import("vaxis");
+const image_viewer = @import("image_viewer.zig");
 const vxfw = vaxis.vxfw;
 const AppScreen = @import("AppScreen.zig");
 const InputArea = @import("InputArea.zig");
@@ -112,6 +113,9 @@ app_body: AppScreen.Content = undefined,
 app_input: InputArea = undefined,
 /// The draft images' thumbnails the composer draws this frame.
 thumbnails_shown: composer_thumbnails.Shown = @splat(null),
+/// The place of the draft image opened big, while one is.
+viewing: ?u8 = null,
+image_view: @import("ImageViewer.zig") = .{},
 app_screen: AppScreen.Session = undefined,
 app_preview: DocumentView = undefined,
 app_consent: ActionConsent = .{},
@@ -491,7 +495,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_hooks = hooks;
     if (hooks.notice) |said| self.notice.update(.{ .post = said }) else self.notice.update(.withdraw);
     self.app_input.bottom = &hooks.root.bottom;
-    hooks.root.session_focus = .{ .context = self, .changed = focusChanged, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } };
+    hooks.root.session_focus = .{ .context = self, .changed = focusChanged, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } };
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
     if (self.prospective == null) if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
@@ -1134,6 +1138,7 @@ pub fn keyOwner(self: *Self) Root.Keys {
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
+    if (image_viewer.shown(self.viewing, self.input.images().len)) |at| return self.viewerKey(ctx, event, at);
     const quote_held = self.app_content.cancelQuote();
     if (quote_held) ctx.redraw = true;
     const input: session_keys.Input = .{
@@ -1419,6 +1424,45 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: u8) !void {
     ctx.consumeAndRedraw();
 }
 
+/// A click on a tile's image opens it big.
+fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: u8) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.viewing = index;
+    ctx.consumeAndRedraw();
+}
+
+/// The opened image over the whole screen, while the draft still holds it.
+fn imageCover(raw: *anyopaque) ?vxfw.Widget {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const held = self.input.images().len;
+    const at = image_viewer.shown(self.viewing, held) orelse return null;
+    self.image_view.present(.{ .image = self.thumbnails_shown[at], .at = at, .count = @intCast(held), .caps = self.app_hooks.caps.* });
+    return self.image_view.widget();
+}
+
+/// While an image is open its keys move between the held images, remove the shown one or close; every other key waits.
+fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: u8) void {
+    ctx.consumeEvent();
+    const press = switch (event) {
+        .key_press => |press| press,
+        else => return,
+    };
+    const key: image_viewer.Key = switch (press.codepoint) {
+        vaxis.Key.left => .previous,
+        vaxis.Key.right => .next,
+        vaxis.Key.backspace, vaxis.Key.delete => .remove,
+        vaxis.Key.escape => .close,
+        else => return,
+    };
+    const outcome = image_viewer.step(at, @intCast(self.input.images().len), key);
+    if (outcome.removed) |index| {
+        self.notice.update(.withdraw);
+        self.input.dropImage(index);
+    }
+    self.viewing = outcome.shown;
+    ctx.redraw = true;
+}
+
 /// A notification may have been made by a reader already settled by a tick or departure.
 pub fn readerWake(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence != .here or self.reader.thread == null or !self.reader.completed()) return;
@@ -1540,7 +1584,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .caps = caps,
         .images = @intCast(self.input.images().len),
         .thumbnails = self.thumbnails_shown[0..self.input.images().len],
-        .on_remove = .{ .userdata = self, .removed = imageRemoved },
+        .on_images = .{ .userdata = self, .removed = imageRemoved, .opened = imageOpened },
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or (self.line.read != null and self.line.folder != null)) "What shall we work on?" else "",

@@ -53,6 +53,7 @@ test {
     _ = @import("BackgroundTools.zig");
     _ = @import("skill_palette_tests.zig");
     _ = @import("Composer.zig");
+    _ = @import("ImageViewer.zig");
     _ = @import("DocumentView.zig");
     _ = @import("FeedView.zig");
     _ = @import("Root.zig");

@@ -1023,6 +1023,26 @@
       ]
     },
     {
+      "name": "chat-image-viewer",
+      "note": "a click on a draft image's tile opens it big over the cleared screen; the right arrow shows the next held image",
+      "open": "Fix retry deadline",
+      "clipboard_image": true,
+      "sizes": ["140x40"],
+      "steps": [
+        {"text": "Compare these screenshots"},
+        {"keys": ["C-v"]},
+        {"wait": "\u2715"},
+        {"keys": ["C-v"]},
+        {"wait": "\u2715            \u2715"},
+        {"mouse": {"at": [55, 36], "do": "click"}},
+        {"wait": "Image 1 of 2"},
+        {"keys": ["Right"]},
+        {"wait": "Image 2 of 2"}
+      ],
+      "expect": ["Image 2 of 2", "esc"],
+      "absent": ["Compare these screenshots", "Fix retry deadline"]
+    },
+    {
       "name": "narrow-launch",
       "note": "Bare narrow launch opens the full overview without an open hint",
       "open": "overview",
