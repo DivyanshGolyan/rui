@@ -95,7 +95,11 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, store: []const u8) !std
 }
 
 fn parse(gpa: std.mem.Allocator, source: anytype, store: []const u8) !std.json.Parsed(Payload) {
-    const parsed = try std.json.parseFromTokenSource(Payload, gpa, source, .{ .allocate = .alloc_always });
+    const parsed = try std.json.parseFromTokenSource(Payload, gpa, source, .{
+        .allocate = .alloc_always,
+        // A handoff from a build that copied images inline still restores every draft's text, without its images.
+        .ignore_unknown_fields = true,
+    });
     errdefer parsed.deinit();
     try validate(gpa, parsed.value, store);
     return parsed;
@@ -333,6 +337,16 @@ test "handoff carries up to the most images a draft holds by digest, in order, n
     payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &most }};
     payload.image_store = null;
     try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
+}
+
+test "a handoff from a build that copied images inline keeps each draft's text and drops its images" {
+    const gpa = std.testing.allocator;
+    const parsed = try decode(gpa,
+        \\{"v":2,"store":"/store","open":null,"overview":{"bytes":"","cursor":0,"anchor":null,"rejected":null},"drafts":[{"id":"aaaaaa","snapshot":{"bytes":"look","cursor":4,"anchor":null,"rejected":null},"images_base64":["iVBORw0KGgo="]}],"line":""}
+    , "/store");
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("look", parsed.value.drafts[0].snapshot.bytes);
+    try std.testing.expectEqual(0, parsed.value.drafts[0].images.len);
 }
 
 test "handoff validates version Store IDs duplicates and editor bounds" {

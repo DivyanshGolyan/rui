@@ -43,9 +43,14 @@ pub const Store = struct {
     }
 
     /// Keeps the locked directory open across the relaunch's exec, so its lock never lapses: another TUI's sweep of
-    /// dead owners cannot take a directory whose lock is still held. Returns the descriptor the new process inherits.
-    pub fn handOver(self: Store) !std.posix.fd_t {
+    /// dead owners cannot take a directory whose lock is still held.
+    /// Call it as the relaunch's last step that can fail: until exec, a child this TUI starts would inherit the lock.
+    pub fn handOver(self: Store) !void {
         if (c.fcntl(self.dir.handle, c.F_SETFD, @as(c_int, 0)) != 0) return error.StoreHandOverFailed;
+    }
+
+    /// The locked directory's descriptor, which `handOver` keeps open across exec under the same number.
+    pub fn descriptor(self: Store) std.posix.fd_t {
         return self.dir.handle;
     }
 
@@ -94,13 +99,14 @@ pub const Store = struct {
         }
     }
 
-    /// Deletes all files and the owner directory. Call `close` afterwards.
+    /// Deletes all files and the owner directory, and closes the store.
     pub fn remove(self: Store, io: std.Io) !void {
+        defer self.close(io);
         try emptyDirectory(io, self.dir);
         try self.parent.deleteDir(io, &self.owner);
     }
 
-    pub fn close(self: Store, io: std.Io) void {
+    fn close(self: Store, io: std.Io) void {
         self.dir.close(io);
         self.parent.close(io);
     }
@@ -209,7 +215,6 @@ test "draft store writes private files and sweeps only unnamed ones" {
 
     const store = try Store.open(io, home);
     const owner = store.owner;
-    defer store.close(io);
     const one = digestOf("first image");
     const two = digestOf("second image");
     try store.put(io, one, "first image");
@@ -264,7 +269,8 @@ test "draft store keeps live owners and handed-over stores, and removes dead sib
 
     // A relaunch hands the still locked directory over: a third TUI opening meanwhile keeps it, and the new process
     // takes it over with its files.
-    const handle = try first.handOver();
+    try first.handOver();
+    const handle = first.descriptor();
     first.parent.close(io);
     const third = try Store.open(io, home);
     defer third.close(io);

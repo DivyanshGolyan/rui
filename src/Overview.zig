@@ -1096,7 +1096,6 @@ fn openImageStore(self: *Self) void {
     const directory = store.path(io, &self.image_directory) catch |err| {
         std.log.warn("naming the draft image store: {}", .{err});
         store.remove(io) catch {};
-        store.close(io);
         return;
     };
     self.image_directory_len = directory.len;
@@ -1145,7 +1144,6 @@ fn closeImageStore(self: *Self) void {
     self.image_store = null;
     if (self.image_store_handed) return;
     store.remove(self.init.io) catch |err| std.log.warn("removing the draft image store: {}", .{err});
-    store.close(self.init.io);
 }
 
 fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Reference, creation: ?SessionFrontend.FirstCreation) !void {
@@ -1443,7 +1441,7 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
         .images = try imageNames(temporary, retained.input.images.slice()),
     } else null;
     // The relaunched TUI inherits the store still locked; without one, no draft holds an image.
-    const image_store: ?handoff.ImageStore = if (self.image_store) |store| .{ .owner = &store.owner, .fd = try store.handOver() } else null;
+    const image_store: ?handoff.ImageStore = if (self.image_store) |store| .{ .owner = &store.owner, .fd = store.descriptor() } else null;
     const bytes = try handoff.encode(gpa, .{
         .v = if (prospect != null) 3 else version,
         .store = self.options.store,
@@ -1455,10 +1453,15 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
         .image_store = image_store,
     });
     errdefer gpa.free(bytes);
-    self.image_store_handed = image_store != null;
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.relaunch_build.?});
     errdefer gpa.free(executable);
     const receipt = try gpa.dupe(u8, if (self.upgrade_report) |*report| report.written() else "");
+    errdefer gpa.free(receipt);
+    // Last, so a failure before it leaves the folder private to this TUI and deleted when it exits.
+    if (self.image_store) |store| {
+        try store.handOver();
+        self.image_store_handed = true;
+    }
     return .{ .executable = executable, .handoff = bytes, .receipt = receipt, .open = open };
 }
 
