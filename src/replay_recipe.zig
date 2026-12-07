@@ -16,6 +16,11 @@ pub const Base = struct {
     floor: u64,
     binding: replay_binding.Binding,
     writer: Writer,
+
+    /// Whether a base its `writer` wrote at `producer` replays into `request`: a Host summary replays on any binding.
+    pub fn replays(writer: Writer, producer: replay_binding.Binding, request: replay_binding.Binding) bool {
+        return replay_binding.decide(baseItem(writer), producer, request, .selected_base) != .omit;
+    }
 };
 
 pub const Recipe = struct {
@@ -24,7 +29,7 @@ pub const Recipe = struct {
 
     pub fn select(request: replay_binding.Binding, candidate: ?Base, own_floor: u64) Recipe {
         const base = candidate orelse return .{ .floor = own_floor };
-        if (replay_binding.decide(baseItem(base.writer), base.binding, request, .selected_base) == .omit) return .{ .floor = own_floor };
+        if (!Base.replays(base.writer, base.binding, request)) return .{ .floor = own_floor };
         return .{ .frontier = base.position, .floor = @max(own_floor, base.floor) };
     }
 
