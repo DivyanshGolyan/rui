@@ -59,7 +59,7 @@ pub const Selection = keymap.Selection(Action);
 pub fn panelAction(selected: Selection) ?Action {
     if (selected != .action) return null;
     return switch (selected.action) {
-        .detach, .recover, .stop, .archive => selected.action,
+        .detach, .recover, .stop => selected.action,
         else => null,
     };
 }
@@ -67,18 +67,13 @@ pub fn panelAction(selected: Selection) ?Action {
 test "chat info leaves Session-wide actions with the conversation owner" {
     for (std.enums.values(Action)) |action| {
         const expected: ?Action = switch (action) {
-            .detach, .recover, .stop, .archive => action,
+            .detach, .recover, .stop => action,
             else => null,
         };
         try std.testing.expectEqual(expected, panelAction(.{ .action = action }));
     }
     try std.testing.expectEqual(@as(?Action, null), panelAction(.none));
     try std.testing.expectEqual(@as(?Action, null), panelAction(.enter));
-}
-
-pub fn clearsOverviewNotice(selected: Selection, opening: bool) bool {
-    const steps_overview = selected == .action and (selected.action == .stop or selected.action == .archive);
-    return opening or !steps_overview;
 }
 
 pub const AtChoice = union(enum) {
@@ -104,15 +99,6 @@ pub fn atChoice(selected: Selection, command_holds: bool) AtChoice {
         .text => if (command_holds) .{ .say = .attention("Command still running. Input ignored.") } else .draft,
         .refused => .{ .say = .attention("Key combination not recognized; nothing authorized.") },
     };
-}
-
-test "Ctrl-X and archive keep the overview's notice once the Session opens; every other input clears it" {
-    try std.testing.expect(!clearsOverviewNotice(.{ .action = .stop }, false));
-    try std.testing.expect(!clearsOverviewNotice(.{ .action = .archive }, false));
-    for ([_]Selection{ .enter, .text, .{ .action = .close }, .{ .action = .page_up } }) |selected| {
-        try std.testing.expect(clearsOverviewNotice(selected, false));
-    }
-    try std.testing.expect(clearsOverviewNotice(.{ .action = .stop }, true));
 }
 
 test "at the choice only the arrows and Enter act; typing moves to the draft unless a command holds the choice" {
@@ -507,10 +493,10 @@ test "every key Root hands the Session means one thing in each Session state" {
 
 test "while the first message saves, a key that names no action says busy, recover, close and leave act as usual, and other actions do nothing" {
     const inputs = [_]Input{
-        .{ .key = .text },                        .{ .key = .text, .pasted = true }, .{ .key = .enter },
-        .{ .key = .{ .named = .escape } },        .{ .key = .{ .named = .ctrl_c } }, .{ .key = .{ .named = .ctrl_d } },
-        .{ .key = .{ .named = .ctrl_r } },        .{ .key = .{ .named = .ctrl_x } }, .{ .key = .{ .named = .left } },
-        .{ .key = .{ .named = .tab } },           .{ .key = .host_start },           .{ .key = .paste_start, .pasted = true },
+        .{ .key = .text },                 .{ .key = .text, .pasted = true }, .{ .key = .enter },
+        .{ .key = .{ .named = .escape } }, .{ .key = .{ .named = .ctrl_c } }, .{ .key = .{ .named = .ctrl_d } },
+        .{ .key = .{ .named = .ctrl_r } }, .{ .key = .{ .named = .ctrl_x } }, .{ .key = .{ .named = .left } },
+        .{ .key = .{ .named = .tab } },    .{ .key = .host_start },           .{ .key = .paste_start, .pasted = true },
         .{ .key = .paste_end },
     };
     for (inputs) |input| {

@@ -128,7 +128,7 @@ rui session unpin --session SESSION_REF
 
 ### Archive Sessions
 
-Press **Alt+A** on a Session or enter `/archive` inside its chat. If the Session has work, confirm **Stop and archive**.
+Archive a Session by entering `/archive` inside its chat, picking **Archive** in Chat info, or dragging the chat to **Archived**.
 Select **Archived** on the **+ New Session** row to find archived Sessions.
 
 Archive keeps history, saved results, settings, and files.

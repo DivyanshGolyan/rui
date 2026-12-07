@@ -123,7 +123,6 @@ pub const Action = enum {
     clear,
     exit,
     stop,
-    archive,
     open_session,
     collapse_tree,
     expand_tree,
@@ -3619,7 +3618,6 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
                 if (state.archive == .archived) try changeArchiveView(state, .active, effects);
             },
             .stop => stopKey(state, null, effects),
-            .archive => archiveIntent(state, .selected_archive, effects),
             .next_question => try nextQuestion(state, effects),
             .select_previous => select(state, .previous),
             .select_next => select(state, .next),
@@ -3713,7 +3711,6 @@ fn offerModelChoice(binding: ?Default, effects: *Effects) bool {
 }
 
 const ArchiveIntent = union(enum) {
-    selected_archive,
     selected_restore,
     ask: struct { reference: Reference, work: Kind, archive: ArchiveState },
     restore: Reference,
@@ -3723,13 +3720,6 @@ fn archiveIntent(state: *State, intent: ArchiveIntent, effects: *Effects) void {
     if (!admitHostRequest(state)) return;
     state.notice = null;
     effects.intent_admission = switch (intent) {
-        .selected_archive => blk: {
-            const row = state.selectedRow() orelse {
-                state.say(.attention, no_selection, .{});
-                break :blk .refused;
-            };
-            break :blk askArchive(state, row.reference, (&row.state).asOf(state.now_ms), row.archive_state, effects);
-        },
         .selected_restore => blk: {
             const row = state.selectedRow() orelse {
                 state.say(.attention, no_selection, .{});
@@ -7504,9 +7494,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
         try std.testing.expectEqual(@as(usize, 0), effects.len);
         effects = try press(&state, .open_session);
         try std.testing.expectEqual(@as(usize, 0), effects.len);
-        effects = try press(&state, .archive);
-        try std.testing.expectEqual(@as(usize, 0), effects.len);
-        try expectNotice(&state, state_marks.attention_sign ++ no_selection);
         _ = try step(&state, .{ .input = .{ .wide = wide, .key = .{ .action = direction } } });
         if (direction == .previous) {
             try std.testing.expect(state.cursor.selected == .sessions);
@@ -7603,8 +7590,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try std.testing.expectEqualStrings("aaaaaa", &views.conversing.?);
     try expectEffects(&.{}, try submit(&views));
     try expectEffects(&.{}, try press(&views, .open_session));
-    try expectEffects(&.{}, try press(&views, .archive));
-    try expectNotice(&views, state_marks.attention_sign ++ no_selection);
 
     var above = try opened(&.{});
     defer above.deinit();
@@ -8811,19 +8796,17 @@ test "archive failure and unconfirmed requests stay visible and surface recovera
     const row = session("aaaaaa", .{ .idle = ago(1) }, .{ .label = "kept" });
     var state = try opened(&.{row});
     defer state.deinit();
-    var effects: Effects = .{};
-    archiveIntent(&state, .selected_archive, &effects);
+    const archive: Event = .{ .conversed = .{ .reference = row.reference, .work = .idle, .input = .{ .archive = .active } } };
+    var effects = try step(&state, archive);
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .failed = "archive_pending" } } });
     try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "not archived: archive_pending") != null);
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
-    effects = .{};
-    archiveIntent(&state, .selected_archive, &effects);
+    effects = try step(&state, archive);
     _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .unconfirmed = "saved-handle" } } });
     try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "recover saved-handle") != null);
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
-    effects = .{};
-    archiveIntent(&state, .selected_archive, &effects);
+    effects = try step(&state, archive);
     for (effects.slice()) |effect| try std.testing.expect(effect != .archive);
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
@@ -9427,8 +9410,7 @@ test "a busy Session archives at once, asking nothing, and never hides before se
     var row = session("aaaaaa", .{ .working = ago(1) }, .{ .label = "busy" });
     var state = try opened(&.{row});
     defer state.deinit();
-    var effects: Effects = .{};
-    archiveIntent(&state, .selected_archive, &effects);
+    const effects = try step(&state, .{ .conversed = .{ .reference = row.reference, .work = .working, .input = .{ .archive = .active } } });
     try expectEffects(&.{.{ .archive = .{ .reference = row.reference } }}, effects);
     const asked = try screenText(&state, 100, 24, .{});
     defer std.testing.allocator.free(asked);
@@ -9450,14 +9432,15 @@ test "a busy Session archives at once, asking nothing, and never hides before se
     try std.testing.expect(state.notice == null);
 }
 
-test "the archive action archives the selected row at once, busy or not, without a composer" {
+test "a chat's archive input archives its row at once, busy or not, without a composer" {
     const a = session("aaaaaa", .{ .working = ago(1) }, .{});
     const b = session("bbbbbb", .{ .idle = ago(2) }, .{});
-    for ([_]Reference{ a.reference, b.reference }) |ref| {
+    for ([_]struct { ref: Reference, work: Kind }{ .{ .ref = a.reference, .work = .working }, .{ .ref = b.reference, .work = .idle } }) |case| {
+        const ref = case.ref;
         var state = try opened(&.{ a, b });
         defer state.deinit();
         state.cursor.selected = .{ .session = ref };
-        try expectEffects(&.{.{ .archive = .{ .reference = ref } }}, try step(&state, .{ .input = .{ .key = .{ .action = .archive } } }));
+        try expectEffects(&.{.{ .archive = .{ .reference = ref } }}, try step(&state, .{ .conversed = .{ .reference = ref, .work = case.work, .input = .{ .archive = .active } } }));
         try std.testing.expectEqual(ArchiveState.active, state.find(ref).?.archive_state);
         _ = try step(&state, .{ .archive = .{ .request = .{ .reference = ref }, .outcome = .{ .failed = "archive_pending" } } });
         try std.testing.expect(state.find(ref) != null);
@@ -9491,7 +9474,6 @@ test "archive admission reports only a new ledger request across every surface c
     for ([_]bool{ false, true }) |full| for (std.enums.values(Held)) |held| for (std.enums.values(Hold)) |hold| for ([_]ArchiveState{ .active, .archiving, .archived }) |archive| {
         const cases = [_]struct { event: Event, restore: bool = false }{
             .{ .event = .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .archive = archive } } } },
-            .{ .event = .{ .input = .{ .key = .{ .action = .archive } } } },
             .{ .event = .{ .conversed = .{ .reference = ref, .work = .working, .input = .unarchive } }, .restore = true },
         };
         for (cases) |case| {
@@ -9551,11 +9533,6 @@ test "archive admission reports only a new ledger request across every surface c
             try std.testing.expectEqual(IntentAdmission.refused, (try step(&state, .{ .layout = .{ .size = .{ .width = 46, .height = 18 } } })).intent_admission);
         }
     };
-    var empty = try opened(&.{});
-    defer empty.deinit();
-    const refused = try press(&empty, .archive);
-    try std.testing.expectEqual(IntentAdmission.refused, refused.intent_admission);
-    try std.testing.expectEqual(@as(usize, 0), empty.request_count);
 }
 
 test "Upgrade runs inline: Esc cancels it before the draft, checking or preparing, and its end sets the Host hold" {
@@ -9970,7 +9947,7 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
                         try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
                     },
                     .clear => try expectNotice(&state, null),
-                    .stop, .archive => try expectNotice(&state, if (phase.held) state_marks.attention_sign ++ upgrade_recovery else state_marks.attention_sign ++ no_selection),
+                    .stop => try expectNotice(&state, if (phase.held) state_marks.attention_sign ++ upgrade_recovery else state_marks.attention_sign ++ no_selection),
                     .previous, .next, .first, .last, .select_previous, .select_next => {
                         const expected: Selection = if (action == .last) .settings else if (action == .next or action == .select_next) .sessions else .new_session;
                         try std.testing.expectEqual(expected, state.cursor.selected);
@@ -10089,8 +10066,6 @@ test "Overview browse explicit Enter and Right share activation and focus depart
     none.cursor.selected = .none;
     try expectEffects(&.{}, try submit(&none));
     try expectEffects(&.{}, try press(&none, .open_session));
-    try expectEffects(&.{}, try press(&none, .archive));
-    try expectNotice(&none, state_marks.attention_sign ++ no_selection);
     try std.testing.expect(none.cursor.selected == .none);
 
     var state = try opened(&mixed);

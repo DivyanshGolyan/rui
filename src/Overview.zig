@@ -5596,9 +5596,9 @@ fn openListed() !*Rig {
     return rig;
 }
 
-/// Runs the overview archive action on the selected row. No key reaches it any more, so the tests drive it as the Chats list does.
-fn archiveSelected(rig: *Rig) !void {
-    try std.testing.expect(try rig.overview.event(.{ .input = .{ .key = .{ .action = .archive } } }) == null);
+/// Archives a chat the way Chat info and /archive do: the conversation's archive input, with no key left to press.
+fn archiveChat(rig: *Rig, reference: view.Reference) !void {
+    try std.testing.expect(try rig.overview.event(.{ .conversed = .{ .reference = reference, .work = .working, .input = .{ .archive = .active } } }) == null);
 }
 
 fn shownRow(rig: *const Rig, at: usize) view.Reference {
@@ -5886,7 +5886,7 @@ test "overview archive effects preserve server filter, pending visibility, and r
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(protocol.SessionArchiveFilter.active, Seen.now.archive_filter);
     overview.state.cursor.selected = .{ .session = "k7m2qx".* };
-    try archiveSelected(rig);
+    try archiveChat(rig, "k7m2qx".*);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
     try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
@@ -5973,7 +5973,7 @@ test "a stop that ends with no answer reads as failed, whatever the job before i
     const rig = try openListed();
     defer rig.close();
     const overview = rig.overview;
-    try archiveSelected(rig);
+    try archiveChat(rig, overview.state.cursor.selected.session);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
     overview.ops.stop = struct {
