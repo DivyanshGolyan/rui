@@ -35,6 +35,9 @@ jobs:
       pull-requests: write
     env:
       TARGETS: '["test-native","test-store","session-list-integration"]'
+      # Three runs in a row lost their runner 10-55 min into the collect build (12-07), so cap
+      # parallel compiles and print memory each minute to show the peak if it happens again.
+      RSQL_ZIG_JOBS: '2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,6 +50,7 @@ jobs:
         id: check
         run: |
           set -euo pipefail
+          (while sleep 60; do echo "memory: $(free -m | awk '/Mem:/ {print $3 " MiB used of " $2}')"; done) &
           status=0
           python3 -B tests/ci/rsql_table.py check --zig "$(command -v zig)" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"

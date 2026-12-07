@@ -341,6 +341,9 @@ def collect(zig, root=ROOT):
     with tempfile.TemporaryDirectory(prefix="rsql-table-") as prefix:
         command = [zig, "build", "ci-build", "-Dpr-ci=true", "-Drsql-collect=true", f"-Dci-targets={TARGETS}",
                    "-Dci-part=all", "--prefix", prefix, "--summary", "all"]
+        # A collect build of several targets can exhaust a hosted runner's memory; the caller caps parallel jobs.
+        if jobs := os.environ.get("RSQL_ZIG_JOBS"):
+            command.append(f"-j{jobs}")
         kind = "explicit-path" if os.path.dirname(zig) else "path-candidate"
         started = time.monotonic()
         observed_tool = tool_digest(zig, root) or "unavailable"
