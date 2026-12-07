@@ -35,6 +35,8 @@ pub const FocusOwner = struct {
     cancel_pointer: ?*const fn (*anyopaque) void = null,
     accepts_tab: ?*const fn (*anyopaque) bool = null,
     modal: ?*const fn (*anyopaque) bool = null,
+    /// What the open chat shows over the whole screen in place of every pane, such as an image opened big.
+    cover: ?*const fn (*anyopaque) ?vxfw.Widget = null,
     candidates: *const fn (*anyopaque, *[std.enums.values(app_input.Target).len]Candidate) Projection,
     clipboard: ?struct {
         target: *const fn (*anyopaque) ?Input.Insertion,
@@ -608,7 +610,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     self.projectFocus(child, layout);
     // A dialog clears the screen: the pane behind is still laid out for focus, but only the dialog is shown.
-    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
+    const chat_keys = switch (self.input.area) {
+        .main, .button => true,
+        .list, .settings_row => false,
+    };
+    // The cover takes the keys it answers, so it shows only while the keyboard is in the chat.
+    const chat_cover: ?vxfw.Widget = if (covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
+    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
     session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
     self.frames += 1;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children };
