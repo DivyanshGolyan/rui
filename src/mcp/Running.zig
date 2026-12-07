@@ -93,66 +93,44 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
         .task = if (input.request == .task) input.request.task else null,
     };
     errdefer self.deinit();
-    switch (input.request) {
-        .call => |call| try self.startCall(input, call),
-        .task => |task| try self.startTask(input, task),
-    }
+    try self.open(input);
 }
 
-fn startCall(self: *Running, input: Input, request: @FieldType(Request, "call")) error{OutOfMemory}!void {
-    self.scratch = try self.gpa.alloc(u8, request.arguments.len);
-    const prepared = Call.prepare(.{ .name = request.name, .input_schema = request.input_schema, .arguments = request.arguments, .caller = request.caller }, self.scratch) catch |err| {
-        self.transition(.{ .init_failed = err });
-        return;
+/// The one place a channel opens: the request picks only the bytes it sends.
+fn open(self: *Running, input: Input) error{OutOfMemory}!void {
+    const prepared: ?Call.Prepared = switch (input.request) {
+        .task => null,
+        .call => |call| prepared: {
+            self.scratch = try self.gpa.alloc(u8, call.arguments.len);
+            break :prepared Call.prepare(.{ .name = call.name, .input_schema = call.input_schema, .arguments = call.arguments, .caller = call.caller }, self.scratch) catch |err| {
+                self.transition(.{ .init_failed = err });
+                return;
+            };
+        },
     };
     switch (input.target) {
         .http => |server| {
-            try self.allocateHttp(request.arguments.len);
+            try self.allocateHttp(switch (input.request) {
+                .call => |call| call.arguments.len,
+                .task => |task| task.task_id.len,
+            });
             self.channel = .{ .http = undefined };
-            self.channel.http.init(.{
-                .server = server,
-                .client = input.client,
-                .id = input.id,
-                .prepared = prepared,
-                .request = self.request,
-                .answer = self.answer,
-            }) catch |err| {
+            const http = &self.channel.http;
+            const begun = switch (input.request) {
+                .call => http.init(.{ .server = server, .client = input.client, .id = input.id, .prepared = prepared.?, .request = self.request, .answer = self.answer }),
+                .task => |task| http.initTask(.{ .server = server, .client = input.client, .id = input.id, .method = task.method, .task_id = task.task_id, .request = self.request, .answer = self.answer }),
+            };
+            begun catch |err| {
                 self.transition(.{ .init_failed = err });
                 return;
             };
         },
         .stdio => |connection| {
-            const call = prepared.call;
-            const ticket = connection.queue(.{ .call = .{ .name = call.name, .arguments = call.arguments, .caller = call.caller } }) catch |err| {
-                self.transition(.{ .init_failed = err });
-                return;
+            const request: Connection.Request = switch (input.request) {
+                .call => .{ .call = .{ .name = prepared.?.call.name, .arguments = prepared.?.call.arguments, .caller = prepared.?.call.caller } },
+                .task => |task| .{ .task = task },
             };
-            self.channel = .{ .stdio = .{ .connection = connection, .id = ticket } };
-        },
-    }
-    self.transition(.init_ok);
-}
-
-fn startTask(self: *Running, input: Input, task: Connection.TaskRequest) error{OutOfMemory}!void {
-    switch (input.target) {
-        .http => |server| {
-            try self.allocateHttp(task.task_id.len);
-            self.channel = .{ .http = undefined };
-            self.channel.http.initTask(.{
-                .server = server,
-                .client = input.client,
-                .id = input.id,
-                .method = task.method,
-                .task_id = task.task_id,
-                .request = self.request,
-                .answer = self.answer,
-            }) catch |err| {
-                self.transition(.{ .init_failed = err });
-                return;
-            };
-        },
-        .stdio => |connection| {
-            const ticket = connection.queue(.{ .task = task }) catch |err| {
+            const ticket = connection.queue(request) catch |err| {
                 self.transition(.{ .init_failed = err });
                 return;
             };

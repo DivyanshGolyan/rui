@@ -24,7 +24,7 @@ pub const Input = struct {
     answer: []u8,
 };
 
-const Prepared = struct { call: post.Call, description: ?[]const u8 };
+pub const Prepared = struct { call: post.Call, description: ?[]const u8 };
 
 pub fn prepare(input: post.Call, scratch: []u8) error{NoRoom}!Prepared {
     var filtered: std.Io.Writer = .fixed(scratch);
