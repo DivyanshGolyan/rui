@@ -384,7 +384,7 @@ fn latestUsageSql(comptime session: []const u8, comptime request: replay_wire.Si
 }
 
 fn historyBytesSql(comptime session: []const u8, comptime usage_position: []const u8, comptime aggregate: []const u8) []const u8 {
-    return "(SELECT " ++ aggregate ++ " FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
+    return "(SELECT " ++ aggregate ++ " FROM conversation_entry e " ++ content_domain.Field.joinStored("c", "e.content_id") ++
         "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ usage_position ++ ")";
 }
 
@@ -400,21 +400,21 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
             "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b") ++ "),0)))",
         "(SELECT coalesce(sum(c.byte_length),0) FROM model_operation o @index(model_operation_context_history) " ++
             "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref " ++
-            "JOIN content c ON c.content_id=tool_call.rejection_content_id WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
+            content_domain.Field.joinStored("c", "tool_call.rejection_content_id") ++ "WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
             "AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ " AND tool_call.acceptance_position>" ++ later ++ ")",
-        "((SELECT " ++ aggregate ++ " FROM action_operation a JOIN content c ON c.content_id=a.background_content_id " ++
+        "((SELECT " ++ aggregate ++ " FROM action_operation a " ++ content_domain.Field.joinStored("c", "a.background_content_id") ++
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position>" ++ later ++ ") + " ++
-            "(SELECT " ++ aggregate ++ " FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id " ++
+            "(SELECT " ++ aggregate ++ " FROM action_operation a " ++ content_domain.Field.joinStored("c", "a.resolution_content_id") ++
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position IS NULL AND a.acceptance_position>" ++ later ++ "))",
-        pending orelse "(SELECT " ++ aggregate ++ " FROM session_admission m JOIN message_admission input ON input.admission_id=m.admission_id AND input.session_ref=m.session_ref JOIN content c ON c.content_id=input.content_id " ++
+        pending orelse "(SELECT " ++ aggregate ++ " FROM session_admission m JOIN message_admission input ON input.admission_id=m.admission_id AND input.session_ref=m.session_ref " ++ content_domain.Field.joinStored("c", "input.content_id") ++
             "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ")",
         "(SELECT coalesce(sum(c.byte_length),0) FROM session_admission m JOIN message_skill k ON k.admission_id=m.admission_id " ++
-            "JOIN content c ON c.content_id=k.content_id WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ") + " ++
+            content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ") + " ++
             agents_md_domain.pendingBytesSql(session),
-        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r JOIN content c ON c.content_id=r.instructions_content_id " ++
+        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
             "WHERE r.session_ref=" ++ session ++ " AND r.revision>coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1) " ++
             "AND r.instructions_updated=1)",
-        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r JOIN content c ON c.content_id=r.instructions_content_id " ++
+        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
             "WHERE r.session_ref=" ++ session ++ " AND r.revision=1 AND " ++ usage_position ++ "=0)",
     };
     return "((" ++ terms[0] ++ " + " ++ terms[1] ++ ") + (" ++ terms[2] ++ " + " ++ terms[3] ++ ")) + ((" ++ terms[4] ++ " + " ++ terms[5] ++ ") + (" ++ terms[6] ++ " + " ++ terms[7] ++ "))";
@@ -1053,6 +1053,95 @@ const insert_operation = rsql.Write(.{
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
+
+/// What opening an imported Operation in one Session reads: the Session's settings, its queued
+/// input, its open Turn, and its unresolved Operation (an opening a crash cut off before settlement).
+pub const imported_opening = rsql.Read(.{
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
+        "(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.compaction_trigger,s.output_reservation," ++
+        compaction_writer.instructionsSql("s.session_ref", "s.revision") ++ " IS NOT NULL AS host_compacts," ++
+        "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
+        agents_md_domain.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
+        "(SELECT min(m.admission_id) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
+        "(SELECT max(m.admission_id) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
+        "(SELECT count(*) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
+        "(SELECT count(*) FROM session_admission m JOIN message_skill k ON k.admission_id=m.admission_id WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
+        "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
+        // The live selectors' rule: queued input continues a Turn whose current Operation `continues_with_input_sql`
+        // (`open_turn_selection`); with none queued, only a tool continuation does (`tool_continuation_selection`).
+        "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
+        "THEN (CASE WHEN " ++ continues_with_input_sql ++ " THEN 1 ELSE 0 END) " ++
+        "WHEN active.continuation_operation_id=active.operation_id THEN 1 ELSE 0 END " ++
+        "FROM model_operation current WHERE current.operation_id=active.operation_id AND current.session_ref=active.session_ref),0) AS open_continues," ++
+        "EXISTS(SELECT 1 FROM tool_set offered WHERE offered.tool_set_id=?2) AND NOT EXISTS(SELECT 1 FROM tool_set_member member " ++
+        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?2 AND tool.owner<>'imported') AS imported_tools," ++
+        "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt " ++
+        "FROM session s LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
+        "LEFT JOIN model_operation pending ON pending.session_ref=s.session_ref AND pending.resolution_code IS NULL WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8, tool_set_id: u64 },
+    .Row = struct {
+        session: rsql.SessionHead,
+        revision: rsql.Positive,
+        model: Bounded(model_capability.max_model_bytes),
+        codec: provider_name.Codec,
+        compaction_trigger: ?rsql.Positive,
+        output_reservation: ?u64,
+        host_compacts: bool,
+        instructions: u64,
+        agents_md: u64,
+        first_queued: ?rsql.Positive,
+        last_queued: ?rsql.Positive,
+        queued: u64,
+        skills: u64,
+        open_turn: ?rsql.Positive,
+        open_first: ?rsql.Positive,
+        open_cutoff: ?rsql.Positive,
+        /// Whether the open Turn may take another Operation now.
+        open_continues: bool,
+        /// Whether `tool_set_id` names a saved set of imported records only.
+        imported_tools: bool,
+        unresolved: ?rsql.Positive,
+        unresolved_turn: ?rsql.Positive,
+        unresolved_attempt: ?rsql.Positive,
+    },
+    .cardinality = .optional,
+});
+
+/// Open an imported assistant item's Operation: it takes the Session's queued input into its open
+/// Turn, or into a new one, under `tool_set_id`, the imported records named after its calls.
+/// Null when the Session has neither queued input nor an open Turn that may continue.
+pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64) !?Opened {
+    if (facts.open_turn != null and !facts.open_continues) return null;
+    const first = if (facts.open_turn != null) (facts.first_queued orelse facts.open_first.?).get() else (facts.first_queued orelse return null).get();
+    const cutoff = if (facts.last_queued) |last| last.get() else (facts.open_cutoff orelse return error.CorruptStore).get();
+    const model = facts.model.slice();
+    const policy = model_capability.compactionPolicy(model, configuration_domain.compactsWith(facts.codec, facts.host_compacts), if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
+    return try queueOpen(r, &.{
+        .session = facts.session,
+        .turn = if (facts.open_turn) |turn| turn.get() else null,
+        .first_admission = first,
+        .cutoff = cutoff,
+        .bound = facts.queued,
+        .project = true,
+        .skills = facts.skills,
+        .agents_md = facts.agents_md,
+        .instructions = facts.instructions,
+        .operation = .{
+            .revision = facts.revision.get(),
+            .compaction = false,
+            .compaction_trigger = policy.compaction_trigger,
+            .output_reservation = policy.output_reservation,
+            .reasoning_effort = null,
+            .history_floor = null,
+            .history_level = null,
+            .history_dropped = null,
+            .model = model,
+            .shipped_context_window = model_capability.contextWindow(model_catalog.shipped, model),
+            .tool_set_id = tool_set_id,
+            .shipped_output_limit = model_capability.outputLimit(model_catalog.shipped, model),
+        },
+    });
+}
 
 /// One Operation's opening: the Turn it opens or continues, the queued input it binds and projects, and the Operation row.
 pub const Opening = struct {

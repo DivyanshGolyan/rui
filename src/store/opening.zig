@@ -30,17 +30,36 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
 /// Saves `offered` as the store's host tool set, in batches, and adopts the saved set id.
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
     if (!offered.valid()) return error.InvalidHostToolSet;
+    // Imported records belong to imported Operations' sets alone, so no set mixes them with others.
+    for (offered.records) |*record| if (record.owner == .imported) return error.InvalidHostToolSet;
     const built_ins = tool_record.built_in_tool_set;
     for (built_ins.records, built_ins.digests) |record, *digest| {
         const index = offered.find(record.name) orelse return error.InvalidHostToolSet;
         if (!std.mem.eql(u8, &offered.digests[index], digest)) return error.InvalidHostToolSet;
     }
+    _ = try saveToolSet(self, offered, saveHostToolSetHeld);
+}
+
+/// Saves `offered`, a set of imported tool records, without making it the Host's set; answers its id.
+pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
+    if (!offered.valid()) return error.InvalidHostToolSet;
+    for (offered.records) |*record| if (record.owner != .imported) return error.InvalidHostToolSet;
+    return saveToolSet(self, offered, saveImportedToolSetHeld);
+}
+
+fn saveImportedToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
+    return transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
+}
+
+/// Saves `offered` through `held`, which applies `tool_set_domain.SaveHostToolSet` at one start:
+/// a lookup by digest first, then its records a transaction's worth at a time, then the set. Answers the set id.
+fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype) !u64 {
     const digest = tool_set_domain.toolSetDigest(offered);
-    if (try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, @as(?usize, null) })) |_| return;
+    if (try self.queue().write(held, .{ self, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
     var start: usize = 0;
     while (start < offered.records.len) : (start += tool_set_domain.records_per_transaction)
-        _ = try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, start });
-    _ = (try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, offered.records.len })).?;
+        _ = try self.queue().write(held, .{ self, offered, &digest, start });
+    return (try self.queue().write(held, .{ self, offered, &digest, offered.records.len })) orelse error.CorruptStore;
 }
 
 fn saveHostToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {

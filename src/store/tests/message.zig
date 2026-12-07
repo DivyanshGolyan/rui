@@ -246,7 +246,7 @@ test "initial Message atomically allocates its Session and replays its original 
                 const observed = try store_testing.observeCommandForTesting(&storage, "start");
                 try std.testing.expect(observed.target.eql(first.session.slice()));
                 try std.testing.expectEqual(first.admission_id, observed.kind.message.?.queue.?.admission_id);
-                try std.testing.expectEqualDeep(expected_input, observed.kind.message.?.content);
+                try std.testing.expectEqualDeep(content_value.Available{ .value = expected_input }, observed.kind.message.?.content);
                 try std.testing.expectError(error.ResultNotReady, storage.commandResult("start"));
                 try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(first.session.slice())).pending_messages);
                 var changed = message;
@@ -597,6 +597,63 @@ test "ADM-31 Message replay fences when stored content disagrees with the accept
     }.run);
 }
 
+test "a Message replay whose input a database team deleted answers with the accepted input and keeps the Store open" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "replay-deleted-config");
+            var message: wire_request.MessageCommand = .{};
+            try message.key.set("replay-deleted");
+            try message.session.set(session.slice());
+            message.text = try testingBytesContent(&tmp, "replay-deleted", "accepted input #2371");
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
+
+            const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{message.key.slice()});
+            if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+            const replay = storage.submitMessageWithModel(&message, null, .{});
+            try std.testing.expect(replay == .accepted);
+            try std.testing.expect(replay.accepted.replayed);
+            try std.testing.expectEqualSlices(u8, &protocol.contentDigest("accepted input #2371"), &replay.accepted.content.text.digest);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "an observed Message whose input and answer a database team deleted reads both as unavailable, and its result as deleted" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "observe-deleted-config");
+            try submitTestMessage(&storage, &tmp, "observe-deleted", "observe-deleted", session.slice(), "deleted input #2371");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"deleted answer #2371\"}]}"}, "deleted answer #2371");
+            _ = try storage.commandResult("observe-deleted");
+
+            const input = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{"observe-deleted"});
+            const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
+            for ([_]u64{ input, answer }) |content_id| {
+                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+                try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+            }
+            const observed = (try store_testing.observeCommandForTesting(&storage, "observe-deleted")).kind.message.?;
+            try std.testing.expect(observed.content == .unavailable);
+            try std.testing.expectEqual(null, observed.queue.?.state.completed.answer);
+            try std.testing.expectError(error.ResultDeleted, storage.commandResult("observe-deleted"));
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "ADM-32 accepted Message observation leaves manifest certification to the parts list" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -616,10 +673,10 @@ test "ADM-32 accepted Message observation leaves manifest certification to the p
             try std.testing.expectEqual(.accepted, after.status);
             const input = after.kind.message.?.content;
             try std.testing.expectEqualDeep(before.kind.message.?.content, input);
-            try std.testing.expect(input == .parts);
+            try std.testing.expect(input.value == .parts);
             try std.testing.expect(!storage.isFenced());
 
-            var reader = try @import("../domain/public_parts.zig").Reader.init(session, input.parts.owner);
+            var reader = try @import("../domain/public_parts.zig").Reader.init(session, input.value.parts.owner);
             defer reader.deinit();
             while (true) {
                 const progress = storage.readPublicParts(&reader) catch |err| {
@@ -953,7 +1010,7 @@ test "INS-12 every public reader projects parts with their owner" {
             const observed = try store_testing.observeCommandForTesting(&storage, command.key.slice());
             try std.testing.expectEqual(.accepted, observed.status);
             try std.testing.expectEqual(admission, observed.kind.message.?.queue.?.admission_id);
-            try std.testing.expectEqualDeep(parts_value, observed.kind.message.?.content);
+            try std.testing.expectEqualDeep(content_value.Available{ .value = parts_value }, observed.kind.message.?.content);
             try std.testing.expect(!storage.isFenced());
             var owner_buffer: [20]u8 = undefined;
             for ([_]protocol.ReportProfile{ .current, .full }) |profile| {
@@ -1127,7 +1184,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expectEqualDeep(second_parts_value, second.accepted.content);
             const second_observed = try store_testing.observeCommandForTesting(&storage, command.key.slice());
             try std.testing.expectEqual(second_admission, second_observed.kind.message.?.queue.?.admission_id);
-            try std.testing.expectEqualDeep(second_parts_value, second_observed.kind.message.?.content);
+            try std.testing.expectEqualDeep(content_value.Available{ .value = second_parts_value }, second_observed.kind.message.?.content);
             for ([_]@TypeOf(session){ session, second_session }, owners, 0..) |receiving, owner, index_in_pair| {
                 const page = try store_core.activityPageForTesting(&storage, .{ .session = receiving });
                 const expected: content_value.Value = .{ .parts = .{ .identity = manifest, .owner = owner } };
