@@ -75,6 +75,12 @@ fn writeAuthorize(writer: *std.Io.Writer, attempt: *const Attempt, host_id: []co
 }
 
 const param = authorize_core.param;
+
+fn decode(value: []const u8, out: []u8, comptime refusal: anyerror) ![]u8 {
+    const decoded = try authorize_core.decode(value, out, refusal);
+    if (!policy.safeAscii(decoded)) return refusal;
+    return decoded;
+}
 const redirectParam = authorize_core.redirectParam;
 
 pub const Grant = struct {
@@ -93,15 +99,15 @@ pub fn parseCallback(attempt: *const Attempt, received: []const u8, destination:
     const query = try authorize_core.callbackQuery(attempt.port, &attempt.state, received);
     if (query.@"error") |code| {
         destination.* = .{ .refused = .{} };
-        destination.refused.len = (try authorize_core.decode(code, &destination.refused.bytes, error.InvalidCallback)).len;
+        destination.refused.len = (try decode(code, &destination.refused.bytes, error.InvalidCallback)).len;
         return;
     }
     const grant = &destination.granted;
     const code = query.code orelse return error.MissingCode;
     if (code.len == 0) return error.MissingCode;
-    grant.code.len = (try authorize_core.decode(code, &grant.code.bytes, error.InvalidCallback)).len;
+    grant.code.len = (try decode(code, &grant.code.bytes, error.InvalidCallback)).len;
     if (query.client_id) |client_id| {
-        grant.client_id.len = (try authorize_core.decode(client_id, &grant.client_id.bytes, error.InvalidCallback)).len;
+        grant.client_id.len = (try decode(client_id, &grant.client_id.bytes, error.InvalidCallback)).len;
         // A returning sign-in keeps the client it named; the issuer's guide
         // rejects an answer for another.
         if (attempt.saved_client_id) |saved| if (!std.mem.eql(u8, saved.slice(), grant.client_id.slice()))

@@ -62,8 +62,6 @@ pub const Query = struct {
     state: ?[]const u8 = null,
     client_id: ?[]const u8 = null,
     @"error": ?[]const u8 = null,
-    /// The issuer that answered (RFC 9207).
-    iss: ?[]const u8 = null,
 };
 
 /// Reads the callback from what the listener received or the person pasted: a
@@ -100,12 +98,9 @@ pub fn callbackQuery(port: u16, state: *const Secret, received: []const u8) erro
     return query;
 }
 
-/// Percent-decodes `value` into `out`; the result must be printable ASCII.
+/// Percent-decodes `value` into `out`; each sign-in judges which bytes it accepts.
 pub fn decode(value: []const u8, out: []u8, comptime refusal: anyerror) @TypeOf(refusal)![]u8 {
-    const decoded = url_value.percentDecode(value, out, .space) orelse return refusal;
-    if (decoded.len == 0) return refusal;
-    for (decoded) |byte| if (byte < 0x21 or byte > 0x7e) return refusal;
-    return decoded;
+    return url_value.percentDecode(value, out, .space) orelse return refusal;
 }
 
 /// Whether the callback's state, decoded, is this attempt's.
@@ -149,9 +144,8 @@ test "the S256 challenge is RFC 7636's example" {
 
 test "a callback's query comes from a path or this port's address, each parameter once" {
     const state: Secret = @splat('s');
-    const got = try callbackQuery(1455, &state, " `http://127.0.0.1:1455/auth/callback?code=c%2B&amp;state=" ++ state ++ "&iss=https%3A%2F%2Fas.example.test#frag` \n");
+    const got = try callbackQuery(1455, &state, " `http://127.0.0.1:1455/auth/callback?code=c%2B&amp;state=" ++ state ++ "#frag` \n");
     try std.testing.expectEqualStrings("c%2B", got.code.?);
-    try std.testing.expectEqualStrings("https%3A%2F%2Fas.example.test", got.iss.?);
     try std.testing.expectEqual(@as(?[]const u8, null), got.client_id);
     try std.testing.expectEqualStrings("access_denied", (try callbackQuery(1455, &state, "/auth/callback?error=access_denied&state=" ++ state)).@"error".?);
     for ([_][]const u8{ "http://127.0.0.1:1456/auth/callback?code=c", "http://localhost:1455/auth/callback?code=c", "/other?code=c" }) |elsewhere|
@@ -161,8 +155,7 @@ test "a callback's query comes from a path or this port's address, each paramete
         try std.testing.expectError(error.StateMismatch, callbackQuery(1455, &state, forged));
     var decoded: [8]u8 = undefined;
     try std.testing.expectEqualStrings("c+", try decode(got.code.?, &decoded, error.Bad));
-    try std.testing.expectError(error.Bad, decode("a%20b", &decoded, error.Bad));
-    try std.testing.expectError(error.Bad, decode("", &decoded, error.Bad));
+    try std.testing.expectError(error.Bad, decode("%zz", &decoded, error.Bad));
 }
 
 test "the listener reads a GET's target once its request line ends" {
