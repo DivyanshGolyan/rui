@@ -2511,7 +2511,6 @@ const BatchExecutor = struct {
     pub fn verifyIdentities(executor: *BatchExecutor) void {
         const values = executor.store.identities();
         std.debug.assert(values.taken.count() == 0 and values.second == 0);
-        values.issued = values.next;
     }
 
     pub fn resetIdentities(executor: *BatchExecutor) void {
@@ -2759,6 +2758,12 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
 }
 
 pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, forward_id };
+comptime {
+    const values = std.enums.values(Identity);
+    if (values.len != store_schema.issued_identities.len) @compileError("Identity and identity_mark's columns differ: a new identity is a Store format step");
+    for (values, store_schema.issued_identities) |column, issued| if (!std.mem.eql(u8, @tagName(column), issued.column))
+        @compileError("Identity and identity_mark's columns differ: a new identity is a Store format step");
+}
 
 pub const SavedHostToolSet = struct {
     records: []tool_record.Record,
@@ -2784,9 +2789,6 @@ pub const HostTools = struct {
 
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
-    /// Each column's next identity when the open transaction began: every identity below it was committed or given
-    /// back, so a reload never hands out one below it again.
-    issued: std.EnumArray(Identity, u64) = .initFill(0),
     taken: std.EnumSet(Identity) = .empty,
     second: u32 = 0,
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
@@ -2842,30 +2844,36 @@ pub fn reloadIdentitiesForTesting(self: *Store) !void {
     try loadIdentities(self, .full);
 }
 
+/// Reads a column's highest row and its mark, the highest identity a committed transaction issued.
 fn IdentityCeiling(comptime column: Identity) type {
-    const table = switch (column) {
-        .turn_id => "turn",
-        .operation_id => "model_operation",
-        .action_id => "action_operation",
-        .content_id => "content",
-        .created_seq => "session",
-        .command_seq => "core_command",
-        .admission_id => "session_admission",
-        .tool_record_id => "tool_record",
-        .tool_set_id => "tool_set",
-        .forward_id => "session_forward",
-    };
+    const name = @tagName(column);
     return rsql.Read(.{
-        .sql = "SELECT coalesce(max(" ++ @tagName(column) ++ "),0) AS ceiling FROM " ++ table,
+        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT m." ++ name ++ " FROM identity_mark m WHERE m.slot=1) AS mark FROM " ++
+            store_schema.issued_identities[@backingInt(column)].table,
         .Args = struct {},
-        .Row = struct { ceiling: u64 },
+        .Row = struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
     });
 }
 
-/// Sets each column's next identity past its table's highest row, giving back what a rolled-back transaction took. It
-/// never gives back one issued before that transaction began: a database team may delete the newest row (#2371), and the
-/// rows that still name its identity must not come to name another row's.
+/// Saves the highest identity of each column the open transaction issued, in the transaction that wrote them. A database
+/// team may delete any row, the newest too (#2371): the rows that still name its identity must never come to name
+/// another row's, so a reload starts past the mark as well as past the table.
+pub const IdentityMarks = rsql.Write(.{
+    .sql = blk: {
+        var sql: []const u8 = "UPDATE identity_mark SET ";
+        for (std.enums.values(Identity), 1..) |column, slot| sql = sql ++ (if (slot == 1) "" else ",") ++ @tagName(column) ++ std.fmt.comptimePrint("=?{d}", .{slot});
+        break :blk sql ++ " WHERE slot=1";
+    },
+    .Args = blk: {
+        const names = std.meta.fieldNames(Identity);
+        break :blk @Struct(.auto, null, names, &@splat(u64), &@splat(.{}));
+    },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+/// Sets each column's next identity past its table's highest row and past its mark, giving back what a rolled-back
+/// transaction took and nothing a committed one issued.
 fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     if (self.engine.batches()) {
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
@@ -2883,7 +2891,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;
         try self.engine.decodeRow(Ceiling.Row, statement, &row);
-        self.identities().next.set(column, @max(self.identities().issued.get(column), row.ceiling + 1));
+        self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling) + 1);
     };
     try self.engine.finishPass();
     self.identities().taken = .empty;

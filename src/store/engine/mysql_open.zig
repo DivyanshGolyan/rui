@@ -114,12 +114,14 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     try batch.writeAll("START TRANSACTION;");
     if (!seen.contains(.store_id)) store_id = schema.drawStoreId(io);
     try schema.writeMissingMeta(batch, seen, &store_id, selector);
+    try batch.writeAll(comptime schema.identity_mark_seed ++ ";");
     try batch.writeAll("INSERT INTO store_owner(owner_key,epoch,commit_seq) SELECT 1,0,0 WHERE NOT EXISTS(SELECT 1 FROM store_owner WHERE owner_key=1);UPDATE store_owner SET epoch=epoch+1 WHERE owner_key=1;UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL;SELECT epoch,commit_seq FROM store_owner WHERE owner_key=1;COMMIT");
     try conn.sendBatch();
     try expectOk(conn);
     for (comptime schema.metaSeed(.mysql)) |entry| {
         if (!seen.contains(entry.key)) try expectOk(conn);
     }
+    try expectOk(conn);
     try expectOk(conn);
     const updated = try expectOkCount(conn);
     if (updated != 1) return error.OwnershipLost;

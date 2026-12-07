@@ -132,6 +132,8 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     const sender_sweep = "UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL";
     if (@import("builtin").is_test) @import("../mysql_dialect_check.zig").shadowPrepare(comptime rsql.render(.mysql, sender_sweep));
     try sqlite.exec(database.?, comptime portable(sender_sweep));
+    if (@import("builtin").is_test) @import("../mysql_dialect_check.zig").shadowPrepare(comptime rsql.render(.mysql, store_schema.identity_mark_seed));
+    try sqlite.exec(database.?, comptime portable(store_schema.identity_mark_seed));
 
     if (@import("builtin").is_test) try sqlite.createTouchOracleForTesting(database.?);
     return .{ .database = database.? };

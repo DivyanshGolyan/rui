@@ -1524,4 +1524,14 @@ pub const steps = [_]Step{
             "CREATE TABLE history_import_turn(\n turn_id BIGINT NOT NULL,\n import_id BIGINT NOT NULL,\n PRIMARY KEY(turn_id),\n KEY(import_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
+    // identity_mark keeps the highest identity ever issued for each identity column. The step creates it empty: the
+    // Host's open writes its row from each table's highest row (identity_mark_seed).
+    .{
+        .sqlite = &.{
+            "CREATE TABLE identity_mark(\n slot INTEGER PRIMARY KEY NOT NULL,\n turn_id INTEGER NOT NULL,\n operation_id INTEGER NOT NULL,\n action_id INTEGER NOT NULL,\n content_id INTEGER NOT NULL,\n created_seq INTEGER NOT NULL,\n command_seq INTEGER NOT NULL,\n admission_id INTEGER NOT NULL,\n tool_record_id INTEGER NOT NULL,\n tool_set_id INTEGER NOT NULL,\n forward_id INTEGER NOT NULL\n) STRICT",
+        },
+        .mysql = &.{
+            "CREATE TABLE identity_mark(\n slot BIGINT NOT NULL,\n turn_id BIGINT NOT NULL,\n operation_id BIGINT NOT NULL,\n action_id BIGINT NOT NULL,\n content_id BIGINT NOT NULL,\n created_seq BIGINT NOT NULL,\n command_seq BIGINT NOT NULL,\n admission_id BIGINT NOT NULL,\n tool_record_id BIGINT NOT NULL,\n tool_set_id BIGINT NOT NULL,\n forward_id BIGINT NOT NULL,\n PRIMARY KEY(slot)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
 };

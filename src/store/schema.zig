@@ -198,6 +198,21 @@ pub fn carriesSessions(comptime table: []const u8) bool {
     return comptime session_ownership.get(table) orelse @compileError("schema: no table named " ++ table);
 }
 
+pub const issued_identities = catalog.issued_identities;
+
+/// Writes identity_mark's one row when it is missing, marking each identity at its table's highest row. Each engine's
+/// open runs it, so a new Store, a MySQL Store a database team created from the DDL alone and a Store that the step creating it
+/// gave the table all start from their rows.
+pub const identity_mark_seed = blk: {
+    var columns: []const u8 = "slot";
+    var values: []const u8 = "1";
+    for (issued_identities) |issued| {
+        columns = columns ++ "," ++ issued.column;
+        values = values ++ ",(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ")";
+    }
+    break :blk std.fmt.comptimePrint("INSERT INTO identity_mark({s}) SELECT {s} WHERE NOT EXISTS(SELECT 1 FROM identity_mark WHERE slot=1)", .{ columns, values });
+};
+
 const session_ownership = blk: {
     @setEvalBranchQuota(20_000);
     var entries: [tables.len]struct { []const u8, bool } = undefined;
@@ -2300,7 +2315,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, "DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, "DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2323,7 +2338,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            "DROP TABLE history_import_turn;" ++ std.fmt.comptimePrint("PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ schema_version - 1, schema_version - 1 }));
+            "DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++ std.fmt.comptimePrint("PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ schema_version - 2, schema_version - 2 }));
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000"));
