@@ -127,7 +127,10 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     if (@import("os").full_fsync) try sqlite.exec(database.?, "PRAGMA fullfsync=ON");
     const journal_mode = sqlite.diagnosticTextPragma(database.?, "PRAGMA journal_mode=WAL") orelse return error.StoreJournalModeFailed;
     if (!std.mem.eql(u8, journal_mode.slice(), "wal")) return error.StoreJournalModeFailed;
-    try sqlite.exec(database.?, "PRAGMA journal_size_limit=4194304");
+    // Each WAL checkpoint costs the execution loop two syncs, and the next commit a third.
+    // Checkpointing every 64 MB instead of SQLite's 4 MB pays them 16 times less often.
+    try sqlite.exec(database.?, "PRAGMA wal_autocheckpoint=16384");
+    try sqlite.exec(database.?, "PRAGMA journal_size_limit=67108864");
     if (!existing) try store_schema.bootstrap(database.?, selector);
     const sender_sweep = "UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL";
     if (@import("builtin").is_test) @import("../mysql_dialect_check.zig").shadowPrepare(comptime rsql.render(.mysql, sender_sweep));
