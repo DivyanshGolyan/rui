@@ -5,7 +5,8 @@ const Store = store_core.Store;
 const history_import = @import("../domain/history_import.zig");
 const store_testing = @import("../testing.zig");
 
-const source: history_import.Source = .{ .system = "pi-durable", .version = "1.6.0", .id = "maps/conversation-1" };
+const pi_durable_release = "1.6.0";
+const source: history_import.Source = .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/conversation-1" };
 
 fn configure(storage: *Store, key: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     return store_testing.configureTestSession(storage, key);

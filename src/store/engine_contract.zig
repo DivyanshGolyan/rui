@@ -2001,7 +2001,7 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try meter.stop(.readServerTasks);
     var import_command = try completeConfiguration("budget-import", "", workspace, "model-a");
     const imported = try replies.keep(storage.configure(&import_command, .{}));
-    const source: @import("domain/history_import.zig").Source = .{ .system = "pi-durable", .version = "1.6.0", .id = "budget/conversation" };
+    const source: @import("domain/history_import.zig").Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "budget/conversation" };
     meter.start();
     const begun = try replies.keep(storage.beginHistoryImport(imported.accepted.session.slice(), source, 1, .{}));
     try meter.stop(.beginHistoryImport);
