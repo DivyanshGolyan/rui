@@ -38,6 +38,10 @@ pub const SignIn = struct {
     }
 
     pub fn deinit(self: *SignIn) void {
+        self.clearToken();
+    }
+
+    fn clearToken(self: *SignIn) void {
         std.crypto.secureZero(u8, std.mem.asBytes(&self.token));
         self.token.len = 0;
     }
@@ -47,10 +51,10 @@ pub const SignIn = struct {
     pub fn load(self: *SignIn, scratch: *auth_file.Scratch, now_seconds: i64) void {
         const record = auth_file.read(self.path.slice(), scratch) catch null;
         defer scratch.record.wipe();
+        // A token from before a sign-out or a removed file must not stay in memory.
+        self.clearToken();
         if (record) |found| {
-            if (found.state != .signed_out) self.token.set(found.access_token.slice()) catch {
-                self.token.len = 0;
-            };
+            if (found.state != .signed_out) self.token.set(found.access_token.slice()) catch self.clearToken();
         }
         self.apply(.{ .loaded = if (record) |found| auth_machine.Loaded.of(found) else null }, now_seconds);
     }
@@ -166,4 +170,5 @@ test "a server's sign-in follows its record file: token, refusal, refresh and si
     _ = try auth_file.change(sign_in.path.slice(), scratch, 4, .signed_out, 0);
     sign_in.refreshEnded(scratch, .unknown, 0);
     try std.testing.expectEqual(Bearer.none, sign_in.bearer(0));
+    try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&sign_in.token), 0));
 }
