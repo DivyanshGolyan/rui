@@ -67,7 +67,7 @@ def proposal_with_private_reasoning(command):
 
 def start(store, endpoint, *extra, pause=None):
     host, _ = start_ready_process(
-        [fixture.RUI, "host", "serve", "--store", store, "--set", 'execution.activeCapacity=2',
+        [fixture.RUI, "host", "serve", "--store", store, "--test-call-ceiling", "2",
          "--set", f"providers.codex.endpoint={endpoint}", *extra],
         required_fields=READY_TRANSPORT,
         observations="managed" if "--test-phase-trace" in extra else None,

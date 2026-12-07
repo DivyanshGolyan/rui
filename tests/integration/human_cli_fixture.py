@@ -443,9 +443,9 @@ def app_model_open(master, query=b"", *, catalog=None):
         _fixture().wait_for(catalog.entered.is_set, "initial Model catalog requested")
         catalog.release.set()
         _fixture().wait_for(lambda: bool(catalog.proxy.exchanges), "initial Model catalog reply")
-        # The reply replaces the menu under the open picker. The replacement may draw the same rows, so no visible change
-        # is awaited: once the screen settles, the picker must still be open on the replacement with no reopen Enter.
-        shown = settle_screen(master, quiet=0.5)
+        # The reply replaces the menu under the open picker, maybe with the same rows: once the TUI has settled, the
+        # picker must still be open on the replacement with no reopen Enter.
+        shown = settled_frame(master)
         assert_model_choice(shown, query="")
         catalog.close()
     if query:
@@ -607,21 +607,6 @@ def await_screen(master, marker, *, composer=False, timeout=15):
 def return_to_live(master, live, key=b"\x1b", timeout=15):
     return keyed_frame(master, key,
         lambda screen, x, y: composer_ready(screen, x, y) and live(screen), timeout)
-
-
-LIVE_CLOCK = re.compile(r"^([◝◌●] .+ · )(?:retry \d+ in )?\d+[hms](?: \d+[ms])?$", re.M)
-
-
-def settle_screen(master, quiet=1.0, timeout=15):
-    deadline = time.monotonic() + timeout
-    still = LIVE_CLOCK.sub(r"\1", current_screen(master))
-    quiet_until = time.monotonic() + quiet
-    while (frame := next_frame(master, max(0, quiet_until - time.monotonic()))) is not None:
-        if LIVE_CLOCK.sub(r"\1", frame) != still:
-            still = LIVE_CLOCK.sub(r"\1", frame)
-            quiet_until = time.monotonic() + quiet
-        assert time.monotonic() < deadline, ("screen never settled", current_screen(master))
-    return current_screen(master)
 
 
 def terminal_step(master, command, marker, *, composer=False):

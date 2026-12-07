@@ -23,6 +23,7 @@ const retry_policy = @import("../retry_policy.zig");
 const change_ring = @import("../change_ring.zig");
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
+const history_import_domain = @import("domain/history_import.zig");
 const action_control_domain = @import("domain/action_control.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
@@ -625,7 +626,7 @@ pub const Store = struct {
     }
 
     fn readSkillsOn(a: anytype, allocator: std.mem.Allocator, session: []const u8, out: *SkillsState) !void {
-        var row: skills_domain.latest.Row = .{ .workspace = &out.workspace, .session = undefined, .catalog_content_id = null, .byte_length = null, .digest = null };
+        var row: skills_domain.latest.Row = .{ .workspace = &out.workspace, .session = undefined };
         var found: store_access.Found = .missing;
         a.readInto(skills_domain.latest, .{ .session = session }, &row, &found);
         try a.run();
@@ -677,19 +678,22 @@ pub const Store = struct {
     fn readAgentsMdLatestHeld(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: Access(.read, error{SessionNotFound}) = .open(&entry);
+        var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
         defer access.deinit();
+        return entry.finish(error{ SessionNotFound, OutOfMemory }, readAgentsMdLatestOn(&access, arena, session));
+    }
+
+    fn readAgentsMdLatestOn(a: anytype, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
         const workspace = try arena.create(Bounded(workspace_path.max_bytes));
         var row: agents_md_domain.workspace.Row = .{ .workspace = workspace };
         var found: store_access.Found = .missing;
-        access.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
+        a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
         const latest = try arena.create(agents_md_domain.LatestList);
         latest.* = .{ .arena = arena };
-        access.readEach(agents_md_domain.latest, .{ .session = session }, std.math.maxInt(u64), latest);
-        try entry.finish(error{SessionNotFound}, access.run());
+        a.readEach(agents_md_domain.latest, .{ .session = session }, std.math.maxInt(u64), latest);
+        try a.run();
         if (!found.get()) return error.SessionNotFound;
-        if (latest.failed) return error.OutOfMemory;
-        return latest.items.items;
+        return latest.result();
     }
 
     pub fn configure(
@@ -1610,6 +1614,26 @@ pub const Store = struct {
         return transition.apply(self, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
     }
 
+    /// Bind a Session that has taken no input to the foreign conversation `source`, or answer
+    /// the import already bound to it; see `history_import.Begin`.
+    pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
+        if (!source.valid() or transcript_version == 0) return error.InvalidHistoryImport;
+        return self.queue().write(beginHistoryImportHeld, .{ self, session, source, transcript_version, faults });
+    }
+
+    fn beginHistoryImportHeld(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
+        return transition.apply(self, history_import_domain.Begin, .{ .session = session, .source = source, .transcript_version = transcript_version }, faults);
+    }
+
+    /// End import `import_id` once `items` items have landed; see `history_import.Seal`.
+    pub fn sealHistoryImport(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
+        return self.queue().write(sealHistoryImportHeld, .{ self, import_id, items, faults });
+    }
+
+    fn sealHistoryImportHeld(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
+        return transition.apply(self, history_import_domain.Seal, .{ .import_id = import_id, .items = items }, faults);
+    }
+
     /// The unresolved Actions servers hold after Action `after`, oldest first; see `action_task.readOpen`.
     pub fn readServerTasks(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
         return self.queue().run(readServerTasksHeld, .{ self, after, out });
@@ -2407,6 +2431,7 @@ const BatchExecutor = struct {
     pub fn verifyIdentities(executor: *BatchExecutor) void {
         const values = executor.store.identities();
         std.debug.assert(values.taken.count() == 0 and values.second == 0);
+        values.issued = values.next;
     }
 
     pub fn resetIdentities(executor: *BatchExecutor) void {
@@ -2679,6 +2704,9 @@ pub const HostTools = struct {
 
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
+    /// Each column's next identity when the open transaction began: every identity below it was committed or given
+    /// back, so a reload never hands out one below it again.
+    issued: std.EnumArray(Identity, u64) = .initFill(0),
     taken: std.EnumSet(Identity) = .empty,
     second: u32 = 0,
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
@@ -2752,6 +2780,9 @@ fn IdentityCeiling(comptime column: Identity) type {
     });
 }
 
+/// Sets each column's next identity past its table's highest row, giving back what a rolled-back transaction took. It
+/// never gives back one issued before that transaction began: a database team may delete the newest row (#2371), and the
+/// rows that still name its identity must not come to name another row's.
 fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     if (self.engine.batches()) {
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
@@ -2769,7 +2800,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;
         try self.engine.decodeRow(Ceiling.Row, statement, &row);
-        self.identities().next.set(column, row.ceiling + 1);
+        self.identities().next.set(column, @max(self.identities().issued.get(column), row.ceiling + 1));
     };
     try self.engine.finishPass();
     self.identities().taken = .empty;

@@ -706,7 +706,7 @@ def prove_delivery_and_settlement_contention(state, *, sample_host=None):
             "--test-inspection-reply-gate-path",
             inspection_gate.path,
         ]
-        process, fields = start_host(store, url, *extra, active_capacity=101, observations="control_peers", pause=settlement_gate)
+        process, fields = start_host(store, url, *extra, call_ceiling=101, observations="control_peers", pause=settlement_gate)
         milestones = HostDiagnostics(process)
         peers = PeerCensus(milestones)
         resource_samples = {}
@@ -903,7 +903,7 @@ def prove_real_settlement_contention(
             "--test-client-send-buffer-bytes",
             "4096",
         ]
-        process, fields = start_host(store, url, *extra, active_capacity=1, observations="control_peers")
+        process, fields = start_host(store, url, *extra, call_ceiling=1, observations="control_peers")
         milestones = HostDiagnostics(process)
         peers = PeerCensus(milestones)
         resource_samples = {}
@@ -1280,7 +1280,7 @@ def prove_retry_wait_control(state, kind):
             retry_waits,
             "--test-suppress-first-control-hint",
             "--test-phase-trace",
-            active_capacity=1,
+            call_ceiling=1,
         )
         milestones = HostDiagnostics(process)
         session = configure(state, store, f"retry-wait-{kind}-config")
@@ -1342,7 +1342,7 @@ def prove_retry_wait_control(state, kind):
             url,
             "--test-retry-waits-ms",
             retry_waits,
-            active_capacity=1,
+            call_ceiling=1,
         )
         replayed = command(
             "request", "recover",

@@ -9,6 +9,7 @@ const tool_defs = @import("../tool_record.zig");
 const prefix_seal = @import("../prefix_seal.zig");
 const retry_policy = @import("../retry_policy.zig");
 const turn_policy = @import("../turn_policy.zig");
+const history_import = @import("../history_import_limits.zig");
 const r = @import("rules/rule.zig");
 
 pub const Dialect = enum { sqlite, mysql };
@@ -588,6 +589,25 @@ pub const tables = blk: {
             .without_rowid = true,
         },
         .{
+            .name = "history_import",
+            .columns = &.{
+                .{ .name = "import_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "source_system", .type = .{ .text = .{ .min = 1, .max = history_import.max_system_bytes } } },
+                .{ .name = "source_version", .type = .{ .text = .{ .min = 1, .max = history_import.max_version_bytes } } },
+                .{ .name = "source_id", .type = .{ .text = .{ .min = 1, .max = history_import.max_source_id_bytes } } },
+                .{ .name = "transcript_version", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "next_ordinal", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "lost_calls", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "dropped_reasoning", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "begun_at", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+            },
+            .primary_key = &.{"import_id"},
+            .uniques = &.{ &.{"session_ref"}, &.{ "source_system", "source_id" } },
+            .foreign_keys = &.{references("session_ref", "session", session_reference)},
+        },
+        .{
             .name = "session_compaction_choice",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = null } },
@@ -1115,6 +1135,7 @@ pub const indexes = [_]Index{
     .{ .name = "model_output_call_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=3" },
     .{ .name = "model_output_hosted_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=5" },
     .{ .name = "model_output_compaction_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=4" },
+    .{ .name = "model_output_reasoning_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=1" },
     .{ .name = "model_output_compaction_anchor", .table = "model_output_item", .columns = &.{ "operation_id", "item_ordinal" }, .where = "item_kind=4" },
     .{ .name = "turn_session_latest", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" } },
     .{ .name = "turn_unpositioned", .table = "turn", .columns = &.{"session_ref"}, .where = "(outcome_code IS NULL)!=(outcome_position IS NULL)" },

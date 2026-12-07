@@ -194,8 +194,13 @@
   "tests/ci/test_verify_rui_shots.py": {
     "test_double": 20
   },
+  "tests/integration/bash_recovery_integration.py": {
+    "screen_wait": 2
+  },
   "tests/integration/canonical_failure_cases.py": {
-    "test_double": 7
+    "screen_wait": 19,
+    "test_double": 7,
+    "unfenced_keys": 9
   },
   "tests/integration/codex_integration.py": {
     "fixed_sleep": {
@@ -208,6 +213,13 @@
         "sleeps 0.4 s to show no resend follows a settled rejection"
       ]
     }
+  },
+  "tests/integration/command_key_cases.py": {
+    "screen_wait": 1,
+    "unfenced_keys": 1
+  },
+  "tests/integration/composer_first_send_cases.py": {
+    "unfenced_keys": 7
   },
   "tests/integration/control_integration.py": {
     "fixed_sleep": {
@@ -236,11 +248,22 @@
     "test_double": 3,
     "unsignaled_poll": 1
   },
+  "tests/integration/empty_creation_cases.py": {
+    "screen_wait": 1,
+    "unfenced_keys": 1
+  },
+  "tests/integration/fresh_tool_profile_cases.py": {
+    "screen_wait": 2,
+    "unfenced_keys": 1
+  },
   "tests/integration/host_allocator_test.py": {
     "test_double": 1
   },
   "tests/integration/host_launch_exit_test.py": {
     "test_double": 15
+  },
+  "tests/integration/host_launch_integration.py": {
+    "unfenced_keys": 3
   },
   "tests/integration/host_process_test.py": {
     "test_double": 56
@@ -256,6 +279,20 @@
   "tests/integration/host_stop_integration_test.py": {
     "test_double": 1
   },
+  "tests/integration/human_cli_fixture.py": {
+    "screen_wait": 15,
+    "unfenced_keys": 5
+  },
+  "tests/integration/human_cli_integration.py": {
+    "screen_wait": 86,
+    "unfenced_keys": 47
+  },
+  "tests/integration/login_signal_integration.py": {
+    "unfenced_keys": 1
+  },
+  "tests/integration/message_observation_resources.py": {
+    "screen_wait": 2
+  },
   "tests/integration/model_fixture.py": {
     "fixed_sleep": {
       "FailureHandler.do_POST": [
@@ -268,14 +305,63 @@
       ]
     }
   },
+  "tests/integration/model_picker_failure_integration.py": {
+    "screen_wait": 9,
+    "unfenced_keys": 3
+  },
+  "tests/integration/model_picker_integration.py": {
+    "screen_wait": 12,
+    "unfenced_keys": 3
+  },
+  "tests/integration/model_picker_signin_integration.py": {
+    "screen_wait": 2,
+    "unfenced_keys": 1
+  },
   "tests/integration/os_semantics.py": {
     "test_double": 1
+  },
+  "tests/integration/overview_fixture.py": {
+    "unfenced_keys": 1
+  },
+  "tests/integration/peer_integration.py": {
+    "screen_wait": 22
+  },
+  "tests/integration/preferences_bridge_cases.py": {
+    "screen_wait": 1,
+    "unfenced_keys": 1
+  },
+  "tests/integration/read_image_integration.py": {
+    "screen_wait": 2,
+    "unfenced_keys": 1
+  },
+  "tests/integration/saved_request_resources.py": {
+    "screen_wait": 6
+  },
+  "tests/integration/session_chrome_cases.py": {
+    "screen_wait": 5,
+    "unfenced_keys": 8
   },
   "tests/integration/session_list_release_proof.py": {
     "test_double": 2
   },
+  "tests/integration/session_retry_cases.py": {
+    "unfenced_keys": 1
+  },
+  "tests/integration/settings_first_send_fixture.py": {
+    "screen_wait": 1,
+    "unfenced_keys": 1
+  },
+  "tests/integration/terminal_process.py": {
+    "unfenced_keys": 1
+  },
   "tests/integration/terminal_process_test.py": {
-    "test_double": 18
+    "screen_wait": 12,
+    "test_double": 18,
+    "unfenced_keys": 5
+  },
+  "tests/integration/terminal_restoration_cases.py": {
+    "screen_wait": 8,
+    "unfenced_keys": 14
   },
   "tests/integration/transport_h2_cases.py": {
     "fixed_sleep": {
@@ -288,6 +374,9 @@
   "tests/integration/transport_h2_integration_test.py": {
     "test_double": 45
   },
+  "tests/integration/upgrade_integration.py": {
+    "unfenced_keys": 1
+  },
   "tests/qualification/direct-pty/controls.py": {
     "fixed_sleep": {
       "main": [
@@ -297,6 +386,9 @@
     },
     "test_double": 6,
     "unsignaled_poll": 1
+  },
+  "tests/qualification/direct-pty/driver.py": {
+    "unfenced_keys": 1
   },
   "tests/qualification/direct-pty/test_driver.py": {
     "test_double": 18

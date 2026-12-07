@@ -83,17 +83,15 @@ See [Store format and upgrades](contracts/store.md#store-format-and-upgrades) fo
 
 ### Capacity and file limits
 
-A new Host can run 100 executions at once.
-`rui host start --set execution.activeCapacity=8` starts a new Host with a different capacity.
-A running Host keeps its configured capacity through an Upgrade restart.
+A Host runs as many executions at once as its open-file limit leaves room for, beside a fixed reserve for the Store, the listener, clients at full intake, and lines.
+Executions past that count wait in the Store. The Host raises its soft open-file limit as far as the hard limit allows at start, so `ulimit -Hn` sets the ceiling.
 If you pass `--set` or `--settings` while a Host is running, or another start wins the race to launch one, `host start` connects to that Host unchanged and says so on stderr.
-To change the capacity, pause the Host and start it again.
 
 A Host holds 32 live lines open at once by default.
 `rui host start --set interface.lineCapacity=N` sets the count from 1 to 4096 and is kept the same way.
 A background line (`X-Rui-Line-Use: background`) is refused with `line_capacity_exhausted` (HTTP 503) once the free slots are down to a quarter of the count, so the last quarter stays open for interactive lines.
 
-`host status` reports the capacity as `active_capacity`, the slots in use as `custody_occupied` (running work and cleanup that still holds a slot), and the Unix second the Host started as `started_at`.
+`host status` reports the ceiling as `active_capacity`, the most executions the Host runs at once, the slots in use as `custody_occupied` (running work and cleanup that still holds a slot), and the Unix second the Host started as `started_at`.
 
 The Host raises its open-file soft limit as far as the hard limit allows.
 If that is still too low, the Host accepts fewer simultaneous client requests but keeps all 100 executions.
@@ -156,9 +154,9 @@ It targets the same Host, so it cannot stop a replacement.
 ## Save Host settings
 
 ```sh
-rui host set --store PATH execution.activeCapacity 8
+rui host set --store PATH execution.backgroundAfterMs 8000
 rui host settings --store PATH
-rui host unset --store PATH execution.activeCapacity
+rui host unset --store PATH execution.backgroundAfterMs
 rui host settings --paths
 rui host settings --store PATH --check
 ```
@@ -214,7 +212,7 @@ Do not put the login URL in argv. Literal secrets are accepted only in a foregro
 ```sh
 rui host serve --store PATH --set 'providers.codex={}'
 rui host serve --store PATH --set 'providers.codex={}' --set 'providers.openai={}'
-rui host serve --store PATH --set execution.activeCapacity=8 --set 'providers.codex={}'
+rui host serve --store PATH --set execution.backgroundAfterMs=8000 --set 'providers.codex={}'
 ```
 
 An explicit `providers` setting lists exactly which built-in providers to serve: each `providers.LABEL` assignment adds that provider, while `providers=` with an object replaces the whole set.
