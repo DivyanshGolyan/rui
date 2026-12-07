@@ -3739,7 +3739,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
                 },
             }
             try writer.writeAll(rejection_suffix);
-            self.holdFailure(.{ .say = .attention(writer.buffered()), .key = .discard }, null);
+            self.holdFailure(.{ .refused = writer.buffered() });
         },
         .first_failure => self.sayFirstFailure(end.failed.err),
         .too_large => {
@@ -3747,7 +3747,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
             try writer.writeAll("! ");
             try self.submission.environment.describeTooLarge(&writer);
             try writer.writeAll(too_large_advice);
-            self.holdFailure(.{ .say = session_notice.too_large, .key = .status }, writer.buffered());
+            self.holdFailure(.{ .too_large = writer.buffered() });
         },
     }
 }
@@ -3772,9 +3772,9 @@ fn sayFirstFailure(self: *Self, err: anyerror) void {
     self.notice.update(.{ .post = Say.attention(writer.buffered()) });
 }
 
-fn holdFailure(self: *Self, bar: session_notice.Failure, page: ?[]const u8) void {
+fn holdFailure(self: *Self, failure: @import("held_failure.zig").Failure) void {
     const held = self.submission.view() orelse return;
-    self.failures.hold(.{ .key = held.key, .state = held.state, .bar = bar, .page = page });
+    self.failures.hold(held.key, held.state, failure);
 }
 
 fn heldFailure(self: *const Self) ?@TypeOf(self.failures).Kept {
@@ -8898,7 +8898,7 @@ test "App Session info opens while commands wait and refused originals keep thei
     try std.testing.expectEqual(Submission.State.rejected, self.submission.view().?.state);
     _ = self.input.takeCommand();
     self.submission.progress.state = .not_started;
-    self.holdFailure(.{ .say = session_notice.too_large, .key = .status }, null);
+    self.holdFailure(.{ .too_large = null });
     self.files.details = try fixture.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
     defer self.files.details.close(std.testing.io);
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
@@ -11446,7 +11446,7 @@ test "repair details rewrite from byte zero on first repeated and changed held f
             self.submission.key = @splat(case.key);
             self.submission.progress.state = case.state;
             self.submission.last_error = case.last_error;
-            if (case.replace_failure) self.holdFailure(.{ .say = .attention("Original needs repair · details"), .key = .status }, case.page);
+            if (case.replace_failure) self.holdFailure(.{ .too_large = case.page });
             const expected = try std.fmt.allocPrint(std.testing.allocator, "Original reserved request: {s}\n{s}\n{s}", .{ self.submission.key, case.body, case.error_line });
             defer std.testing.allocator.free(expected);
             const bytes = try std.testing.allocator.alloc(u8, expected.len);
