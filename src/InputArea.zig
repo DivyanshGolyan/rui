@@ -72,23 +72,26 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const facts_x = at.x + @intFromBool(on_edge);
         const facts_width = if (on_edge) at.width -| 3 else at.width;
         const row = ctx.withConstraints(.{ .width = facts_width, .height = 1 }, .{ .width = facts_width, .height = 1 });
-        const foot = if (self.composer.selecting()) try self.selectionHint(row) else try self.facts.draw(row);
+        const foot = if (self.composer.selecting()) try self.selectionHint(row, on_edge) else try self.facts.draw(row);
         children[1] = .{ .origin = .{ .row = facts_row, .col = facts_x }, .surface = foot };
     }
     if (status) |drawn| children[1 + @as(usize, @intFromBool(facts_drawn))] = .{ .origin = .{ .row = status_row, .col = at.x }, .surface = drawn };
     return .{ .widget = self.widget(), .size = .{ .width = size.width, .height = content.size.height + footer_rows }, .buffer = &.{}, .children = children };
 }
 
-/// The footer while an image tile is selected: the keys that act on it, in place of the facts. The text lives in the frame's arena, which outlives the surface.
-fn selectionHint(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+/// The footer while an image tile is selected: the keys that act on it, in place of the facts, set into the box's bottom
+/// edge when the footer runs over it, as the facts are. The text lives in the frame's arena, which outlives the surface.
+fn selectionHint(self: *Self, ctx: vxfw.DrawContext, on_edge: bool) std.mem.Allocator.Error!vxfw.Surface {
     const hint = try ctx.arena.create(vxfw.Text);
     hint.* = .{
-        .text = if (self.composer.ascii) "<-> choose - enter open - bksp remove - esc back" else "←→ choose · enter open · ⌫ remove · esc back",
+        .text = if (self.composer.ascii) "  <-> choose - enter open - bksp remove - esc back" else "  ←→ choose · enter open · ⌫ remove · esc back",
         .style = widget_style.of(self.composer.caps, .{ .colour = .quiet }),
         .softwrap = false,
         .width_basis = .parent,
     };
-    return hint.draw(ctx);
+    const surface = try hint.draw(ctx);
+    if (on_edge) @import("card_box.zig").edge(surface, 0, self.composer.caps, self.composer.caret);
+    return surface;
 }
 
 test "InputArea seats the footer on the composer's bottom edge and lets a notice replace only the status" {
@@ -425,4 +428,33 @@ test "InputArea seats the footer on the box's bottom edge exactly when the compo
         } else try std.testing.expect(!boxed);
         try std.testing.expectEqualStrings(draft, editor.text());
     };
+}
+
+test "InputArea sets the tile keys into the box's bottom edge while a tile is selected, keeping the edge's line around them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var bytes: [8]u8 = undefined;
+    var editor: @import("DraftEditor.zig") = .init(&bytes);
+    const thumbnails = [_]?vaxis.Image{ .init(7, 1920, 1080), null };
+    var ignored: u8 = 0;
+    const ignore = struct {
+        fn act(_: *anyopaque, _: *vxfw.EventContext, _: usize) !void {}
+    }.act;
+    const facts: vxfw.RichText = .{ .text = &.{.{ .text = "new Session" }}, .softwrap = false, .width_basis = .parent };
+    var input: Self = .{ .composer = .{ .editor = &editor }, .facts = facts.widget() };
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 20 }, .cell_size = .{ .width = 10, .height = 20 } };
+    for ([_]?usize{ 1, null }) |selected| {
+        input.composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 2, .thumbnails = &thumbnails, .on_images = .{ .userdata = &ignored, .removed = ignore, .opened = ignore }, .selected = selected });
+        const drawn = try input.widget().draw(ctx);
+        const foot = drawn.children[1].surface;
+        if (selected == null) {
+            try std.testing.expectEqualStrings("n", foot.readCell(0, 0).char.grapheme);
+            continue;
+        }
+        // The cell after the box's ╰ is its line, one cell of ground parts it from the keys, and the line runs on to the ─╯.
+        try std.testing.expectEqualStrings("─", foot.readCell(0, 0).char.grapheme);
+        try std.testing.expectEqualStrings(" ", foot.readCell(1, 0).char.grapheme);
+        try std.testing.expectEqualStrings("←", foot.readCell(2, 0).char.grapheme);
+        try std.testing.expectEqualStrings("─", foot.readCell(foot.size.width - 1, 0).char.grapheme);
+    }
 }

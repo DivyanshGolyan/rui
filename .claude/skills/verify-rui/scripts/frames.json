@@ -4080,8 +4080,9 @@
         {"keys": ["C-v"]},
         {"wait": "\u2715"},
         {"keys": ["C-v"]},
+        {"sleep": 1.5},
         {"keys": ["C-v"]},
-        {"wait": "\u2715"},
+        {"sleep": 1.5},
         {"keys": ["Up"]},
         {"wait": "choose"}
       ],
