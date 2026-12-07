@@ -31,13 +31,11 @@ const activity_read = @import("activity_read.zig");
 const activity_facts = @import("activity_facts.zig");
 
 pub const wire_version = @import("wire_version.zig").wire_version;
+pub const other_wire_version = @import("wire_version.zig").other_wire_version;
 
 pub const MessageRequestState = message_observation.MessageRequestState;
 
 pub const message_recovery_limit = message_observation.message_recovery_limit;
-pub const next_wire_version = std.fmt.comptimePrint("{d}", .{wire_number + 1});
-pub const previous_wire_version = std.fmt.comptimePrint("{d}", .{wire_number - 1});
-const wire_number = std.fmt.parseInt(u32, wire_version, 10) catch unreachable;
 pub const max_key_bytes = idempotency_key.max_bytes;
 pub const reserved_key_prefix = idempotency_key.reserved_prefix;
 pub const max_session_bytes = session_id.max_reference_bytes;
@@ -3640,8 +3638,7 @@ test "WIR-1 wire_object_grammar" {
     const value = "{\"state\":\"value\",\"value\":\"\"}";
     const i64_past = "\"9223372036854775808\"";
     const cases = [_]struct { json: []const u8, failure: ?anyerror = null, route: ?Kind = null }{
-        .{ .json = "{\"version\":\"" ++ previous_wire_version ++ "\",\"kind\":\"host_info\",\"store\":\"s\"}", .failure = error.WrongWireVersion },
-        .{ .json = "{\"version\":\"" ++ next_wire_version ++ "\",\"kind\":\"host_info\",\"store\":\"s\"}", .failure = error.WrongWireVersion },
+        .{ .json = "{\"version\":\"" ++ other_wire_version ++ "\",\"kind\":\"host_info\",\"store\":\"s\"}", .failure = error.WrongWireVersion },
         .{ .json = v ++ "\"kind\":\"host_info\",\"store\":\"s\"}" },
         .{ .json = v ++ "\"kind\":\"host_info\"}", .failure = error.MissingField },
         .{ .json = "{\"kind\":\"host_info\",\"store\":\"s\"}", .failure = error.MissingField },

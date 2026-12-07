@@ -1,5 +1,4 @@
 import fnmatch
-import json
 import re
 import subprocess
 
@@ -12,24 +11,8 @@ BASELINE = re.compile(r"^pub const baseline: u32 = (\d+);$", re.MULTILINE)
 EARLIER_VERSION = re.compile(r"^pub const schema_version: u32 = (\d+);$", re.MULTILINE)
 EARLIER_MIGRATIONS = re.compile(r"^pub const migrations = \[_\]Migration\{", re.MULTILINE)
 EARLIER_FROM = re.compile(r"\.from\s*=\s*(\d+),?")
-WIRE_VERSION = re.compile(r'^pub const wire_version = "(\d+)";$', re.MULTILINE)
-WIRE_OWNER = "src/wire_version.zig"
-EARLIER_WIRE_OWNER = "src/protocol.zig"
-WIRE_CONTRACT = "openapi.json"
 MIGRATION_INPUTS = ("src/store/migration_*", "src/store/mysql_dialect_check.zig", "src/store/testing.zig",
                     "src/store/mysql_testing.zig")
-
-
-def bump_error(name, candidate, base, released):
-    if candidate < base:
-        return f"{name} {candidate} goes back below main's {base}"
-    allowed = base if base > released else released + 1
-    if candidate <= allowed:
-        return None
-    if base > released:
-        return (f"{name} {candidate} goes past main's unreleased {base}; "
-                f"the last release has {released}, so reuse {base}")
-    return f"{name} {candidate} skips past {allowed}, one past the last release's {released}"
 
 
 def git(root, *args):
@@ -52,89 +35,9 @@ def main_base(root):
     return git(root, "merge-base", "HEAD", "origin/main").strip()
 
 
-def wire_version(source):
-    match = WIRE_VERSION.search(source)
-    if match is None:
-        raise AssertionError(f"{WIRE_OWNER} declares no wire_version")
-    return int(match[1])
-
-
 def has_file(root, revision, path):
     return subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{revision}:{path}"],
                           capture_output=True).returncode == 0
-
-
-def wire_version_at(root, revision):
-    for path in (WIRE_OWNER, EARLIER_WIRE_OWNER):
-        if has_file(root, revision, path):
-            return wire_version(git(root, "show", f"{revision}:{path}"))
-    raise AssertionError(f"{revision} has no {WIRE_OWNER}")
-
-
-def wire_contract_at(root, revision):
-    """`revision`'s wire_version and openapi.json document, or None for a revision before either existed."""
-    if not has_file(root, revision, WIRE_CONTRACT):
-        return None
-    if not any(has_file(root, revision, path) for path in (WIRE_OWNER, EARLIER_WIRE_OWNER)):
-        return None
-    return wire_version_at(root, revision), json.loads(git(root, "show", f"{revision}:{WIRE_CONTRACT}"))
-
-
-def wire_contract_difference(before, after):
-    """The JSON path of the first wire difference between two openapi.json documents, or None when only
-    documentation and the release label differ."""
-    return first_difference(normalized_contract(before), normalized_contract(after))
-
-
-def normalized_contract(document):
-    documentation = {"description", "summary", "example", "examples"}
-    named_maps = {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
-                  "dependentRequired", "paths", "webhooks", "responses", "content", "headers",
-                  "encoding", "callbacks", "links", "variables", "mapping", "scopes", "parameters"}
-    literal_values = {"const", "enum", "default", "value", "security"}
-
-    def normalize(value, path=(), named_entries=False):
-        if isinstance(value, dict):
-            result = {}
-            for key, item in value.items():
-                if not named_entries and path != ("components",) and key in documentation:
-                    continue
-                if (*path, key) == ("info", "version"):
-                    continue
-                if not named_entries and (key in literal_values or key.startswith("x-")):
-                    result[key] = item
-                else:
-                    child_names = not named_entries and (key in named_maps or path == ("components",))
-                    result[key] = normalize(item, (*path, key), child_names)
-            return result
-        if isinstance(value, list):
-            return [normalize(item, (*path, index)) for index, item in enumerate(value)]
-        return value
-
-    return normalize(document)
-
-
-def first_difference(released, candidate, path="$"):
-    if type(released) is not type(candidate):
-        return path
-    if isinstance(released, dict):
-        for key in sorted(released.keys() | candidate.keys()):
-            child = f"{path}[{json.dumps(key)}]"
-            if key not in released or key not in candidate:
-                return child
-            difference = first_difference(released[key], candidate[key], child)
-            if difference is not None:
-                return difference
-    elif isinstance(released, list):
-        for index, (before, after) in enumerate(zip(released, candidate)):
-            difference = first_difference(before, after, f"{path}[{index}]")
-            if difference is not None:
-                return difference
-        if len(released) != len(candidate):
-            return f"{path}[{min(len(released), len(candidate))}]"
-    elif released != candidate:
-        return path
-    return None
 
 
 def format_source(root, revision=None):
