@@ -100,7 +100,6 @@ pub const Facts = struct {
     background: u64 = 0,
 };
 
-/// Whether the footer names a connection: more than one is served, or the served ones leave it out.
 fn draftFacts(draft: Line.Draft, at: Line.Footer) Facts {
     const ready = draft.pending or draft.ready;
     const names = namesConnection(at.served, draft.connection.*);
@@ -117,6 +116,7 @@ fn draftFacts(draft: Line.Draft, at: Line.Footer) Facts {
     };
 }
 
+/// Whether the footer names a connection: more than one is served, or the served ones leave it out.
 fn namesConnection(served: *const connection_names.NameSet, provider: connection.Name) bool {
     return served.len > 1 or (served.len != 0 and !served.contains(provider));
 }
