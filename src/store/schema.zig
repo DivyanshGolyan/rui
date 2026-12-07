@@ -1532,9 +1532,8 @@ test "MySQL sessions read literals as rsql copies them, and strictly" {
 /// current catalog no longer holds its text.
 fn retiredByCommandFold(statement: []const u8) bool {
     const retired = [_][]const u8{
-        "core_command",                "session_stop(",              "session_pin_command", "action_control_command",
-        "action_stop_command",         "permission_decision_command", "model_interruption_command",
-        "session_archive_command",
+        "core_command",        "session_stop(",               "session_pin_command",        "action_control_command",
+        "action_stop_command", "permission_decision_command", "model_interruption_command", "session_archive_command",
     };
     for (retired) |name| if (std.mem.indexOf(u8, statement, name) != null) return true;
     return false;

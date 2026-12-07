@@ -1558,7 +1558,6 @@ const cancellable_actions = rsql.Read(.{
     .cardinality = .each,
 });
 
-
 const settle_owed_stop = rsql.Write(.{
     .sql = "UPDATE session_stop_owed SET settled=1 WHERE child_ref=?1 AND settled=0",
     .Args = struct { session: []const u8 },
