@@ -574,6 +574,20 @@ pub const tables = blk: {
             .without_rowid = true,
         },
         .{
+            .name = "action_task",
+            .columns = &.{
+                .{ .name = "action_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "server", .type = .{ .text = .{ .min = 1, .max = tool_defs.max_server_bytes } } },
+                .{ .name = "task_id", .type = .{ .text = .{ .min = 1, .max = @import("../mcp_task_limits.zig").max_task_id_bytes } } },
+                .{ .name = "ttl_ms", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+                .{ .name = "poll_interval_ms", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+                .{ .name = "handed_at", .type = .int, .range = .{ .min = 1 } },
+            },
+            .primary_key = &.{"action_id"},
+            .foreign_keys = &.{references("action_id", "action_operation", &.{"action_id"})},
+            .without_rowid = true,
+        },
+        .{
             .name = "session_compaction_choice",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = null } },

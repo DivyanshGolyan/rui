@@ -15,13 +15,22 @@ const request_margin = 32 * 1024;
 
 pub const Target = union(enum) { http: post.Server, stdio: *Connection };
 
+/// A `tools/call`, or a `tasks/get` or `tasks/cancel` about a task the server holds.
+/// Only a call is a new effect: it is written under the Action dispatch handoff.
+pub const Request = union(enum) {
+    call: struct {
+        name: []const u8,
+        input_schema: []const u8,
+        arguments: []const u8,
+        caller: post.Caller,
+    },
+    task: Connection.TaskRequest,
+};
+
 pub const Input = struct {
     target: Target,
     client: post.Client,
-    name: []const u8,
-    input_schema: []const u8,
-    arguments: []const u8,
-    caller: post.Caller,
+    request: Request,
     id: u64,
     server_name: []const u8,
     timeout_ms: u64,
@@ -61,6 +70,8 @@ timeout_ms: u64,
 deadline_ms: u64,
 observed_ms: u64,
 state: State,
+/// Set for a task request: its answer is read as that task's state.
+task: ?Connection.TaskRequest,
 
 const Ticket = struct { connection: *Connection, id: Connection.Ticket };
 const Trigger = enum { observe, write, stop };
@@ -79,34 +90,47 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
         .deadline_ms = now_ms +| input.timeout_ms,
         .observed_ms = now_ms,
         .state = .done,
+        .task = if (input.request == .task) input.request.task else null,
     };
     errdefer self.deinit();
-    self.scratch = try gpa.alloc(u8, input.arguments.len);
-    const prepared = Call.prepare(.{ .name = input.name, .input_schema = input.input_schema, .arguments = input.arguments, .caller = input.caller }, self.scratch) catch |err| {
-        self.transition(.{ .init_failed = err });
-        return;
+    try self.open(input);
+}
+
+/// The one place a channel opens: the request picks only the bytes it sends.
+fn open(self: *Running, input: Input) error{OutOfMemory}!void {
+    const prepared: ?Call.Prepared = switch (input.request) {
+        .task => null,
+        .call => |call| prepared: {
+            self.scratch = try self.gpa.alloc(u8, call.arguments.len);
+            break :prepared Call.prepare(.{ .name = call.name, .input_schema = call.input_schema, .arguments = call.arguments, .caller = call.caller }, self.scratch) catch |err| {
+                self.transition(.{ .init_failed = err });
+                return;
+            };
+        },
     };
     switch (input.target) {
         .http => |server| {
-            const request_bytes = std.math.add(usize, input.arguments.len, request_margin) catch return error.OutOfMemory;
-            self.request = try gpa.alloc(u8, request_bytes);
-            self.answer = pages.mapZeroed(u8, max_answer_bytes) catch return error.OutOfMemory;
+            try self.allocateHttp(switch (input.request) {
+                .call => |call| call.arguments.len,
+                .task => |task| task.task_id.len,
+            });
             self.channel = .{ .http = undefined };
-            self.channel.http.init(.{
-                .server = server,
-                .client = input.client,
-                .id = input.id,
-                .prepared = prepared,
-                .request = self.request,
-                .answer = self.answer,
-            }) catch |err| {
+            const http = &self.channel.http;
+            const begun = switch (input.request) {
+                .call => http.init(.{ .server = server, .client = input.client, .id = input.id, .prepared = prepared.?, .request = self.request, .answer = self.answer }),
+                .task => |task| http.initTask(.{ .server = server, .client = input.client, .id = input.id, .method = task.method, .task_id = task.task_id, .request = self.request, .answer = self.answer }),
+            };
+            begun catch |err| {
                 self.transition(.{ .init_failed = err });
                 return;
             };
         },
         .stdio => |connection| {
-            const call = prepared.call;
-            const ticket = connection.queue(.{ .call = .{ .name = call.name, .arguments = call.arguments, .caller = call.caller } }) catch |err| {
+            const request: Connection.Request = switch (input.request) {
+                .call => .{ .call = .{ .name = prepared.?.call.name, .arguments = prepared.?.call.arguments, .caller = prepared.?.call.caller } },
+                .task => |task| .{ .task = task },
+            };
+            const ticket = connection.queue(request) catch |err| {
                 self.transition(.{ .init_failed = err });
                 return;
             };
@@ -114,6 +138,12 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
         },
     }
     self.transition(.init_ok);
+}
+
+fn allocateHttp(self: *Running, payload_bytes: usize) error{OutOfMemory}!void {
+    const request_bytes = std.math.add(usize, payload_bytes, request_margin) catch return error.OutOfMemory;
+    self.request = try self.gpa.alloc(u8, request_bytes);
+    self.answer = pages.mapZeroed(u8, max_answer_bytes) catch return error.OutOfMemory;
 }
 
 fn transition(self: *Running, event: State.Event) void {
@@ -152,7 +182,7 @@ fn ready(descriptor: std.posix.pollfd) bool {
 }
 
 pub fn mayWrite(self: *const Running) bool {
-    if (self.state != .active) return false;
+    if (self.state != .active or self.task != null) return false;
     return switch (self.channel) {
         .http => |*http| !http.requestSent() and ready(.{ .fd = http.fd(), .events = http.events(), .revents = 0 }),
         .stdio => |stream| stream.connection.mayAdvanceCall(stream.id) and ready(stream.connection.pollfds()[0]),
@@ -180,7 +210,9 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
         .http => |*http| {
             const sent = http.requestSent();
             if (cause != .arrival) return self.deliveryLoss(cause, sent, error.ConnectionLost);
-            if (trigger != .write and (!sent or !ready(.{ .fd = http.fd(), .events = http.events(), .revents = 0 }))) return .waiting;
+            // A task request is no new effect, so it is written without the dispatch handoff.
+            const may_send = trigger == .write or self.task != null;
+            if (!may_send and (!sent or !ready(.{ .fd = http.fd(), .events = http.events(), .revents = 0 }))) return .waiting;
             const answer = http.advance() catch |err| return if (err == error.AnswerTooLarge)
                 self.finishReply(http.answerPrefix(), .oversized)
             else
@@ -228,7 +260,7 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
 
 fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExtent) Step {
     return self.finishAnswer(switch (extent) {
-        .complete => .{ .outcome = reply.readCallAnswer(answer) },
+        .complete => .{ .outcome = if (self.task) |task| reply.readTaskAnswer(answer, task.task_id) else reply.readCallAnswer(answer) },
         .truncated => .{ .truncated = answer },
         .oversized => .{ .oversized = answer },
     });
@@ -278,7 +310,7 @@ test "EXR-118 a start that failed before sending is dropped unpolled without lea
     const huge = try gpa.alloc(u8, request_margin * 2);
     defer gpa.free(huge);
     @memset(huge, 's');
-    input.caller.session_id = huge;
+    input.request.call.caller.session_id = huge;
     try running.start(gpa, input, 0);
     running.deinit();
     try std.testing.expectEqual(null, running.poll(0));
@@ -295,10 +327,12 @@ fn testInput(port: u16) Input {
     return .{
         .target = .{ .http = .{ .target = target, .bearer_token = "t" } },
         .client = .{ .name = "rui", .version = "test" },
-        .name = "search",
-        .input_schema = "{\"properties\":{\"q\":{}}}",
-        .arguments = "{\"q\":\"x\"}",
-        .caller = .{ .session_id = "s", .parent_session_id = null, .root_session_id = "s", .turn_id = "t" },
+        .request = .{ .call = .{
+            .name = "search",
+            .input_schema = "{\"properties\":{\"q\":{}}}",
+            .arguments = "{\"q\":\"x\"}",
+            .caller = .{ .session_id = "s", .parent_session_id = null, .root_session_id = "s", .turn_id = "t" },
+        } },
         .id = 7,
         .server_name = "test",
         .timeout_ms = 600_000,
@@ -355,6 +389,33 @@ test "Running resolves socket replies and a peer closing after the request" {
     }
 }
 
+test "Running asks an HTTP server about its task without the dispatch handoff and reads the answer as the task's state" {
+    const gpa = std.testing.allocator;
+    const running = try gpa.create(Running);
+    defer gpa.destroy(running);
+    const Case = struct { method: @import("message.zig").Task.Method, reply: []const u8, code: result_text.Code };
+    for ([_]Case{
+        .{ .method = .get, .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"completed\",\"ttlMs\":null,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}}"), .code = .succeeded },
+        .{ .method = .get, .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"cancelled\",\"ttlMs\":null}}"), .code = .cancelled },
+        .{ .method = .get, .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32602,\"message\":\"unknown task\"}}"), .code = .indeterminate },
+        .{ .method = .cancel, .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"cancelled\",\"ttlMs\":null}}"), .code = .cancelled },
+    }) |case| {
+        var script: Script = .{ .reply = case.reply };
+        try script.start();
+        defer script.stop();
+        var input = testInput(script.port);
+        input.request = .{ .task = .{ .method = case.method, .task_id = "t-1" } };
+        try running.start(gpa, input, 0);
+        defer running.deinit();
+        try std.testing.expect(!running.mayWrite());
+        const ended = try drive(running);
+        try std.testing.expectEqual(case.code, result_text.classify(ended.ended));
+        const seen = script.seen[0..script.seen_len];
+        try std.testing.expect(std.mem.indexOf(u8, seen, if (case.method == .get) "\"method\":\"tasks/get\"" else "\"method\":\"tasks/cancel\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, seen, "\"taskId\":\"t-1\"") != null);
+    }
+}
+
 test "Running reports nothing listening as not run and expired unsent calls as not run" {
     const gpa = std.testing.allocator;
     const running = try gpa.create(Running);
@@ -377,7 +438,7 @@ test "Running records request preparation failures for the service path" {
     const huge = try gpa.alloc(u8, request_margin * 2);
     defer gpa.free(huge);
     @memset(huge, 's');
-    input.caller.session_id = huge;
+    input.request.call.caller.session_id = huge;
     try running.start(gpa, input, 0);
     defer running.deinit();
     const ended = running.poll(0).?.ended;

@@ -1369,6 +1369,7 @@ const ModelCallRead = struct {
         const item = read.item;
         item.at = row.resolved_at.get();
         item.value = .{ .model_call = .{
+            .operation = read.operation,
             .model = row.model,
             .served_model = model_evidence.servedModel(if (row.model_evidence) |*evidence| evidence.slice() else null) catch return error.CorruptStore,
             .input_tokens = if (row.uncached) |uncached| uncached +| (row.cached orelse return error.CorruptStore) +| (row.cache_write orelse return error.CorruptStore) else null,

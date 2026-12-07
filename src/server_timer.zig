@@ -231,7 +231,7 @@ const TestFixture = struct {
         }});
         const selected = (try self.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.TimerNotSelected).timer;
         self.id = selected.action_id;
-        const parts: action_attempt.Parts = .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody };
+        const parts: action_attempt.Parts = .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody, .background_after_ms = 30_000 };
         try std.testing.expectEqual(Admission.admitted, self.calls.admit(parts, allocator, io, selected));
         try std.testing.expect(self.calls.contains(self.id));
         try std.testing.expectEqual(@as(usize, 1), self.custody.occupied());

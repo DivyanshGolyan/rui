@@ -55,7 +55,10 @@ export function mainPackage(directory, version) {
 		type: "module",
 		engines: source.engines,
 		os: [...new Set(Object.values(PLATFORMS).map(({ os }) => os))],
-		exports: { ".": { types: "./dist/index.d.ts", default: "./dist/index.js" } },
+		exports: {
+			".": { types: "./dist/index.d.ts", default: "./dist/index.js" },
+			"./testing": { types: "./dist/testing.d.ts", default: "./dist/testing.js" },
+		},
 		files: ["dist", "README.md"],
 		repository: REPOSITORY,
 		homepage: HOMEPAGE,
