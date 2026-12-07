@@ -24,6 +24,7 @@ const change_ring = @import("../change_ring.zig");
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
+const import_open = @import("domain/import_open.zig");
 const app_call_domain = @import("domain/app_call.zig");
 const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
@@ -1702,6 +1703,16 @@ pub const Store = struct {
 
     fn sealHistoryImportHeld(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
         return transition.apply(self, history_import_domain.Seal, .{ .import_id = import_id, .items = items }, faults);
+    }
+
+    /// Open the Operation of an assistant item of import `step.import_id`, or answer the one a
+    /// crash left open; see `import_open.OpenImported`.
+    pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
+        return self.queue().write(openImportedOperationHeld, .{ self, session, step, tool_set_id, faults });
+    }
+
+    fn openImportedOperationHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
+        return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
     /// Land a user item of import `step.import_id` as the Session's next Message. Its key must
