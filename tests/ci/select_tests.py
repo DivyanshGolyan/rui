@@ -1084,6 +1084,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
         reasons.add("Fixture reach: at least one fixture that ran each function this change edits (tests/ci/fixture_reach.py)")
     fast_targets = fast_tier(targets, paths, bootstrap_only, linked or set(), unclassified,
                              shared_helper_importers(paths, graph), [need for need in needs if need], reach)
+    targets |= set(fast_targets) & set().union(*needs)
     mysql_legs = mysql_leg_tests(changed, contents)
     mysql_migration = touches_mysql_migration(changed, contents) or bool(mysql_legs)
     if mysql_migration:
@@ -1192,7 +1193,7 @@ def own_patterns(target):
     return tuple(own)
 
 
-def attribute(path, graph, available, contents=None, fixture_literals=None):
+def attribute(path, graph, available, contents=None, fixture_literals=None, reach=None):
     attributes = {}
 
     def record(target, tier):
@@ -1201,8 +1202,13 @@ def attribute(path, graph, available, contents=None, fixture_literals=None):
     for target in available:
         if matches(path, own_patterns(target)):
             record(target, DIRECT)
+    if reach is not None and path.startswith("src/") and path.endswith(".zig"):
+        ran = (set().union(*fixture_reach.needs([path], contents or {}, reach)) if reach["fixtures"] is not None
+               else set(FIXTURES))
+        for target in ran & available:
+            record(target, DIRECT)
     selected = select([path], "review", available, graph=graph, contents=contents or {},
-                      fixture_literals=fixture_literals)["targets"]
+                      fixture_literals=fixture_literals, reach=reach)["targets"]
     reached = graph.targets(path) or set()
     rule_named = {target for patterns, checks, *_ in RULES if matches(path, patterns) for target in checks}
     if path in graph.host:
@@ -1230,12 +1236,12 @@ def main():
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--phase", choices=("development", "review"), default="review")
     parser.add_argument("--pr-screens", action="store_true", help="also classify screen evidence for this checkout")
-    parser.add_argument("--reach", help="main's fixture reach map (tests/ci/fixture_reach.py fetch); absent runs every fixture")
+    parser.add_argument("--reach", help="main's fixture reach map (tests/ci/fixture_reach.py fetch); default: fetched into the user cache; none runs every fixture")
     args = parser.parse_args()
     available = set(build_files.steps())
     paths, base = changed_paths(args.base, args.head)
     head = subprocess.check_output(["git", "rev-parse", args.head], text=True).strip()
-    reach = json.loads(Path(args.reach).read_text()) if args.reach and Path(args.reach).is_file() else {"fixtures": None}
+    reach = fixture_reach.load(args.reach)
     result = select(paths, args.phase, available, contents=revision_contents(paths, base, head), reach=reach)
     result["base"] = base
     result["head"] = head

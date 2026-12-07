@@ -23,7 +23,7 @@ from link_table import fingerprint_error
 from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LIVE_POSTGRES_TARGETS, LIVE_RULES,
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
                           setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, normalize, tooling)
-from select_tests import BROAD, DIRECT, EXTRA_OWN_FILES, GRAPH, attribute, tree_fixture_literals
+from select_tests import BROAD, DIRECT, EXTRA_OWN_FILES, GRAPH, attribute, covers, tree_fixture_literals
 from qualification import LONG_GATES, NATIVE, RESOURCES, SHARDS_BESIDE_LONG_GATE, qualification, shards
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
@@ -957,6 +957,29 @@ class SelectionTest(unittest.TestCase):
     def test_host_launch_fixture_runs_on_every_pr(self):
         fast = select(["tests/integration/host_launch_integration.py"], "review", AVAILABLE)["fast_targets"]
         self.assertIn("host-launch-integration", fast)
+
+    def test_every_reader_of_fixture_reach_agrees_over_the_whole_domain(self):
+        path = "src/host_restart_report.zig"
+        before = (fixture_reach.ROOT / path).read_text()
+        name, first = fixture_reach.functions(before)[0][2], fixture_reach.functions(before)[0][0]
+        lines = before.splitlines()
+        contents = {path: (before, "\n".join([*lines[:first], "    _ = 0;", *lines[first:]]) + "\n")}
+        runner, other = "host-launch-integration", "skills-integration"
+        cases = {
+            "map names a runner": ({"fixtures": {runner: {path: [name]}, other: {path: ["other"]}}}, {runner}),
+            "map names no runner": ({"fixtures": {runner: {path: ["other"]}}}, set()),
+            "no map in CI": (fixture_reach.UNKNOWN, FIXTURES.keys() & AVAILABLE),
+            "no map passed": (None, set()),
+        }
+        for case, (reach, ran) in cases.items():
+            with self.subTest(case=case):
+                result = select([path], "review", AVAILABLE, contents=contents, reach=reach)
+                for family in ("fast_targets", "targets"):
+                    self.assertEqual({target for target in ran if not covers(target, set(result[family]))}, set(), family)
+                tiers = attribute(path, tree_graph(), AVAILABLE, contents=contents, reach=reach)
+                self.assertEqual({target for target in FIXTURES if tiers.get(target) == DIRECT} & (ran | {other}), ran)
+                if case != "no map in CI":
+                    self.assertNotIn(other, result["fast_targets"])
 
     def test_a_pr_runs_a_fixture_that_ran_each_function_it_edits(self):
         path = "src/host_restart_report.zig"
