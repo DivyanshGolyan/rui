@@ -28,7 +28,21 @@ import (
 	"github.com/shirou/gopsutil/v4/process"
 )
 
-const WireVersion = "52"
+// WireVersion is the first 8 hex digits of SHA-256 over the checkout's openapi.json (src/wire_version.zig).
+var WireVersion = wireVersion()
+
+func wireVersion() string {
+	_, source, _, ok := runtime.Caller(0)
+	if !ok {
+		panic("measurement: cannot locate its source file")
+	}
+	contract, err := os.ReadFile(filepath.Join(filepath.Dir(source), "..", "..", "..", "openapi.json"))
+	if err != nil {
+		panic(fmt.Sprintf("measurement: %v", err))
+	}
+	digest := sha256.Sum256(contract)
+	return hex.EncodeToString(digest[:4])
+}
 
 const (
 	GoVersion         = "go1.27.1"

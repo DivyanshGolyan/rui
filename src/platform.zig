@@ -1063,3 +1063,13 @@ test "saved and legacy explicit interfaces share private directory admission bef
     try std.testing.expectError(error.FileNotFound, mysqlClientPaths(io, id, missing));
     try std.testing.expectError(error.FileNotFound, runtime.dir.access(io, "not-created", .{}));
 }
+
+/// Takes an exclusive advisory lock on `handle` without waiting: false while another open description holds it.
+/// Released when the description closes.
+pub fn lockExclusive(handle: std.posix.fd_t) !bool {
+    return switch (std.posix.errno(std.posix.system.flock(handle, std.posix.LOCK.EX | std.posix.LOCK.NB))) {
+        .SUCCESS => true,
+        .AGAIN => false,
+        else => error.LockFailed,
+    };
+}
