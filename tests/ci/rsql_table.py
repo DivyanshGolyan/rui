@@ -1,8 +1,9 @@
 """Generate or check the Store statement table, src/store/rsql_table.zig.
 
     python3 tests/ci/rsql_table.py generate   rewrite the table from a collect build
-    python3 tests/ci/rsql_table.py check      compare statements exactly and matching fixtures with a collect build
-    python3 tests/ci/rsql_table.py fingerprint  fail when the table records other inputs than the files hold (cheap; policy)
+    python3 tests/ci/rsql_table.py check      compare statements exactly and matching fixtures with a collect build:
+                                              exit 1 when the table is stale, 2 when an entry whose key still
+                                              holds renders differently (the key misses an input)
     (either takes --zig PATH, the compiler to build with; default zig on PATH)
 
 A collect build (-Drsql-collect=true) compiles the product and the unit roots on rsql's comptime path, and every
@@ -31,29 +32,6 @@ TABLE = ROOT / "src/store/rsql_table.zig"
 TARGETS = ",".join(STATEMENT_TABLE_TARGETS)
 PREFIX = b"rsqlstmt_"
 REGENERATE = "python3 tests/ci/rsql_table.py generate"
-
-
-def fingerprint(root):
-    names = re.search(r"pub const rsql_table_inputs = \[_\]\[\]const u8\{([^}]*)\}", (root / "build/product.zig").read_text())
-    if names is None:
-        raise ValueError("build/product.zig declares no rsql_table_inputs")
-    digest = hashlib.sha256()
-    for name in re.findall(r'"([^"]+)"', names[1]):
-        digest.update(name.encode() + b"\0" + (root / name).read_bytes() + b"\0")
-    return digest.digest()[:16].hex()
-
-
-def recorded(root):
-    found = re.search(r'^pub const inputs = "([0-9a-f]*)";$', (root / "src/store/rsql_table.zig").read_text(), re.M)
-    return found[1] if found else None
-
-
-def fingerprint_error(root=ROOT):
-    expected = fingerprint(root)
-    if recorded(root) == expected:
-        return None
-    return (f"src/store/rsql_table.zig records inputs {recorded(root)!r}, but the files rsql_table_inputs names hash to "
-            f"{expected!r}: every Store statement would compile on the slow comptime path. Run `{REGENERATE}` and commit it")
 
 
 def elf_records(data):
@@ -108,29 +86,40 @@ def bound_literal(text):
     return "&.{ " + ", ".join(parts) + " }"
 
 
+def key_literal(key):
+    """A record's key (rsql.zig keyRecord: checker, 0x1e, then name:digest, per table) as a rsql.Key literal."""
+    checker, tables = key.split(b"\x1e")
+    items = []
+    for item in tables.decode().split(","):
+        if item:
+            name, digest = item.split(":")
+            items.append(f'.{{ .name = "{name}", .digest = {int(digest)} }}')
+    return checker, f".{{ .checker = {literal(checker)}, .tables = &.{{ {', '.join(items)} }} }}"
+
+
 def statement(record, statements):
-    _, sql, signature, sqlite, parts, slots, uses_now, shape, bound, inputs = record
-    entry = statements.setdefault(sql, dict(parts=parts, slots=slots, uses_now=uses_now, shape=shape, bound=bound, variants={}))
-    if (entry["parts"], entry["slots"], entry["uses_now"], entry["shape"], entry["bound"]) != (parts, slots, uses_now, shape, bound):
+    _, sql, signature, sqlite, parts, slots, uses_now, shape, bound, key = record
+    entry = statements.setdefault(sql, dict(parts=parts, slots=slots, uses_now=uses_now, shape=shape, bound=bound, key=key, variants={}))
+    if (entry["parts"], entry["slots"], entry["uses_now"], entry["shape"], entry["bound"], entry["key"]) != (parts, slots, uses_now, shape, bound, key):
         raise ValueError(f"one statement text rendered two ways: {sql[:120]!r}")
     if entry["variants"].setdefault(signature, sqlite) != sqlite:
         raise ValueError(f"one statement and signature rendered two SQLite texts: {sql[:120]!r}")
-    return inputs
+    return b"checker", key_literal(key)[0]
 
 
 def fixture(record, fixtures):
-    _, text, parts, slots, inputs = record
-    if fixtures.setdefault(text, (parts, slots)) != (parts, slots):
+    _, text, parts, slots, key = record
+    if fixtures.setdefault(text, (parts, slots, key)) != (parts, slots, key):
         raise ValueError(f"one fixture text rendered two ways: {text[:120]!r}")
-    return inputs
+    return b"checker", key_literal(key)[0]
 
 
 def schema_value(record, schema):
-    _, name, payload, inputs = record
+    _, name, payload, key = record
     name = name.decode()
     if schema.setdefault(name, payload) != payload:
         raise ValueError(f"the schema value {name} rendered two ways")
-    return inputs
+    return b"schema", key
 
 
 HANDLERS = {
@@ -145,7 +134,7 @@ def block(name, lines):
 
 def render(records):
     found = {name: {} for name, _ in HANDLERS.values()}
-    fingerprints = set()
+    keys = {b"checker": set(), b"schema": set()}
     for raw in records:
         if not raw.endswith(b"\x1c"):
             raise ValueError(f"unterminated record {raw[:80]!r}")
@@ -153,10 +142,12 @@ def render(records):
         if record[0] not in HANDLERS:
             raise ValueError(f"record of unknown kind {record[0][:40]!r}")
         name, handler = HANDLERS[record[0]]
-        fingerprints.add(handler(record, found[name]))
-    if len(fingerprints) > 1:
-        raise ValueError(f"the binaries were built from different table inputs: {sorted(fingerprints)}")
-    inputs = fingerprints.pop().decode() if fingerprints else ""
+        kind, key = handler(record, found[name])
+        keys[kind].add(key)
+    for kind, seen in keys.items():
+        if len(seen) > 1:
+            raise ValueError(f"the binaries were built from different {kind.decode()} keys: {sorted(seen)}")
+    schema_key = keys[b"schema"].pop() if keys[b"schema"] else b""
     statements, fixtures = found["statements"], found["fixtures"]
     entries = []
     for sql in sorted(statements):
@@ -167,20 +158,20 @@ def render(records):
             f"    pub const @{literal(sql)}: rsql.TableEntry = .{{ .variants = &.{{ {variants} }}, "
             f".mysql = {mysql_template(entry['parts'], entry['slots'])}, "
             f".facts = .{{ .uses_now = {'true' if entry['uses_now'] == b'1' else 'false'}, .shape = .{shape}, "
-            f".single_row = {'true' if shape == 'select_one' else 'false'}, .bound = {bound_literal(entry['bound'])} }} }};")
-    fixture_lines = [f"    pub const @{literal(text)}: rsql.Template = {mysql_template(*fixtures[text])};" for text in sorted(fixtures)]
+            f".single_row = {'true' if shape == 'select_one' else 'false'}, .bound = {bound_literal(entry['bound'])} }}, "
+            f".key = {key_literal(entry['key'])[1]} }};")
+    fixture_lines = [f"    pub const @{literal(text)}: rsql.FixtureEntry = .{{ .template = {mysql_template(*fixtures[text][:2])}, "
+                     f".key = {key_literal(fixtures[text][2])[1]} }};" for text in sorted(fixtures)]
     lines = [
-        "//! Generated by tests/ci/rsql_table.py from a collect build; do not edit. Regenerate with",
-        f"//! `{REGENERATE}`. Each line holds one statement or fixture text: rsql.zig serves it only while",
-        "//! its signature and `inputs` match, so a stale line costs compile time, never a different render.",
+        "//! Generated by tests/ci/rsql_table.py from a collect build; do not edit. Only statement-table.yml",
+        "//! regenerates it, after a merge to main. Each line holds one statement or fixture text: rsql.zig serves it",
+        "//! only while its signature and key match, so a stale line costs compile time, never a different render.",
         'const rsql = @import("rsql.zig");',
-        "",
-        f"pub const inputs = {literal(inputs.encode())};",
         "",
     ] + block("entries", entries) + [""] + block("fixtures", fixture_lines)
     schema = found["schema"]
     normalize_migrations(schema)
-    lines += schema_lines(schema)
+    lines += schema_lines(schema, schema_key)
     return "\n".join(lines) + "\n", len(statements), len(fixtures)
 
 
@@ -216,7 +207,7 @@ def normalize_migrations(schema):
 def table_error(checked_in: str, rendered: str) -> tuple[str | None, int, int]:
     error = f"src/store/rsql_table.zig differs from what the comptime path renders; run `{REGENERATE}` and commit it"
     block_pattern = re.compile(r"^pub const fixtures = struct (?:\{\};|\{\n(?:    .*\n)*\};)$", re.M)
-    line_pattern = re.compile(r'^    pub const @("(?:[^"\\]|\\.)*"): rsql\.Template = .*;$')
+    line_pattern = re.compile(r'^    pub const @("(?:[^"\\]|\\.)*"): rsql\.FixtureEntry = .*;$')
 
     def split(text):
         matches = list(block_pattern.finditer(text))
@@ -254,7 +245,36 @@ SCHEMA_VALUES = (
 )
 
 
-def schema_lines(schema):
+def unsound_keys(checked_in: str, rendered: str) -> list[str]:
+    """Entries and the schema block whose key is the same in both tables but whose content differs: the key
+    misses an input, so a stale entry would be served. A differing key is ordinary staleness."""
+    entry = re.compile(r'^    pub const @("(?:[^"\\]|\\.)*"): rsql\.(?:TableEntry|FixtureEntry) = (.*)$', re.M)
+    key = re.compile(r'\.key = (\.\{ \.checker = .*\})')
+
+    def entries(text):
+        found = {}
+        for match in entry.finditer(text):
+            block = text[:match.start()].rsplit("\npub const ", 1)[-1].split(" ", 1)[0]
+            found[(block, match[1])] = match[2]
+        schema = re.search(r"^pub const schema = struct \{\n(.*?)^\};$", text, re.M | re.S)
+        if schema:
+            found[("schema", "")] = schema[1]
+        return found
+
+    def key_of(name, value):
+        if name == ("schema", ""):
+            found = re.search(r'pub const key = ("[^"]*");', value)
+        else:
+            found = key.search(value)
+        return found[1] if found else None
+
+    old, new = entries(checked_in), entries(rendered)
+    return sorted(f"{block} {name}" for (block, name) in old.keys() & new.keys()
+                  if old[(block, name)] != new[(block, name)] and key_of((block, name), old[(block, name)]) is not None
+                  and key_of((block, name), old[(block, name)]) == key_of((block, name), new[(block, name)]))
+
+
+def schema_lines(schema, key):
     if set(schema) != set(SCHEMA_VALUES):
         raise ValueError(f"the collect build exported schema values {sorted(schema)}, not {sorted(SCHEMA_VALUES)}")
 
@@ -276,6 +296,7 @@ def schema_lines(schema):
         "",
         "pub const schema = struct {",
         '    const Object = @import("schema.zig").Object;',
+        f"    pub const key = {literal(key)};",
         f"    pub const sqlite_objects: []const Object = {objects(schema['sqlite_objects'])};",
         f"    pub const mysql_objects: []const Object = {objects(schema['mysql_objects'])};",
         f"    pub const sqlite_ddl = {literal(schema['sqlite_ddl'])};",
@@ -352,10 +373,6 @@ def main(argv):
     zig = "zig"
     if len(argv) == 3 and argv[1] == "--zig":
         argv, zig = argv[:1], argv[2]
-    if argv == ["fingerprint"]:
-        error = fingerprint_error(ROOT)
-        print(error or "src/store/rsql_table.zig records the current inputs", file=sys.stderr if error else sys.stdout)
-        return 1 if error else 0
     if argv not in (["generate"], ["check"]):
         raise SystemExit(__doc__)
     text, count, fixtures = render(collect(zig))
@@ -364,7 +381,12 @@ def main(argv):
         TABLE.write_text(text)
         print(f"{TABLE.relative_to(ROOT)}: {count} statements, {fixtures} fixture texts")
         return 0
-    error, missing, unused = table_error(TABLE.read_text(), text)
+    checked_in = TABLE.read_text()
+    if unsound := unsound_keys(checked_in, text):
+        print("these entries' keys hold but their rendering changed, so a key misses an input; "
+              "fix the key (rsql.zig keyOf, build/product.zig rsqlKeys) before regenerating:\n  " + "\n  ".join(unsound), file=sys.stderr)
+        return 2
+    error, missing, unused = table_error(checked_in, text)
     if error:
         print(error, file=sys.stderr)
         return 1
