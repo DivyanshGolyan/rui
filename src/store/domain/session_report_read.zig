@@ -385,12 +385,13 @@ fn publicAvailable(content_id: u64, metadata: content_domain.content_field.Resul
 const CurrentScratch = struct { facts: CurrentFacts, tools: ToolNames };
 
 noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
-    const policy = model_capability.compactionPolicy(current.model.slice(), codecs.compacts(current.codec), current.compaction_trigger, current.output_reservation);
+    const compacts = configuration_domain.compactionWriter(current) != null;
+    const policy = model_capability.compactionPolicy(current.model.slice(), compacts, current.compaction_trigger, current.output_reservation);
     const scratch = a.store.reportScratch(CurrentScratch);
     const facts = &scratch.facts;
     facts.* = .{
         .counts = .{ .session = session_ref },
-        .compaction = .init(session_ref, current.next_position, current.provider, current.codec, current.model.slice(), policy),
+        .compaction = .init(session_ref, current.next_position, current.provider, current.codec, current.model.slice(), compacts, policy),
         .work = .{ .session = session_ref },
         .tools = &scratch.tools,
     };

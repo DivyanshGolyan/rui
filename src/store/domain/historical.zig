@@ -21,6 +21,7 @@ const historical_domain = @This();
 const operation_effort = @import("operation_effort.zig");
 const action_read_domain = @import("action_read.zig");
 const content_domain = @import("content.zig");
+const configuration_domain = @import("configuration.zig");
 const content_parts = @import("content_parts.zig");
 const input_parts = @import("../../input_parts.zig");
 const Mapped = @import("../../os/pages.zig").Mapped;
@@ -105,6 +106,8 @@ pub const HistoricalSettings = struct {
     session_affinity: [16]u8,
     baseline_instructions: HistoricalContent,
     output_schema: ?HistoricalContent,
+    /// Set when the Host writes this Session's compactions (#1650); a compaction Operation then asks for a summary.
+    compaction_instructions: ?HistoricalContent = null,
     tool_count: u64,
 };
 
@@ -786,10 +789,12 @@ const historical_settings = rsql.Read(.{
         "(SELECT first.reasoning_effort FROM model_operation first JOIN session_revision first_revision ON first_revision.session_ref=first.session_ref AND first_revision.revision=first.settings_revision " ++
         "WHERE first.session_ref=o.session_ref AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_revision"), replay_wire.revisionSide("r")) ++ " ORDER BY first.admission_position LIMIT 1) AS starting_effort," ++ skills_domain.sourcesConsistentSql("o.session_ref", "catalog_required.position<o.admission_position") ++ " AS catalogs_consistent," ++
         content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
-        content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ " " ++
+        content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
+        content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++ " " ++
         "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
         "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
-        content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++ "WHERE o.operation_id=?1",
+        content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
+        "LEFT JOIN content summary_instructions ON summary_instructions.content_id=" ++ configuration_domain.compactionInstructionsSql("o.session_ref", "o.settings_revision") ++ " WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct {
         model: *Bounded(model_capability.max_model_bytes),
@@ -821,6 +826,11 @@ const historical_settings = rsql.Read(.{
         output_schema_digest: ?[32]u8,
         output_schema_private: ?bool,
         output_schema_form: ?u8,
+        summary_instructions_ref: ?rsql.Positive,
+        summary_instructions_length: ?u64,
+        summary_instructions_digest: ?[32]u8,
+        summary_instructions_private: ?bool,
+        summary_instructions_form: ?u8,
     },
     .cardinality = .each,
 });
@@ -960,6 +970,11 @@ pub const SettingsRead = struct {
         out.output_schema = if (try content_domain.Field.maybe(row, "output_schema")) |field| switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
             .unavailable => null,
+        } else null;
+        // Deleted instructions still make the Host the writer: the summary request then carries no text.
+        out.compaction_instructions = if (try content_domain.Field.maybe(row, "summary_instructions")) |field| switch (field) {
+            .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
+            .unavailable => HistoricalContent.unavailable(view, ""),
         } else null;
         out.store = read.selector.*;
         out.parent = row.parent_ref;

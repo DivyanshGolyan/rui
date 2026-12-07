@@ -209,10 +209,10 @@ pub const CompactionRead = struct {
         return model_catalog.imageCostRule(read.provider.slice(), read.model);
     }
 
-    pub fn init(session: []const u8, boundary: u64, provider: connection.Name, codec: provider_name.Codec, model: []const u8, policy: model_capability.CompactionPolicy) CompactionRead {
+    pub fn init(session: []const u8, boundary: u64, provider: connection.Name, codec: provider_name.Codec, model: []const u8, compacts: bool, policy: model_capability.CompactionPolicy) CompactionRead {
         return .{ .session = session, .boundary = boundary, .provider = provider, .codec = codec, .model = model, .wire = replay_wire.wireOf(provider, codec), .facts = .{
             .trigger = policy.compaction_trigger,
-            .compacts = codecs.compacts(codec),
+            .compacts = compacts,
             .context_changed = false,
             .usage_tokens = null,
             .uncovered_bytes = 0,
@@ -486,6 +486,7 @@ fn pendingInstructionsSql(comptime session: []const u8, comptime revision: []con
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
     return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
+        configuration_domain.compactionInstructionsSql("s.session_ref", "s.revision") ++ " IS NOT NULL AS host_compacts," ++
         "s.tool_set_id,s.loaded_tool_set_id," ++ tool_offer.laneAppSetSql("s") ++ " AS app_tool_set_id," ++ tool_offer.stale_sql ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
@@ -557,6 +558,7 @@ const SelectedRow = struct {
     output_reservation: ?u64,
     reasoning_effort: ?model_capability.ReasoningEffort,
     previous_reasoning_effort: ?model_capability.ReasoningEffort,
+    host_compacts: bool,
     tool_set_id: rsql.Positive,
     loaded_tool_set_id: ?rsql.Positive,
     app_tool_set_id: ?rsql.Positive,
@@ -1219,10 +1221,11 @@ pub const AdmitModel = struct {
         t.input.scratch.model = facts.model;
         t.input.scratch.wire = replay_wire.wireOf(facts.provider, facts.codec);
         if (facts.session.next_position != selection.session.next_position) return error.SelectionChanged;
-        const policy = model_capability.compactionPolicy(facts.model.slice(), codecs.compacts(facts.codec), if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
+        const compacts = turn_policy.compactionWriter(codecs.compacts(facts.codec), facts.host_compacts) != null;
+        const policy = model_capability.compactionPolicy(facts.model.slice(), compacts, if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
         var compaction: turn_policy.CompactionFacts = .{
             .trigger = policy.compaction_trigger,
-            .compacts = codecs.compacts(facts.codec),
+            .compacts = compacts,
             .context_changed = false,
             .usage_tokens = null,
             .uncovered_bytes = 0,

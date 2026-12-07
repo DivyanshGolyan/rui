@@ -643,11 +643,12 @@ const success_facts = rsql.Read(.{
         "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=o.tool_set_id AND tool.name NOT IN (" ++ builtin_names_sql ++ ") AND tool.owner NOT IN ('mcp','app') AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ") AS invalid_owner," ++
         "s.permission_mode,s.revision," ++
-        "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base " ++
+        "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
+        configuration_domain.compactionInstructionsSql("o.session_ref", "o.settings_revision") ++ " IS NOT NULL AS host_writes " ++
         "FROM model_operation o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
-    .Row = struct { frozen_revision: ?rsql.Positive = null, rui_names: *Bounded(max_rui_names_bytes), mcp_names: *Bounded(tool_set.max_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0 },
+    .Row = struct { frozen_revision: ?rsql.Positive = null, rui_names: *Bounded(max_rui_names_bytes), mcp_names: *Bounded(tool_set.max_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0, host_writes: bool = false },
     .cardinality = .optional,
 });
 
@@ -1344,7 +1345,7 @@ pub const SettleSuccess = struct {
         if (t.success.frozen_revision == null) return error.StaleAttemptBinding;
         if (t.success.invalid_owner) return error.CorruptStore;
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
-        try validateCandidate(io, output, .of(purpose, .provider));
+        try validateCandidate(io, output, .of(purpose, if (t.success.host_writes) .host else .provider));
         try t.input.batch.checkReads();
 
         const batch = t.input.batch;

@@ -27,6 +27,7 @@ const model_list = @import("model_list.zig");
 const named_scratch = @import("named_scratch.zig");
 const output_decode = @import("output_decode.zig");
 const output_format = @import("output_format.zig");
+const turn_policy = @import("turn_policy.zig");
 const output_retention = @import("output_retention.zig");
 const platform = @import("platform.zig");
 const process = @import("os/process.zig");
@@ -294,6 +295,8 @@ const AttemptOwner = struct {
     token: execution.CustodyToken = undefined,
     binding: store_module.AttemptBinding = undefined,
     purpose: store_module.ModelOperationKind = undefined,
+    /// Who writes a compaction this Operation runs; a Host summary decodes as an assistant response.
+    writer: turn_policy.Writer = .provider,
     model: model_refusals.Model = .{},
 };
 
@@ -444,6 +447,7 @@ const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
     purpose: ?store_module.ModelOperationKind = null,
+    writer: turn_policy.Writer = .provider,
     model: model_refusals.Model = .{},
 };
 
@@ -2791,6 +2795,7 @@ fn advanceModelPreparation(
         },
         .prepared => |request| {
             owner.purpose = preparation.settings.operation;
+            owner.writer = if (preparation.settings.compaction_instructions != null) .host else .provider;
             owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
@@ -2985,7 +2990,7 @@ fn launchPreparedRequest(
         return;
     };
     moveSlot(run, slot, .provider, .{
-        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .model = owner.model },
+        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .writer = owner.writer, .model = owner.model },
         .rejection = served.credential.rejection(lease),
         .refusals = if (served.policy) |own| own.refusals else &.{},
     });
@@ -3333,7 +3338,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     };
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
-    const operation = owner.purpose;
+    const operation = turn_policy.decodedAs(owner.purpose, owner.writer);
     output_decode.interpret(&workspace.interpret, codec, run.shared.io, response.file, response.length, &metadata, event_data, operation, .{
         .openai = openai_model.slice(),
         .alternate = x_openai_model.slice(),

@@ -91,6 +91,18 @@ pub fn accepts(candidate: Candidate, shape: OutputShape) bool {
     };
 }
 
+/// Who writes a Session's compactions: the Host when the Session has compaction instructions, else the provider when the
+/// pinned codec compacts (`codecs.compacts`); null when nothing compacts.
+pub fn compactionWriter(codec_compacts: bool, has_instructions: bool) ?Writer {
+    if (has_instructions) return .host;
+    return if (codec_compacts) .provider else null;
+}
+
+/// What a codec decodes an Operation's response as: a Host summary is an ordinary assistant response.
+pub fn decodedAs(purpose: Purpose, writer: Writer) Purpose {
+    return if (purpose == .compaction and writer == .provider) .compaction else .assistant_response;
+}
+
 pub fn completesTurn(output: OutputFact, pending_messages: u64) bool {
     return output == .answer and pending_messages == 0;
 }
@@ -316,4 +328,15 @@ test "each candidate accepts exactly its own output shape" {
     for (cases) |case| for (std.enums.values(Candidate), case.accepted) |candidate, expected| {
         try std.testing.expectEqual(expected, accepts(candidate, case.shape));
     };
+}
+
+test "instructions make the Host the compaction writer whatever the codec, and its summary decodes as a response" {
+    for ([_]bool{ false, true }) |codec_compacts| for ([_]bool{ false, true }) |has_instructions| {
+        const writer = compactionWriter(codec_compacts, has_instructions);
+        const expected: ?Writer = if (has_instructions) .host else if (codec_compacts) .provider else null;
+        try std.testing.expectEqual(expected, writer);
+    };
+    try std.testing.expectEqual(Purpose.compaction, decodedAs(.compaction, .provider));
+    try std.testing.expectEqual(Purpose.assistant_response, decodedAs(.compaction, .host));
+    for ([_]Writer{ .provider, .host }) |writer| try std.testing.expectEqual(Purpose.assistant_response, decodedAs(.assistant_response, writer));
 }
