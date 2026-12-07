@@ -49,6 +49,7 @@ export const FEED_KINDS = [
 	"instruction",
 	"skill",
 	"agents_md",
+	"reasoning",
 ] as const satisfies readonly WireKind[];
 export type FeedKind = (typeof FEED_KINDS)[number];
 const complete: [Exclude<WireKind, FeedKind>] extends [never] ? true : never = true;

@@ -59,6 +59,16 @@ pub const Panel = struct {
         };
     }
 
+    /// How the panel's save is going, for info_save's questions.
+    pub fn saveEffect(self: *const Panel) info_save.Effect {
+        return self.save;
+    }
+
+    /// Whether chat info covers the chat: the panel, or a footer choice shown on its own.
+    pub fn covers(self: *const Panel, choice_shown: bool) bool {
+        return self.open or choice_shown;
+    }
+
     /// Whether a read should watch the page for changes: something on screen or a save shows it.
     pub fn watched(self: *const Panel, footer_choice: bool) bool {
         return self.open or footer_choice or info_save.awaitingCurrent(self.save);
@@ -151,4 +161,18 @@ test "every panel event, from every save with the panel open or closed, owes, po
             else => open,
         }, panel.open);
     };
+}
+
+test "chat info covers the chat while the panel is open or a footer choice shows on its own" {
+    const cases = [_]struct { open: bool, choice_shown: bool, covers: bool }{
+        .{ .open = false, .choice_shown = false, .covers = false },
+        .{ .open = false, .choice_shown = true, .covers = true },
+        .{ .open = true, .choice_shown = false, .covers = true },
+        .{ .open = true, .choice_shown = true, .covers = true },
+    };
+    for (cases) |case| {
+        var panel: Panel = .{};
+        if (case.open) _ = panel.update(.open);
+        try std.testing.expectEqual(case.covers, panel.covers(case.choice_shown));
+    }
 }
