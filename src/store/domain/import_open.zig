@@ -13,8 +13,11 @@ const AttemptBinding = store_core.AttemptBinding;
 pub const Refusal = enum {
     /// The item is not the next one of the Session's unsealed import.
     not_next,
-    /// The Session holds no input for the item to answer: no queued Message and no open Turn.
+    /// The Session holds no input for the item to answer: no queued Message, and no open Turn
+    /// that may take another Operation (its last one waits on tool results, or was interrupted).
     nothing_to_answer,
+    /// `tool_set_id` names no saved set, or a set holding records that were not imported.
+    tools_not_imported,
 };
 
 pub const Answer = union(enum) {
@@ -45,12 +48,13 @@ pub const OpenImported = struct {
 
     pub fn step(t: *OpenImported, r: *transition.Round(OpenImported), ran: ?rounds.At) !transition.Next(OpenImported) {
         if (ran == null) {
-            r.read(model_admission.imported_opening, .{ .session = t.input.session }, &t.facts);
+            r.read(model_admission.imported_opening, .{ .session = t.input.session, .tool_set_id = t.input.tool_set_id }, &t.facts);
             t.input.step.queueNext(r, t.input.session, &t.next);
             return .{ .round = .facts };
         }
         const found = &(t.facts orelse return .{ .done = .{ .refused = .not_next } });
         if (!t.next.fits) return .{ .done = .{ .refused = .not_next } };
+        if (!found.imported_tools) return .{ .done = .{ .refused = .tools_not_imported } };
         if (found.unresolved) |operation| return .{ .done = .{ .opened = .{
             .turn_id = (found.unresolved_turn orelse return error.CorruptStore).get(),
             .operation_id = operation.get(),

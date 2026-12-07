@@ -1033,10 +1033,18 @@ pub const imported_opening = rsql.Read(.{
         "(SELECT count(*) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
         "(SELECT count(*) FROM session_admission m JOIN message_skill k ON k.admission_id=m.admission_id WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
+        // The live selectors' rule: queued input continues a Turn whose current Operation `continues_with_input_sql`
+        // (`open_turn_selection`); with none queued, only a tool continuation does (`tool_continuation_selection`).
+        "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
+        "THEN (CASE WHEN " ++ continues_with_input_sql ++ " THEN 1 ELSE 0 END) " ++
+        "WHEN active.continuation_operation_id=active.operation_id THEN 1 ELSE 0 END " ++
+        "FROM model_operation current WHERE current.operation_id=active.operation_id AND current.session_ref=active.session_ref),0) AS open_continues," ++
+        "EXISTS(SELECT 1 FROM tool_set offered WHERE offered.tool_set_id=?2) AND NOT EXISTS(SELECT 1 FROM tool_set_member member " ++
+        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?2 AND tool.owner<>'imported') AS imported_tools," ++
         "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt " ++
         "FROM session s LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
         "LEFT JOIN model_operation pending ON pending.session_ref=s.session_ref AND pending.resolution_code IS NULL WHERE s.session_ref=?1",
-    .Args = struct { session: []const u8 },
+    .Args = struct { session: []const u8, tool_set_id: u64 },
     .Row = struct {
         session: rsql.SessionHead,
         revision: rsql.Positive,
@@ -1054,6 +1062,10 @@ pub const imported_opening = rsql.Read(.{
         open_turn: ?rsql.Positive,
         open_first: ?rsql.Positive,
         open_cutoff: ?rsql.Positive,
+        /// Whether the open Turn may take another Operation now.
+        open_continues: bool,
+        /// Whether `tool_set_id` names a saved set of imported records only.
+        imported_tools: bool,
         unresolved: ?rsql.Positive,
         unresolved_turn: ?rsql.Positive,
         unresolved_attempt: ?rsql.Positive,
@@ -1063,8 +1075,9 @@ pub const imported_opening = rsql.Read(.{
 
 /// Open an imported assistant item's Operation: it takes the Session's queued input into its open
 /// Turn, or into a new one, under `tool_set_id`, the imported records named after its calls.
-/// Null when the Session has neither queued input nor an open Turn to answer.
+/// Null when the Session has neither queued input nor an open Turn that may continue.
 pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64) !?Opened {
+    if (facts.open_turn != null and !facts.open_continues) return null;
     const first = if (facts.open_turn != null) (facts.first_queued orelse facts.open_first.?).get() else (facts.first_queued orelse return null).get();
     const cutoff = if (facts.last_queued) |last| last.get() else (facts.open_cutoff orelse return error.CorruptStore).get();
     const model = facts.model.slice();

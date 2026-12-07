@@ -35,12 +35,18 @@ pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !v
         const index = offered.find(record.name) orelse return error.InvalidHostToolSet;
         if (!std.mem.eql(u8, &offered.digests[index], digest)) return error.InvalidHostToolSet;
     }
+    _ = try saveToolSet(self, offered, saveHostToolSetHeld);
+}
+
+/// Saves `offered` through `held`, which applies `tool_set_domain.SaveHostToolSet` at one start:
+/// a lookup by digest first, then its records a transaction's worth at a time, then the set. Answers the set id.
+pub fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype) !u64 {
     const digest = tool_set_domain.toolSetDigest(offered);
-    if (try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, @as(?usize, null) })) |_| return;
+    if (try self.queue().write(held, .{ self, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
     var start: usize = 0;
     while (start < offered.records.len) : (start += tool_set_domain.records_per_transaction)
-        _ = try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, start });
-    _ = (try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, offered.records.len })).?;
+        _ = try self.queue().write(held, .{ self, offered, &digest, start });
+    return (try self.queue().write(held, .{ self, offered, &digest, offered.records.len })) orelse error.CorruptStore;
 }
 
 fn saveHostToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {

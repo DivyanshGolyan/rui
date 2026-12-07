@@ -1646,12 +1646,7 @@ pub const Store = struct {
     pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
         if (!offered.valid()) return error.InvalidHostToolSet;
         for (offered.records) |*record| if (record.owner != .imported) return error.InvalidHostToolSet;
-        const digest = tool_set_domain.toolSetDigest(offered);
-        if (try self.queue().write(saveImportedToolSetHeld, .{ self, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
-        var start: usize = 0;
-        while (start < offered.records.len) : (start += tool_set_domain.records_per_transaction)
-            _ = try self.queue().write(saveImportedToolSetHeld, .{ self, offered, &digest, start });
-        return (try self.queue().write(saveImportedToolSetHeld, .{ self, offered, &digest, offered.records.len })) orelse error.CorruptStore;
+        return @import("opening.zig").saveToolSet(self, offered, saveImportedToolSetHeld);
     }
 
     fn saveImportedToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {

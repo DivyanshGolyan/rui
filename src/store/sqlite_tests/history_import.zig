@@ -314,3 +314,75 @@ fn assistantItemsOpenOneOperation(case: *store_testing.Case) !void {
 test "an imported assistant item opens one Operation over the queued input, only as the next item" {
     try store_testing.forEachEngine(assistantItemsOpenOneOperation);
 }
+
+/// Stands in for an imported item's settlement: resolves the Operation as `resolution`, marks the
+/// Turn a tool continuation when `continues`, and counts the item.
+fn settleImportedForTesting(storage: *Store, opened: store_core.AttemptBinding, resolution: []const u8, continues: bool, import_id: u64, landed: u64) !void {
+    try store_testing.exec(storage, "UPDATE model_operation SET resolution_code=?2,retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1 WHERE operation_id=?1", .{ opened.operation_id, resolution });
+    try store_testing.exec(storage, "UPDATE turn SET continuation_operation_id=CASE WHEN ?2=1 THEN operation_id ELSE NULL END WHERE turn_id=?1", .{ opened.turn_id, @as(u64, @intFromBool(continues)) });
+    try store_testing.exec(storage, "UPDATE history_import SET next_ordinal=?2 WHERE import_id=?1", .{ import_id, landed });
+}
+
+fn latestAdmission(storage: *Store, session: []const u8) !u64 {
+    return store_testing.queryU64(storage, "SELECT max(admission_id) FROM session_admission WHERE session_ref=?1", .{session});
+}
+
+fn assistantItemsContinueOnlyContinuableTurns(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const tools = try importedSet(&storage);
+    const session = try configure(&storage, "import-turn");
+    const import = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+    var key: [history_import.Step.max_key_bytes]u8 = undefined;
+    const step = struct {
+        fn at(id: u64, ordinal: u64) history_import.Step {
+            return .{ .import_id = id, .ordinal = ordinal };
+        }
+    }.at;
+
+    var question = try importedMessage(&tmp, "import-turn-0", step(import.import_id, 0).key(&key), session.slice(), "hello");
+    defer question.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&question, step(import.import_id, 0), .{}) == .accepted);
+
+    // Only a set of imported records offers an imported Operation's tools.
+    const live_tools = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{session.slice()});
+    try std.testing.expectEqual(import_open.Answer{ .refused = .tools_not_imported }, try storage.openImportedOperation(session.slice(), step(import.import_id, 1), live_tools, .{}));
+    try std.testing.expectEqual(import_open.Answer{ .refused = .tools_not_imported }, try storage.openImportedOperation(session.slice(), step(import.import_id, 1), tools + 1000, .{}));
+
+    const first = (try storage.openImportedOperation(session.slice(), step(import.import_id, 1), tools, .{})).opened;
+    try settleImportedForTesting(&storage, first, "tool_proposals", false, import.import_id, 2);
+
+    // Calls without results keep the Turn from another Operation, with or without queued input.
+    try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(session.slice(), step(import.import_id, 2), tools, .{}));
+    var follow_up = try importedMessage(&tmp, "import-turn-2", step(import.import_id, 2).key(&key), session.slice(), "and then?");
+    defer follow_up.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&follow_up, step(import.import_id, 2), .{}) == .accepted);
+    const queued = try latestAdmission(&storage, session.slice());
+    try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(session.slice(), step(import.import_id, 3), tools, .{}));
+
+    // Once the Turn may continue, queued input joins it: the Operation binds exactly that input.
+    try settleImportedForTesting(&storage, first, "answer", true, import.import_id, 3);
+    const second = (try storage.openImportedOperation(session.slice(), step(import.import_id, 3), tools, .{})).opened;
+    try std.testing.expectEqual(first.turn_id, second.turn_id);
+    try std.testing.expect(second.operation_id != first.operation_id);
+    try std.testing.expectEqual(first.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM session_admission WHERE admission_id=?1", .{queued}));
+    try std.testing.expectEqual(queued, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM turn WHERE turn_id=?1", .{first.turn_id}));
+    // A crash before its settlement finds the same Operation again.
+    try std.testing.expectEqual(import_open.Answer{ .opened = second }, try storage.openImportedOperation(session.slice(), step(import.import_id, 3), tools, .{}));
+
+    // With nothing queued, a tool continuation takes the next Operation and binds no input.
+    try settleImportedForTesting(&storage, second, "answer", true, import.import_id, 4);
+    const third = (try storage.openImportedOperation(session.slice(), step(import.import_id, 4), tools, .{})).opened;
+    try std.testing.expectEqual(first.turn_id, third.turn_id);
+    try std.testing.expectEqual(queued, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM turn WHERE turn_id=?1", .{first.turn_id}));
+    try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE turn_id=?1", .{first.turn_id}));
+    try std.testing.expectEqual(queued, try latestAdmission(&storage, session.slice()));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "an imported assistant item continues an open Turn only where a live Operation could" {
+    try store_testing.forEachEngine(assistantItemsContinueOnlyContinuableTurns);
+}
