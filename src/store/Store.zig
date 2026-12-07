@@ -1642,17 +1642,6 @@ pub const Store = struct {
         return transition.apply(self, history_import_domain.Seal, .{ .import_id = import_id, .items = items }, faults);
     }
 
-    /// Save `offered`, a set of imported tool records, without making it the Host's set; answers its id.
-    pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
-        if (!offered.valid()) return error.InvalidHostToolSet;
-        for (offered.records) |*record| if (record.owner != .imported) return error.InvalidHostToolSet;
-        return @import("opening.zig").saveToolSet(self, offered, saveImportedToolSetHeld);
-    }
-
-    fn saveImportedToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
-        return transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
-    }
-
     /// Open the Operation of an assistant item of import `step.import_id`, or answer the one a
     /// crash left open; see `import_open.OpenImported`.
     pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
