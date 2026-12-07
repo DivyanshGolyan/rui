@@ -404,7 +404,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Search public Session Activity, or continue from an opaque cursor. */
+        /** Search Session labels and public Session Activity, or continue from an opaque cursor. */
         post: operations["sessionSearch"];
         delete?: never;
         options?: never;
