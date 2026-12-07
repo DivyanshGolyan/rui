@@ -35,6 +35,7 @@ pub const AcceptedMessageQueue = reads_domain.AcceptedMessageQueue;
 pub const ActionAttemptBinding = action_domain.ActionAttemptBinding;
 pub const ServerTask = @import("store/domain/action_task.zig").Open;
 pub const ServerTaskHandle = @import("store/domain/action_task.zig").Handle;
+pub const HistoryImport = @import("store/domain/history_import.zig");
 pub const MessageCutoff = @import("attempt.zig").MessageCutoff;
 pub const ActionValueReceipt = @import("store/domain/action_value.zig").Receipt;
 pub const ActionValueRefusal = @import("store/domain/action_value.zig").Refusal;
@@ -213,6 +214,7 @@ test {
     _ = @import("store/sqlite_tests/historical.zig");
     _ = @import("store/sqlite_tests/link_absent.zig");
     _ = @import("store/sqlite_tests/mcp.zig");
+    _ = @import("store/sqlite_tests/history_import.zig");
     _ = @import("store/sqlite_tests/message.zig");
     _ = @import("store/sqlite_tests/migration.zig");
     _ = @import("store/sqlite_tests/model_admission.zig");

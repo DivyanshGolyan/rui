@@ -10,7 +10,7 @@ const c = sqlite.c;
 const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 109;
+pub const schema_version: u32 = 110;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -81,7 +81,8 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 106, .digest = 0xedd90e77fb62441f },
     .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
-    .{ .schema_version = 109, .digest = 0x75b91ebb0a37e0c2 },
+    .{ .schema_version = 109, .digest = 0x5f4f0399a629e0e0 },
+    .{ .schema_version = 110, .digest = 0x60559950b2f3070a },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1623,6 +1624,15 @@ pub const migrations = [_]Migration{
     },
     .{
         .from = 108,
+        .sqlite = &.{
+            "CREATE TABLE history_import(\n import_id INTEGER PRIMARY KEY NOT NULL,\n session_ref TEXT NOT NULL UNIQUE,\n source_system TEXT NOT NULL,\n source_version TEXT NOT NULL,\n source_id TEXT NOT NULL,\n transcript_version INTEGER NOT NULL,\n next_ordinal INTEGER NOT NULL,\n lost_calls INTEGER NOT NULL,\n dropped_reasoning INTEGER NOT NULL,\n begun_at INTEGER NOT NULL,\n sealed_at INTEGER,\n UNIQUE(source_system,source_id)\n) STRICT",
+        },
+        .mysql = &.{
+            "CREATE TABLE history_import(\n import_id BIGINT NOT NULL,\n session_ref VARCHAR(6) NOT NULL,\n source_system VARCHAR(64) NOT NULL,\n source_version TEXT NOT NULL,\n source_id VARCHAR(256) NOT NULL,\n transcript_version BIGINT NOT NULL,\n next_ordinal BIGINT NOT NULL,\n lost_calls BIGINT NOT NULL,\n dropped_reasoning BIGINT NOT NULL,\n begun_at BIGINT NOT NULL,\n sealed_at BIGINT,\n PRIMARY KEY(import_id),\n UNIQUE(session_ref),\n UNIQUE(source_system,source_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
+    .{
+        .from = 109,
         .sqlite = &.{
             "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1",
         },
@@ -3915,8 +3925,8 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        // Recreate format 106: its catalog and metadata differ only by the corpus, later objects and format number.
-        try sqlite.exec(database, "DROP INDEX model_output_reasoning_history;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        // Recreate format 106: its catalog and metadata differ only by the tables later steps create and the format number.
+        try sqlite.exec(database, "DROP INDEX model_output_reasoning_history;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
