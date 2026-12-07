@@ -771,8 +771,6 @@ const Workspace = struct {
     listings: listing_slot.ListingArray(ListingWork),
     image_calls: server_read_image.Calls,
     turn_state: execution_turn.State,
-    /// The child exit count when live Bash was last swept for exits.
-    bash_exits_seen: u64,
 };
 
 const OriginalBashOutcome = struct {
@@ -994,7 +992,6 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer timers.shutdown(run.shared.allocator);
 
     workspace.turn_state = .{ .capacity_was_full = call_capacity == 0 };
-    workspace.bash_exits_seen = 0;
     var measurement: LifecycleMeasurement = .{};
     var heap_release: HeapRelease = .{};
     var drain: host_drain.Watch = .{};
@@ -1920,18 +1917,15 @@ fn bashScratch(run: *Run) bash.Scratch {
 
 /// A running Bash whose pipes are quiet and whose leader has not exited costs one shared
 /// poll entry per pass instead of its own reads and waitid: with hundreds of commands
-/// running, per-command probing every pass was a fifth of the loop.
+/// running, per-command probing every pass was a fifth of the loop. A child's exit wakes
+/// only its own command, through its exit watch.
 fn advanceBash(run: *Run, workspace: *Workspace) bool {
-    const exits = child_exit_wake.exitCount();
-    const child_exited = if (exits) |count| count != workspace.bash_exits_seen else true;
-    if (exits) |count| workspace.bash_exits_seen = count;
     const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     var quiet: QuietBash = .{};
     var made_progress = false;
     var walk = run.slots.each(.bash);
     while (walk.next()) |slot| {
-        const pipes = if (child_exited) null else slot.bash.execution.quietPipes(now);
-        if (pipes) |descriptors| {
+        if (slot.bash.execution.quietDescriptors(now)) |descriptors| {
             if (!quiet.fits(descriptors)) made_progress = quiet.serviceReady(run, workspace) or made_progress;
             quiet.add(slot, descriptors);
         } else {
@@ -1981,20 +1975,20 @@ fn answerBashGroupChecks(run: *Run) bool {
     return gathered.answer() or made_progress;
 }
 
-/// Quiet Bash slots gathered for one poll; each slot's pipes sit next to each other.
+/// Quiet Bash slots gathered for one poll; each slot's descriptors sit next to each other.
 const QuietBash = struct {
     descriptors: [64]std.posix.pollfd = undefined,
     owners: [64]*ExecutionSlot = undefined,
     len: usize = 0,
 
-    fn fits(self: *const QuietBash, pipes: [2]?std.posix.fd_t) bool {
+    fn fits(self: *const QuietBash, watched: [3]?std.posix.fd_t) bool {
         var needed: usize = 0;
-        for (pipes) |pipe| needed += @intFromBool(pipe != null);
+        for (watched) |descriptor| needed += @intFromBool(descriptor != null);
         return self.len + needed <= self.descriptors.len;
     }
 
-    fn add(self: *QuietBash, slot: *ExecutionSlot, pipes: [2]?std.posix.fd_t) void {
-        for (pipes) |pipe| if (pipe) |fd| {
+    fn add(self: *QuietBash, slot: *ExecutionSlot, watched: [3]?std.posix.fd_t) void {
+        for (watched) |descriptor| if (descriptor) |fd| {
             self.descriptors[self.len] = std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
             self.owners[self.len] = slot;
             self.len += 1;

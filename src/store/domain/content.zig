@@ -48,6 +48,11 @@ pub const Field = union(enum) {
         return "LEFT JOIN content " ++ alias ++ " ON " ++ alias ++ ".content_id=" ++ reference ++ " ";
     }
 
+    /// True unless `reference` names private content; a deleted row counts as not private.
+    pub fn notPrivate(comptime reference: []const u8) []const u8 {
+        return "NOT EXISTS(SELECT 1 FROM content private_check WHERE private_check.content_id=" ++ reference ++ " AND private_check.private=1)";
+    }
+
     pub fn columns(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
         return reference ++ " AS " ++ alias ++ "_ref," ++ alias ++ ".byte_length AS " ++ alias ++ "_length," ++ alias ++ ".digest AS " ++ alias ++ "_digest," ++
             alias ++ ".private AS " ++ alias ++ "_private," ++ alias ++ ".form AS " ++ alias ++ "_form";

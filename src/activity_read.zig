@@ -5,14 +5,14 @@ const session_id = @import("session_id.zig");
 const tool_proposal = @import("tool_proposal.zig");
 const change_ring = @import("change_ring.zig");
 
-pub const Kind = enum { admission, user, assistant, call, tool_result, hosted_call, turn_ended, stop, received, approval_requested, session_changed, compacted, model_call, instruction, skill, agents_md };
+pub const Kind = enum { admission, user, assistant, call, tool_result, hosted_call, turn_ended, stop, received, approval_requested, session_changed, compacted, model_call, instruction, skill, agents_md, reasoning };
 
 pub const Role = enum { conversation, detail };
 
 pub fn roleOf(kind: Kind) Role {
     return switch (kind) {
         .admission, .user, .assistant, .tool_result, .hosted_call, .turn_ended, .stop, .received, .session_changed => .conversation,
-        .call, .approval_requested, .compacted, .model_call, .instruction, .skill, .agents_md => .detail,
+        .call, .approval_requested, .compacted, .model_call, .instruction, .skill, .agents_md, .reasoning => .detail,
     };
 }
 
