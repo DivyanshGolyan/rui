@@ -1338,7 +1338,7 @@ const compaction_row = rsql.Read(.{
 });
 
 /// A Store written before #1656 holds reasoning text private, and private content is never shown; deleted text still has its row.
-const reasoning_public = "NOT EXISTS(SELECT 1 FROM content c WHERE c.content_id=part.text_content_id AND c.private=1)";
+const reasoning_public = content_domain.Field.notPrivate("part.text_content_id");
 
 /// A readable reasoning part: summary text (3) or reasoning text (4). Encrypted reasoning lives only in the extras bag and has no row.
 const reasoning_part = rsql.Read(.{
