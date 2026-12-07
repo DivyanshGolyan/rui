@@ -1397,14 +1397,23 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     }
     if (ordinary.source_action) |source| {
         if (source.ordinal() == null) {
-            const final = try action_read_domain.readResolution(a, &source.session, source.id);
+            const saved = try action_read_domain.readResolution(a, &source.session, source.id);
+            // The entry holds the Resolution's own content row, so a database team's deletion (#2371) leaves both unavailable.
+            const final = try saved.value() orelse {
+                const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
+                if (ordinary.input != null or reference.stand_in == null) return error.CorruptStore;
+                return ordinary;
+            };
             if (ordinary.input) |input| {
-                if (!std.meta.eql(input.value, final.value)) return error.CorruptStore;
+                if (!std.meta.eql(input.value, final)) return error.CorruptStore;
             } else {
                 const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
-                if (final.value.reference != .bytes or reference.content_id != final.location.content_id or
-                    reference.length != final.location.reference.length or
-                    !std.mem.eql(u8, &reference.digest, &final.location.reference.digest)) return error.CorruptStore;
+                const text = switch (final.reference) {
+                    .bytes => |text| text,
+                    .parts => return error.CorruptStore,
+                };
+                if (reference.content_id != final.content_id or reference.length != text.length or
+                    !std.mem.eql(u8, &reference.digest, &text.digest)) return error.CorruptStore;
             }
         }
     }

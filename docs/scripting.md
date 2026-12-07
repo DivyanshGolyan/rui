@@ -136,6 +136,7 @@ rui action read --store "$STORE" --session "$SESSION" --action "$ACTION"
 When `final.window.more` is true, repeat the command with `--offset` set to `final.window.next` to read the next window of saved text.
 When `values.more` is true, use `--after` with `values.next` to read the next page of values.
 These cursors are independent.
+A final result or value whose content a database team deleted reads as `"content":{"type":"unavailable"}`: the final has no window, and the value keeps its place in the page with `"text":null`.
 The command returns the data available at the time of the read and leaves it available for later reads.
 Rui delivers background results to the Session automatically, so the agent can wait for new input without polling.
 
