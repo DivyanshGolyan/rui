@@ -1088,7 +1088,8 @@ pub const Document = struct {
     fn wireVersion(d: *Document) !Value {
         if (!d.schemas.contains("WireVersion")) try d.schemas.put(d.arena, "WireVersion", try d.object(.{
             .type = Value{ .string = "string" },
-            .description = Value{ .string = "The Host's wire version. Any other version is refused." },
+            .pattern = Value{ .string = std.fmt.comptimePrint("^[0-9a-f]{{{d}}}$", .{protocol.wire_version.len}) },
+            .description = Value{ .string = std.fmt.comptimePrint("The first {d} hex digits of SHA-256 over this document's bytes. Any other version is refused.", .{protocol.wire_version.len}) },
         }));
         return d.ref("WireVersion");
     }
@@ -1476,6 +1477,14 @@ test "openapi.json is what the wire types emit" {
         std.debug.print("openapi.json is stale: run `zig build openapi` and commit it.\n", .{});
         return error.StaleOpenApi;
     }
+}
+
+test "the wire version is the hash of openapi.json" {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(@embedFile("openapi.json"), &digest, .{});
+    var hex: [protocol.wire_version.len]u8 = undefined;
+    _ = try std.fmt.bufPrint(&hex, "{x}", .{digest[0 .. hex.len / 2]});
+    try std.testing.expectEqualStrings(&hex, protocol.wire_version);
 }
 
 test "Full frozen offers have their own limits while Current and revision settings keep configuration limits" {

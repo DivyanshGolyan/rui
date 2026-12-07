@@ -479,9 +479,6 @@ jobs:
         run: |
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
           python3 tests/ci/pr_shape.py "$BASE" --screens-required "$(jq -er '.screens_required | tostring' selection.json)"
-      - name: Check wire compatibility before starting Linux
-        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
-        run: bash tests/ci/require_wire.sh --candidate
       - name: Require renderer mutation anchors before starting Linux
         if: ${{ github.event_name == 'pull_request' && steps.select.outputs.change_kind == 'normal' }}
         run: python3 -B tests/ci/renderer_mutation_test.py MutationGateTests.test_every_protection_anchor_occurs_exactly_once_in_current_source
@@ -1471,16 +1468,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}
-          # A wire change expands this checkout to main and the v0 tags. The
-          # publisher can then rerun this job alone against the new release.
           fetch-depth: 2
           filter: blob:none
           sparse-checkout: |
             tests/ci
-            openapi.json
-            src/wire_version.zig
-            src/protocol.zig
-          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Restore the exact local merge from plan
         if: ${{ needs.plan.outputs.candidate_local != '' }}
@@ -1491,9 +1482,6 @@ jobs:
           CANDIDATE_RECEIPT: ${{ needs.plan.outputs.candidate_local }}
           CANDIDATE_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 -B tests/ci/fresh_candidate.py --bundle "$RUNNER_TEMP/candidate.bundle" --restore
-      - name: Require the wire contract against the newest release
-        if: ${{ needs.plan.result == 'success' }}
-        run: bash tests/ci/require_wire.sh --candidate
       - name: Require screen evidence
         if: ${{ needs.plan.result == 'success' && needs.plan.outputs.screens_required == 'true' }}
         env:

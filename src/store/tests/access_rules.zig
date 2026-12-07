@@ -47,6 +47,8 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../domain/action_stop.zig"),
         @embedFile("../domain/action_task.zig"),
         @embedFile("../domain/history_import.zig"),
+        @embedFile("../domain/app_call.zig"),
+        @embedFile("../domain/app_call_steps.zig"),
         @embedFile("../domain/action_read.zig"),
         @embedFile("../domain/action_value.zig"),
         @embedFile("../domain/agents_md.zig"),
@@ -108,6 +110,7 @@ test "Store entry points queue and fence only through canonical access" {
     };
     const test_sources = .{
         @embedFile("../history.zig"),
+        @embedFile("../migrations.zig"),
         @embedFile("../mysql_dialect_check.zig"),
         @embedFile("../mysql_session_tests.zig"),
         @embedFile("../mysql_testing.zig"),

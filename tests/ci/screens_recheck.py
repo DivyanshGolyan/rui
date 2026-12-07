@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 import os
 import time
+from urllib.parse import urlencode
 
 from conflict_alert import github, pages
-from recheck_wire_prs import check_runs, latest_run
 
 
 POLL_SECONDS = 5
@@ -12,8 +12,17 @@ PLAN_SCREEN_CHECK = "Require screen evidence before starting Linux"
 
 
 def current_run(api, repo, pr):
-    runs = (run for run in check_runs(api, repo, pr) if run["head_branch"] == pr["head"]["ref"])
-    return latest_run(pr, runs)
+    """The newest check.yml run of `pr`'s head from its own branch and repository, or None."""
+    head_repo = (pr["head"].get("repo") or {}).get("full_name")
+    if head_repo is None:
+        return None
+    query = urlencode({"event": "pull_request", "head_sha": pr["head"]["sha"]})
+    runs = pages(api, f"repos/{repo}/actions/workflows/check.yml/runs?{query}", "workflow_runs")
+    matches = [run for run in runs
+               if run["head_branch"] == pr["head"]["ref"] and run["event"] == "pull_request"
+               and run["path"] == ".github/workflows/check.yml" and run["head_sha"] == pr["head"]["sha"]
+               and (run.get("head_repository") or {}).get("full_name") == head_repo]
+    return max(matches, key=lambda run: run["run_number"], default=None)
 
 
 def eligible_pr(pr, repo, head):
