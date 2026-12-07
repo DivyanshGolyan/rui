@@ -459,7 +459,7 @@ fn focusChanged(raw: *anyopaque) void {
 
 fn modalFocus(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.panel.open or self.app_info.standaloneOpen();
+    return self.panel.covers(self.app_info.standaloneOpen());
 }
 
 fn acceptsTab(raw: *anyopaque) bool {
@@ -484,7 +484,7 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
         .{ .target = .stop, .widget = self.chrome.focusWidget(.stop).?, .activate = @import("Chip.zig").activate },
     };
     @memcpy(items[0..candidates.len], &candidates);
-    return .{ .len = candidates.len, .modal = self.panel.open or self.app_info.standaloneOpen() };
+    return .{ .len = candidates.len, .modal = self.panel.covers(self.app_info.standaloneOpen()) };
 }
 
 pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
@@ -898,7 +898,7 @@ pub fn widget(self: *Self) vxfw.Widget {
 
 fn bodyVisible(self: *const Self) bool {
     const root = self.app_hooks.root;
-    return self.presence == .here and !self.panel.open and !self.app_info.standaloneOpen() and
+    return self.presence == .here and !self.panel.covers(self.app_info.standaloneOpen()) and
         @import("app_input.zig").mainPane(root.input, root.session != null, root.size.width >= Root.split_at) == .session;
 }
 
@@ -954,7 +954,7 @@ fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
 }
 
 fn quoteReady(self: *const Self) bool {
-    return self.presence == .here and self.screen.view == .feed and !self.panel.open and !self.app_info.standaloneOpen() and self.app_consent.request == null and !self.app_hooks.root.input.pasting;
+    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and self.app_consent.request == null and !self.app_hooks.root.input.pasting;
 }
 
 fn appQuoteBegin(raw: *anyopaque) ?Input.Insertion {
@@ -1443,7 +1443,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         self.app_consent.adopt(request);
         self.app_hooks.root.input.invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
-        if (!self.panel.open and !self.app_info.standaloneOpen() and !self.app_hooks.root.input.layer.settingsOpen())
+        if (!self.panel.covers(self.app_info.standaloneOpen()) and !self.app_hooks.root.input.layer.settingsOpen())
             try ctx.requestFocus(self.app_card.widget());
         ctx.redraw = true;
     };
@@ -1525,7 +1525,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(if (self.app_consent.request == null) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
-    const keyboard = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.panel.open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
+    const keyboard = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.panel.covers(self.app_info.standaloneOpen()) and self.app_hooks.root.input.field == .input;
     self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
@@ -12160,7 +12160,7 @@ test "chat footer enter pick hint clicks the existing choice without opening Cha
     try chromeClick(.footer_pick)(self, &ctx);
     try std.testing.expectEqual(ChatInfo.Edit{ .effort = .low }, self.info_edit.?);
     try std.testing.expectEqual(.configure, self.panel.save);
-    try std.testing.expect(!self.panel.open and !self.app_info.standaloneOpen());
+    try std.testing.expect(!self.panel.covers(self.app_info.standaloneOpen()));
     try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
     try std.testing.expectEqual(cursor, self.input.composition().cursor);
     try chromeClick(.footer_pick)(self, &ctx);

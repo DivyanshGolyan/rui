@@ -10,7 +10,7 @@ const c = sqlite.c;
 const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 111;
+pub const schema_version: u32 = 112;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -83,7 +83,8 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
     .{ .schema_version = 109, .digest = 0x5f4f0399a629e0e0 },
     .{ .schema_version = 110, .digest = 0x8526911bb90b95f5 },
-    .{ .schema_version = 111, .digest = 0xa714d7420cba9676 },
+    .{ .schema_version = 111, .digest = 0x6a39c9735ee76e15 },
+    .{ .schema_version = 112, .digest = 0x177371dacb57aac2 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1651,13 +1652,22 @@ pub const migrations = [_]Migration{
     .{
         .from = 110,
         .sqlite = &.{
+            "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1",
+        },
+        .mysql = &.{
+            "ALTER TABLE model_output_item ADD COLUMN model_output_reasoning_history_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN item_kind=1 THEN session_ref END) STORED AFTER model_output_compaction_history_lead, ADD INDEX model_output_reasoning_history(model_output_reasoning_history_lead,session_position)",
+        },
+    },
+    .{
+        .from = 111,
+        .sqlite = &.{
             // The app's Session metadata (#1654) is a Session setting kept beside the revision it belongs to.
             "CREATE TABLE session_metadata(\n session_ref TEXT NOT NULL,\n revision INTEGER NOT NULL,\n content_id INTEGER,\n PRIMARY KEY(session_ref,revision)\n) STRICT, WITHOUT ROWID",
             // A strict Store's field CHECK is generated from revision_fields, so the new tag rebuilds session_change.
-            "ALTER TABLE session_change RENAME TO session_change_before_111",
+            "ALTER TABLE session_change RENAME TO session_change_before_112",
             "CREATE TABLE session_change(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n revision INTEGER NOT NULL CHECK(revision>1),\n field TEXT NOT NULL CHECK((field='provider' OR field='model' OR field='instructions' OR field='tools' OR field='loaded_tools' OR field='permission_mode' OR field='output_schema' OR field='compaction_trigger' OR field='output_reservation' OR field='reasoning_effort' OR field='label' OR field='reasoning_effort_refused' OR field='app_tools' OR field='compaction_instructions' OR field='metadata')),\n changed_at INTEGER NOT NULL CHECK(changed_at>0),\n provider_text TEXT CHECK(provider_text IS NULL OR length(CAST(provider_text AS BLOB))<=520),\n refused_operation_id INTEGER,\n PRIMARY KEY(session_ref,position,ordinal),\n UNIQUE(session_ref,revision,field),\n FOREIGN KEY(session_ref,revision) REFERENCES session_revision(session_ref,revision),\n FOREIGN KEY(refused_operation_id,session_ref,revision) REFERENCES model_operation(operation_id,session_ref,effort_source_revision),\n CHECK((field='reasoning_effort_refused')=(provider_text IS NOT NULL)),\n CHECK((field='reasoning_effort_refused')=(refused_operation_id IS NOT NULL))\n) STRICT, WITHOUT ROWID",
-            "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) SELECT session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id FROM session_change_before_111",
-            "DROP TABLE session_change_before_111",
+            "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) SELECT session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id FROM session_change_before_112",
+            "DROP TABLE session_change_before_112",
             "CREATE INDEX session_change_refused_operation ON session_change(refused_operation_id,session_ref,revision)",
         },
         .mysql = &.{
@@ -3951,7 +3961,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, "DROP TABLE session_metadata;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, "DROP TABLE session_metadata;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
