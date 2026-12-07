@@ -370,6 +370,7 @@ pub const Input = enum {
     arguments,
     key,
     app_tools,
+    compaction_instructions,
 
     fn spelling(self: Input) ?[]const u8 {
         inline for (session_settings.entries) |entry| {

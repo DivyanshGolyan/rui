@@ -104,6 +104,8 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "history_import_turn(turn_id)->turn", .undecided },
     .{ "history_import_turn(import_id)->history_import", .undecided },
     .{ "session_compaction_choice(session_ref)->session", .session_not_found },
+    .{ "session_compaction_instructions(session_ref)->session", .session_not_found },
+    .{ "session_compaction_instructions(content_id)->content", .content_unavailable },
     .{ "session_skill_catalog(session_ref)->session", .session_not_found },
     .{ "session_skill_catalog(catalog_content_id)->content", .content_unavailable },
     .{ "conversation_entry(turn_id)->turn", .undecided },

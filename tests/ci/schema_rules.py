@@ -3,7 +3,7 @@ import re
 import sys
 from pathlib import Path
 
-from release_numbers import (SCHEMA, ZIG_STRING, git, main_base, migration_steps, schema_version, zig_string_value)
+from release_numbers import (ZIG_STRING, format_source, git, main_base, migration_steps, schema_version, zig_string_value)
 
 ROOT = Path(__file__).resolve().parents[2]
 SIDE_TABLE_ONLY = ("core_command", "model_operation", "tool_record", "message_admission")
@@ -114,15 +114,15 @@ def release_sources(root):
     tags = [tag for tag in git(root, "tag", "--list", "v0.*", "--sort=v:refname").split()
             if re.fullmatch(r"v0\.\d+\.\d+", tag)]
     ordered = sorted(tags, key=lambda t: tuple(map(int, t[1:].split("."))))
-    return [(tag, git(root, "show", f"{tag}:{SCHEMA}")) for tag in ordered] + [("unreleased", (root / SCHEMA).read_text())]
+    return [(tag, format_source(root, tag)) for tag in ordered] + [("unreleased", format_source(root))]
 
 
 def check(root):
     base = main_base(root)
     if base is None:
         return []
-    head = migration_steps((root / SCHEMA).read_text())
-    reference = migration_steps(git(root, "show", f"{base}:{SCHEMA}"))
+    head = migration_steps(format_source(root))
+    reference = migration_steps(format_source(root, base))
     return [side_table_message(*found) for found in side_table_violations(new_steps(reference, head), reference)]
 
 

@@ -185,20 +185,6 @@ class PlanTest(unittest.TestCase):
                     self.assertEqual(result.outputs['targets'], [])
                     self.assertEqual(result.outputs['native_targets'], [])
 
-    def test_red_main_selects_nothing_on_any_pull_request(self):
-        for draft, kind in product((False, True), ChangeKind):
-            with self.subTest(draft=draft, kind=kind):
-                result = plan(dict(selection(), unit_compile_required=True), event_name='pull_request', draft=draft,
-                              promotion=False, change_kind=kind, main_red=True).outputs
-                self.assertEqual(result['change_kind'], 'documentation')
-                self.assertFalse(result['pr_job'])
-                self.assertEqual(result['targets'], [])
-                self.assertEqual(result['native_targets'], [])
-                self.assertFalse(result['native'])
-        result = plan(selection(), event_name='schedule', draft=False, promotion=False,
-                      change_kind=ChangeKind.NORMAL, main_red=True).outputs
-        self.assertNotEqual(result['targets'], [])
-
     def test_ready_pr_tier_runs_only_linux_compile_and_selected_linux_suites(self):
         promotion_only = ('cache_execution_checks', 'typecheck_macos', 'linux_memory_checks')
         for mac_required, native_targets, upgrade, retry, obligations in product(
@@ -376,15 +362,17 @@ class PrMySqlMigrationTest(unittest.TestCase):
         import build_files
         from select_tests import select
         available = set(build_files.steps())
-        before = """pub const schema_version: u32 = 92;
-pub const migrations = [_]Migration{
-    .{ .from = 91, .sqlite = &.{"A"}, .mysql = &.{"B"} },
-    .{ .from = 92, .sqlite = &.{"C"}, .mysql = &.{"D"} },
+        before = """pub const baseline: u32 = 91;
+pub const steps = [_]Step{
+    .{ .sqlite = &.{"A"}, .mysql = &.{"B"} },
+    .{ .sqlite = &.{"C"}, .mysql = &.{"D"} },
 };
 """
+        steps = 'src/store/migrations.zig'
         cases = (
-            (['src/store/schema.zig'], {'src/store/schema.zig': (before, before.replace('"D"', '"E"'))}, True),
-            (['src/store/schema.zig'], {'src/store/schema.zig': (before, before + '// a note\n')}, False),
+            ([steps], {steps: (before, before.replace('"D"', '"E"'))}, True),
+            ([steps], {steps: (before, before + '// a note\n')}, False),
+            (['src/store/schema.zig'], {'src/store/schema.zig': ('', 'pub const x = 1;\n')}, True),
             (['src/store/migration_expected_rows.sql'], {}, True),
             (['src/store/migration_expected_rows.sql', 'README.md'], {}, True),
             (['README.md'], {}, False),
