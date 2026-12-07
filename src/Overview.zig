@@ -6201,7 +6201,8 @@ test "pending model discovery yields to queued Session work and list reads" {
     Stub.overtook = false;
     const overview = rig.overview;
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
+    view.checkConnection(&overview.state, @import("connection.zig").Name.parse("work").?);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -6217,7 +6218,7 @@ test "pending model discovery yields to queued Session work and list reads" {
     try std.testing.expect(!Stub.overtook);
 }
 
-test "new account moves supersede pending refreshes and expiry preserves the last menu" {
+test "new connection checks supersede pending refreshes and expiry preserves the last menu" {
     const Stub = struct {
         var requests: usize = 0;
         fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
@@ -6234,24 +6235,20 @@ test "new account moves supersede pending refreshes and expiry preserves the las
     Stub.requests = 0;
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}) } });
-    const moved: view.Event = .{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } };
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(moved);
+    const account = @import("connection.zig").Name.parse("work").?;
+    view.checkConnection(&overview.state, account);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 1), Stub.requests);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(moved);
+    view.checkConnection(&overview.state, account);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 2), Stub.requests);
     try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(moved);
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(moved);
+    view.checkConnection(&overview.state, account);
+    view.checkConnection(&overview.state, account);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -6277,7 +6274,8 @@ test "model refresh worker installs a successful reply" {
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = @import("connection.zig").Name.parse("work").? } } } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
+    view.checkConnection(&overview.state, @import("connection.zig").Name.parse("work").?);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
@@ -6440,7 +6438,7 @@ fn newChatMark(shown: anytype, height: u16) !struct { row: u16, col: u16 } {
     for (0..height) |row| {
         const line = try shown.line(@intCast(row));
         if (std.mem.indexOf(u8, line, "Chats  Archived") == null) continue;
-        const at = std.mem.lastIndexOfScalar(u8, line, '+') orelse return error.NewSessionNotDrawn;
+        const at = std.mem.lastIndexOf(u8, line, "✚") orelse std.mem.lastIndexOfScalar(u8, line, '+') orelse return error.NewSessionNotDrawn;
         return .{ .row = @intCast(row), .col = @intCast(try std.unicode.utf8CountCodepoints(line[0..at])) };
     }
     return error.NewSessionNotDrawn;
@@ -7971,7 +7969,7 @@ fn sidebarLateListing() !void {
         frontend.panel.open = mode == .info;
         if (mode == .notice) frontend.notice.update(.{ .show = .{ .say = @import("marks.zig").Say.quiet("Copied 3 lines"), .now_ms = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)) } });
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
-            frontend.submission.intent = .{ .decision = .{ .action = 19, .decision = .allow_once } };
+            frontend.submission.intent = .{ .decision = .{ .action = 19, .choice = .allow_once } };
             frontend.submission.progress.state = if (mode == .rejected) .rejected else .unconfirmed;
             frontend.submission.key = @splat('K');
         }
@@ -7996,7 +7994,7 @@ fn sidebarLateListing() !void {
     };
     frontend.panel.open = false;
     for ([_]bool{ false, true }) |decision| for (1..9) |h| {
-        frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .decision = .allow_once } } else null;
+        frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .choice = .allow_once } } else null;
         frontend.submission.progress.state = .unconfirmed;
         frontend.submission.key = @splat('K');
         const height: u16 = @intCast(h);

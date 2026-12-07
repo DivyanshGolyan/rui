@@ -229,3 +229,50 @@ test "an answer larger than the buffer is refused" {
     var buffer: [16]u8 = undefined;
     try std.testing.expectError(error.AnswerTooLarge, run(&script, &buffer));
 }
+
+test "a request reaches an HTTPS server over HTTP/2 or HTTP/1.1 only when the Host trusts it" {
+    const Peer = @import("http").testing.Peer;
+    const Fixture = struct {
+        fn answer(peer: *Peer, stream: *Peer.Stream) void {
+            peer.respondHeaders(stream, 200, tools_result, &.{.{ .name = "content-type", .value = "application/json" }});
+        }
+    };
+    const http1_reply = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{tools_result.len}) ++ tools_result;
+    const Case = struct { tls: @FieldType(Peer.Options, "tls"), trusted: bool };
+    for ([_]Case{
+        .{ .tls = .h2, .trusted = true },
+        .{ .tls = .http1, .trusted = true },
+        .{ .tls = .h2, .trusted = false },
+    }) |case| {
+        const peer = try Peer.start(std.testing.allocator, .{ .tls = case.tls, .on_request = Fixture.answer, .http1_reply = if (case.tls == .http1) http1_reply else null });
+        defer peer.stop();
+        var transport: Transport = undefined;
+        try transport.init(std.testing.allocator, std.testing.io, .{ .trust = if (case.trusted) .{ .ca_file = peer.caPath() } else .system });
+        defer transport.deinit();
+        var url: [64]u8 = undefined;
+        const server: Transport.Server = .{ .transport = &transport, .endpoint = try transport.addServer(try std.fmt.bufPrint(&url, "https://127.0.0.1:{d}/mcp", .{peer.port})), .bearer_token = "t" };
+        var bytes: [1024]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&bytes);
+        const request = post.writeList(&writer, server.bearer_token, .{ .name = "rui", .version = "test" }, 5, null) catch unreachable;
+        const self = try std.testing.allocator.create(Request);
+        defer std.testing.allocator.destroy(self);
+        var buffer: [256]u8 = undefined;
+        try self.init(server, request, 5, &buffer);
+        defer self.deinit();
+        const outcome: Error!Outcome = for (0..1000) |_| {
+            try peer.pump();
+            const step = self.advance() catch |err| break err;
+            if (step != .waiting) break step;
+            transport.wait(10);
+        } else error.ConnectionLost;
+        if (!case.trusted) {
+            try std.testing.expectError(error.UntrustedPeer, outcome);
+            continue;
+        }
+        try std.testing.expectEqualStrings("{\"tools\":[]}", (try outcome).answered.result);
+        if (case.tls == .h2) {
+            try std.testing.expectEqualStrings("/mcp", peer.streams.items[0].path.items);
+            try std.testing.expectEqualStrings("Bearer t", peer.streams.items[0].authorization.items);
+        }
+    }
+}
