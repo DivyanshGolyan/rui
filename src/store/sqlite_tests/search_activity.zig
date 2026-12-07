@@ -143,8 +143,8 @@ fn corruptContentFences() !void {
         const result = try arena_state.allocator().create(protocol.ActivitySearchFacts);
         var request: protocol.ActivitySearch = .{ .session = session };
         try request.query.set(case.query);
-        try std.testing.expectError(error.CorruptStore, storage.searchActivity(&request, result));
-        try std.testing.expect(storage.isFenced());
+        try std.testing.expectError(error.SessionDamaged, storage.searchActivity(&request, result));
+        try std.testing.expect(!storage.isFenced());
     }
 }
 
@@ -190,8 +190,8 @@ fn missingAssistantFencesOnlyInScannedRange() !void {
     const next = result.next.?;
     request.before_position = next.position;
     request.before_ordinal = next.ordinal;
-    try std.testing.expectError(error.CorruptStore, storage.searchActivity(&request, result));
-    try std.testing.expect(storage.isFenced());
+    try std.testing.expectError(error.SessionDamaged, storage.searchActivity(&request, result));
+    try std.testing.expect(!storage.isFenced());
 }
 
 fn textPartsAreSearchedEachAlone() !void {
