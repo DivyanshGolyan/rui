@@ -79,8 +79,9 @@ pub fn adopt(self: *Self, action: u64) void {
     self.apply(.{ .adopt = action });
 }
 
-pub fn withdraw(self: *Self) void {
-    self.apply(.withdraw);
+/// Whether the card asks the person to approve an action.
+pub fn asking(self: *const Self) bool {
+    return self.request != null;
 }
 
 /// Whether a read prepared an action the card has not shown yet.
@@ -127,7 +128,7 @@ pub fn handle(self: *Self, input: Input, pasting: bool) ?policy.Decision {
         .other, .cancel => return null,
     };
     const decision: policy.Decision = .{ .action = self.drawn.?, .choice = choice };
-    self.withdraw();
+    self.apply(.withdraw);
     return decision;
 }
 
@@ -170,7 +171,7 @@ test "Action consent marked paste never chooses even across request replacement"
     var consent: Self = .{};
     consent.adopt(17);
     _ = consent.draw();
-    consent.withdraw();
+    consent.apply(.withdraw);
     consent.adopt(29);
     _ = consent.draw();
     for ([_]Input{ .left, .right, .enter, .{ .press = .deny }, .{ .release = .deny }, .other }) |input|
@@ -227,7 +228,7 @@ test "SUI-202 adopt and withdraw reset the card through one table" {
             switch (step) {
                 .adopt_new => consent.adopt(29),
                 .adopt_same => consent.adopt(17),
-                .withdraw => consent.withdraw(),
+                .withdraw => consent.apply(.withdraw),
             }
             if (step == .adopt_same) {
                 try std.testing.expectEqual(@as(?u64, 17), consent.request);
@@ -281,8 +282,9 @@ test "a prepared action waits for the card, a hold drops it, and showing it leav
             .withdraw => .withdraw,
         });
         try std.testing.expectEqual(case.ready, consent.ready());
-        try std.testing.expectEqual(case.ready != null, consent.preparing());
         try std.testing.expectEqual(case.request, consent.request);
+        try std.testing.expectEqual(case.request != null, consent.asking());
+        try std.testing.expectEqual(case.ready != null, consent.preparing());
         try std.testing.expectEqual(case.highlight, consent.highlight);
     }
 }
