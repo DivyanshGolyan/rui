@@ -24,6 +24,7 @@ const change_ring = @import("../change_ring.zig");
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
+const import_open = @import("domain/import_open.zig");
 const app_call_domain = @import("domain/app_call.zig");
 const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
@@ -39,6 +40,7 @@ const model_catalog = @import("../model_catalog.zig");
 const tool_record = @import("../tool_record.zig");
 const historical_domain = @import("domain/historical.zig");
 const model_admission_domain = @import("domain/model_admission.zig");
+const readiness_domain = @import("domain/readiness.zig");
 const model_settlement_domain = @import("domain/model_settlement.zig");
 const action_read_domain = @import("domain/action_read.zig");
 const reads_domain = @import("domain/reads.zig");
@@ -95,6 +97,10 @@ const SessionRetryReply = @import("../command_reply.zig").SessionRetryReply;
 const SupersedingControl = action_domain.SupersedingControl;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
+const Syncer = @import("syncer.zig").Syncer;
+pub const Ticket = @import("syncer.zig").Ticket;
+/// Whether an effect waiting on a ticket may start, must wait, or never will.
+pub const TicketState = enum { durable, pending, lost };
 
 pub const Observed = command_reply.Observed;
 
@@ -206,6 +212,8 @@ pub const Store = struct {
         opening = &self.engine;
         self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
         const owned = @as(*OutOfLine, @fieldParentPtr("ring", changes));
+        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
+        errdefer owned.syncer.stop();
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
         try self.engine.serve(self.servedSet(), &owned.gate);
@@ -356,41 +364,75 @@ pub const Store = struct {
             if (read == 0) return error.CorruptStore;
             filled += read;
         }
+        const texts = try allocator.alloc([2]StoredToolText, count);
+        defer allocator.free(texts);
         var text_bytes: usize = 0;
-        for (rows, 0..) |*row, ordinal| {
-            if (row.ordinal != ordinal or row.description_private or row.schema_private) return error.CorruptStore;
+        for (rows, texts, 0..) |*row, *text, ordinal| {
+            if (row.ordinal != ordinal) return error.CorruptStore;
+            text.* = .{ try .of(row, .description), try .of(row, .input_schema) };
             text_bytes += row.name.slice().len + row.remote_name.slice().len + row.server.slice().len;
-            text_bytes += std.math.cast(usize, row.description_length) orelse return error.CorruptStore;
-            text_bytes += std.math.cast(usize, row.schema_length) orelse return error.CorruptStore;
+            for (text) |each| text_bytes += try each.length();
         }
         var saved: SavedHostToolSet = .{
             .records = try allocator.alloc(tool_record.Record, count),
             .digests = &.{},
+            .unavailable = &.{},
             .texts = &.{},
         };
         errdefer saved.deinit(allocator);
         saved.digests = try allocator.alloc([32]u8, count);
+        saved.unavailable = try allocator.alloc(SavedHostToolSet.Unavailable, count);
         saved.texts = try allocator.alloc(u8, text_bytes);
         var used: usize = 0;
-        for (rows, saved.records, saved.digests) |*row, *out, *digest| {
+        for (rows, texts, saved.records, saved.digests, saved.unavailable) |*row, text, *out, *digest, *unavailable| {
             const name = take(saved.texts, &used, row.name.slice().len);
             @memcpy(name, row.name.slice());
             const remote = take(saved.texts, &used, row.remote_name.slice().len);
             @memcpy(remote, row.remote_name.slice());
             const server = take(saved.texts, &used, row.server.slice().len);
             @memcpy(server, row.server.slice());
-            const description = take(saved.texts, &used, @intCast(row.description_length));
-            const schema = take(saved.texts, &used, @intCast(row.schema_length));
-            try self.readHostToolSetText(row.description_id.get(), description);
-            try self.readHostToolSetText(row.schema_id.get(), schema);
-            if (!std.mem.eql(u8, &content_string.digest(description), &row.description_digest) or
-                !std.mem.eql(u8, &content_string.digest(schema), &row.schema_digest)) return error.CorruptStore;
+            const description = take(saved.texts, &used, try text[0].length());
+            const schema = take(saved.texts, &used, try text[1].length());
+            try self.readToolText(text[0], description);
+            try self.readToolText(text[1], schema);
+            unavailable.* = .{ .description = text[0] == .unavailable, .input_schema = text[1] == .unavailable };
             const app = (try tool_set_domain.storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms)) orelse tool_record.AppPolicy{};
             out.* = .{ .name = name, .remote_name = remote, .owner = row.owner, .server = server, .description = description, .input_schema = schema, .app = app };
             digest.* = tool_record.recordDigest(out);
         }
         if (!saved.toolSet().valid()) return error.CorruptStore;
         return saved;
+    }
+
+    /// A tool record's description or input schema: stored, or the stand-in for one a database team
+    /// deleted (#2371). Private text in a tool set is corruption.
+    const StoredToolText = union(enum) {
+        stored: content_domain.Field.Present,
+        unavailable: []const u8,
+
+        fn of(row: *const tool_set_domain.host_tool_records.Row, comptime text: tool_record.Text) error{CorruptStore}!StoredToolText {
+            return switch (try content_domain.Field.of(row, @tagName(text))) {
+                .present => |found| if (found.metadata.private) error.CorruptStore else .{ .stored = found },
+                .unavailable => .{ .unavailable = tool_record.unavailable(row.owner, text) },
+            };
+        }
+
+        fn length(self: StoredToolText) error{CorruptStore}!usize {
+            return switch (self) {
+                .stored => |found| std.math.cast(usize, found.metadata.byte_length) orelse error.CorruptStore,
+                .unavailable => |stand_in| stand_in.len,
+            };
+        }
+    };
+
+    fn readToolText(self: *Store, text: StoredToolText, destination: []u8) !void {
+        switch (text) {
+            .stored => |found| {
+                try self.readHostToolSetText(found.content_id, destination);
+                if (!std.mem.eql(u8, &content_string.digest(destination), &found.metadata.digest)) return error.CorruptStore;
+            },
+            .unavailable => |stand_in| @memcpy(destination, stand_in),
+        }
     }
 
     fn take(texts: []u8, used: *usize, length: usize) []u8 {
@@ -466,7 +508,9 @@ pub const Store = struct {
 
     pub fn close(self: *Store) !void {
         self.queue().closing();
+        self.syncer().stop();
         const closed = self.engine.close();
+        self.identities().ready.deinit();
         destroyRing(self.changes);
         try closed;
         self.* = undefined;
@@ -543,20 +587,51 @@ pub const Store = struct {
     fn settleForObservation(self: *Store) Queue.Settlement {
         // A MySQL survey shares the COMMIT message, but its failure cannot undo an acknowledged COMMIT.
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
+        const ticket = self.requestDurable() orelse return .failed;
+        return if (self.syncer().wait(ticket)) .durable else .failed;
+    }
+
+    /// Asks for every commit so far to become durable, and answers the ticket to wait on.
+    /// Null when a sync failed; the Store is fenced then.
+    fn requestDurable(self: *Store) ?Ticket {
+        return self.syncer().request(&self.engine, self.commitGeneration());
+    }
+
+    pub fn syncerForTesting(self: *Store) *Syncer {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        return self.syncer();
+    }
+
+    fn syncer(self: *Store) *Syncer {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        self.engine.settle(&owned.synced_version) catch |err| {
-            stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
-            _ = @errorName(fence(self, err));
-            return .failed;
-        };
-        const generation = self.commitGeneration();
-        if (generation == self.settledGeneration()) return .durable;
+        return &owned.syncer;
+    }
+
+    fn landedDurable(context: *anyopaque, generation: u64) void {
+        const self: *Store = @ptrCast(@alignCast(context));
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         // Serialize publication with a new line choosing its starting cursor and joining the waker.
         self.lockChanges();
-        owned.settled_generation.store(generation, .release);
+        const moved = generation > owned.settled_generation.raw;
+        if (moved) owned.settled_generation.store(generation, .release);
         self.unlockChanges();
+        if (!moved) return;
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
-        return .durable;
+    }
+
+    /// A launch parked on a ticket learns from the dispatch wake that the helper thread landed or failed it.
+    fn landedWoken(context: *anyopaque) void {
+        const self: *Store = @ptrCast(@alignCast(context));
+        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+    }
+
+    fn landedFailed(context: *anyopaque, err: anyerror) void {
+        syncFailed(@ptrCast(@alignCast(context)), err);
+    }
+
+    fn syncFailed(self: *Store, err: anyerror) void {
+        stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
+        _ = @errorName(fence(self, err));
     }
 
     pub fn queue(self: *Store) *Queue {
@@ -1524,24 +1599,25 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null });
         defer self.queue().release();
         try handoff(context);
     }
 
-    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
+    /// With a ticket, launches an Action whose commits that ticket made durable; without one, syncs first.
+    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, context: anytype, comptime handoff: anytype) !void {
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket });
         defer self.queue().release();
         try handoff(context, watch);
     }
 
-    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding) !attempt.MessageCutoff {
+    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding));
-        try self.settle();
+        if (ticket == null or !self.durable(ticket.?)) try self.settle();
         return watch;
     }
 
@@ -1639,6 +1715,16 @@ pub const Store = struct {
 
     fn sealHistoryImportHeld(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
         return transition.apply(self, history_import_domain.Seal, .{ .import_id = import_id, .items = items }, faults);
+    }
+
+    /// Open the Operation of an assistant item of import `step.import_id`, or answer the one a
+    /// crash left open; see `import_open.OpenImported`.
+    pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
+        return self.queue().write(openImportedOperationHeld, .{ self, session, step, tool_set_id, faults });
+    }
+
+    fn openImportedOperationHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
+        return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
     /// Land a user item of import `step.import_id` as the Session's next Message. Its key must
@@ -1761,9 +1847,28 @@ pub const Store = struct {
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
         var through: u64 = undefined;
-        const surveyed = try entry.finish(Ordinary.none, model_admission_domain.dispatchWork(&access, paused, capacity, self.idleScope(&through)));
+        const ready = &self.identities().ready;
+        const queued = self.catchUpReady(&access, false);
+        var oracle: readiness_domain.Oracle = .{};
+        defer if (@import("builtin").is_test) oracle.deinit();
+        if (@import("builtin").is_test) oracle.queue(&access, self.servedSet());
+        const surveyed = entry.finish(Ordinary.none, model_admission_domain.dispatchWork(&access, paused, capacity, self.idleScope(&through))) catch |err| {
+            ready.distrust();
+            return err;
+        };
         if (surveyed.clean) self.identities().idle_checked = through;
+        ready.settle(queued, self.servedSet());
+        if (@import("builtin").is_test) if (ready.trusted())
+            oracle.expectWork(ready, surveyed.work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
         return surveyed.work;
+    }
+
+    /// Queues what brings the ready set up to the newest recorded commit, with this commit's touched Sessions when
+    /// `touching` (a commit's tail).
+    fn catchUpReady(self: *Store, reader: anytype, touching: bool) ?readiness_domain.Ready.Queued {
+        self.lockChanges();
+        defer self.unlockChanges();
+        return self.identities().ready.catchUp(reader, self.servedSet(), self.changes, if (touching) &self.touched else null);
     }
 
     /// The open Turns a survey's idle check reads: those of the Sessions recorded since the last clean check, and the
@@ -2031,22 +2136,46 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, model_settlement_domain.operationSupersededByControl(&access, binding));
     }
 
+    /// Launches a model request whose commits `ticket` made durable. Later commits need not be:
+    /// validation reads them only for what stops the launch.
     pub fn withDispatchHandoff(
         self: *Store,
         binding: AttemptBinding,
+        ticket: Ticket,
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        try self.queue().callHeld(withDispatchHandoffHeld, .{ self, binding });
+        try self.queue().callHeld(withDispatchHandoffHeld, .{ self, binding, ticket });
         defer self.queue().release();
         try handoff(context);
     }
 
-    fn withDispatchHandoffHeld(self: *Store, binding: AttemptBinding) !void {
+    fn withDispatchHandoffHeld(self: *Store, binding: AttemptBinding, ticket: Ticket) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
-        try self.settle();
+        if (!self.durable(ticket)) try self.settle();
+    }
+
+    /// Asks for every commit so far to become durable. An effect built from those commits
+    /// starts once `durable(ticket)`; the execution loop is woken when a ticket lands.
+    pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
+        return self.queue().run(durableTicketHeld, .{self});
+    }
+
+    fn durableTicketHeld(self: *Store) error{StoreFenced}!Ticket {
+        if (self.isFenced()) return error.StoreFenced;
+        return self.requestDurable() orelse error.StoreFenced;
+    }
+
+    pub fn durable(self: *Store, ticket: Ticket) bool {
+        return self.syncer().durable(ticket);
+    }
+
+    /// A fenced Store lands no more tickets.
+    pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
+        if (self.durable(ticket)) return .durable;
+        return if (self.isFenced()) .lost else .pending;
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {
@@ -2156,19 +2285,27 @@ pub const Store = struct {
         faults: Faults,
     ) !void {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
-        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, faults });
+        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, null), faults });
+    }
+
+    /// Settle the Operation `openImportedOperation` opened for an imported assistant item, from
+    /// `output` the Host framed from the item, and count the item as landed.
+    pub fn settleImportedOperation(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, item: model_settlement_domain.ImportedItem, faults: Faults) !void {
+        EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
+        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, item), faults });
     }
 
     fn settleModelSuccessHeld(
         self: *Store,
         binding: AttemptBinding,
         output: *const ValidatedOutput,
+        imported: ?model_settlement_domain.ImportedItem,
         faults: Faults,
     ) !void {
         const entry = try enter(self, .fromSettlement(faults.settlement_trace));
         defer entry.release();
         const Settle = model_settlement_domain.SettleSuccess;
-        var settlement: Settle = .{ .input = .{ .io = self.io, .binding = binding, .output = output, .faults = faults, .batch = self.settlementBatch() } };
+        var settlement: Settle = .{ .input = .{ .io = self.io, .binding = binding, .output = output, .faults = faults, .batch = self.settlementBatch(), .imported = if (imported) |*item| item else null } };
         return entry.finishTransaction(Ordinary.model_success, faults, transition.run(&entry, Settle, &settlement, faults));
     }
 
@@ -2308,7 +2445,7 @@ const OutOfLine = struct {
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     changes_lock: std.Io.Mutex,
-    synced_version: u32,
+    syncer: Syncer,
     settled_generation: std.atomic.Value(u64),
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
     served: provider_route.Served,
@@ -2339,7 +2476,6 @@ fn createRing() error{OutOfMemory}!*change_ring.Ring {
     owned.commit_wake = .init(null);
     owned.commit_subscriber = .init(null);
     owned.changes_lock = .init;
-    owned.synced_version = 0;
     owned.settled_generation = .init(0);
     owned.served = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
@@ -2369,7 +2505,7 @@ pub const Ordinary = struct {
     pub const action_read = action || error{InvalidCursor};
     /// A call field a database team deleted (#2371) is not found, not corrupt.
     const action_content = action || content;
-    const result = error{ ResultNotFound, ResultNotReady, ResultFailed };
+    const result = error{ ResultNotFound, ResultNotReady, ResultFailed, ResultDeleted };
     pub const attempt_binding = error{ StaleAttemptBinding, SupersededByControl };
     pub const historical_entry = error{ HistoricalPending, InputPartsNotSupported };
     pub const model_success = attempt_binding || error{InvalidProviderEnvelope};
@@ -2473,6 +2609,7 @@ pub const Entry = struct {
             store.recordCommit(generation, &store.touched);
         }
         self.trace.mark(.complete);
+        if (@import("builtin").is_test) store.identities().hand_edits.left(store.engine.totalChanges());
         if (@import("builtin").is_test) if (self.borrowed) store.queue().giveBack();
     }
 
@@ -2503,6 +2640,7 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
     } else std.debug.assert(self.queue().owned());
     self.touched = .{};
     if (@import("builtin").is_test) clearTouchOracleForTesting(self);
+    if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
     const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
@@ -2604,18 +2742,30 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     var survey: model_admission_domain.DispatchSurvey = .{};
     var through: u64 = undefined;
     if (surveyed) survey.queue(&reads, kept.asked == .paused, kept.capacity, self.idleScope(&through));
+    const ready = &self.identities().ready;
+    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
+    var oracle: readiness_domain.Oracle = .{};
+    defer if (@import("builtin").is_test) oracle.deinit();
+    if (@import("builtin").is_test) if (surveyed and ready.trusted()) oracle.queue(&reads, self.servedSet());
     if (reads.failure != null) {
+        ready.distrust();
         self.engine.dropTail();
         return writer.passCommit(null);
     }
     writer.passCommit(reads.asTail());
-    if (writer.failure != null) return;
+    if (writer.failure != null) return ready.distrust();
     if (reads.failure) |err| {
+        ready.distrust();
         @as(anyerror!void, fence(self, err)) catch {};
         return;
     }
     if (follow) |after| after.followed();
     if (!surveyed) return;
+    if (ready.trusted()) {
+        ready.settle(queued, self.servedSet());
+        if (@import("builtin").is_test) if (ready.trusted())
+            oracle.expect(ready, &survey, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.asked == .paused, kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+    }
     const work = survey.work() catch |err| {
         @as(anyerror!void, fence(self, err)) catch {};
         return;
@@ -2793,7 +2943,11 @@ comptime {
 pub const SavedHostToolSet = struct {
     records: []tool_record.Record,
     digests: [][32]u8,
+    /// Per record, which texts a database team deleted (#2371); the record holds their stand-ins.
+    unavailable: []Unavailable,
     texts: []u8,
+
+    pub const Unavailable = packed struct { description: bool = false, input_schema: bool = false };
 
     pub fn toolSet(self: *const SavedHostToolSet) tool_record.HostToolSet {
         return .{ .records = self.records, .digests = self.digests };
@@ -2802,6 +2956,7 @@ pub const SavedHostToolSet = struct {
     pub fn deinit(self: *SavedHostToolSet, allocator: std.mem.Allocator) void {
         allocator.free(self.records);
         allocator.free(self.digests);
+        allocator.free(self.unavailable);
         allocator.free(self.texts);
         self.* = undefined;
     }
@@ -2826,6 +2981,8 @@ const HostValues = struct {
     idle_checked: ?u64 = null,
     /// Room for the Sessions an idle check reads; more than this many changed Sessions fall back to every open Turn.
     idle_sessions: [256]change_ring.Id = undefined,
+    ready: readiness_domain.Ready = .{},
+    hand_edits: readiness_domain.HandEdits = .{},
 };
 
 const Survey = packed struct(u16) {

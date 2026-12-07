@@ -325,7 +325,7 @@ class ManagedDescriptorTests(unittest.TestCase):
                         if args[0] == "openssl":
                             return SimpleNamespace(returncode=0)
                         if args[0] == "sh":
-                            fixed, authentication = (10, 7) if platform == "darwin" else (9, 6)
+                            fixed, authentication = os_semantics.HOST_FIXED_DESCRIPTORS, os_semantics.AUTHENTICATION_DESCRIPTORS
                             required = inherited + fixed + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + authentication + 2 + codex_h2.LINE_DESCRIPTORS
                             limit = int(args[4])
                             launches.append(limit)
@@ -342,7 +342,7 @@ class ManagedDescriptorTests(unittest.TestCase):
                         return SimpleNamespace(returncode=0, stdout=answer.encode(), stderr=b"")
 
                     def start(args, **kwargs):
-                        fixed, authentication = (10, 7) if platform == "darwin" else (9, 6)
+                        fixed, authentication = os_semantics.HOST_FIXED_DESCRIPTORS, os_semantics.AUTHENTICATION_DESCRIPTORS
                         full = inherited + fixed + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + authentication + 2 + codex_h2.LINE_DESCRIPTORS
                         limit = full + (2 if observed else 0)
                         self.assertEqual(int(args[4]), limit)
@@ -381,21 +381,30 @@ class ManagedDescriptorTests(unittest.TestCase):
                                 codex_h2.run(observed=observed)
 
     def test_inherited_allocator_descriptor_preserves_exact_managed_boundary(self):
-        for inherited, required in ((3, 3 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + codex_h2.LINE_DESCRIPTORS), (4, 4 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + codex_h2.LINE_DESCRIPTORS)):
+        with os_semantics.simulate("darwin"):
+            fixed, authentication = os_semantics.HOST_FIXED_DESCRIPTORS, os_semantics.AUTHENTICATION_DESCRIPTORS
+        for inherited in (3, 4):
+            required = inherited + fixed + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + authentication + 2 + codex_h2.LINE_DESCRIPTORS
             with self.subTest(inherited=inherited):
                 rejected = SimpleNamespace(returncode=1, stdout="", stderr=(
                     "rui: descriptor capacity insufficient: "
                     f"required={required} soft_limit=84 inherited={inherited} "
-                    f"fixed_host=10 clients={codex_h2.DEFAULT_CLIENT_DESCRIPTORS} execution=10 authentication=7 self_wake=2 lines={codex_h2.LINE_DESCRIPTORS}\n"))
+                    f"fixed_host={fixed} clients={codex_h2.DEFAULT_CLIENT_DESCRIPTORS} execution=10 authentication={authentication} self_wake=2 lines={codex_h2.LINE_DESCRIPTORS}\n"))
                 with os_semantics.simulate("darwin"):
                     self.assertEqual(codex_h2.assert_managed_descriptor_rejection(rejected, 84), required)
 
     def test_wrong_owner_populations_cannot_be_accepted_as_inherited_variation(self):
-        required = 4 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + codex_h2.LINE_DESCRIPTORS
+        with os_semantics.simulate("darwin"):
+            fixed, authentication = os_semantics.HOST_FIXED_DESCRIPTORS, os_semantics.AUTHENTICATION_DESCRIPTORS
+        required = 4 + fixed + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + authentication + 2 + codex_h2.LINE_DESCRIPTORS
         correct = ("rui: descriptor capacity insufficient: "
-                   f"required={required} soft_limit=85 inherited=4 fixed_host=10 clients={codex_h2.DEFAULT_CLIENT_DESCRIPTORS} "
-                   f"execution=10 authentication=7 self_wake=2 lines={codex_h2.LINE_DESCRIPTORS}\n")
-        for before, after in ((f"required={required}", f"required={required - 1}"), ("authentication=7", "authentication=6"),
+                   f"required={required} soft_limit=85 inherited=4 fixed_host={fixed} clients={codex_h2.DEFAULT_CLIENT_DESCRIPTORS} "
+                   f"execution=10 authentication={authentication} self_wake=2 lines={codex_h2.LINE_DESCRIPTORS}\n")
+        rejected = SimpleNamespace(returncode=1, stdout="", stderr=correct)
+        with os_semantics.simulate("darwin"):
+            self.assertEqual(codex_h2.assert_managed_descriptor_rejection(rejected, 85), required)
+        for before, after in ((f"required={required}", f"required={required - 1}"),
+                              (f"authentication={authentication}", f"authentication={authentication - 1}"),
                               ("inherited=4", "inherited=5"), ("soft_limit=85", "soft_limit=84")):
             with self.subTest(before=before):
                 rejected = SimpleNamespace(returncode=1, stdout="", stderr=correct.replace(before, after))

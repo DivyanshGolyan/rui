@@ -30,6 +30,11 @@ pub const Value = struct {
 /// Content a row names, which a database team may have deleted (#2371).
 /// A statement selects `columns` (or `textColumns`) and adds `join`; `of` or `maybe` decodes the row's
 /// `<alias>_ref`, `_length`, `_digest`, `_private` and `_form` fields.
+/// The ids of public content with these SQL expressions' digest and byte length, for an `IN`.
+pub fn publicIdsOf(comptime digest: []const u8, comptime byte_length: []const u8) []const u8 {
+    return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=" ++ byte_length ++ " AND private=0)";
+}
+
 pub const Field = union(enum) {
     present: Present,
     unavailable,
@@ -48,6 +53,11 @@ pub const Field = union(enum) {
         return "LEFT JOIN content " ++ alias ++ " ON " ++ alias ++ ".content_id=" ++ reference ++ " ";
     }
 
+    /// An inner JOIN, for sums and counts where content a database team deleted weighs nothing: its row drops out.
+    pub fn joinStored(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
+        return "JOIN content " ++ alias ++ " ON " ++ alias ++ ".content_id=" ++ reference ++ " ";
+    }
+
     /// True unless `reference` names private content; a deleted row counts as not private.
     pub fn notPrivate(comptime reference: []const u8) []const u8 {
         return "NOT EXISTS(SELECT 1 FROM content private_check WHERE private_check.content_id=" ++ reference ++ " AND private_check.private=1)";
@@ -61,6 +71,11 @@ pub const Field = union(enum) {
     /// The bytes of the content `join` brought in as `alias`: NULL when a database team deleted it (#2371).
     pub fn bytes(comptime alias: []const u8) []const u8 {
         return "@payload(" ++ alias ++ ")";
+    }
+
+    /// The bytes `reference` names, as a scalar subquery: NULL once a database team deleted them.
+    pub fn bytesOf(comptime reference: []const u8) []const u8 {
+        return "(SELECT @payload(content) FROM content WHERE content_id=" ++ reference ++ ")";
     }
 
     /// The first `count` bytes of `alias`'s content: NULL when it was deleted.

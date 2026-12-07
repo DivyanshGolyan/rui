@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub const Effect = enum { idle, configure, refreshing, refreshing_unconfirmed, copy, archive, saved, failed, unconfirmed };
 pub const Kind = enum { edit, copy, archive };
-pub const EditResult = enum { saved, failed, unconfirmed };
+pub const EditResult = @import("configure_outcome.zig").Settled;
 pub const Event = union(enum) {
     started: Kind,
     edit_done: EditResult,

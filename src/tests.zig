@@ -169,6 +169,7 @@ test {
     _ = @import("execution.zig");
     _ = @import("execution_owner.zig");
     _ = @import("bash.zig");
+    _ = @import("bash_group_scan.zig");
     _ = @import("named_scratch.zig");
     _ = @import("output_retention.zig");
     _ = @import("failed_responses.zig");
