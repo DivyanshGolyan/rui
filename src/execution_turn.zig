@@ -63,6 +63,8 @@ pub const State = struct {
     app_waits: u64 = 0,
     /// When the earliest app call wait ends, in Unix milliseconds; null when no call waits.
     app_due: ?u64 = null,
+    /// The line close count through which every closed line's claims were cut off.
+    app_closes: u64 = 0,
 
     pub fn retryOutlook(self: *const State, now_unix_ms: ?u64) @import("host_drain.zig").RetryOutlook {
         if (self.work) |work| if (!work.found.retry) return .none;
@@ -154,6 +156,7 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
         }
     }
     if (try expireAppCalls(state, context)) return true;
+    if (try cutOffClosedLines(state, context)) return true;
     const pending_model = context.pendingModelAdmission();
     const retries_absent = !work.retry and std.meta.eql(state.work.?.key, work_key);
     const retries_idle = keyIs(state.idle_exhausted, retry_key) and keyIs(state.idle_retry, retry_key);
@@ -262,6 +265,16 @@ fn expireAppCalls(state: *State, context: anytype) error{Fence}!bool {
     return context.expireAppCall(now_ms);
 }
 
+/// Ends one claim of a line that closed since the last full sweep. The close count is read before
+/// the sweep, so a line that closes during it is swept on the next pass.
+fn cutOffClosedLines(state: *State, context: anytype) error{Fence}!bool {
+    const closes = context.appLineCloses();
+    if (closes == state.app_closes) return false;
+    if (try context.cutOffAppCall()) return true;
+    state.app_closes = closes;
+    return false;
+}
+
 fn retryFellDue(due_unix_ms: ?u64, context: anytype) bool {
     const due = due_unix_ms orelse return false;
     const now = context.unixMilliseconds() orelse return true;
@@ -356,6 +369,11 @@ const Recording = struct {
     deadline_next: ?u64 = null,
     deadline_reads: usize = 0,
     app_expiries: usize = 0,
+    line_closes: u64 = 0,
+    closed_claims: usize = 0,
+    close_during_sweep: ?usize = null,
+    cut_off_sweeps: usize = 0,
+    cut_offs: usize = 0,
     app_waits: u64 = 1,
     app_due_reads: usize = 0,
     app_dues: []const u64 = &.{},
@@ -474,6 +492,25 @@ const Recording = struct {
     fn nextAppCallDue(self: *Recording) error{Fence}!?u64 {
         self.app_due_reads += 1;
         return if (self.app_dues.len == 0) null else self.app_dues[0];
+    }
+
+    fn appLineCloses(self: *const Recording) u64 {
+        return self.line_closes;
+    }
+
+    /// Ends one held claim of a closed line, as the Store does. A line may close just after a
+    /// sweep read the claims, so that sweep misses it.
+    fn cutOffAppCall(self: *Recording) error{Fence}!bool {
+        self.cut_off_sweeps += 1;
+        defer if (self.close_during_sweep) |at| if (self.cut_off_sweeps == at) {
+            self.line_closes += 1;
+            self.closed_claims += 1;
+        };
+        if (self.closed_claims == 0) return false;
+        self.closed_claims -= 1;
+        self.cut_offs += 1;
+        self.generation += 1;
+        return true;
     }
 
     /// Ends the oldest wait, as the Store does: the commit moves the generation and the wait count.
@@ -1420,6 +1457,27 @@ test "EXR-34 discovery_wakeup" {
         try std.testing.expectEqual(@as(u64, 1), context.generation);
         _ = run(&state, &context);
         try std.testing.expectEqual(@as(usize, 2), context.deadline_reads);
+    }
+}
+
+test "closed lines' claims are swept once per close count, and a close during a sweep sweeps again" {
+    const Case = struct { closes: u64, claims: usize, close_during: ?usize = null, passes: usize, cut_offs: usize, sweeps: usize };
+    for ([_]Case{
+        // No line ever closed: never sweeps.
+        .{ .closes = 0, .claims = 0, .passes = 3, .cut_offs = 0, .sweeps = 0 },
+        // A close with no claims: one empty sweep, then none.
+        .{ .closes = 1, .claims = 0, .passes = 3, .cut_offs = 0, .sweeps = 1 },
+        // Two held claims end one per pass, then one empty sweep records the count.
+        .{ .closes = 1, .claims = 2, .passes = 5, .cut_offs = 2, .sweeps = 3 },
+        // A line closes just after an empty sweep read the claims: the count read before that sweep
+        // is the one recorded, so the next pass sweeps again and ends the late claim.
+        .{ .closes = 1, .claims = 0, .close_during = 1, .passes = 5, .cut_offs = 1, .sweeps = 3 },
+    }) |case| {
+        var state: State = .{};
+        var context = Recording{ .line_closes = case.closes, .closed_claims = case.claims, .close_during_sweep = case.close_during };
+        for (0..case.passes) |_| _ = run(&state, &context);
+        try std.testing.expectEqual(case.cut_offs, context.cut_offs);
+        try std.testing.expectEqual(case.sweeps, context.cut_off_sweeps);
     }
 }
 
