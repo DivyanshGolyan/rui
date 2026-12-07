@@ -127,10 +127,8 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     if (@import("os").full_fsync) try sqlite.exec(database.?, "PRAGMA fullfsync=ON");
     const journal_mode = sqlite.diagnosticTextPragma(database.?, "PRAGMA journal_mode=WAL") orelse return error.StoreJournalModeFailed;
     if (!std.mem.eql(u8, journal_mode.slice(), "wal")) return error.StoreJournalModeFailed;
-    // Each WAL checkpoint costs the execution loop two syncs, and the next commit a third.
-    // Checkpointing every 64 MB instead of SQLite's 4 MB pays them 16 times less often.
-    try sqlite.exec(database.?, "PRAGMA wal_autocheckpoint=16384");
-    try sqlite.exec(database.?, "PRAGMA journal_size_limit=67108864");
+    try sqlite.exec(database.?, std.fmt.comptimePrint("PRAGMA wal_autocheckpoint={d}", .{checkpoint_frames}));
+    try sqlite.exec(database.?, std.fmt.comptimePrint("PRAGMA journal_size_limit={d}", .{wal_size_limit}));
     if (!existing) try store_schema.bootstrap(database.?, selector);
     const sender_sweep = "UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL";
     if (@import("builtin").is_test) @import("../mysql_dialect_check.zig").shadowPrepare(comptime rsql.render(.mysql, sender_sweep));
@@ -141,6 +139,13 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     if (@import("builtin").is_test) try sqlite.createTouchOracleForTesting(database.?);
     return .{ .database = database.? };
 }
+
+/// Each WAL checkpoint costs the execution loop two syncs, and the next commit a third.
+/// Checkpointing every 16,384 frames (64 MB of pages) instead of SQLite's 1,000 pays them 16 times less often.
+pub const checkpoint_frames = 16384;
+/// A restart keeps the WAL file at the size one checkpoint interval fills, plus a quarter for the
+/// transaction that crosses it, so the file stops growing and its appends change no size metadata.
+pub const wal_size_limit = (checkpoint_frames + checkpoint_frames / 4) * (4096 + 24) + 32;
 
 pub fn abandon(self: *const Sqlite) void {
     _ = c.sqlite3_close(self.database);

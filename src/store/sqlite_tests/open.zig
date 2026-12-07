@@ -198,8 +198,11 @@ test "production Store applies finite durable SQLite settings" {
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA mmap_size"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA temp_store"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA synchronous"));
-    try std.testing.expectEqual(@as(u32, 67108864), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA journal_size_limit"));
-    try std.testing.expectEqual(@as(u32, 16384), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA wal_autocheckpoint"));
+    const Sqlite = @import("../engine/Sqlite.zig");
+    try std.testing.expectEqual(@as(u32, Sqlite.checkpoint_frames), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA wal_autocheckpoint"));
+    try std.testing.expectEqual(@as(u32, Sqlite.wal_size_limit), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA journal_size_limit"));
+    // The limit holds a full checkpoint interval of frames, so a restart does not shrink the file.
+    try std.testing.expect(Sqlite.wal_size_limit >= Sqlite.checkpoint_frames * (4096 + 24) + 32);
     try std.testing.expectEqualStrings("exclusive", (sqlite.diagnosticTextPragma(storage.sqliteDatabase(), "PRAGMA locking_mode") orelse return error.TestUnexpectedResult).slice());
     try std.testing.expectEqual(@as(u32, 4096), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA page_size"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA trusted_schema"));
