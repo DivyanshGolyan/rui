@@ -1239,6 +1239,7 @@ test "an app call claim names its served digests in hex, and a result captures t
         .{ .body = head ++ "[\"" ++ digest ++ "\",\"" ++ digest ++ "\"]}", .kind = .app_call_claim },
         .{ .body = head ++ "[]}", .kind = .app_call_claim, .failure = error.InvalidJsonShape },
         .{ .body = head ++ "[\"abc\"]}", .kind = .app_call_claim, .failure = error.InvalidJsonShape },
+        .{ .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"app_call_result\",\"store\":\"s\",\"handle\":\"00000000000000000000000000000000\",\"outcome\":\"succeeded\",\"value\":\"\"}", .kind = .app_call_result, .failure = error.InvalidJsonShape },
         .{ .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"app_call_result\",\"store\":\"s\",\"handle\":\"00000000000000000000000000000000\",\"outcome\":\"failed\",\"value\":\"no\\n\"}", .kind = .app_call_result },
     };
     var used = std.atomic.Value(u64).init(0);

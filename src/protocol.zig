@@ -1713,6 +1713,8 @@ fn ParserOf(comptime Custody: type) type {
             };
             try require(Field, seen, &.{ .handle, .outcome, .value });
             if (out.handle.len != 32) return error.InvalidJsonShape;
+            // An Action's result is never empty, so an empty answer is the app's mistake, not the Host's.
+            if (out.text.length == 0) return error.InvalidJsonShape;
         }
 
         fn parsePublicParts(self: *Parser, out: *PublicParts, members: *Members) !void {
