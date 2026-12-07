@@ -2569,9 +2569,13 @@ pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []co
                 try writer.writeAll("}]}");
             },
             .reasoning => |bag| {
-                const read: codec_abi.Bag = try .read(arena, bag);
-                if (!std.mem.eql(u8, read.type, "reasoning")) return error.ForeignReasoning;
-                try std.json.Stringify.value(read.value, .{}, writer);
+                // Written back from its parsed value, the bag stays on one line and cannot split the event.
+                const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bag, .{}) catch |err|
+                    return if (err == error.OutOfMemory) error.OutOfMemory else error.ForeignReasoning;
+                if (value != .object) return error.ForeignReasoning;
+                const kind = value.object.get("type") orelse return error.ForeignReasoning;
+                if (kind != .string or !std.mem.eql(u8, kind.string, "reasoning")) return error.ForeignReasoning;
+                try std.json.Stringify.value(value, .{}, writer);
             },
             .call => |call| {
                 try writer.print("{{\"type\":\"function_call\",\"id\":\"imported-{d}\",\"status\":\"completed\",\"call_id\":", .{index});

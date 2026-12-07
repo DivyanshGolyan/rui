@@ -1513,13 +1513,17 @@ pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []co
                 try blockDeltaFrame(writer, index, "text_delta", "text", text);
             },
             .reasoning => |bag| {
-                const read: codec_abi.Bag = try .read(arena, bag);
-                if (std.mem.eql(u8, read.type, "redacted_thinking")) {
-                    try std.json.Stringify.value(read.value, .{}, writer);
+                // Written back from its parsed value, the bag stays on one line and cannot split the event.
+                const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bag, .{}) catch |err|
+                    return if (err == error.OutOfMemory) error.OutOfMemory else error.ForeignReasoning;
+                if (value != .object) return error.ForeignReasoning;
+                const kind = try bagText(value, "type");
+                if (std.mem.eql(u8, kind, "redacted_thinking")) {
+                    try std.json.Stringify.value(value, .{}, writer);
                     try writer.writeAll("}\n\n");
-                } else if (std.mem.eql(u8, read.type, "thinking")) {
-                    const thinking = try read.text("thinking") orelse return error.ForeignReasoning;
-                    const signature = try read.text("signature") orelse return error.ForeignReasoning;
+                } else if (std.mem.eql(u8, kind, "thinking")) {
+                    const thinking = try bagText(value, "thinking");
+                    const signature = try bagText(value, "signature");
                     try writer.writeAll("{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n");
                     if (thinking.len != 0) try blockDeltaFrame(writer, index, "thinking_delta", "thinking", thinking);
                     try blockDeltaFrame(writer, index, "signature_delta", "signature", signature);
@@ -1539,6 +1543,11 @@ pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []co
     }
     try writer.print("data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\",\"stop_sequence\":null}}}}\n\n", .{if (calls) "tool_use" else "end_turn"});
     try writer.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+}
+
+fn bagText(bag: std.json.Value, name: []const u8) error{ForeignReasoning}![]const u8 {
+    const member = bag.object.get(name) orelse return error.ForeignReasoning;
+    return if (member == .string) member.string else error.ForeignReasoning;
 }
 
 fn blockDeltaFrame(writer: *std.Io.Writer, index: usize, kind: []const u8, member: []const u8, text: []const u8) std.Io.Writer.Error!void {
