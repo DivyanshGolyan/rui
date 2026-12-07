@@ -472,7 +472,7 @@ fn modalFocus(raw: *anyopaque) bool {
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     const pick = self.menu.drawnPick() orelse return false;
-    return self.app_hooks.root.input.field == .input and !self.app_consent.asking() and self.input.composition().bytes.len != 0 and self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
+    return !self.app_consent.asking() and self.input.composition().bytes.len != 0 and self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
 }
 
 fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input.zig").Target).len]Root.Candidate) Root.Projection {
@@ -1475,7 +1475,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input.invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
-        if (!self.panel.covers(self.app_info.standaloneOpen()) and !self.app_hooks.root.input.layer.settingsOpen())
+        if (!self.panel.covers(self.app_info.standaloneOpen()) and !self.app_hooks.root.input.settingsOpen())
             try ctx.requestFocus(self.app_card.widget());
         ctx.redraw = true;
     };
@@ -1557,7 +1557,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
-    const keyboard = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.panel.covers(self.app_info.standaloneOpen()) and self.app_hooks.root.input.field == .input;
+    const keyboard = self.app_hooks.root.input.draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());
     self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
@@ -1600,7 +1600,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
         .caps = caps,
-        .footer_focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null,
+        .footer_focus = self.app_hooks.root.input.mainField(),
         .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
         .activity = .{
             .live = View.Live.init(self.live.calls),
