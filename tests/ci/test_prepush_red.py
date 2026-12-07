@@ -307,7 +307,7 @@ AssertionError
             self.assertTrue(self.plan()[0])
         self.assertIn("git/ref/heads/feature/red", self.calls.read_text())
 
-    def test_default_quick_plan_and_receipts_include_red_and_reject_failures(self):
+    def test_default_quick_record_a_zig_red_but_leave_its_rerun_to_pr_ci(self):
         self.configure(log="error: 'store.test.foo' failed\n")
         receipt_path = self.directory / "receipt"
         actual_run = subprocess.run
@@ -325,18 +325,22 @@ AssertionError
                     patch("sys.argv", ["prepush.py", *mode]), redirect_stdout(io.StringIO()), \
                     self.assertRaises(SystemExit) as result:
                 prepush.main()
-            self.assertEqual(result.exception.code, 1)
-            self.assertEqual(len(commands), 1)
-            commands.clear()
+            self.assertEqual(result.exception.code, 0)
+            self.assertEqual(commands, [], "default feedback compiles no Zig")
             receipt = json.loads(receipt_path.read_text())
-            self.assertEqual(receipt["results"][0]["exit"], 1)
+            self.assertIn("PR CI re-runs it", receipt["results"][0]["skipped"])
             self.assertTrue(receipt["red"]["runs"])
-        with patch.object(prepush, "changed_paths", return_value=([], "base")), \
-                patch("sys.argv", ["prepush.py", "--plan"]), redirect_stdout(io.StringIO()) as out:
-            with self.assertRaises(SystemExit) as result:
-                prepush.main()
-        self.assertEqual(result.exception.code, 0)
-        self.assertIn("-Dtest-filter=store.test.foo", json.loads(out.getvalue())["checks"][0]["command"])
+        plans = {}
+        with patch.object(prepush, "changed_paths", return_value=([], "base")):
+            for mode in ("default", "--full"):
+                with patch("sys.argv", ["prepush.py", "--plan", *([mode] if mode != "default" else [])]), \
+                        redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as result:
+                    prepush.main()
+                self.assertEqual(result.exception.code, 0)
+                plans[mode] = json.dumps(json.loads(out.getvalue())["checks"])
+        self.assertIn("a Zig build: PR CI re-runs it", plans["default"])
+        self.assertNotIn("-Dtest-filter=store.test.foo", plans["default"])
+        self.assertIn("-Dtest-filter=store.test.foo", plans["--full"])
 
     def test_new_red_invalidates_a_previously_green_receipt(self):
         receipt_path = self.directory / "receipt"
@@ -354,7 +358,8 @@ AssertionError
                 patch.object(prepush, "pushed_key", return_value=("tree", str(self.directory / "cache"))), \
                 patch.object(prepush.subprocess, "run", side_effect=execute), \
                 patch.object(prepush, "checks", return_value=[("probe", ["true"])]), redirect_stdout(io.StringIO()):
-            for conclusion, calls in (("success", 1), ("failure", 3), ("failure", 3)):
+            # A new red reruns the probe (its receipt no longer covers the push); the Zig red itself is PR CI's.
+            for conclusion, calls in (("success", 1), ("failure", 2), ("failure", 2)):
                 self.configure(run=dict(RUN, conclusion=conclusion), log="error: 'store.test.foo' failed\n")
                 with patch.dict(os.environ, environ), patch("sys.argv", ["prepush.py", "--quick"]), \
                         self.assertRaises(SystemExit) as result:
