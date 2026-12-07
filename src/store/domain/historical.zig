@@ -186,6 +186,9 @@ pub const HistoricalToolResult = struct {
 
 pub const RequestPage = struct {
     binding: AttemptBinding,
+    /// Set when this rebuilds a request already sent, from the frozen inputs its Operation kept, rather than the one an Attempt
+    /// is about to send. The number is the reader's own, unique among replays at once, and names the replay's scratch file.
+    replay: ?u64 = null,
     read: ?*Read = null,
     active: bool = true,
     readers: usize = 0,
@@ -344,6 +347,11 @@ pub const RequestPage = struct {
 
     pub fn open(self: *RequestPage, binding: AttemptBinding) void {
         self.* = .{ .binding = binding };
+    }
+
+    /// Opens the request `binding`'s Operation sent, whatever has happened to the Operation since.
+    pub fn openReplay(self: *RequestPage, binding: AttemptBinding, reader: u64) void {
+        self.* = .{ .binding = binding, .replay = reader };
     }
 
     pub fn nextEntryStep(self: *RequestPage, after_position: u64, bytes_left: *usize, items_left: *usize) !EntryProgress {
@@ -992,7 +1000,10 @@ pub const SettingsRead = struct {
 
     pub fn settle(read: *SettingsRead) !void {
         const view = read.view;
-        _ = try model_settlement_domain.attemptKindOf(read.standing, view.binding);
+        if (view.replay != null) {
+            const row = read.standing orelse return error.StaleAttemptBinding;
+            if (row.turn_id != view.binding.turn_id) return error.StaleAttemptBinding;
+        } else _ = try model_settlement_domain.attemptKindOf(read.standing, view.binding);
         if (!try read.count.found()) return error.CorruptStore;
         if (read.first) {
             try read.sources.finish();
