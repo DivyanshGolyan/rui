@@ -725,18 +725,13 @@ class CandidatePlanTest(unittest.TestCase):
             'upgrade-integration', 'test-logic', 'test-native'}),
         'slow fixture owner': (['src/Upgrade.zig'], {'deep-modules', 'upgrade-integration'}),
         'core owning no fixture': (['src/request_encoding.zig'], {'deep-modules', 'test-logic', 'test-native'}),
-        'core owning one fixture': (['src/session_skills.zig'], {'deep-modules', 'skills-integration', 'test-native'}),
         'Host source under check': (['src/wire_version.zig'], {'deep-modules', 'test-logic', 'test-native'}),
         'measurement own file': (['tests/qualification/call-classification/main.go'], {'measurement-check'}),
         'measurement non-own file': (['build/measurement.zig'], set()),
         'mysql wire own file': (['tests/integration/mysql_wire_test.zig'], {'mysql-wire-integration', 'test-logic'}),
         'mysql wire non-own file': (['src/store/wire/mysql_connection.zig'],
                                     {'deep-modules', 'test-logic', 'test-native', 'test-store'}),
-        'core owning many fixtures (Mac path)': (['src/client.zig'], {'deep-modules',
-            'activity-integration', 'admission-integration', 'cli-image-integration', 'control-integration',
-            'conversation-page-integration',
-            'host-status-integration', 'host-stop-integration', 'human-cli-integration', 'request-wait-integration',
-            'session-list-integration', 'test-logic', 'test-native'}),
+        'core with no fixture owner (Mac path)': (['src/client.zig'], {'deep-modules', 'test-logic', 'test-native'}),
     }
 
     _vaxis_before = (ROOT / 'build.zig.zon').read_text()

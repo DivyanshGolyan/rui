@@ -214,6 +214,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ inputs.promotion-head }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
       - name: Retain the Host memory table
         # Written even when the gate fails, so the failing scenario and its runs are on record.
@@ -430,7 +431,7 @@ jobs:
           retention-days: 30
       - name: Fetch main's fixture reach map
         # tests/ci/fixture_reach.py: what each fixture ran, recorded daily on main. Without one,
-        # selection uses its file rules alone.
+        # selection runs every fixture for a Zig source edit.
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -454,7 +455,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
           options=()
           if [ "$EVENT_NAME" = pull_request ]; then options+=(--pr-screens); fi
-          if [ -f "${RUNNER_TEMP:-}/fixture-reach.json" ]; then options+=(--reach "$RUNNER_TEMP/fixture-reach.json"); fi
+          options+=(--reach "${RUNNER_TEMP:-}/fixture-reach.json")
           python3 tests/ci/select_tests.py --base "$BASE" --phase review "${options[@]}" > selection.json
           cat selection.json
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
@@ -1044,6 +1045,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   cache_execution:
     # Admission requires Linux when cache policy changes; promotion adds macOS.
@@ -1139,6 +1141,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   linux_suites:
     name: linux suites (${{ matrix.name }})
@@ -1288,6 +1291,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
       - name: Existing Linux measurement-tool checks, not resource qualification
         if: ${{ needs.plan.outputs.linux_memory == 'true' && contains(matrix.targets, 'test-logic') }}
@@ -1426,6 +1430,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   macos:
     # Keep the existing required status. A failed/cancelled matrix member must
