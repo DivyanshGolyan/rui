@@ -385,7 +385,7 @@ pub fn inspectSession(a: *ReadAccess, session_ref: []const u8, observation: *Ses
         return;
     }
     try configuration_domain.checkSaved(&current);
-    const policy = model_capability.compactionPolicy(current.model.slice(), codecs.compacts(current.codec), current.compaction_trigger, current.output_reservation);
+    const policy = model_capability.compactionPolicy(current.model.slice(), configuration_domain.compacts(&current), current.compaction_trigger, current.output_reservation);
     observation.* = .{
         .found = true,
         .revision = current.revision,

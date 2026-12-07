@@ -1,6 +1,7 @@
 const std = @import("std");
 const Translator = @import("translate_c").Translator;
 const darwin = @import("darwin.zig");
+const code_digest = @import("../src/code_digest.zig");
 
 pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool) void {
     configureOptions(b, compile, enabled, "");
@@ -13,6 +14,9 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
     options.addOption([]const u8, "fixture_reach_prefix", reach_prefix);
     const statements = rsqlTable(b);
     options.addOption([]const u8, "rsql_inputs", statements.inputs);
+    const keys = rsqlKeys(b);
+    options.addOption([]const u8, "rsql_checker", keys.checker);
+    options.addOption([]const u8, "rsql_schema", keys.schema);
     options.addOption(bool, "rsql_collect", statements.collect);
     compile.root_module.addOptions("build_options", options);
 }
@@ -52,6 +56,102 @@ pub const rsql_table_inputs = [_][]const u8{
     "src/store/corpus_schema.zig",
 };
 
+/// The statement table's keys. `checker` digests the code the comptime statement check runs: rsql.zig,
+/// schema.zig and every file they import outside tests, less catalog.zig (each table a statement reads keys
+/// that statement itself) and migrations.zig (only the schema block renders steps). `schema` digests the
+/// same walk through both, for the rendered schema.
+/// Comments and tests move neither (src/code_digest.zig).
+const RsqlKeys = struct { checker: []const u8, schema: []const u8 };
+var rsql_keys: ?RsqlKeys = null;
+
+fn rsqlKeys(b: *std.Build) RsqlKeys {
+    if (rsql_keys) |known| return known;
+    const roots = [_][]const u8{ "src/store/rsql.zig", "src/store/schema.zig" };
+    rsql_keys = .{
+        .checker = codeKey(b, &roots, &.{ "src/store/rsql_table.zig", "src/store/catalog.zig", "src/store/migrations.zig" }),
+        .schema = codeKey(b, &roots, &.{"src/store/rsql_table.zig"}),
+    };
+    return rsql_keys.?;
+}
+
+/// Digests the code of `roots` and everything they use outside tests: the `.zig` files they import, the
+/// files they embed and the named modules in `modules`, leaving out `stops` and what only they import.
+/// Any other named module fails the build, so a new input cannot leave the key unchanged.
+fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8) []const u8 {
+    const Files = struct {
+        b: *std.Build,
+        stops: []const []const u8,
+        dir: []const u8 = "",
+        /// Each path, and whether it is Zig code (hashed by token) or bytes (hashed whole).
+        paths: std.StringArrayHashMapUnmanaged(bool) = .empty,
+
+        pub fn add(files: *@This(), input: code_digest.Input) !void {
+            const path, const code = switch (input) {
+                .file => |relative| .{ try std.fs.path.resolveAllocPosix(files.b.allocator, &.{ files.dir, relative }), true },
+                .embed => |relative| .{ try std.fs.path.resolveAllocPosix(files.b.allocator, &.{ files.dir, relative }), false },
+                .module => |name| for (rsql_key_modules) |module| {
+                    if (std.mem.eql(u8, module[0], name)) break .{ module[1], module[2] };
+                } else std.debug.panic("{s} imports module \"{s}\", which build/product.zig rsql_key_modules does not name", .{ files.dir, name }),
+            };
+            if (path.len != 0 and !isStop(path, files.stops)) try files.paths.put(files.b.allocator, path, code);
+        }
+    };
+    var files: Files = .{ .b = b, .stops = stops };
+    for (roots) |root| files.add(.{ .file = root }) catch @panic("OOM");
+    var sources: std.ArrayList([:0]const u8) = .empty;
+    while (sources.items.len < files.paths.count()) {
+        const path = files.paths.keys()[sources.items.len];
+        const source = b.root.root_dir.handle.readFileAllocOptions(b.graph.io, b.pathJoin(&.{ b.root.sub_path, path }), b.allocator, .limited(64 * 1024 * 1024), .of(u8), 0) catch
+            std.debug.panic("cannot read statement table key input {s}", .{path});
+        sources.append(b.allocator, source) catch @panic("OOM");
+        if (!files.paths.values()[sources.items.len - 1]) continue;
+        files.dir = std.fs.path.dirnamePosix(path) orelse "";
+        code_digest.eachImport(&files, source) catch @panic("OOM");
+    }
+    const order = b.allocator.alloc(usize, sources.items.len) catch @panic("OOM");
+    for (order, 0..) |*slot, at| slot.* = at;
+    std.mem.sort(usize, order, files.paths.keys(), pathBefore);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for (order) |at| {
+        hash.update(files.paths.keys()[at]);
+        hash.update(&.{0});
+        if (files.paths.values()[at]) code_digest.hashCode(&hash, sources.items[at]) else hash.update(sources.items[at]);
+        hash.update(&.{0});
+    }
+    const digest = hash.finalResult();
+    return b.fmt("{x}", .{digest[0..16]});
+}
+
+/// The named modules the statement table's key walk may meet: the file that stands for each (empty for the
+/// compiler's own and for build options, whose values never change a statement), and whether that file is Zig code to walk. A dependency's bindings stand as build.zig.zon,
+/// whose hash moves when the dependency does.
+const rsql_key_modules = [_]struct { []const u8, []const u8, bool }{
+    .{ "std", "", false },
+    .{ "builtin", "", false },
+    .{ "build_options", "", false },
+    .{ "url", "src/url.zig", true },
+    .{ "sqlite", "build.zig.zon", false },
+};
+
+fn isStop(path: []const u8, stops: []const []const u8) bool {
+    for (stops) |stop| if (std.mem.eql(u8, path, stop)) return true;
+    return false;
+}
+
+fn pathBefore(paths: []const []const u8, a: usize, b: usize) bool {
+    return std.mem.lessThan(u8, paths[a], paths[b]);
+}
+
+/// The Store format number declared in src/store/schema.zig, read as text: importing schema.zig
+/// into the build script would compile its whole comptime schema there.
+pub fn schemaVersion(b: *std.Build) u32 {
+    const source = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "src/store/schema.zig" }), b.allocator, .limited(64 * 1024 * 1024)) catch
+        std.debug.panic("cannot read src/store/schema.zig", .{});
+    const prefix = "\npub const schema_version: u32 = ";
+    const start = (std.mem.indexOf(u8, source, prefix) orelse std.debug.panic("src/store/schema.zig declares no schema_version", .{})) + prefix.len;
+    const end = std.mem.indexOfScalarPos(u8, source, start, ';') orelse std.debug.panic("src/store/schema.zig: unterminated schema_version", .{});
+    return std.fmt.parseInt(u32, source[start..end], 10) catch std.debug.panic("src/store/schema.zig: schema_version is not a number", .{});
+}
 const store_migrations = @import("../src/store/migrations.zig");
 
 /// The Store format number: the format the last migration step reaches (src/store/schema.zig derives it alike).
