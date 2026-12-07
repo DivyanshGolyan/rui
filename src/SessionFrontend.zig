@@ -864,7 +864,7 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .rejected = held != null and held.?.state == .rejected,
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owing() or !self.firstReady(),
-        .preparing = self.app_consent.ready() != null or (self.reader.thread != null and self.job.request.phase == .permission),
+        .preparing = self.app_consent.preparing() or (self.reader.thread != null and self.job.request.phase == .permission),
         .submitting = self.submission.intent != null or self.submission.messageHeld(),
     };
 }
@@ -1002,7 +1002,7 @@ fn follow(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
 }
 
 fn leaveFacts(self: *const Self) departure.Presence.Facts {
-    const action = self.screen.action_view != null or self.live.work.first_action != null or self.app_consent.ready() != null;
+    const action = self.screen.action_view != null or self.live.work.first_action != null or self.app_consent.preparing();
     return .{
         .held = if (self.submission.view()) |submission| submission.state else null,
         .published = !self.firstPending() and self.submission.published(),
@@ -1438,7 +1438,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
     const held = self.upgradeHeld() or self.hostHeld();
     if (held) self.app_consent.apply(.held);
     if (self.app_consent.request) |request| if (held or self.live.work.first_action != request) {
-        self.app_consent.withdraw();
+        self.app_consent.apply(.withdraw);
         self.screen.withdrawAction();
         self.app_input.permission = null;
         try ctx.requestFocus(self.app_input.composer.widget());
@@ -2915,7 +2915,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
     }
     if (self.hostHeld()) return .{ .phase = .waiting, .changed = changed };
     try self.startQueuedCommand();
-    if (self.reader.thread == null and self.app_consent.ready() == null) if (try self.nextRead(prefetch)) |next| switch (next) {
+    if (self.reader.thread == null and !self.app_consent.preparing()) if (try self.nextRead(prefetch)) |next| switch (next) {
         .reveal => |key| {
             const job = self.freeze(.fill);
             job.request.feed_read = .fill_below;
@@ -3389,7 +3389,7 @@ fn showRecalled(self: *Self) !void {
 fn settledView(self: *const Self) bool {
     const screen = self.screen;
     return screen.view == .feed and screen.anchor.following() and screen.action_view == null and self.live.work.first_action == null and
-        self.app_consent.ready() == null and !self.commandActive();
+        !self.app_consent.preparing() and !self.commandActive();
 }
 
 /// A message or tool output the user asked to open, or an Activity to reveal, from the ask to the
@@ -4035,7 +4035,7 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
     try std.testing.expectEqual(.deny, held.self.app_consent.highlight);
     try std.testing.expect(held.screen.action_view != null);
-    held.self.app_consent.withdraw();
+    held.self.app_consent.apply(.withdraw);
     held.self.app_input.permission = null;
     held.screen.withdrawAction();
     try std.testing.expectEqualDeep(key, (try held.self.nextRead(.allow_margin)).?.reveal);
@@ -5120,7 +5120,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
         try std.testing.expect(!held.self.app_content.selectionHeld());
         try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
-        held.self.app_consent.withdraw();
+        held.self.app_consent.apply(.withdraw);
         held.self.app_input.permission = null;
         held.self.panel.open = false;
         held.self.app_info.closeStandaloneChoice();
@@ -5171,7 +5171,7 @@ test "Session deadlines advance only the live document surface and expire hidden
             .settings => held.root.input.layer = .settings,
             .replacement => held.screen.browsing.clear(),
             .withdrawal => {
-                self.app_consent.withdraw();
+                self.app_consent.apply(.withdraw);
                 self.app_input.permission = null;
                 held.screen.withdrawAction();
             },
@@ -6273,7 +6273,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try self.settleReader();
     try std.testing.expect(self.presence == .here);
     try std.testing.expect(self.reading.diagnostic.owing() == null);
-    try std.testing.expect(self.app_consent.ready() == null);
+    try std.testing.expect(!self.app_consent.preparing());
     try std.testing.expect(self.job.result.action == null);
     try std.testing.expect(!self.sendFacts().preparing);
     try std.testing.expect(!held.self.app_consent.asking());
@@ -6961,7 +6961,7 @@ test "an Upgrade's hold shows no permission card and sends no decision, shown or
         }
         held.upgrade = heldUpgrade(hold, .{ .reobserving, .blocked });
         if (ticked) try held.settle();
-        if (ticked) try std.testing.expect(self.app_input.permission == null and !self.app_consent.asking() and self.app_consent.ready() == null);
+        if (ticked) try std.testing.expect(self.app_input.permission == null and !self.app_consent.asking() and !self.app_consent.preparing());
         try stepKeys(held, "\r");
         try std.testing.expect(self.submission.view() == null and self.submission.task.thread == null);
         try held.settle();
@@ -11865,7 +11865,7 @@ test "App Session palette refuses clicks on stale drafts closed lists and during
     held.self.app_consent.adopt(41);
     try widget_.handleEvent(&events, click);
     try std.testing.expectEqualStrings("/ren", held.self.input.composition().bytes);
-    held.self.app_consent.withdraw();
+    held.self.app_consent.apply(.withdraw);
     held.self.menu.shown.?.close();
     try widget_.handleEvent(&events, click);
     try std.testing.expectEqualStrings("/ren", held.self.input.composition().bytes);
