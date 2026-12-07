@@ -50,6 +50,7 @@ pub const ItemJson = struct {
         pub const instruction = .{ "{\"turn\":", H.optional_id, ",\"revision\":", H.optional_id, ",\"content\":", H{ .json = protocol.AvailableContentJson }, "}" };
         pub const agents_md = .{ "{\"turn\":\"", H.decimal, "\",\"content\":", H{ .json = protocol.AvailableContentJson }, "}" };
         pub const skill = .{ "{\"admission\":\"", H.decimal, "\",\"turn\":\"", H.decimal, "\",\"ordinal\":\"", H.decimal, "\",\"name\":", H{ .string = skill_reference.max_name_bytes }, ",\"content\":", H{ .json = protocol.AvailableContentJson }, "}" };
+        pub const reasoning = .{ "{\"operation\":\"", H.decimal, "\",\"part\":\"", H{ .tag = Item.ReasoningPart }, "\",\"content\":", H{ .json = protocol.AvailableContentJson }, "}" };
         pub const compacted = .{ "{\"operation\":\"", H.decimal, "\",\"dropped\":\"", H.decimal, "\"}" };
         pub const model_call = .{ "{\"operation\":\"", H.decimal, "\",\"model\":", H{ .string = protocol.max_model_bytes }, ",\"served_model\":", H{ .optional_string = protocol.max_model_bytes }, ",\"input_tokens\":", H.optional_id, ",\"output_tokens\":", H.optional_id, ",\"cached_tokens\":", H.optional_id, ",\"latency_ms\":", H.optional_id, ",\"first_event_ms\":", H.optional_id, ",\"status\":", H{ .string = protocol.max_code_bytes }, ",\"attempts\":\"", H.decimal, "\"}" };
     };
@@ -81,6 +82,7 @@ pub const ItemJson = struct {
             .instruction => |instruction| try writeShape(out, value_shapes.instruction, .{ instruction.turn, instruction.revision, protocol.AvailableContentJson{ .value = instruction.content } }),
             .agents_md => |agents_md| try writeShape(out, value_shapes.agents_md, .{ agents_md.turn, protocol.AvailableContentJson{ .value = agents_md.content } }),
             .skill => |skill| try writeShape(out, value_shapes.skill, .{ skill.admission, skill.turn, skill.ordinal, skill.name.slice(), protocol.AvailableContentJson{ .value = skill.content } }),
+            .reasoning => |reasoning| try writeShape(out, value_shapes.reasoning, .{ reasoning.operation, reasoning.part, protocol.AvailableContentJson{ .value = reasoning.content } }),
             .compacted => |compacted| try writeShape(out, value_shapes.compacted, .{ compacted.operation, compacted.dropped }),
             .model_call => |call| try writeShape(out, value_shapes.model_call, .{ call.operation, call.model.slice(), if (call.served_model) |model| model.slice() else null, call.input_tokens, call.output_tokens, call.cached_tokens, call.latency_ms, call.first_event_ms, call.status.slice(), call.attempts }),
             .assistant => |assistant| try writeShape(out, value_shapes.assistant, .{ protocol.AvailableContentJson{ .value = assistant.content }, assistant.final }),

@@ -33,7 +33,7 @@ Proposal metadata grants no authorization: an approval binds the freshly inspect
 
 ### Public Session activity
 
-Session activity is a separate projection, not Conversation repurposed as an inventory, with one row kind per `Kind` in `src/activity_read.zig`: `admission` (a person's or script's Message), `received` (a sourced input), `user`, `assistant`, `call`, `tool_result`, `hosted_call`, `turn_ended`, `stop`, `approval_requested`, `session_changed`, `compacted`, `model_call`, `instruction`, `skill` and `agents_md`.
+Session activity is a separate projection, not Conversation repurposed as an inventory, with one row kind per `Kind` in `src/activity_read.zig`: `admission` (a person's or script's Message), `received` (a sourced input), `user`, `assistant`, `call`, `tool_result`, `hosted_call`, `turn_ended`, `stop`, `approval_requested`, `session_changed`, `compacted`, `model_call`, `instruction`, `skill`, `agents_md` and `reasoning` (one readable summary or reasoning-text part; encrypted reasoning has no row).
 
 The `session_changed` row for `instructions` stays beside the `instruction` row: configuring the text and giving it to a Turn are two facts at two positions.
 Instruction, skill and AGENTS.md text are public; a private or inconsistent entry fences like assistant text.
