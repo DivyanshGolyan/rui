@@ -399,7 +399,9 @@ const base_revision_join_sql = " LEFT JOIN session_revision base_revision ON bas
 
 pub const context_changed = rsql.Read(.{
     .sql = "WITH context_session AS (SELECT ?1 AS session_ref,?2 AS boundary)," ++ baseCteSql("context.session_ref", "context.boundary") ++ ",since AS (SELECT " ++ changedSinceBaseSql("context.session_ref", "context.boundary") ++ " AS changed FROM context_session context) SELECT since.changed," ++ base_columns_sql ++
-        "," ++ replay_wire.operationBindingSql("request_revision") ++ " FROM since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
+        "," ++ replay_wire.operationBindingSql("request_revision") ++ "," ++
+        configuration_domain.compactionInstructionsSql("request_operation.session_ref", "request_operation.settings_revision") ++ " IS NOT NULL AS host_compacts" ++
+        " FROM since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
         " LEFT JOIN model_operation request_operation ON request_operation.session_ref=?1 AND request_operation.admission_position=?2" ++
         " LEFT JOIN session_revision request_revision ON request_revision.session_ref=request_operation.session_ref AND request_revision.revision=request_operation.settings_revision",
     .Args = struct { session: []const u8, boundary: u64 },
@@ -413,6 +415,7 @@ pub const context_changed = rsql.Read(.{
         provider: connection.Name,
         codec: provider_name.Codec,
         model: Bounded(model_capability.max_model_bytes),
+        host_compacts: bool,
     },
     .cardinality = .one,
 });

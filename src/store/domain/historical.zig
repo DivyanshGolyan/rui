@@ -28,6 +28,8 @@ const Mapped = @import("../../os/pages.zig").Mapped;
 const model_settlement_domain = @import("model_settlement.zig");
 const skills_domain = @import("skills.zig");
 const history_floor_domain = @import("history_floor.zig");
+const turn_policy = @import("../../turn_policy.zig");
+const codecs = @import("../../codecs.zig");
 const reads_domain = @import("reads.zig");
 const sourced_input = @import("sourced_input.zig");
 const rsql = @import("../rsql.zig");
@@ -109,6 +111,10 @@ pub const HistoricalSettings = struct {
     /// Set when the Host writes this Session's compactions (#1650); a compaction Operation then asks for a summary.
     compaction_instructions: ?HistoricalContent = null,
     tool_count: u64,
+
+    pub fn compactionWriter(settings: *const HistoricalSettings) ?turn_policy.Writer {
+        return turn_policy.compactionWriter(codecs.compacts(settings.codec), settings.compaction_instructions != null);
+    }
 };
 
 pub const HistoricalTool = struct {

@@ -2795,7 +2795,7 @@ fn advanceModelPreparation(
         },
         .prepared => |request| {
             owner.purpose = preparation.settings.operation;
-            owner.writer = if (preparation.settings.compaction_instructions != null) .host else .provider;
+            owner.writer = preparation.settings.compactionWriter() orelse .provider;
             owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);

@@ -446,3 +446,28 @@ test "a compaction's floor weighs compound Action Resolutions as a whole Tool Re
         try std.testing.expectEqual(@as(usize, 1), outputs);
     }
 }
+
+test "an overflow compacts on a codec that cannot only when the Session has compaction instructions" {
+    for ([_]bool{ false, true }) |instructed| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try tests.configureTestSessionAsk(&storage, "overflow-writer-config");
+        var update: @import("../../wire_request.zig").ConfigureCommand = .{};
+        try update.key.set("overflow-writer-instructions");
+        try update.session.set(session.slice());
+        if (instructed) update.configuration.compaction_instructions = try tests.testingBytesContent(&tmp, "overflow-writer-text", "Keep the ledger.");
+        defer update.removeTemporaryContent(std.testing.io) catch unreachable;
+        if (instructed) try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+        // The messages codec has no compaction of its own; only the Host can write one.
+        try store_testing.sqliteExec(storage.sqliteDatabase(), "UPDATE session_revision SET codec='anthropic-messages/1' WHERE session_ref=?1", .{session.slice()});
+        try submitTestMessage(&storage, &tmp, "overflow-writer-first", "overflow-writer-first", session.slice(), "first");
+        const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+        const next = try storage.admitNextModelAttempt(.{});
+        try std.testing.expectEqual(instructed, next != null);
+        if (next) |admitted| try std.testing.expectEqual(historical_domain.ModelOperationKind.compaction, try storage.modelOperationKind(admitted.permit.binding));
+    }
+}

@@ -460,7 +460,7 @@ pub const SettleFailure = struct {
                 if (try t.reads.floor.next(r)) return .{ .round = .floor_page };
                 return t.settle(r, t.reads.floor.room() != null);
             },
-            .context => return t.settle(r, turn_policy.recoversOverflow(.assistant_response, try model_admission_domain.contextChanged(&t.reads.context), codecs.compacts(t.reads.context.codec))),
+            .context => return t.settle(r, turn_policy.recoversOverflow(.assistant_response, try model_admission_domain.contextChanged(&t.reads.context), turn_policy.compactionWriter(codecs.compacts(t.reads.context.codec), t.reads.context.host_compacts) != null)),
         }
     }
 
