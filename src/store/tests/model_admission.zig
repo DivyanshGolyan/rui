@@ -337,6 +337,12 @@ test "production turn preserves skipped continuation preference through actual S
                         return error.Fence;
                     };
                 }
+                pub fn appLineCloses(_: *const @This()) u64 {
+                    return 0;
+                }
+                pub fn cutOffAppCall(_: *@This()) error{Fence}!bool {
+                    return false;
+                }
                 pub fn expireAppCall(self: *@This(), now_ms: u64) error{Fence}!bool {
                     return self.storage.expireAppCall(now_ms, self.faults) catch |err| {
                         self.failure = err;

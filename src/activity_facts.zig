@@ -76,7 +76,8 @@ pub const Item = struct {
                 const text = hosted.action.body();
                 break :blk if (text.len == 0) .none else .{ .hosted = text };
             },
-            .stop, .approval_requested, .session_changed, .compacted, .model_call => .none,
+            .compacted => |compacted| if (compacted.summary) |summary| .available(summary) else .none,
+            .stop, .approval_requested, .session_changed, .model_call => .none,
         };
     }
     pub const Message = struct { admission: u64, key: Bounded(idempotency_key.max_bytes), turn: ?u64, state: enum { queued, applied, excluded }, content: content_value.Available, admitted_at: u64, origin: Origin = .person };
@@ -176,7 +177,9 @@ pub const Item = struct {
     /// One readable part of a model's reasoning in Operation `operation`: a summary the provider wrote or the reasoning text itself, or `unavailable` once a database team deleted it (#2371). Encrypted reasoning has no row.
     pub const Reasoning = struct { operation: u64, part: ReasoningPart, content: content_value.Available };
     pub const ReasoningPart = enum { summary, text };
-    pub const Compacted = struct { operation: u64, dropped: u64 };
+    /// `summary` is the text the Host asked the model for when the Session had compaction instructions (#1650), or
+    /// `unavailable` once a database team deleted it; null when the provider wrote an opaque compaction.
+    pub const Compacted = struct { operation: u64, dropped: u64, summary: ?content_value.Available = null };
     pub const ModelCall = struct {
         /// The model Operation, which names the request in a request read.
         operation: u64,
@@ -189,7 +192,11 @@ pub const Item = struct {
         first_event_ms: ?u64,
         status: Bounded(outcome_code.max_bytes),
         attempts: u64,
+        /// The tools offered to the model, or null when the call offered none.
+        tools: ?ToolSet = null,
     };
+    /// A tool set's identity (tool_set.digest) and its number of tools.
+    pub const ToolSet = struct { digest: [32]u8, count: u64 };
 };
 
 pub const CallActivity = struct {

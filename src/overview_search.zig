@@ -110,7 +110,10 @@ pub const Search = struct {
             .status = switch (self.phase) {
                 .idle => .idle,
                 .loading => .loading,
-                .ready, .paging => .ready,
+                // A page can come back empty with more to read: the Host scans a slice of candidates per page.
+                // Until a row arrives or the Host says it has no more, the search is still searching.
+                .paging => if (self.count == 0) .loading else .ready,
+                .ready => .ready,
                 .building => .building,
                 .failed => .failed,
                 .unsupported => .unsupported,
@@ -369,6 +372,35 @@ fn following(query: []const u8, at: usize) usize {
     var cursor = at + 1;
     while (cursor < query.len and query[cursor] & 0xc0 == 0x80) cursor += 1;
     return cursor;
+}
+
+test "overview search says searching until the Host has nothing more, for every page shape" {
+    const row: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
+    const Case = struct { rows: []const Row, more: bool, status: Status, shown: usize, asks: bool };
+    for ([_]Case{
+        .{ .rows = &.{}, .more = true, .status = .loading, .shown = 0, .asks = true },
+        .{ .rows = &.{}, .more = false, .status = .ready, .shown = 0, .asks = false },
+        .{ .rows = &.{row}, .more = true, .status = .ready, .shown = 1, .asks = false },
+        .{ .rows = &.{row}, .more = false, .status = .ready, .shown = 1, .asks = false },
+    }) |case| {
+        var search: Search = .{};
+        _ = search.step(.{ .open = false });
+        _ = search.step(.{ .text = "match" });
+        const work = search.step(.take_work).work.?;
+        try std.testing.expectEqual(Status.loading, search.presentation().?.status);
+        const next: ?Cursor = if (case.more) try Cursor.from("next") else null;
+        try std.testing.expect(search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = case.rows, .next = next, .catching_up = false } } }).accepted);
+        const shown = search.presentation().?;
+        try std.testing.expectEqual(case.status, shown.status);
+        try std.testing.expectEqual(case.shown, shown.rows.len);
+        const asked = search.step(.take_work).work;
+        try std.testing.expectEqual(case.asks, asked != null);
+        if (asked) |continuation| {
+            try std.testing.expect(search.step(.{ .page = .{ .generation = continuation.generation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
+            try std.testing.expectEqual(Status.ready, search.presentation().?.status);
+            try std.testing.expectEqual(@as(usize, 0), search.presentation().?.rows.len);
+        }
+    }
 }
 
 test "overview search invalidates stale work and refreshes indexing snapshot" {
