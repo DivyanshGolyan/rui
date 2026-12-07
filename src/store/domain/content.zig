@@ -30,6 +30,11 @@ pub const Value = struct {
 /// Content a row names, which a database team may have deleted (#2371).
 /// A statement selects `columns` (or `textColumns`) and adds `join`; `of` or `maybe` decodes the row's
 /// `<alias>_ref`, `_length`, `_digest`, `_private` and `_form` fields.
+/// The ids of public content with these SQL expressions' digest and byte length, for an `IN`.
+pub fn publicIdsOf(comptime digest: []const u8, comptime byte_length: []const u8) []const u8 {
+    return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=" ++ byte_length ++ " AND private=0)";
+}
+
 pub const Field = union(enum) {
     present: Present,
     unavailable,

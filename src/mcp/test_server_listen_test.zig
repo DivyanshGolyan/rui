@@ -1,20 +1,24 @@
 const std = @import("std");
 const Exchange = @import("Exchange.zig");
-const http1 = @import("http1").request;
+const Transport = @import("Transport.zig");
 const post = @import("post.zig");
 const Request = @import("Request.zig");
 const Script = @import("test_server.zig");
 const Listening = Script.Listening;
 const jsonReply = Script.jsonReply;
 
+/// Waits on the exchange's client, failing after about ten seconds of no progress.
+fn wait(exchange: *Exchange, idle: *usize) !void {
+    idle.* += 1;
+    if (idle.* > 1000) return error.ConnectionLost;
+    exchange.transport.wait(10);
+}
+
 fn readUntil(exchange: *Exchange, needle: []const u8, got: []u8, length: *usize) !void {
-    var poll_fd = [_]std.c.pollfd{.{ .fd = exchange.fd, .events = 0, .revents = 0 }};
+    var idle: usize = 0;
     while (std.mem.indexOf(u8, got[0..length.*], needle) == null) {
         switch (try exchange.advance()) {
-            .waiting => {
-                poll_fd[0].events = exchange.events();
-                if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
-            },
+            .waiting => try wait(exchange, &idle),
             .head => {},
             .body => |bytes| {
                 if (length.* + bytes.len > got.len) return error.StreamTooLong;
@@ -32,15 +36,14 @@ test "EXR-78 a held subscriptions/listen stream gets a pushed list change while 
     var script: Script = .{ .reply = jsonReply(tools), .listening = &listening };
     try script.start();
     defer script.stop();
-    var address: [64]u8 = undefined;
-    const url = std.fmt.bufPrint(&address, "http://127.0.0.1:{d}/mcp", .{script.port}) catch unreachable;
-    const at = try http1.parseTarget(url);
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    const at = try transport.testingServer(script.port, "t");
 
     var bytes: [1024]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&bytes);
-    try post.writeListen(&writer, .{ .target = at, .bearer_token = "t" }, .{ .name = "rui", .version = "test" }, 1);
     var stream: Exchange = undefined;
-    try stream.init(at, writer.buffered());
+    try subscribe(at, 1, &bytes, &stream);
     defer stream.deinit();
     var got: [2048]u8 = undefined;
     var length: usize = 0;
@@ -50,17 +53,16 @@ test "EXR-78 a held subscriptions/listen stream gets a pushed list change while 
 
     var list_bytes: [1024]u8 = undefined;
     var list_writer: std.Io.Writer = .fixed(&list_bytes);
-    try post.writeList(&list_writer, .{ .target = at, .bearer_token = "t" }, .{ .name = "rui", .version = "test" }, 5, null);
+    const list = try post.writeList(&list_writer, at.bearer_token, .{ .name = "rui", .version = "test" }, 5, null);
     var request: Request = undefined;
     var buffer: [256]u8 = undefined;
-    try request.init(at, list_writer.buffered(), 5, &buffer);
+    try request.init(at, list, 5, &buffer);
     defer request.deinit();
-    var poll_fd = [_]std.c.pollfd{.{ .fd = request.fd(), .events = 0, .revents = 0 }};
+    var idle: usize = 0;
     const outcome = while (true) {
         const next = try request.advance();
         if (next != .waiting) break next;
-        poll_fd[0].events = request.events();
-        if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
+        try wait(&request.exchange, &idle);
     };
     try std.testing.expectEqualStrings("{\"tools\":[]}", outcome.answered.result);
 
@@ -68,30 +70,21 @@ test "EXR-78 a held subscriptions/listen stream gets a pushed list change while 
     listening.finish();
 }
 
-fn subscribe(at: http1.Target, id: u64, bytes: *[1024]u8, stream: *Exchange) !void {
+fn subscribe(at: Transport.Server, id: u64, bytes: *[1024]u8, stream: *Exchange) !void {
     var writer: std.Io.Writer = .fixed(bytes);
-    try post.writeListen(&writer, .{ .target = at, .bearer_token = "t" }, .{ .name = "rui", .version = "test" }, id);
-    try stream.init(at, writer.buffered());
+    try stream.init(at, try post.writeListen(&writer, at.bearer_token, .{ .name = "rui", .version = "test" }, id));
 }
 
 fn expectConnectionEnd(exchange: *Exchange) !void {
-    var poll_fd = [_]std.c.pollfd{.{ .fd = exchange.fd, .events = 0, .revents = 0 }};
+    var idle: usize = 0;
     while (true) {
         const event = exchange.advance() catch return;
         switch (event) {
-            .waiting => {
-                poll_fd[0].events = exchange.events();
-                if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
-            },
+            .waiting => try wait(exchange, &idle),
             .head, .body => {},
             .end => return error.ChunkedEndAfterDrop,
         }
     }
-}
-
-fn targetOf(script: *const Script, address: *[64]u8) !http1.Target {
-    const url = std.fmt.bufPrint(address, "http://127.0.0.1:{d}/mcp", .{script.port}) catch unreachable;
-    return http1.parseTarget(url);
 }
 
 test "EXR-82 a finished listen stream sends its completion result and then the chunked end" {
@@ -99,8 +92,10 @@ test "EXR-82 a finished listen stream sends its completion result and then the c
     var script: Script = .{ .reply = jsonReply("{}"), .listening = &listening };
     try script.start();
     defer script.stop();
-    var address: [64]u8 = undefined;
-    const at = try targetOf(&script, &address);
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    const at = try transport.testingServer(script.port, "t");
 
     var request: [1024]u8 = undefined;
     var stream: Exchange = undefined;
@@ -112,14 +107,11 @@ test "EXR-82 a finished listen stream sends its completion result and then the c
 
     listening.finish();
     try readUntil(&stream, "\"resultType\":\"complete\"", &got, &length);
-    var poll_fd = [_]std.c.pollfd{.{ .fd = stream.fd, .events = 0, .revents = 0 }};
+    var idle: usize = 0;
     while (true) {
         switch (try stream.advance()) {
             .end => break,
-            .waiting => {
-                poll_fd[0].events = stream.events();
-                if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
-            },
+            .waiting => try wait(&stream, &idle),
             .head, .body => {},
         }
     }
@@ -130,8 +122,10 @@ test "EXR-83 a dropped listen stream ends for the client without a chunked end" 
     var script: Script = .{ .reply = jsonReply("{}"), .listening = &listening };
     try script.start();
     defer script.stop();
-    var address: [64]u8 = undefined;
-    const at = try targetOf(&script, &address);
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    const at = try transport.testingServer(script.port, "t");
 
     var request: [1024]u8 = undefined;
     var stream: Exchange = undefined;
@@ -150,22 +144,21 @@ test "EXR-84 a subscribe the server refuses with 405 gets that status and holds 
     var script: Script = .{ .reply = jsonReply("{}"), .listening = &listening };
     try script.start();
     defer script.stop();
-    var address: [64]u8 = undefined;
-    const at = try targetOf(&script, &address);
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    const at = try transport.testingServer(script.port, "t");
 
     var request: [1024]u8 = undefined;
     var stream: Exchange = undefined;
     try subscribe(at, 1, &request, &stream);
     defer stream.deinit();
-    var poll_fd = [_]std.c.pollfd{.{ .fd = stream.fd, .events = 0, .revents = 0 }};
+    var idle: usize = 0;
     var status: u16 = 0;
     while (status == 0) {
         switch (try stream.advance()) {
             .head => |head| status = head.status,
-            .waiting => {
-                poll_fd[0].events = stream.events();
-                if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
-            },
+            .waiting => try wait(&stream, &idle),
             .body, .end => return error.StreamEnded,
         }
     }
@@ -178,8 +171,10 @@ test "EXR-85 an acknowledgment whose filter drops toolsListChanged says so on th
     var script: Script = .{ .reply = jsonReply("{}"), .listening = &listening };
     try script.start();
     defer script.stop();
-    var address: [64]u8 = undefined;
-    const at = try targetOf(&script, &address);
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    const at = try transport.testingServer(script.port, "t");
 
     var request: [1024]u8 = undefined;
     var stream: Exchange = undefined;
@@ -198,8 +193,10 @@ test "EXR-86 a second listen subscribe closes the first stream and the pushes re
     var script: Script = .{ .reply = jsonReply("{}"), .listening = &listening };
     try script.start();
     defer script.stop();
-    var address: [64]u8 = undefined;
-    const at = try targetOf(&script, &address);
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    const at = try transport.testingServer(script.port, "t");
 
     var first_request: [1024]u8 = undefined;
     var first: Exchange = undefined;

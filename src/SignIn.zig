@@ -1,4 +1,5 @@
 const std = @import("std");
+const authorize_core = @import("oauth/authorize.zig");
 const Caps = @import("terminal.zig").Caps;
 const provider_route = @import("provider_route.zig");
 const vaxis = @import("vaxis");
@@ -10,7 +11,6 @@ const host_start = @import("host_start.zig");
 const codex_auth = @import("codex_auth.zig");
 const provider_login = @import("provider_login.zig");
 const plan_login = @import("chatgpt_plan_login.zig");
-const plan_wire = @import("chatgpt_plan_wire.zig");
 const pages = @import("os/pages.zig");
 const preferences = @import("preferences.zig");
 const selection = @import("new_session_selection.zig");
@@ -50,7 +50,7 @@ pub const Edit = union(enum) { append: []const u8, erase, confirm, clear };
 
 pub const Browser = struct {
     link: @import("bounded.zig").Bounded(plan_login.max_link_bytes),
-    entry: [plan_wire.max_request_line_bytes]u8,
+    entry: [authorize_core.max_request_line_bytes]u8,
     len: usize,
     confirmed: usize,
     overflow: bool,

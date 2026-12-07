@@ -10,6 +10,7 @@
 #include <libproc.h>
 #include <sys/event.h>
 #else
+#include <sys/epoll.h>
 #include <sys/syscall.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -91,6 +92,76 @@ int rui_bash_exit_watch(pid_t pid) {
     long watch = syscall(SYS_pidfd_open, pid, 0);
     return watch < 0 ? -errno : (int)watch;
 #endif
+}
+
+/* One descriptor that answers, without blocking, which registered descriptors are readable, so
+ * a loop pass touches only running commands that have something to read or an exited leader.
+ * Linux: epoll, level-triggered. Darwin: kqueue with EVFILT_READ (an exit watch is itself a
+ * kqueue, which reads as ready once its NOTE_EXIT fires). Closing a registered descriptor
+ * drops its registration on both. Returns the descriptor or -errno. */
+int rui_bash_ready_set(void) {
+#ifdef __APPLE__
+    int set = kqueue();
+    if (set < 0) return -errno;
+    if (fcntl(set, F_SETFD, FD_CLOEXEC) < 0) {
+        int error = errno;
+        close(set);
+        return -error;
+    }
+    return set;
+#else
+    int set = epoll_create1(EPOLL_CLOEXEC);
+    return set < 0 ? -errno : set;
+#endif
+}
+
+/* Registers `fd` so `rui_bash_ready_take` reports `token` while it is readable. 0 or -errno. */
+int rui_bash_ready_watch(int set, int fd, uint32_t token) {
+#ifdef __APPLE__
+    struct kevent change;
+    EV_SET(&change, (uintptr_t)fd, EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)token);
+    int result;
+    do {
+        result = kevent(set, &change, 1, NULL, 0, NULL);
+    } while (result < 0 && errno == EINTR);
+    return result < 0 ? -errno : 0;
+#else
+    struct epoll_event event;
+    memset(&event, 0, sizeof(event));
+    event.events = EPOLLIN;
+    event.data.u32 = token;
+    return epoll_ctl(set, EPOLL_CTL_ADD, fd, &event) < 0 ? -errno : 0;
+#endif
+}
+
+/* Fills `tokens` with up to `capacity` tokens of readable descriptors, one per readable
+ * descriptor, without waiting. Returns the count or -errno. */
+int rui_bash_ready_take(int set, uint32_t *tokens, int capacity) {
+    enum { batch = 64 };
+    int taken = 0;
+    while (taken < capacity) {
+        int wanted = capacity - taken < batch ? capacity - taken : batch;
+        int count;
+#ifdef __APPLE__
+        struct kevent events[batch];
+        struct timespec zero = {0, 0};
+        do {
+            count = kevent(set, NULL, 0, events, wanted, &zero);
+        } while (count < 0 && errno == EINTR);
+        if (count < 0) return -errno;
+        for (int index = 0; index < count; index++) tokens[taken + index] = (uint32_t)(uintptr_t)events[index].udata;
+#else
+        struct epoll_event events[batch];
+        do {
+            count = epoll_wait(set, events, wanted, 0);
+        } while (count < 0 && errno == EINTR);
+        if (count < 0) return -errno;
+        for (int index = 0; index < count; index++) tokens[taken + index] = events[index].data.u32;
+#endif
+        taken += count;
+        if (count < wanted) break;
+    }
+    return taken;
 }
 
 int rui_bash_reap(pid_t pid, struct rui_bash_observation *observation) {

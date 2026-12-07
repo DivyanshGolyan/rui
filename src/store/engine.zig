@@ -265,9 +265,25 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn settle(e: *Engine, synced: *u32) Failure!void {
+    /// Moves whenever the WAL may hold bytes a sync has not covered; MySQL has nothing to sync.
+    pub inline fn dataVersion(e: *Engine) Failure!u32 {
         return switch (e.*) {
-            .sqlite => |*s| s.settle(synced),
+            .sqlite => |*s| s.dataVersion(),
+            .mysql => 0,
+        };
+    }
+
+    /// A descriptor of its own on the WAL, for syncing it from another thread; MySQL has none.
+    pub inline fn walForSyncing(e: *Engine) ?std.posix.fd_t {
+        return switch (e.*) {
+            .sqlite => |*s| s.openWal() catch null,
+            .mysql => null,
+        };
+    }
+
+    pub inline fn syncWal(e: *Engine) Failure!void {
+        return switch (e.*) {
+            .sqlite => |*s| s.syncWal(),
             .mysql => {},
         };
     }

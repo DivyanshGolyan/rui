@@ -121,6 +121,7 @@ test {
     _ = @import("schema.zig");
     _ = @import("access.zig");
     _ = @import("queue.zig");
+    _ = @import("syncer.zig");
 }
 
 pub fn testSettings(view: *TestingPage) !HistoricalSettings {

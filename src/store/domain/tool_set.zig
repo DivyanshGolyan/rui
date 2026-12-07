@@ -73,10 +73,8 @@ const insert_selected_member = rsql.Write(.{
 
 const insert_tool_set_member = rsql.Write(.{
     .sql = "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) SELECT ?1,?2,tool.tool_record_id FROM tool_record tool " ++
-        "JOIN content description ON description.content_id=tool.description_content_id " ++
-        "JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id " ++
-        "WHERE tool.name=?3 AND tool.owner=?4 AND tool.server=?5 AND description.digest=?6 AND description.byte_length=?7 AND description.private=0 " ++
-        "AND input_schema.digest=?8 AND input_schema.byte_length=?9 AND input_schema.private=0 AND tool.remote_name=?10 AND tool.replay=?11 AND tool.restart_limit=?12 AND tool.wait_ms=?13",
+        "WHERE tool.name=?3 AND tool.owner=?4 AND tool.server=?5 AND tool.description_content_id IN " ++ content_domain.publicIdsOf("?6", "?7") ++ " " ++
+        "AND tool.input_schema_content_id IN " ++ content_domain.publicIdsOf("?8", "?9") ++ " AND tool.remote_name=?10 AND tool.replay=?11 AND tool.restart_limit=?12 AND tool.wait_ms=?13",
     .Args = struct {
         set: u64,
         ordinal: u64,
@@ -92,7 +90,7 @@ const insert_tool_set_member = rsql.Write(.{
         restart_limit: u64,
         wait_ms: u64,
     },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
 pub fn toolSetDigest(tool_set: *const tool_record.HostToolSet) [32]u8 {
@@ -295,12 +293,10 @@ const RecordBatch = struct {
 };
 
 pub const host_tool_records = rsql.Read(.{
-    .sql = "SELECT member.ordinal,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.content_id AS description_id,description.byte_length AS description_length," ++
-        "description.digest AS description_digest,description.private AS description_private,input_schema.content_id AS schema_id," ++
-        "input_schema.byte_length AS schema_length,input_schema.digest AS schema_digest,input_schema.private AS schema_private " ++
+    .sql = "SELECT member.ordinal,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms," ++
+        content_domain.Field.textColumns("description", "tool.description_content_id") ++ "," ++ content_domain.Field.textColumns("input_schema", "tool.input_schema_content_id") ++ " " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "JOIN content description ON description.content_id=tool.description_content_id " ++
-        "JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id " ++
+        content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
         std.fmt.comptimePrint("WHERE member.tool_set_id=?1 AND member.ordinal>=?2 ORDER BY member.ordinal LIMIT {d}", .{host_tool_record_batch}),
     .Args = struct { set: u64, ordinal: u64 },
     .Row = struct {
@@ -312,14 +308,14 @@ pub const host_tool_records = rsql.Read(.{
         replay: Bounded(6),
         restart_limit: u64,
         wait_ms: u64,
-        description_id: rsql.Positive,
-        description_length: u64,
-        description_digest: [32]u8,
-        description_private: bool,
-        schema_id: rsql.Positive,
-        schema_length: u64,
-        schema_digest: [32]u8,
-        schema_private: bool,
+        description_ref: rsql.Positive,
+        description_length: ?u64,
+        description_digest: ?[32]u8,
+        description_private: ?bool,
+        input_schema_ref: rsql.Positive,
+        input_schema_length: ?u64,
+        input_schema_digest: ?[32]u8,
+        input_schema_private: ?bool,
     },
     .cardinality = .each,
 });
@@ -330,7 +326,7 @@ pub fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, d
     a.write(insert_set, .{ .id = set_id, .digest = digest.*, .count = tool_set.records.len });
     for (tool_set.records, 0..) |*each, ordinal| {
         const policy = storedPolicy(each);
-        a.write(insert_tool_set_member, .{
+        a.writeCount(insert_tool_set_member, .{
             .set = set_id,
             .ordinal = ordinal,
             .name = each.name,
@@ -344,7 +340,7 @@ pub fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, d
             .replay = policy.replay,
             .restart_limit = policy.restart_limit,
             .wait_ms = policy.wait_ms,
-        });
+        }, 1);
     }
 }
 
@@ -403,8 +399,8 @@ pub const Selection = struct {
 const selection_records = rsql.Read(.{
     .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.digest AS description,input_schema.digest AS input_schema " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "JOIN content description ON description.content_id=tool.description_content_id " ++
-        "JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id WHERE member.tool_set_id=?1 ORDER BY tool.name",
+        content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
+        "WHERE member.tool_set_id=?1 ORDER BY tool.name",
     .Args = struct { set: u64 },
     .Row = struct {
         name: Bounded(tool_record.max_name_bytes),
@@ -414,8 +410,8 @@ const selection_records = rsql.Read(.{
         replay: Bounded(6),
         restart_limit: u64,
         wait_ms: u64,
-        description: [32]u8,
-        input_schema: [32]u8,
+        description: ?[32]u8,
+        input_schema: ?[32]u8,
     },
     .cardinality = .each,
 });
@@ -451,8 +447,8 @@ pub const SavedSelection = struct {
                 .remote_name = row.remote_name.slice(),
                 .owner = row.owner,
                 .server = row.server.slice(),
-                .description = row.description,
-                .input_schema = row.input_schema,
+                .description = tool_record.storedDigest(row.owner, .description, row.description),
+                .input_schema = tool_record.storedDigest(row.owner, .input_schema, row.input_schema),
                 .app = app,
             };
             self.digest.add(&identity.digest());
@@ -481,7 +477,7 @@ const lane_app_members = rsql.Read(.{
     .sql = "SELECT lane.app_tool_set_id AS set_id,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms," ++
         "description.digest AS description,input_schema.digest AS input_schema " ++
         "FROM session lane JOIN tool_set_member member ON member.tool_set_id=lane.app_tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "JOIN content description ON description.content_id=tool.description_content_id JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id " ++
+        content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
         "WHERE lane.session_ref=?1 AND tool.owner='app' ORDER BY tool.name",
     .Args = struct { lane: []const u8 },
     .Row = struct {
@@ -493,8 +489,8 @@ const lane_app_members = rsql.Read(.{
         replay: Bounded(6),
         restart_limit: u64,
         wait_ms: u64,
-        description: [32]u8,
-        input_schema: [32]u8,
+        description: ?[32]u8,
+        input_schema: ?[32]u8,
     },
     .cardinality = .each,
 });
@@ -550,8 +546,8 @@ pub const LaneApps = struct {
             .remote_name = row.remote_name.slice(),
             .owner = row.owner,
             .server = row.server.slice(),
-            .description = row.description,
-            .input_schema = row.input_schema,
+            .description = tool_record.storedDigest(row.owner, .description, row.description),
+            .input_schema = tool_record.storedDigest(row.owner, .input_schema, row.input_schema),
             .app = app,
         };
         self.set = row.set_id;
