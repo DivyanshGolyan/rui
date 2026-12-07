@@ -58,6 +58,9 @@ A **Compaction Base** is the derived role of an accepted compaction result selec
 Ownership identifies the boundary, so there is no input list, coverage record, durable copied request body, checkpoint row or history of failed Attempts.
 Provider caches and previous-response IDs are optional only when their loss permits local reconstruction.
 
+A Session with compaction instructions writes its own Compaction Base (#1650): the compaction Operation sends those instructions and keeps the model's text reply as the summary.
+The writer is derived from the base Operation's settings revision, not stored, and a Host summary replays on any later model or connection, because it is plain text where a provider's compaction item is opaque to that provider.
+
 User Messages have no token-admission quota and are never silently split or truncated.
 There is no separate compaction-attempt limit, aggregate Turn request allowance or whole-Turn deadline.
 
