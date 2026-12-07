@@ -167,8 +167,9 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .name = definition.name,
             .max_rss = darwin.unitMaxRss(test_filters.len, target),
             // Zig 0.17.1's x86-64 backend crashes (SIGSEGV) on the Store root of a collect build,
-            // so that one compile takes the default backend; rsql_table.py reads only its exports.
-            .use_llvm = if (target.result.cpu.arch == .x86_64 and !collecting_store) false else null,
+            // so that one compile takes LLVM; rsql_table.py reads only its exports. A collect build
+            // is Debug, whose default backend on x86-64 is that same backend, so it is named here.
+            .use_llvm = if (target.result.cpu.arch == .x86_64) collecting_store else null,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),
                 .target = target,
