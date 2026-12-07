@@ -674,6 +674,21 @@ pub const tables = blk: {
             .without_rowid = true,
         },
         .{
+            // The app's Session metadata (#1654): one row per revision that set or cleared it (NULL).
+            .name = "session_metadata",
+            .columns = &.{
+                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "content_id", .type = .int, .nullable = true },
+            },
+            .primary_key = &.{ "session_ref", "revision" },
+            .foreign_keys = &.{
+                references("session_ref", "session", session_reference),
+                references("content_id", "content", content_reference),
+            },
+            .without_rowid = true,
+        },
+        .{
             .name = "session_compaction_choice",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = null } },

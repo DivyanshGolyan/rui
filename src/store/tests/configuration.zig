@@ -1962,3 +1962,80 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
         }
     }.run);
 }
+
+test "Session metadata is saved per revision, refused unless a flat object of strings, and carried by an agent's child" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            // The digest of the metadata in effect at a revision: the latest change at or before it, or none.
+            const at = "FROM session_metadata m WHERE m.session_ref=?1 AND m.revision=(SELECT max(l.revision) FROM session_metadata l WHERE l.session_ref=?1 AND l.revision<=?2)";
+            const map = "{\"drift/map\":\"1234\"}";
+            const moved = "{\"drift/map\":\"5678\",\"drift/wake\":\"w-9\"}";
+
+            var create = try completeConfiguration("metadata-create", "", workspace, "model-a");
+            create.configuration.metadata = try testingBytesContent(&tmp, "metadata-create-text", map);
+            defer create.removeTemporaryContent(std.testing.io) catch unreachable;
+            const root = (try storage.configure(&create, .{})).accepted.session;
+            try expectDigestAt(&storage, at, root.slice(), 1, map);
+
+            var update: wire_request.ConfigureCommand = .{};
+            try update.key.set("metadata-update");
+            try update.session.set(root.slice());
+            update.configuration.metadata = try testingBytesContent(&tmp, "metadata-update-text", moved);
+            defer update.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expectEqual(@as(u64, 2), (try storage.configure(&update, .{})).accepted.revision);
+            try expectDigestAt(&storage, at, root.slice(), 1, map);
+            try expectDigestAt(&storage, at, root.slice(), 2, moved);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='metadata'", .{root.slice()}));
+
+            inline for (.{ "{\"n\":1}", "{\"o\":{\"a\":\"b\"}}", "[\"a\"]" }, 0..) |bytes, index| {
+                var refused: wire_request.ConfigureCommand = .{};
+                try refused.key.set("metadata-refused-" ++ std.fmt.comptimePrint("{d}", .{index}));
+                try refused.session.set(root.slice());
+                refused.configuration.metadata = try testingBytesContent(&tmp, "metadata-refused-text-" ++ std.fmt.comptimePrint("{d}", .{index}), bytes);
+                defer refused.removeTemporaryContent(std.testing.io) catch unreachable;
+                try std.testing.expectEqual(configuration_admission.Rejection.invalid_metadata, (try storage.configure(&refused, .{})).rejected.code);
+            }
+
+            // An agent's child carries its parent's metadata as it stands, unless it names its own or null.
+            var carried: wire_request.ConfigureCommand = .{};
+            try carried.key.set("metadata-child");
+            carried.configuration = try shared_fixtures.testingAgentSpec(&.{}, "bypass");
+            carried.configuration.parent.state = .value;
+            try carried.configuration.parent.value.set(root.slice());
+            const child = (try storage.configure(&carried, .{})).accepted.session;
+            try expectDigestAt(&storage, at, child.slice(), 1, moved);
+
+            var own: wire_request.ConfigureCommand = .{};
+            try own.key.set("metadata-own-child");
+            own.configuration = try shared_fixtures.testingAgentSpec(&.{}, "bypass");
+            own.configuration.parent.state = .value;
+            try own.configuration.parent.value.set(root.slice());
+            own.configuration.metadata.state = .explicit_null;
+            const bare = (try storage.configure(&own, .{})).accepted.session;
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_metadata WHERE session_ref=?1", .{bare.slice()}));
+
+            var cleared: wire_request.ConfigureCommand = .{};
+            try cleared.key.set("metadata-cleared");
+            try cleared.session.set(root.slice());
+            cleared.configuration.metadata.state = .explicit_null;
+            try std.testing.expectEqual(@as(u64, 3), (try storage.configure(&cleared, .{})).accepted.revision);
+            try expectDigestAt(&storage, at, root.slice(), 3, null);
+            try expectDigestAt(&storage, at, root.slice(), 2, moved);
+        }
+
+        fn expectDigestAt(storage: *Store, comptime latest: []const u8, session: []const u8, revision: u64, bytes: ?[]const u8) !void {
+            const value = bytes orelse {
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, "SELECT count(*) " ++ latest ++ " AND m.content_id IS NOT NULL", .{ session, revision }));
+                return;
+            };
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) " ++ latest ++ " AND (SELECT c.digest FROM content c WHERE c.content_id=m.content_id)=?3", .{ session, revision, store_testing.Blob{ .bytes = &protocol.contentDigest(value) } }));
+        }
+    }.run);
+}

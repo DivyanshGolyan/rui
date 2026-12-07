@@ -26,6 +26,7 @@ const product_defaults = @import("../../product_defaults.zig");
 const tool_defs = @import("../../tool_record.zig");
 const store_core = @import("../Store.zig");
 const command_domain = @import("command.zig");
+const session_metadata = @import("../../session_metadata.zig");
 const content_domain = @import("content.zig");
 const model_settlement_domain = @import("model_settlement.zig");
 const tool_set = @import("tool_set.zig");
@@ -115,6 +116,7 @@ pub const CurrentConfiguration = struct {
     app_tool_set_id: ?u64 = null,
     app_lane: ?Bounded(session_id.bytes) = null,
     compaction_instructions_id: ?i64 = null,
+    metadata_id: ?i64 = null,
     previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
 
     pub fn checkForReport(self: *CurrentConfiguration) error{CorruptStore}!void {
@@ -150,10 +152,11 @@ pub const OutputSchemaAction = enum(u2) {
 
 pub const ConfigurationUpdatePlan = union(enum) {
     rejected: configuration_admission.Rejection,
-    update: struct {
+    update: packed struct {
         instructions: ConfigurationContentAction,
         output_schema: OutputSchemaAction,
         compaction_instructions: OutputSchemaAction,
+        metadata: OutputSchemaAction,
     },
 };
 
@@ -284,6 +287,11 @@ pub fn planConfigurationUpdate(
             .explicit_null => .clear,
             .omitted => if (created) .clear else .preserve,
         },
+        .metadata = switch (requested.metadata.state) {
+            .value => .import_requested,
+            .explicit_null => .clear,
+            .omitted => if (created) .clear else .preserve,
+        },
     } };
 }
 
@@ -331,6 +339,7 @@ const Settings = struct {
     label: ?Bounded(tool_presentation.max_label_bytes),
     app_tool_set_id: ?u64,
     compaction_instructions_id: ?i64,
+    metadata_id: ?i64,
 
     fn of(current: *const CurrentConfiguration) Settings {
         return .{
@@ -347,6 +356,7 @@ const Settings = struct {
             .label = current.label,
             .app_tool_set_id = current.app_tool_set_id,
             .compaction_instructions_id = current.compaction_instructions_id,
+            .metadata_id = current.metadata_id,
         };
     }
 
@@ -387,10 +397,11 @@ pub const creation_hint = rsql.Read(.{
 
 const parent_settings = rsql.Read(.{
     .sql = "SELECT workspace,provider,coalesce(" ++ tool_set.namesSql("session.tool_set_id") ++ ",'') AS tools,permission_mode,session.app_lane," ++
+        "(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=session.session_ref AND m.revision<=session.revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id," ++
         "EXISTS(SELECT 1 FROM history_import i WHERE i.session_ref=session.session_ref AND i.sealed_at IS NULL) AS importing FROM session WHERE session_ref=?1 " ++
         "AND session.archive_seq IS NULL",
     .Args = struct { session: []const u8 },
-    .Row = struct { workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, tools: *Bounded(tool_set.max_names_bytes), permission_mode: u8, app_lane: *Bounded(session_id.bytes), importing: bool },
+    .Row = struct { workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, tools: *Bounded(tool_set.max_names_bytes), permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool },
     .cardinality = .optional,
 });
 
@@ -418,7 +429,7 @@ pub const ParentFailure = struct {
 
 fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads) void {
     reads.inherits_parent = true;
-    reads.inherited = .{ .workspace = &reads.next.workspace, .provider = undefined, .tools = &reads.saved_tools.names, .permission_mode = undefined, .app_lane = &reads.parent_lane, .importing = undefined };
+    reads.inherited = .{ .workspace = &reads.next.workspace, .provider = undefined, .tools = &reads.saved_tools.names, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined };
     a.readInto(parent_settings, .{ .session = reference }, &reads.inherited, &reads.parent_found);
 }
 
@@ -466,6 +477,7 @@ const ConfigurationView = struct {
     reasoning_effort: *const @FieldType(content_custody.Configuration, "reasoning_effort"),
     label: *const @FieldType(content_custody.Configuration, "label"),
     compaction_instructions: *const @FieldType(content_custody.Configuration, "compaction_instructions"),
+    metadata: *const @FieldType(content_custody.Configuration, "metadata"),
     parent: *const @FieldType(content_custody.Configuration, "parent"),
 
     fn init(self: *ConfigurationView, configuration: *const content_custody.Configuration) void {
@@ -487,6 +499,7 @@ pub const ConfigurationReads = struct {
     instructions: content_domain.Import = undefined,
     output_schema: content_domain.Import = undefined,
     compaction_instructions: content_domain.Import = undefined,
+    metadata: content_domain.Import = undefined,
     empty: content_domain.Import = content_domain.empty_content,
     pair: ?content_domain.Pair = null,
     tools: ?tool_set.Selection = null,
@@ -534,7 +547,7 @@ pub fn compacts(current: *const CurrentConfiguration) bool {
 const saved_session = rsql.Read(.{
     .sql = "SELECT workspace,provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=session.session_ref AND r.revision=session.revision) AS codec,model,instructions_content_id AS instructions_id,tool_set_id,loaded_tool_set_id,permission_mode," ++
         "output_schema_content_id AS output_schema_id,revision,next_position,compaction_trigger,output_reservation," ++
-        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
+        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id,(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=session.session_ref AND m.revision<=session.revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = CurrentConfiguration,
     .cardinality = .optional,
@@ -648,6 +661,16 @@ fn writeCompactionInstructions(a: anytype, head: rsql.SessionHead, next: *const 
     a.write(insert_compaction_instructions, .{ .session = head, .content_id = if (next.compaction_instructions_id) |id| @intCast(id) else null });
 }
 
+const insert_metadata = rsql.Write(.{
+    .sql = "INSERT INTO session_metadata(session_ref,revision,content_id) SELECT session_ref,revision,?2 FROM session WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, content_id: ?u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+fn writeMetadata(a: anytype, head: rsql.SessionHead, next: *const CurrentConfiguration) void {
+    a.write(insert_metadata, .{ .session = head, .content_id = if (next.metadata_id) |id| @intCast(id) else null });
+}
+
 const update_session = rsql.Write(.{
     .sql = "UPDATE session SET model=?2,instructions_content_id=?3,tool_set_id=?4,permission_mode=?5,output_schema_content_id=?6,revision=?7,provider=?8," ++
         "compaction_trigger=?9,output_reservation=?10,reasoning_effort=?11,label=?12,loaded_tool_set_id=?13,app_tool_set_id=?14 WHERE session_ref=@session(?1)",
@@ -720,6 +743,10 @@ pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configurat
     if (configuration.compaction_instructions.state == .value) {
         reads.compaction_instructions = content_domain.sealedIdentity(&configuration.compaction_instructions);
         content_domain.lookup(a, &reads.compaction_instructions);
+    }
+    if (configuration.metadata.state == .value) {
+        reads.metadata = content_domain.sealedIdentity(&configuration.metadata);
+        content_domain.lookup(a, &reads.metadata);
     }
 }
 
@@ -951,6 +978,13 @@ fn creationCheck(configuration: *const ConfigurationView, reads: *const Configur
     };
 }
 
+fn metadataRejection(request: *const Request) !?configuration_admission.Rejection {
+    const field = &request.configuration.metadata;
+    if (field.length > session_metadata.max_bytes) return .invalid_metadata;
+    const bytes = declarationBytes(request.io, field, request.declarations) catch return .invalid_metadata;
+    return if (try session_metadata.valid(request.declarations, bytes)) null else .invalid_metadata;
+}
+
 fn declareAppTools(request: *const Request, reads: *ConfigurationReads) !?configuration_admission.Rejection {
     if (isChild(request, reads)) return .app_tools_on_child;
     const field = &request.configuration.app_tools;
@@ -1039,6 +1073,7 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
         .complete => |complete| complete.provider,
     } else null;
     if (request.configuration.app_tools.state == .value) if (try declareAppTools(request, reads)) |code| return .{ .rejected = code };
+    if (request.configuration.metadata.state == .value) if (try metadataRejection(request)) |code| return .{ .rejected = code };
     reads.lane_tools = if (reads.apps.declaration) |*declaration| declaredLaneTools(request.tools.host_tool_set, declaration) else reads.lane.view(request.tools.host_tool_set);
     parentApps(reads);
     if (creating or configuration.tools.state == .value) {
@@ -1382,6 +1417,12 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .import_requested => next.compaction_instructions_id = @intCast(try content_domain.importSealed(a, io, configuration.compaction_instructions, &reads.compaction_instructions, faults)),
         .clear => next.compaction_instructions_id = null,
     }
+    switch (content_actions.metadata) {
+        .preserve => {},
+        .import_requested => next.metadata_id = @intCast(try content_domain.importSealed(a, io, configuration.metadata, &reads.metadata, faults)),
+        // An agent's child carries its parent's metadata unless it names its own or null (#1654).
+        .clear => next.metadata_id = if (creating and reads.inherits_parent and configuration.metadata.state == .omitted) reads.inherited.metadata_id else null,
+    }
     const app_set = if (reads.apps.declaration != null) reads.apps.set_id orelse 0 else reads.lane.set;
     if (creating or configuration.tools.state == .value) {
         const tools = &(reads.tools orelse return error.CorruptStore);
@@ -1416,6 +1457,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .app_tool_set_id = next.app_tool_set_id,
     });
     if (content_actions.compaction_instructions != .preserve) writeCompactionInstructions(a, head, next);
+    if (content_actions.metadata != .preserve) writeMetadata(a, head, next);
     writeCompactionChoice(a, head, reads.compaction_choice_before, reads.compaction_choice_after);
     try accept(reads, head, session);
     return .{ .accepted = applied };
@@ -1438,6 +1480,7 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
     insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.attach_parent) creator else null, creator, lane);
     if (reads.next.compaction_instructions_id != null) writeCompactionInstructions(a, head, &reads.next);
+    if (reads.next.metadata_id != null) writeMetadata(a, head, &reads.next);
     writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
@@ -1591,6 +1634,7 @@ test "Session settings changed detects each mutable value without comparing boun
         session_settings.SessionField.reasoning_effort,
         session_settings.SessionField.label,
         session_settings.SessionField.compaction_instructions,
+        session_settings.SessionField.metadata,
     }) |field| {
         var next = current;
         switch (field) {
@@ -1605,6 +1649,7 @@ test "Session settings changed detects each mutable value without comparing boun
             .reasoning_effort => next.reasoning_effort = .high,
             .label => try next.label.?.set("renamed"),
             .compaction_instructions => next.compaction_instructions_id = 3,
+            .metadata => next.metadata_id = 4,
             else => unreachable,
         }
         const changed = before.changed(&next);
