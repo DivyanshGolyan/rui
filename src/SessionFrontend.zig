@@ -137,7 +137,6 @@ pending: pending_command.Pending = .{},
 app_hooks: AppHooks = .{ .caps = undefined, .root = undefined, .context = undefined, .leave = undefined, .copy = undefined, .on_open = undefined },
 interrupted: *client.Cancellation = undefined,
 lender: Lender = quiet_overview,
-colour: bool,
 input: Input = undefined,
 footer: session_chrome.Footer = .{},
 submission: Submission = undefined,
@@ -191,7 +190,7 @@ test "a read freezes its viewport width method for live and historical answers" 
     defer environment.deinit();
     try screen.init(std.testing.io, &environment, false);
     defer screen.deinit();
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen };
     var caps: Caps = .{};
     self.app_hooks.caps = &caps;
     self.init.io = std.testing.io;
@@ -211,7 +210,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted },
-        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
     };
 
     const job = &self.job;
@@ -253,7 +252,7 @@ test "reader freezes borrowed HOME independently of process initialization" {
     var caps: Caps = .{};
     for ([_][]const u8{ "", "/home/a b" }) |home| {
         for (std.enums.values(ReadPhase)) |phase| {
-            self.* = .{ .init = undefined, .home = home, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
+            self.* = .{ .init = undefined, .home = home, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen };
             self.app_hooks.caps = &caps;
             self.init.io = std.testing.io;
             self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
@@ -368,12 +367,12 @@ pub const Lender = struct {
 pub const Outcome = departure.Outcome;
 
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []const u8, directory: []const u8, files: Files, command: Command, requests: Requests, status: Status, screen: *Screen, interrupted: *client.Cancellation, lender: Lender) void {
-    self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender, .colour = screen.colour };
+    self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .destination = if (session.len == 0) .prospective else .{ .existing = session }, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.screen.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
-    self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
+    self.app_document = .{ .colour = self.screen.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
     self.app_screen = .{ .content = &self.app_body, .input = self.app_input.widget(), .userdata = self, .on_event = appEvent };
 }
@@ -505,7 +504,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
         self.input.restoreWithImages(draft.snapshot, draft.images);
     };
     self.screen.setWidth(self.viewCaps().width);
-    self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
+    self.app_preview = .{ .colour = self.screen.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
@@ -756,7 +755,7 @@ pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
 }
 
 fn infoMaySave(self: *const Self) !void {
-    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening.owing(), .command = self.commandActive(), .intent = self.submission.intent != null, .saving = info_save.saving(self.panel.saveEffect()) });
+    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening.owing(), .command = self.commandActive(), .intent = self.submission.view() != null, .saving = info_save.saving(self.panel.saveEffect()) });
 }
 
 fn showSubmissionFailure(self: *Self) !void {
@@ -839,13 +838,13 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owing() or !self.firstReady(),
         .preparing = self.app_consent.preparing() or (self.reader.thread != null and self.job.request.phase == .permission),
-        .submitting = self.submission.intent != null or self.submission.messageHeld(),
+        .submitting = self.submission.view() != null or self.submission.messageHeld(),
     };
 }
 
 fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
     const refusal = self.sendFacts().refusal();
-    if (refusal == .submitting and self.submission.messageHeld() and self.submission.intent == null) {
+    if (refusal == .submitting and self.submission.messageHeld() and self.submission.view() == null) {
         self.refreshAcceptedMessage();
         return;
     }
@@ -1650,7 +1649,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .open_group = self.open_group,
             .on_group = .{ .userdata = self, .on_group = appGroup },
             .method = caps.width,
-            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.colour, .colours = style.colours(caps) },
+            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.screen.colour, .colours = style.colours(caps) },
         },
         .list_visible = list_visible,
         .keyboard = keyboard,
@@ -2225,7 +2224,7 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
     self.followAdmission(admission) catch |err| {
         admission = .{ .failed = .{ .err = err } };
     };
-    if (self.submission.task.thread != null) admission = self.joinAdmission();
+    if (self.submission.running()) admission = self.joinAdmission();
     return .{ .restored = restored, .reader = reader, .admission_error = admission.failure(), .skills_error = skills_error };
 }
 
@@ -2557,7 +2556,7 @@ test "frontend exit guidance preserves accepted identity and never substitutes i
         .{ Submission.Kind.decision, "rui: Decision accepted; do not repeat it. Use rui request inspect " ++ key ++ " to inspect the same saved admission.\n" },
     };
     inline for (cases) |case| {
-        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
+        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
         self.input.init();
         self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .accepted = .{ .kind = case[0], .key = key.* } };
         self.submission.close();
@@ -2618,7 +2617,7 @@ fn unknownCommand(self: *Self, text: []const u8) void {
 }
 
 test "frontend answers local and unknown commands in place and keeps Host commands for inspection" {
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
     self.input.init();
     self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     // What each command does is slash_route's table; this checks the shell says it or queues it.
@@ -2941,7 +2940,7 @@ test "frontend consumed canonical reader and admission failures survive external
         }
     };
     for ([_]bool{ false, true }) |admission| {
-        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
+        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
         self.init.io = std.testing.io;
         self.input.init();
         self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
@@ -2966,7 +2965,7 @@ test "a skills read's canonical failure survives leaving the Session" {
             return error.CanonicalStoreFailure;
         }
     };
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .presence = .{ .leaving = .returned } };
     self.init.io = std.testing.io;
     self.init.gpa = std.testing.allocator;
     self.input.init();
@@ -2992,7 +2991,7 @@ test "Esc goes back to the overview only when the joined reader leaves nothing t
         }
     };
     for ([_]struct { Task.Run, ?anyerror }{ .{ Worker.read, null }, .{ Worker.fail, error.CanonicalStoreFailure } }) |case| {
-        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
+        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
         self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
@@ -3015,7 +3014,7 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
         .{ .state = .rejected, .room = true },
         .{ .state = .rejected, .room = false },
     }) |case| {
-        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
+        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
         self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = self.input.submitText("original A") }, .key = key, .progress = .{ .state = case.state, .publication = .published } };
@@ -3049,7 +3048,7 @@ pub fn admitsUpgrade(self: *const Self) bool {
 }
 
 pub fn atRest(self: *const Self) bool {
-    return self.reader.thread == null and self.submission.task.thread == null and self.skill_task.thread == null;
+    return self.reader.thread == null and !self.submission.running() and self.skill_task.thread == null;
 }
 
 fn quiesceUpgrade(self: *Self) !void {
@@ -3235,7 +3234,7 @@ fn recover(self: *Self, key: ?[]const u8) !void {
         self.notice.update(.{ .post = session_notice.decision(action) });
         return;
     }
-    if (self.submission.intent != null or key != null) {
+    if (self.submission.view() != null or key != null) {
         try self.submission.requestRecovery(key);
     } else if (self.submission.messageHeld()) {
         self.refreshAcceptedMessage();
@@ -4325,7 +4324,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
         }
         fn idle(_: *anyopaque, _: *Task) !void {}
     };
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .job = .{ .request = .{ .phase = .message } } };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .job = .{ .request = .{ .phase = .message } } };
     self.init.io = std.testing.io;
     self.input.init();
     try self.reader.start(std.testing.io, &self, Worker.fail);
@@ -4513,7 +4512,6 @@ fn queuedProjection() !void {
             .directory = "unused",
             .files = undefined,
             .command = undefined,
-            .colour = false,
             .submission = .{ .io = undefined, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = undefined, .environment = .empty },
             .live = .{ .work = .{ .state = case.state } },
             .queue = .{ .queued = case.queued, .line = if (case.line) |admission| .{ .admission = admission, .line = line } else null },
