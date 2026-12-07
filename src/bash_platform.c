@@ -114,8 +114,8 @@ int rui_bash_group_absent(pid_t pgid) {
     return -errno;
 }
 
-int rui_bash_group_holds_only(pid_t pgid, pid_t leader) {
 #ifdef __APPLE__
+static int darwin_group_holds_only(pid_t pgid, pid_t leader) {
     pid_t members[64];
     int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, members, sizeof(members));
     if (bytes < 0) return -errno;
@@ -124,25 +124,59 @@ int rui_bash_group_holds_only(pid_t pgid, pid_t leader) {
         if (members[i] != 0 && members[i] != leader) return 0;
     }
     return 1;
+}
+#endif
+
+/* alone[i] is 1 when group pgids[i] holds no process other than leaders[i]. Linux reads /proc
+ * once for the whole batch; Darwin asks proc_listpids once per group. Every answer is 0 when
+ * /proc cannot be read. */
+int rui_bash_groups_alone(const pid_t *pgids, const pid_t *leaders, size_t count, uint8_t *alone) {
+    for (size_t i = 0; i < count; i++) alone[i] = 0;
+#ifdef __APPLE__
+    for (size_t i = 0; i < count; i++) {
+        /* A failed probe leaves only its own group not alone, as the single probe did. */
+        int holds = darwin_group_holds_only(pgids[i], leaders[i]);
+        alone[i] = holds == 1 ? 1 : 0;
+    }
+    return 0;
 #else
     DIR *proc = opendir("/proc");
     if (proc == NULL) return -errno;
-    int alone = 1;
+    size_t undecided = 0;
+    for (size_t i = 0; i < count; i++) {
+        alone[i] = 1;
+        undecided++;
+    }
     struct dirent *entry;
-    while (alone == 1 && (entry = readdir(proc)) != NULL) {
+    while (undecided > 0 && (entry = readdir(proc)) != NULL) {
         char *end;
         long pid = strtol(entry->d_name, &end, 10);
-        if (*end != '\0' || pid <= 0 || pid == leader) continue;
+        if (*end != '\0' || pid <= 0) continue;
+        int wanted = 0;
+        for (size_t i = 0; i < count; i++) {
+            if (alone[i] == 1 && leaders[i] != pid) wanted = 1;
+        }
+        if (!wanted) continue;
         pid_t group = getpgid((pid_t)pid);
-        if (group < 0) {
-            if (errno != ESRCH) alone = 0;
-        } else if (group == pgid) {
-            alone = 0;
+        int failed = group < 0 && errno != ESRCH;
+        for (size_t i = 0; i < count; i++) {
+            if (alone[i] != 1 || leaders[i] == pid) continue;
+            if (failed || (group >= 0 && group == pgids[i])) {
+                alone[i] = 0;
+                undecided--;
+            }
         }
     }
     closedir(proc);
-    return alone;
+    return 0;
 #endif
+}
+
+int rui_bash_group_holds_only(pid_t pgid, pid_t leader) {
+    uint8_t alone = 0;
+    int status = rui_bash_groups_alone(&pgid, &leader, 1, &alone);
+    if (status < 0) return status;
+    return alone;
 }
 
 static int make_pipe(int fds[2]) {
