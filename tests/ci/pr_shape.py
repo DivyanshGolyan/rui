@@ -10,7 +10,7 @@ import sys
 import tarfile
 
 from conflict_alert import github, pages
-from screens_comment import MARKER
+from screens_comment import shown as shown_screens
 
 
 def summary_sketch(body):
@@ -231,8 +231,8 @@ def sticky_screen_evidence(repo=None, number=None) -> bool:
         for comment in pages(github, f"repos/{repo}/issues/{number}/comments?"):
             body = comment.get("body")
             if (comment.get("user", {}).get("login") == "github-actions[bot]"
-                    and isinstance(body, str) and MARKER in body
-                    and (shown := re.search(r"^Head: `([0-9a-f]{40})`[ \t]*$", body, re.M))
+                    and isinstance(body, str)
+                    and (shown := shown_screens(body))
                     and any(re.search(r"!\[[^\]\n]*\]\(https?://[^\s)]+\)", line)
                             for line in visible_lines(body))
                     and (shown[1] == head
