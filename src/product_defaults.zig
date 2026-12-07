@@ -1,7 +1,5 @@
 const std = @import("std");
 
-pub const active_capacity: usize = 100;
-
 pub const intake_capacity: usize = 100;
 
 pub const line_capacity: usize = 32;
@@ -60,7 +58,6 @@ pub const unlisted_output_limit: u32 = 32000;
 pub const output_reservation: u64 = 0;
 
 test "approved product defaults" {
-    try std.testing.expectEqual(@as(usize, 100), active_capacity);
     try std.testing.expectEqual(@as(usize, 100), intake_capacity);
     try std.testing.expectEqual(@as(usize, 32), line_capacity);
     var allowed = std.mem.splitScalar(u8, tools, ',');

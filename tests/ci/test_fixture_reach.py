@@ -73,6 +73,48 @@ class FunctionsTest(unittest.TestCase):
                 self.assertEqual(missing, [])
 
 
+class ChangedFunctionsTest(unittest.TestCase):
+    def edit(self, old, new):
+        return fixture_reach.changed_functions(SOURCE, SOURCE.replace(old, new, 1))
+
+    def test_a_body_edit_names_its_function(self):
+        self.assertEqual(self.edit("self.count += 1;", "self.count += 2;"), {"Outer.bump"})
+        self.assertEqual(self.edit("            return @tagName(self);", "            return \"a\";"), {"Outer.Inner.name"})
+
+    def test_a_signature_edit_names_its_function(self):
+        self.assertEqual(self.edit("    second: u32,\n", "    second: u64,\n"), {"split"})
+
+    def test_an_edit_outside_every_function_reaches_the_whole_file(self):
+        self.assertEqual(self.edit("count: u32 = 0,", "count: u32 = 1,"), {fixture_reach.OUTSIDE})
+
+    def test_comments_blank_lines_and_new_functions_change_nothing(self):
+        self.assertEqual(self.edit("fn split(", "// adds two\nfn split("), set())
+        self.assertEqual(self.edit("fn split(", "fn added() void {\n    _ = 0;\n}\n\nfn split("), set())
+
+    def test_a_deleted_function_names_itself(self):
+        self.assertEqual(self.edit("    fn empty(_: *Outer) void {}\n", ""), {"Outer.empty"})
+
+
+class CoverTest(unittest.TestCase):
+    REACH = {"fixtures": {"a": {"src/x.zig": ["Outer.bump", "split"]}, "b": {"src/x.zig": ["split"]},
+                          "c": {"src/y.zig": ["split"]}}}
+
+    def needs(self, before, after):
+        return fixture_reach.needs(["src/x.zig"], {"src/x.zig": (SOURCE, SOURCE.replace(before, after))}, self.REACH)
+
+    def test_each_edited_function_needs_a_fixture_that_ran_it(self):
+        self.assertEqual(self.needs("self.count += 1;", "self.count += 2;"), [{"a"}])
+
+    def test_an_edit_outside_functions_needs_any_fixture_that_ran_the_file(self):
+        self.assertEqual(self.needs("count: u32 = 0,", "count: u32 = 1,"), [{"a", "b"}])
+
+    def test_the_cover_adds_the_fewest_fixtures_and_prefers_the_most_specific(self):
+        self.assertEqual(fixture_reach.cover([{"a", "b"}], set(), self.REACH), {"b"})
+        self.assertEqual(fixture_reach.cover([{"a"}, {"a", "b"}], set(), self.REACH), {"a"})
+        self.assertEqual(fixture_reach.cover([{"a", "b"}], {"a"}, self.REACH), set(), "a chosen fixture already runs it")
+        self.assertEqual(fixture_reach.cover([set()], set(), self.REACH), set())
+
+
 class RecordingsTest(unittest.TestCase):
     def test_recordings_group_by_the_binary_that_wrote_them(self):
         with tempfile.TemporaryDirectory() as directory:

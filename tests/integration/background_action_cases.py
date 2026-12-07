@@ -59,7 +59,7 @@ def prove_native_background(state, *, deadline=None):
         evidence = {"case": name, "capacity": capacity}
         try:
             thread.start()
-            host = fixture.start_host(case / "store", f"http://127.0.0.1:{endpoint.server_port}/responses", active_capacity=capacity)
+            host = fixture.start_host(case / "store", f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=capacity)
             diagnostics = HostDiagnostics(host)
             store = case / "store"
             session = configure(case, store, "configure", workspace=workspace)
@@ -246,7 +246,7 @@ def prove_model_transcript_read(state, *, deadline=None):
 
     try:
         thread.start()
-        host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", active_capacity=2)
+        host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
         configured = command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
             "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
@@ -338,7 +338,7 @@ def prove_automatic_background(state, *, deadline=None):
 
         try:
             thread.start()
-            host = fixture.start_host(case / "store", f"http://127.0.0.1:{endpoint.server_port}/responses", "--set", "execution.backgroundAfterMs=100", active_capacity=2)
+            host = fixture.start_host(case / "store", f"http://127.0.0.1:{endpoint.server_port}/responses", "--set", "execution.backgroundAfterMs=100", call_ceiling=2)
             store = case / "store"
             session = configure(case, store, "configure", workspace=workspace)
             fixture.message(case, store, "message", session, "Sleep past the Host threshold")
@@ -407,7 +407,7 @@ def prove_message_background_and_stop(state, *, deadline=None):
 
     try:
         thread.start()
-        host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", active_capacity=2)
+        host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
         configured = fixture.command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
             "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol",
@@ -493,7 +493,7 @@ def prove_client_action_stop(state, *, deadline=None):
         try:
             thread.start()
             store = case / "store"
-            host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", active_capacity=2)
+            host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
             session = configure(case, store, "configure", workspace=workspace)
             fixture.message(case, store, "message", session, "run")
             action = wait_for(lambda: action_for(store, session), "Action awaiting permission")["action"]
@@ -594,7 +594,7 @@ printf 'ordinary stdout final\\n'
 
     try:
         thread.start()
-        host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", active_capacity=2)
+        host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
         diagnostics = HostDiagnostics(host)
         session = configure(case, store, "configure", workspace=workspace)
         fixture.message(case, store, "message", session, "run value publisher")

@@ -9,12 +9,15 @@ so a reach recorded on one commit still applies after unrelated edits move a fun
 every fixture PR selection knows and writes the reach map the fixture-reach workflow publishes.
 """
 import argparse
+import difflib
+import io
 import json
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -157,6 +160,86 @@ def run(targets, directory, root):
     return {"commit": commit, "failed": failed, "fixtures": fixtures}
 
 
+OUTSIDE = ""
+
+
+def changed_functions(before, after):
+    """The names of the functions a change edits; OUTSIDE when it edits code outside every function. A
+    function only added changes nothing until a caller changes, so it is left out."""
+    old, new = (before or "").splitlines(), (after or "").splitlines()
+    old_spans, new_spans = functions(before or ""), functions(after or "")
+    old_names = {name for _, _, name in old_spans}
+    changed = set()
+
+    def code(line):
+        return line.strip() and not line.strip().startswith("//")
+
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        for number in range(i1, i2):
+            if code(old[number]):
+                changed.add(enclosing(old_spans, number + 1) or OUTSIDE)
+        for number in range(j1, j2):
+            if code(new[number]):
+                name = enclosing(new_spans, number + 1)
+                if name is None:
+                    changed.add(OUTSIDE)
+                elif name in old_names:
+                    changed.add(name)
+    return changed
+
+
+def needs(paths, contents, reach):
+    """One set per edited function some fixture ran: the fixtures that ran it, from `reach`'s map, for changed
+    src/*.zig files whose before and after text `contents` holds. A change outside every function needs one
+    fixture that ran anything in the file."""
+    found = []
+    for path in paths:
+        if not (path.startswith("src/") and path.endswith(".zig")) or path not in contents:
+            continue
+        changed = changed_functions(*contents[path])
+        ran = {fixture: set(files.get(path, ())) for fixture, files in reach["fixtures"].items()}
+        for name in sorted(changed):
+            runners = frozenset(fixture for fixture, names in ran.items() if names and (name == OUTSIDE or name in names))
+            if runners:
+                found.append(runners)
+    return found
+
+
+def cover(needs, chosen, reach):
+    """The fewest more fixtures that, with `chosen`, run every needed function: Promote runs the rest, so a PR
+    proves only that its edited code runs. Ties go to the fixture that runs least, the most specific one."""
+    size = {fixture: sum(map(len, files.values())) for fixture, files in reach["fixtures"].items()}
+    open_needs, picked = [need for need in needs if need and not need & set(chosen)], set()
+    while open_needs:
+        best = max(sorted(set().union(*open_needs)), key=lambda fixture: (sum(fixture in need for need in open_needs), -size.get(fixture, 0)))
+        picked.add(best)
+        open_needs = [need for need in open_needs if best not in need]
+    return picked
+
+
+def fetch(repository, out):
+    """Downloads the newest fixture-reach artifact from main; False when there is none to read."""
+    found = json.loads(subprocess.run(
+        ["gh", "api", f"repos/{repository}/actions/workflows/fixture-reach.yml/runs?branch=main&status=success&per_page=1"],
+        capture_output=True, text=True, check=True).stdout)["workflow_runs"]
+    if not found:
+        return False
+    artifacts = json.loads(subprocess.run(
+        ["gh", "api", f"repos/{repository}/actions/runs/{found[0]['id']}/artifacts"],
+        capture_output=True, text=True, check=True).stdout)["artifacts"]
+    named = [artifact for artifact in artifacts if artifact["name"] == "fixture-reach" and not artifact["expired"]]
+    if not named:
+        return False
+    archive = subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{named[0]['id']}/zip"],
+                             capture_output=True, check=True).stdout
+    with zipfile.ZipFile(io.BytesIO(archive)) as unpacked:
+        Path(out).write_bytes(unpacked.read("fixture-reach.json"))
+    return True
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(ROOT))
@@ -164,11 +247,18 @@ def main(argv):
     one = commands.add_parser("collect", help="the reach of one fixture run's recordings")
     one.add_argument("--binaries", required=True, help="the directory holding the reach builds that wrote them")
     one.add_argument("directory")
+    latest = commands.add_parser("fetch", help="download main's newest reach map; exits 0 without one")
+    latest.add_argument("--repository", required=True)
+    latest.add_argument("--out", required=True)
     every = commands.add_parser("run", help="run fixtures on the reach build and write the reach map")
     every.add_argument("--directory", required=True, help="absolute scratch directory for binaries and recordings")
     every.add_argument("--out", required=True)
     every.add_argument("targets", nargs="*", help="fixtures to run (default: every fixture PR selection knows)")
     options = parser.parse_args(argv)
+    if options.command == "fetch":
+        if not fetch(options.repository, options.out):
+            print("fixture-reach: main has no reach map yet; selection uses its file rules alone", file=sys.stderr)
+        return 0
     if options.command == "collect":
         result = collect(options.directory, options.binaries, options.root)
     else:

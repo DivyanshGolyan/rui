@@ -162,7 +162,7 @@ func StartHost(
 func hostArguments(store, endpoint string, capacity int, extra []string) []string {
 	arguments := []string{
 		"host", "serve", "--store", store,
-		"--set", "execution.activeCapacity=" + strconv.Itoa(capacity),
+		"--test-call-ceiling", strconv.Itoa(capacity),
 		"--set", "providers={}",
 	}
 	if endpoint != "" {

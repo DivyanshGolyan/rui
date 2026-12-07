@@ -1048,10 +1048,10 @@ fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void 
     std.debug.assert(next == null);
 }
 
-fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation, draft: @import("SessionInput.zig").Snapshot, image: ?@import("SessionInput.zig").Image) !void {
+fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation, draft: @import("SessionInput.zig").Snapshot, images: []const @import("SessionInput.zig").Image) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const gpa = self.init.gpa;
-    const retained = try @import("session_drafts.zig").Draft.copy(gpa, draft, image);
+    const retained = try @import("session_drafts.zig").Draft.copy(gpa, draft, images);
     if (self.prospect) |old| old.input.deinit(gpa);
     self.prospect = .{ .creation = creation.*, .input = retained };
 }
@@ -1059,7 +1059,7 @@ fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation,
 fn parkedImageBytes(raw: *anyopaque) usize {
     const self: *Self = @ptrCast(@alignCast(raw));
     const retained = self.prospect orelse return 0;
-    return if (retained.input.image) |image| image.bytes.len else 0;
+    return retained.input.images.byteCount();
 }
 
 fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Reference, creation: ?SessionFrontend.FirstCreation) !void {
@@ -1104,7 +1104,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
     const left = &self.app_session.?;
     const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;
     if (from == null) if (self.prospect) |retained| {
-        if (retained.input.snapshot.bytes.len == 0 and retained.input.image == null and retained.input.snapshot.rejected == null) {
+        if (retained.input.snapshot.bytes.len == 0 and retained.input.images.len == 0 and retained.input.snapshot.rejected == null) {
             retained.input.deinit(self.init.gpa);
             self.prospect = null;
         }
@@ -1337,14 +1337,10 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     const temporary = arena.allocator();
     var entries: std.ArrayList(handoff.Entry) = .empty;
     var drafts = self.session_drafts.iterator();
-    const encoder = std.base64.standard.Encoder;
     var version: u8 = 1;
     while (drafts.next()) |entry| {
-        const encoded = if (entry.image) |image| blk: {
-            version = 2;
-            break :blk encoder.encode(try temporary.alloc(u8, encoder.calcSize(image.bytes.len)), image.bytes);
-        } else null;
-        try entries.append(temporary, .{ .id = entry.id, .snapshot = entry.snapshot, .image_base64 = encoded });
+        if (entry.images.len != 0) version = 2;
+        try entries.append(temporary, .{ .id = entry.id, .snapshot = entry.snapshot, .images_base64 = try encodeImages(temporary, entry.images) });
     }
     const draft_open = if (left) |held| held.session[0] == 0 else false;
     const open: ?view.Reference = if (left) |held| if (draft_open) null else held.session else null;
@@ -1357,7 +1353,7 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
         .preferred_effort = retained.creation.preferences.reasoning_effort,
         .permission = retained.creation.preferences.permission_mode,
         .snapshot = retained.input.snapshot,
-        .image_base64 = if (retained.input.image) |image| encoder.encode(try temporary.alloc(u8, encoder.calcSize(image.bytes.len)), image.bytes) else null,
+        .images_base64 = try encodeImages(temporary, retained.input.images.slice()),
     } else null;
     const bytes = try handoff.encode(gpa, .{
         .v = if (prospect != null) 3 else version,
@@ -1379,13 +1375,13 @@ fn restoreRelaunch(self: *Self) !void {
     const value = self.options.restoration orelse return;
     self.options.restoration = null;
     for (value.drafts) |entry| {
-        const image = try restoreImage(entry.image_base64);
-        defer if (image) |attachment| attachment.deinit();
-        try self.session_drafts.putDraft(self.init.gpa, entry.id, entry.snapshot, image);
+        var images = try restoreImages(entry.images_base64);
+        defer images.deinit();
+        try self.session_drafts.putDraft(self.init.gpa, entry.id, entry.snapshot, images.slice());
     }
     if (value.prospect) |saved| {
-        const image = try restoreImage(saved.image_base64);
-        defer if (image) |value_image| value_image.deinit();
+        var images = try restoreImages(saved.images_base64);
+        defer images.deinit();
         const creation: SessionFrontend.FirstCreation = .{
             .route = .{
                 .connection = view.Provider.parse(saved.connection) orelse return error.InvalidHandoffDraft,
@@ -1395,19 +1391,33 @@ fn restoreRelaunch(self: *Self) !void {
             .workspace = try .from(saved.workspace),
             .preferences = .{ .reasoning_effort = saved.preferred_effort, .permission_mode = saved.permission },
         };
-        try keepProspect(self, &creation, saved.snapshot, image);
+        try keepProspect(self, &creation, saved.snapshot, images.slice());
         self.prospect.?.restore_open = saved.active;
     }
     if (value.open) |id| self.options.open = id[0..session_id.bytes].*;
 }
 
-fn restoreImage(encoded: ?[]const u8) !?@import("SessionInput.zig").Image {
-    const text = encoded orelse return null;
+fn encodeImages(arena: std.mem.Allocator, images: []const @import("SessionInput.zig").Image) ![]const []const u8 {
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try arena.alloc([]const u8, images.len);
+    for (images, encoded) |image, *text| text.* = encoder.encode(try arena.alloc(u8, encoder.calcSize(image.bytes.len)), image.bytes);
+    return encoded;
+}
+
+fn restoreImages(encoded: []const []const u8) !@import("SessionInput.zig").Images {
+    const Input = @import("SessionInput.zig");
+    var images: Input.Images = .{};
+    errdefer images.deinit();
+    if (encoded.len > Input.max_images) return error.InvalidHandoffDraft;
     const decoder = std.base64.standard.Decoder;
-    const bytes = try std.heap.page_allocator.alloc(u8, try decoder.calcSizeForSlice(text));
-    errdefer std.heap.page_allocator.free(bytes);
-    try decoder.decode(bytes, text);
-    return try @import("SessionInput.zig").Image.validate(bytes);
+    for (encoded) |text| {
+        const bytes = try std.heap.page_allocator.alloc(u8, try decoder.calcSizeForSlice(text));
+        errdefer std.heap.page_allocator.free(bytes);
+        try decoder.decode(bytes, text);
+        images.items[images.len] = try Input.Image.validate(bytes);
+        images.len += 1;
+    }
+    return images;
 }
 
 const SessionRows = struct {
