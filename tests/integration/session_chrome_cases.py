@@ -1,4 +1,4 @@
-from terminal_screen import (BOX_BOTTOM_RIGHT, HORIZONTAL_RULE, PLACEHOLDER, VERTICAL_DIVIDER, chat_footer_row,
+from terminal_screen import (BOX_BOTTOM_RIGHT, ESCAPE, HORIZONTAL_RULE, PLACEHOLDER, VERTICAL_DIVIDER, chat_footer_row,
                              cell_width, composer_box, composer_bounds, composer_line, footer_text, split_pane_row)
 import json
 import os
@@ -27,6 +27,7 @@ from human_cli_fixture import (
     model_choice_shown,
     run,
     settle_screen,
+    settled_frame,
     terminal_capture,
     terminal_exit,
 )
@@ -142,6 +143,9 @@ class Chrome:
 
     def frame(self, master, keys, accept, timeout=15):
         return keyed_frame(master, keys, lambda screen, x, y: accept(screen), timeout)
+
+    def settled(self, master, keys=b"", timeout=15):
+        return settled_frame(master, keys, timeout)
 
     def leave(self, master, caller):
         os.write(master, b"\x03")
@@ -786,10 +790,11 @@ def configure_refresh_case():
                 return response
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/inspect-session", hold_current)
             try:
-                picker = chrome.frame(master, click, lambda frame: "✓" in frame)
+                picker = chrome.settled(master, click)
+                assert "✓" in picker, picker
                 if field == "model":
-                    # Enter picks what the filter shows, so wait for the typed filter before picking.
-                    chrome.frame(master, b"gpt-5.5", lambda frame: re.search(r"│\s+gpt-5\.5\s+│", frame) is not None)
+                    filtered = chrome.settled(master, b"gpt-5.5")
+                    assert re.search(r"│\s+gpt-5\.5\s+│", filtered) is not None, filtered
                 os.write(master, b"\x1b[A\r" if field == "effort" else b"\r")
                 try:
                     # wait_for drains the terminal: a bare Event wait leaves the TUI's frames unread, and once the PTY
@@ -845,14 +850,15 @@ def configure_receipt_case():
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/configure", lambda response: response,
                                                  before_forward=forward)
             try:
-                failed = chrome.frame(master, b"\x1b[A\r", lambda frame: "not confirmed" in frame.lower(), timeout=20)
-                fixture.wait_for(lambda: len(attempts) == 1, "first original Configure")
+                failed = chrome.settled(master, b"\x1b[A\r", timeout=20)
+                assert len(attempts) == 1, attempts
                 a = json.loads(attempts[0])["key"]
-                assert draft_visible(failed), failed
-                # The unconfirmed choice reopens as an edit after the notice; an Esc before then closes the hidden choice and draws nothing.
-                settled = chrome.frame(master, b"", lambda frame: "gpt-6.1-terra · high" in frame and "Effort" in conversation_text(frame)
-                                       and footer(frame).endswith("enter edit · esc close"))
-                closed = chrome.frame(master, b"\x1b", lambda frame: "Effort" not in conversation_text(frame))
+                assert "not confirmed" in failed.lower() and draft_visible(failed), failed
+                # The unconfirmed choice has reopened as an edit by the time the TUI settles.
+                assert ("gpt-6.1-terra · high" in failed and "Effort" in conversation_text(failed)
+                        and footer(failed).endswith("enter edit · esc close")), failed
+                closed = chrome.settled(master, ESCAPE)
+                assert "Effort" not in conversation_text(closed), closed
                 chrome.frame(master, footer_click(closed, marker="gpt-6.1-terra"), lambda frame: "✓" in frame)
                 second = chrome.frame(master, b"gpt-5.5\r", lambda frame:
                     (("Model" in conversation_text(frame) and

@@ -136,7 +136,8 @@ def spawn(args, *, stdin=None, stdout=None, stderr=None, env=None, cwd=None, pas
     umask = os.umask(0)
     os.umask(umask)
     request = {
-        "args": [os.fspath(a) for a in args], "env": dict(os.environ if env is None else env),
+        # A TUI on a test PTY reports when it has settled after each fence key (src/tui_settle.zig).
+        "args": [os.fspath(a) for a in args], "env": {**(os.environ if env is None else env), "RUI_TEST_SETTLE": "1"},
         "cwd": None if cwd is None else os.fspath(cwd), "umask": umask, "limits": sorted(limits.items()),
         "targets": [0, 1, 2, *pass_fds], "mask": sorted(signal.pthread_sigmask(signal.SIG_BLOCK, [])),
         "ignored": [int(s) for s in signal.valid_signals() if signal.getsignal(s) == signal.SIG_IGN],

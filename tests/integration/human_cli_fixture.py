@@ -1,6 +1,7 @@
 from terminal_screen import (VERTICAL_DIVIDER, chat_footer_row, composer_box, composer_empty,
                              composer_ready, composer_shown, footer_text, names_chat, pane_content, split_pane_row)
 import errno
+import itertools
 import fcntl
 import json
 import os
@@ -225,6 +226,30 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
     finally:
         capture.listener = None
     return found[0]
+
+
+_fences = itertools.count(1)
+
+
+def settled_frame(master, keys=b"", timeout=15):
+    """Sends keys and a fence, and returns the frame the TUI drew once it had handled them and settled."""
+    from terminal_screen import FENCES, fence_key
+    assert not keys.endswith(b"\x1b"), "a bare Esc joins the fence as Alt; send terminal_screen.ESCAPE"
+    capture = terminal_capture(master)
+    fence = next(_fences) % FENCES
+    os.write(master, keys + fence_key(fence))
+    deadline = time.monotonic() + timeout
+    while capture.settled != fence:
+        remaining = deadline - time.monotonic()
+        silent = remaining > 0 and not select.select([master], [], [], remaining)[0]
+        if silent:
+            print(terminal_stall_evidence(master), file=sys.stderr, flush=True)
+        if remaining <= 0 or silent:
+            raise AssertionError(("TUI never settled", keys, capture.completed))
+        chunk = os.read(master, 65536)
+        assert chunk, ("terminal closed before the TUI settled", keys)
+        capture.feed(chunk)
+    return capture.settled_frame
 
 
 SETTINGS_TOP = re.compile(r"[╭+][─-] Settings [─-]+[╮+]")
