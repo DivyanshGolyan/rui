@@ -429,8 +429,8 @@ test "MCP calls in one Session run at once and recover without replay" {
     try std.testing.expectEqual(@as(u64, 1234), input.timeout_ms);
     try std.testing.expectEqual(@as(usize, 32), input.sender_handle.slice().len);
     try std.testing.expectEqualStrings("docs", input.runner.mcp.server.slice());
-    try std.testing.expectEqual(@as(u64, mcp_record.input_schema.len), input.runner.mcp.input_schema.length);
-    try std.testing.expectEqualSlices(u8, &protocol.contentDigest(mcp_record.input_schema), &input.runner.mcp.input_schema.digest);
+    try std.testing.expectEqual(@as(u64, mcp_record.input_schema.len), input.runner.mcp.input_schema.?.length);
+    try std.testing.expectEqualSlices(u8, &protocol.contentDigest(mcp_record.input_schema), &input.runner.mcp.input_schema.?.digest);
     const core = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false })).?.action;
     try std.testing.expectEqual(first + 2, core.binding.action_id);
     try std.testing.expect(try storage.failCoreCall(core.binding, "Invalid arguments: missing target.", .{}));
