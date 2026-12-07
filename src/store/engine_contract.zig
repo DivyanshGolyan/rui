@@ -3028,7 +3028,7 @@ test "a Store never issues an identity again after a database team deletes each 
             // The Session's rows hold the highest identities issued so far.
             var highest: Issued = .initFill(0);
             inline for (store_schema.issued_identities, 0..) |issued, index|
-                highest.set(@enumFromInt(index), try store_testing.queryU64(&storage, "SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table, .{}));
+                highest.set(@fromBackingInt(@intCast(index)), try store_testing.queryU64(&storage, "SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table, .{}));
             try std.testing.expect(highest.get(.content_id) != 0 and highest.get(.turn_id) != 0 and highest.get(.operation_id) != 0);
             try deleteNewestRows(&storage);
             try reopen(case, &storage, &tmp);
