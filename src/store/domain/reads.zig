@@ -486,7 +486,7 @@ pub const public_entry_joins = "LEFT JOIN turn t ON t.turn_id=e.turn_id " ++
     "LEFT JOIN message_admission m ON m.admission_id=e.source_admission_id LEFT JOIN session_admission admitted ON admitted.admission_id=m.admission_id " ++
     "LEFT JOIN model_operation o ON o.operation_id=e.source_operation_id " ++
     "LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
-    "LEFT JOIN content c ON c.content_id=e.content_id";
+    content_domain.Field.join("c", "e.content_id");
 
 const instruction_entry_consistent = "(e.entry_kind=2 AND ((e.source_catalog_position IS NULL AND e.turn_id IS NOT NULL AND t.session_ref=e.session_ref AND " ++
     "EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=e.session_ref AND r.revision=e.source_revision AND r.instructions_content_id=e.content_id)) OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR ";
@@ -529,9 +529,9 @@ const public_tool_result = rsql.Read(.{
         "UNION ALL SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 AND background_position IS NULL UNION ALL SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position=?2) " ++
         "SELECT " ++ rules.render(tool_fulfillment.content("tool_call", "action")) ++ " AS content_id,NOT EXISTS(SELECT 1 FROM model_tool_call linked " ++
         "LEFT JOIN model_output_item item ON item.operation_id=linked.operation_id AND item.item_ordinal=linked.item_ordinal LEFT JOIN turn t ON t.turn_id=op.turn_id " ++
-        "LEFT JOIN content rejection ON rejection.content_id=linked.rejection_content_id " ++
+        content_domain.Field.join("rejection", "linked.rejection_content_id") ++
         "LEFT JOIN action_operation a ON a.parent_operation_id=linked.operation_id AND a.call_ordinal=linked.call_ordinal " ++
-        "LEFT JOIN content result ON result.content_id=" ++ rules.render(tool_fulfillment.actionContent("a")) ++ " " ++
+        content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++
         "WHERE linked.operation_id=op.operation_id AND CASE WHEN item.item_kind=3 AND item.session_ref=op.session_ref AND t.session_ref=op.session_ref " ++
         "AND item.attempt_ordinal=op.attempt_ordinal AND " ++
         "((linked.rejection_code IS NOT NULL AND a.action_id IS NULL AND (rejection.content_id IS NULL OR rejection.private=0)) OR (linked.rejection_code IS NULL AND a.action_id IS NOT NULL AND a.session_ref=op.session_ref AND (result.content_id IS NULL OR result.private=0))) THEN 0 ELSE 1 END=1) AS consistent,op.operation_id," ++
@@ -676,14 +676,14 @@ pub const StoredOutcome = struct {
 
 /// The columns `StoredCall.of` reads under `prefix`; `name` is LEFT JOINed, so a name a database team deleted (#2371) reads as gone.
 pub fn call_line_columns(comptime call: []const u8, comptime name: []const u8, comptime subject: []const u8, comptime prefix: []const u8) []const u8 {
-    return "CASE WHEN " ++ name ++ ".byte_length<=" ++ std.fmt.comptimePrint("{d}", .{activity_read.CallText.max_tool_bytes}) ++ " THEN @payload(" ++ name ++ ") END AS " ++ prefix ++ "tool," ++
+    return "CASE WHEN " ++ name ++ ".byte_length<=" ++ std.fmt.comptimePrint("{d}", .{activity_read.CallText.max_tool_bytes}) ++ " THEN " ++ content_domain.Field.bytes(name) ++ " END AS " ++ prefix ++ "tool," ++
         "CASE WHEN " ++ name ++ ".content_id IS NULL THEN " ++ activity_read.FieldCertificate.digestSql(call ++ ".field_metadata", @backingInt(tool_proposal.Field.name)) ++ " END AS " ++ prefix ++ "gone_name," ++
         call ++ ".rejection_code AS " ++ prefix ++ "rejection," ++ call ++ ".label AS " ++ prefix ++ "label," ++ call ++ ".subject AS " ++ prefix ++ "subject," ++
         subject ++ ".label AS " ++ prefix ++ "subject_label";
 }
 
 pub fn call_line_joins(comptime call: []const u8, comptime name: []const u8, comptime subject: []const u8) []const u8 {
-    return "LEFT JOIN content " ++ name ++ " ON " ++ name ++ ".content_id=" ++ call ++ ".name_content_id " ++ call_subject_join(call, subject);
+    return content_domain.Field.join(name, call ++ ".name_content_id") ++ call_subject_join(call, subject);
 }
 
 pub fn call_subject_join(comptime call: []const u8, comptime subject: []const u8) []const u8 {
@@ -814,13 +814,12 @@ const hosted_call = rsql.Read(.{
         store_schema.oneOf("op.resolution_code", &accepted_resolutions) ++
         " AND (first_target.content_id IS NULL OR (first_content.private=0 AND first_content.form=0)) AND (item.hosted_pattern_content_id IS NULL OR (pattern.private=0 AND pattern.form=0))" ++
         " AS consistent,(SELECT count(*) FROM hosted_target total WHERE total.operation_id=item.operation_id AND total.item_ordinal=item.item_ordinal) AS targets_total," ++
-        "CASE WHEN first_content.private=0 AND first_content.form=0 THEN substr(@payload(first_content),1,400) END AS target_prefix," ++
-        "CASE WHEN pattern.private=0 AND pattern.form=0 THEN substr(@payload(pattern),1,400) END AS pattern_prefix," ++
+        content_domain.Field.publicTextHead("first_content", 400) ++ " AS target_prefix," ++
+        content_domain.Field.publicTextHead("pattern", 400) ++ " AS pattern_prefix," ++
         "pattern.byte_length AS pattern_length,pattern.digest AS pattern_digest " ++
         "FROM model_output_item item @index(model_output_hosted_history) LEFT JOIN model_operation op ON op.operation_id=item.operation_id " ++
         "LEFT JOIN hosted_target first_target ON first_target.operation_id=item.operation_id AND first_target.item_ordinal=item.item_ordinal AND first_target.target_ordinal=0 " ++
-        "LEFT JOIN content first_content ON first_content.content_id=first_target.content_id " ++
-        "LEFT JOIN content pattern ON pattern.content_id=item.hosted_pattern_content_id " ++
+        content_domain.Field.join("first_content", "first_target.content_id") ++ content_domain.Field.join("pattern", "item.hosted_pattern_content_id") ++
         "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.item_kind=5",
     .Args = struct { session: []const u8, position: u64 },
     .Row = struct {
@@ -839,9 +838,9 @@ const hosted_call = rsql.Read(.{
 });
 
 const hosted_targets = rsql.Read(.{
-    .sql = "SELECT target.target_ordinal AS ordinal,target.content_id,content.byte_length AS length,content.digest,content.private=0 AND content.form=0 AS inline_public " ++
+    .sql = "SELECT target.target_ordinal AS ordinal,target.content_id,target_content.byte_length AS length,target_content.digest,target_content.private=0 AND target_content.form=0 AS inline_public " ++
         "FROM model_output_item item @index(model_output_hosted_history) JOIN hosted_target target ON target.operation_id=item.operation_id AND target.item_ordinal=item.item_ordinal " ++
-        "JOIN content ON content.content_id=target.content_id " ++
+        content_domain.Field.joinStored("target_content", "target.content_id") ++
         "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.item_kind=5 AND target.target_ordinal<" ++ std.fmt.comptimePrint("{d}", .{activity_facts.Item.HostedAction.Targets.max_served}) ++ " " ++
         "ORDER BY target.target_ordinal",
     .Args = struct { session: []const u8, position: u64 },
@@ -2133,11 +2132,9 @@ pub const proposal_columns = "item.operation_id,op.turn_id,tool_call.call_ordina
 
 pub const proposal_joins = "LEFT JOIN model_operation op ON op.operation_id=item.operation_id LEFT JOIN turn t ON t.turn_id=op.turn_id " ++
     "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=item.operation_id AND tool_call.item_ordinal=item.item_ordinal " ++
-    "LEFT JOIN content rejection ON rejection.content_id=tool_call.rejection_content_id " ++
+    content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++
     "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
-    "LEFT JOIN content field0 ON field0.content_id=tool_call." ++ proposal_fields[0] ++ " " ++
-    "LEFT JOIN content field1 ON field1.content_id=tool_call." ++ proposal_fields[1] ++ " " ++
-    "LEFT JOIN content field2 ON field2.content_id=tool_call." ++ proposal_fields[2] ++ " ";
+    content_domain.Field.join("field0", "tool_call." ++ proposal_fields[0]) ++ content_domain.Field.join("field1", "tool_call." ++ proposal_fields[1]) ++ content_domain.Field.join("field2", "tool_call." ++ proposal_fields[2]);
 
 pub const proposal_row = rsql.Read(.{
     .sql = "SELECT " ++ proposal_columns ++ " FROM model_output_item item " ++ proposal_joins ++

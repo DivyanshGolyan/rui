@@ -522,6 +522,16 @@ pub const Runner = enum {
     timer,
     imported,
 
+    /// A tool Rui does not run itself (an MCP server's or the app's): its arguments must be one JSON object,
+    /// and its call's line is the saved words of the description argument Rui adds to an MCP
+    /// tool's schema, or else its name.
+    pub fn takesForeignArguments(self: Runner) bool {
+        return switch (self) {
+            .mcp, .app => true,
+            .bash, .read_image, .github_pr_watch, .core, .provider, .timer, .imported => false,
+        };
+    }
+
     /// The offer comes from the frozen tool set of the model operation.
     pub fn resultProfile(self: Runner, bash_offered: bool) Profile {
         return switch (self) {
@@ -797,6 +807,8 @@ pub const Offered = struct {
     rui: []const u8 = "",
     mcp: []const u8 = "",
     apps: []const u8 = "",
+    /// Names an imported history's calls used; only an imported Operation's set holds them.
+    imported: []const u8 = "",
     historical_digests: []const [32]u8 = &.{},
     withdrawn: []const bool = &.{},
 
@@ -807,6 +819,7 @@ pub const Offered = struct {
         }
         if (member(self.mcp, name)) |saved| return .{ .name = saved, .owner = .mcp };
         if (member(self.apps, name)) |saved| return .{ .name = saved, .owner = .app };
+        if (member(self.imported, name)) |saved| return .{ .name = saved, .owner = .imported };
         return null;
     }
 
