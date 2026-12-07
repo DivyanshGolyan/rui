@@ -983,12 +983,14 @@ const line_claims = rsql.Read(.{
     .cardinality = .each,
 });
 
+/// `restarts_left` is an app call's (`app_call.cutOff`); null for any other runner.
 pub const held_facts = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop FROM action_operation action " ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,waiting.restarts_left FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
+        "LEFT JOIN app_call waiting ON waiting.action_id=action.action_id " ++
         "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64 },
-    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool },
+    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, restarts_left: ?u64 },
     .cardinality = .optional,
 });
 
@@ -996,6 +998,13 @@ const resolve_uncertain = rsql.Write(.{
     .sql = "UPDATE action_operation SET resolution_code=?5,resolution_content_id=?2,acceptance_position=?3,resolved_at=@now " ++
         "WHERE action_id=?1 AND session_ref=@session(?4) AND resolution_code IS NULL AND " ++ action_attempted_sql,
     .Args = struct { action_id: u64, content_id: u64, position: u64, session: rsql.SessionHead, code: ActionResolutionCode },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
+});
+
+const offer_again = rsql.Write(.{
+    .sql = "UPDATE action_operation SET attempt_ordinal=0,attempt_at=NULL,attempt_timeout_ms=NULL,sender_handle=NULL " ++
+        "WHERE action_id=?1 AND session_ref=@session(?2) AND resolution_code IS NULL AND " ++ action_attempted_sql,
+    .Args = struct { action_id: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
 
@@ -1032,12 +1041,12 @@ fn attemptRunnerSql() []const u8 {
 pub const stopped_text = "Action was stopped.";
 
 /// Resolves an attempted call that no runner will settle: its Host restarted, its claimant line
-/// closed, or its claimed wait passed. A stopped call resolves `cancelled`, any other `indeterminate`.
+/// closed, or its claimed wait passed. A stopped call resolves `cancelled`, any other `otherwise`.
 /// `found` comes from `held_facts`, and `completion` from `turn_domain.stopped_turn`, in earlier rounds.
-pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64) !void {
+pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, otherwise: ActionResolutionCode) !void {
     const turn_id = found.turn_id.get();
     const positions = try r.positions(found.session);
-    r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = try positions.take(1), .session = found.session, .code = if (found.direct_stop) .cancelled else .indeterminate });
+    r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = try positions.take(1), .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
     try final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
     try turn_domain.queueStopCompletion(r, completion, turn_id);
     turn_domain.queueContinuation(r, turn_id, found.session);
@@ -1053,8 +1062,7 @@ const UncertainChoice = struct {
         if (choice.active.contains(row.action_id.get())) return true;
         if (choice.open) |open| {
             const handle = row.sender_handle orelse return true;
-            const line = app_call.lineOf(handle.slice()) orelse return true;
-            if (open.contains(open.context, line)) return true;
+            if (open.holds(handle.slice())) return true;
         }
         choice.chosen = row.action_id.get();
         return false;
@@ -1062,13 +1070,13 @@ const UncertainChoice = struct {
 };
 
 pub const RecoverUncertain = struct {
-    pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.always} });
-    pub const round_budget = 4;
+    pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
+    pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
     /// Which held calls have lost their runner: after a start, every attempted call except the app
     /// claims this Host instance's lines hold; after its lines close, the claims of every one of its
-    /// lines no longer open.
+    /// lines no longer open. An app call among them ends as `app_call.cutOff` says.
     pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
     pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
     pub const Input = struct { active: ActiveOperationFilter, scope: Scope };
@@ -1081,6 +1089,7 @@ pub const RecoverUncertain = struct {
     final_input: sourced_input.Final = .{},
     choice: UncertainChoice = undefined,
     facts: held_facts.Result = undefined,
+    cut: app_call.CutOff = .indeterminate,
     content: content_domain.Import = undefined,
     completion: turn_domain.stopped_turn.Result = undefined,
 
@@ -1105,7 +1114,16 @@ pub const RecoverUncertain = struct {
             },
             .facts => {
                 const found = t.facts orelse return error.ActionSelectionChanged;
-                t.content = if (found.direct_stop) .ofBytes(stopped_text, false) else switch (t.input.scope) {
+                // A stopped call is never offered again, so a stop still wins.
+                t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(r, action_id, found.restarts_left);
+                if (t.cut == .offer_again) {
+                    r.write(offer_again, .{ .action_id = action_id, .session = found.session });
+                    return .commit;
+                }
+                t.content = if (found.direct_stop) .ofBytes(stopped_text, false) else if (t.cut == .restart_limit) comptime blk: {
+                    @setEvalBranchQuota(1_000_000);
+                    break :blk .ofBytes(app_call.restart_limit_text, false);
+                } else switch (t.input.scope) {
                     .host => try recoveryContent(found.runner),
                     .closed => comptime blk: {
                         @setEvalBranchQuota(1_000_000);
@@ -1118,12 +1136,12 @@ pub const RecoverUncertain = struct {
             },
             .completion => {
                 const found = &t.facts.?;
-                const text = if (found.direct_stop) stopped_text else switch (t.input.scope) {
+                const text = if (found.direct_stop) stopped_text else if (t.cut == .restart_limit) app_call.restart_limit_text else switch (t.input.scope) {
                     .host => indeterminateText(found.runner),
                     .closed => app_call.cut_off_text,
                 };
                 const content_id = try content_domain.importBytes(r, &t.content, text);
-                try endHeld(r, &t.final_input, action_id, found, t.completion, content_id);
+                try endHeld(r, &t.final_input, action_id, found, t.completion, content_id, if (t.cut == .restart_limit) .failed else .indeterminate);
                 return .commit;
             },
         }
