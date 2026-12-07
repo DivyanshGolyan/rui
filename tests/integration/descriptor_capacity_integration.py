@@ -724,7 +724,7 @@ def main():
                 assert os.environ.get(name, "1") == "1", (name, os.environ.get(name))
         prove_accept_pressure(state)
         fixed_host = os_semantics.HOST_FIXED_DESCRIPTORS
-        execution = 5 + 10
+        execution = 6 + 10  # one running Bash (pipes, captures, exit watch) beside a spawning one
         clients = 100 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3
         fixed = fixed_host + clients + execution + 0 + 2 + LINE_DESCRIPTORS
         one_call = 5 + 5
