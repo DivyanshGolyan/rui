@@ -2599,6 +2599,34 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         self.assertIn("human_cli_integration.py:callers release", outputs["callers"])
         self.assertIn("human_cli_integration.py:renderer release", outputs["callers"])
 
+    def test_parallel_execution_runs_at_most_one_fixture_per_cpu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "running").mkdir()
+            stub = """#!/bin/sh
+if [ "$1" = - ]; then exec "$TEST_PYTHON" "$@"; fi
+if [ "$(basename "${1:-}")" = host_process.py ] && [ "$2" = exec ]; then shift 2; exec "$@"; fi
+if [ "$(basename "${1:-}")" = case_deadline.py ]; then shift 2; exec "$@"; fi
+mkdir "$GATE_DIR/running/$$"
+ls "$GATE_DIR/running" | wc -l >> "$GATE_DIR/concurrency"
+sleep 0.05
+rmdir "$GATE_DIR/running/$$"
+echo "$(basename "$1") $3" >> "$GATE_DIR/invocations"
+"""
+            for name in ("python3", "sh"):
+                (root / name).write_text(stub)
+                (root / name).chmod(0o755)
+            (root / "getconf").write_text("#!/bin/sh\necho 2\n")
+            (root / "getconf").chmod(0o755)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GATE_DIR=str(root),
+                       TEST_PYTHON=sys.executable, RUI_TEST_PAUSE_SOCKET_BINARY="pause-socket")
+            result = subprocess.run(["/bin/sh", "tests/integration/check.sh", "release", "debug", "status", "sessions",
+                                     "activity", "preferences", "parallel-execution-batch", "notice", "mysql-admin"],
+                                    env=env, capture_output=True, text=True, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(len((root / "invocations").read_text().splitlines()), 11, result.stdout)
+            self.assertLessEqual(max(map(int, (root / "concurrency").read_text().split())), 2)
+
     def test_callers_overlap_private_fixtures_then_drain_before_deadline_cases(self):
         for part in ("callers", "parallel"):
             result, _ = self.run_part(part, overlap=True)
