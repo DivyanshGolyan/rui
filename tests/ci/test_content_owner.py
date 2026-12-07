@@ -38,7 +38,6 @@ CONTENT_READERS = {
     "src/store/domain/action.zig": 9,
     "src/store/domain/historical.zig": 5,
     "src/store/domain/history_floor.zig": 11,
-    "src/store/domain/model_admission.zig": 8,
     "src/store/domain/reads.zig": 14,
 }
 
