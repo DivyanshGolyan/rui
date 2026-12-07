@@ -1196,7 +1196,7 @@ const mcp_input = rsql.Read(.{
 });
 test "MCP execution input uses each engine's tool-name content layout" {
     const mysql = comptime mcp_input.mysql.prepared();
-    const name_bytes = "coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=name.content_id AND content_chunk.chunk_index=0),X'')";
+    const name_bytes = "CASE WHEN name.content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=name.content_id AND content_chunk.chunk_index=0),X'') END";
     try std.testing.expect(std.mem.indexOf(u8, mcp_input.sql, "name.payload AS name") != null);
     try std.testing.expect(std.mem.indexOf(u8, mcp_input.sql, "CAST(tool.name AS BLOB)=name.payload") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, mysql, "name.payload"));

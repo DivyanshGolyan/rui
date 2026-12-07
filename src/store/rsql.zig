@@ -2007,7 +2007,9 @@ const expression_markers = [_]ExpressionMarker{
         .name = "payload",
         .arity = 1,
         .sqlite = arg_a ++ ".payload",
-        .mysql = "coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=" ++ arg_a ++ ".content_id AND content_chunk.chunk_index=0),X'')",
+        // A content row with no chunk holds no bytes; an absent row, such as a LEFT JOIN that found none because a
+        // database team deleted it (#2371), is NULL on MySQL as on SQLite.
+        .mysql = "CASE WHEN " ++ arg_a ++ ".content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=" ++ arg_a ++ ".content_id AND content_chunk.chunk_index=0),X'') END",
     },
 };
 
@@ -2979,7 +2981,7 @@ test "@admits is rui_admits on SQLite and a slot per served position on MySQL, a
     try std.testing.expectEqualDeep(slots ++ &[_]Slot{.{ .argument = 0 }}, S.mysql.slots);
 }
 
-test "@payload is content's payload on SQLite and its one chunk on MySQL" {
+test "@payload is content's payload on SQLite and its one chunk on MySQL, NULL on both when the row is absent" {
     const S = Read(.{
         .sql = "SELECT (SELECT @payload(content) FROM content WHERE content_id=t.outcome_content_id AND byte_length<=512) AS bytes FROM turn t WHERE t.turn_id=?1",
         .Args = struct { turn_id: u64 },
@@ -2988,7 +2990,7 @@ test "@payload is content's payload on SQLite and its one chunk on MySQL" {
     });
     try std.testing.expectEqualStrings("SELECT (SELECT content.payload FROM content WHERE content_id=t.outcome_content_id AND byte_length<=512) AS bytes FROM turn t WHERE t.turn_id=?1", S.sql);
     try std.testing.expectEqualStrings(
-        "SELECT (SELECT coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=content.content_id AND content_chunk.chunk_index=0),X'') " ++
+        "SELECT (SELECT CASE WHEN content.content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=content.content_id AND content_chunk.chunk_index=0),X'') END " ++
             "FROM content WHERE content_id=t.outcome_content_id AND byte_length<=512) AS bytes FROM turn t WHERE t.turn_id=?",
         comptime S.mysql.prepared(),
     );
@@ -3037,7 +3039,7 @@ test "a statement calls only the functions every engine spells, by argument coun
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT created_seq FROM session WHERE created_seq BETWEEN 1 AND 2", struct {}, Seq));
     try std.testing.expectEqualStrings("payload=REPEAT(X'00',byte_length)", comptime render(.mysql, "payload=zeroblob(byte_length)"));
     try std.testing.expectEqualStrings("substr(content.payload,1,1024)", comptime render(.sqlite, "substr(@payload(content),1,1024)"));
-    try std.testing.expectEqualStrings("SUBSTRING(coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=content.content_id AND content_chunk.chunk_index=0),X''),1,1024)", comptime render(.mysql, "substr(@payload(content),1,1024)"));
+    try std.testing.expectEqualStrings("SUBSTRING(CASE WHEN content.content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=content.content_id AND content_chunk.chunk_index=0),X'') END,1,1024)", comptime render(.mysql, "substr(@payload(content),1,1024)"));
     const text = "INSERT INTO turn(turn_id) WITH recent(turn_id) AS (SELECT count(*) AS n FROM turn) SELECT turn_id FROM recent";
     try std.testing.expectEqualStrings(text, comptime mysqlRendering(text).rendered.parts[0]);
 }
@@ -3925,7 +3927,7 @@ test "SQLite-only spellings MySQL would refuse at PREPARE are refused at build t
 test "bytes marker compares text with content payload across dialects" {
     try std.testing.expectEqualStrings("CAST(tool.name AS BLOB)=name.payload", comptime render(.sqlite, "@bytes(tool.name)=@payload(name)"));
     try std.testing.expectEqualStrings(
-        "CAST(tool.name AS BINARY)=coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=name.content_id AND content_chunk.chunk_index=0),X'')",
+        "CAST(tool.name AS BINARY)=CASE WHEN name.content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=name.content_id AND content_chunk.chunk_index=0),X'') END",
         comptime render(.mysql, "@bytes(tool.name)=@payload(name)"),
     );
 }
