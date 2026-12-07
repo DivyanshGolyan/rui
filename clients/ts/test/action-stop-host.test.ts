@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { createServer, type ServerHttp2Session } from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { Rui, RuiRequestError } from "../src/index.ts";
+import { SCRIPTED_MODEL, ScriptedProvider } from "../src/testing.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 import type { components } from "../src/wire.ts";
 
@@ -23,51 +22,25 @@ async function currentReport(rui: Rui, session: string): Promise<CurrentReport> 
 test("stopAction reaches the native owner and recovers its original answer", { skip: binary ? false : "set RUI_BINARY to a built rui", timeout: 30_000 }, async (t) => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-action-stop-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
-	let calls = 0;
-	const connections = new Set<ServerHttp2Session>();
-	const provider = createServer((request, response) => {
-		request.resume();
-		request.on("end", () => {
-			if (request.url !== "/responses") {
-				response.writeHead(200, { "content-type": "application/json" });
-				response.end('{"data":[]}');
-				return;
-			}
-			calls++;
-			const item = calls === 1
-				? { type: "function_call", id: "held-item", status: "completed", name: "bash", call_id: "held-call", arguments: JSON.stringify({ cmd: "exit 99", description: "Await approval" }) }
-				: { type: "message", id: "done-item", status: "completed", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "done", annotations: [] }] };
-			const events = [
-				{ type: "response.output_item.added", output_index: 0, item: { type: item.type, id: item.id } },
-				{ type: "response.output_item.done", output_index: 0, item },
-				{ type: "response.completed", response: { id: `response-${calls}`, status: "completed", output: [item] } },
-			];
-			response.writeHead(200, { "content-type": "text/event-stream" });
-			response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n");
-		});
-	});
-	provider.on("session", (connection) => {
-		connections.add(connection);
-		connection.on("close", () => connections.delete(connection));
-	});
-	provider.listen(0, "127.0.0.1");
-	await once(provider, "listening");
-	const address = provider.address();
-	assert.ok(address && typeof address !== "string");
+	const provider = await ScriptedProvider.start();
+	provider.queue(
+		{ toolCalls: [{ name: "bash", arguments: { cmd: "exit 99", description: "Await approval" }, callId: "held-call" }] },
+		{ text: "done" },
+	);
 	let rui: Rui | undefined;
 	try {
 		rui = await Rui.connect({
 			store: { sqlite: { dir: join(root, "store") } },
-			providers: { codex: { endpoint: `http://127.0.0.1:${address.port}/responses`, unauthenticated: true } },
+			...provider.settings,
 		}, { binary: binary ?? "rui" });
-		const spec = { workspace: root, connection: "codex", model: "gpt-6-sol", effort: "low", compactAt: 100000, tools: ["bash"], permissionMode: "ask" } satisfies Parameters<typeof rui.sessions.create>[0];
+		const spec = { workspace: root, connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, tools: ["bash"], permissionMode: "ask" } satisfies Parameters<typeof rui.sessions.create>[0];
 		const session = await rui.sessions.create(spec, { idempotencyKey: "session" });
 		await session.send("run", { idempotencyKey: "message" });
 		let action: string | undefined;
 		for await (const entry of session.listActivity({ follow: true, signal: AbortSignal.any([t.signal, AbortSignal.timeout(20_000)]), kinds: ["approval_requested"] })) {
 			if (entry.kind === "approval_requested") { action = entry.action; break; }
 		}
-		assert.ok(action, JSON.stringify({ calls, status: await session.status() }));
+		assert.ok(action, JSON.stringify({ requests: provider.requests.length, status: await session.status() }));
 		const observe = JSON.parse((await rui.exchange("/v1/observe-command", (store) => JSON.stringify({
 			version: WIRE_VERSION, kind: "observe_command", store, key: "message",
 		} satisfies components["schemas"]["ObserveCommandRequest"]))).toString("utf8")) as components["schemas"]["ObserveCommandReply"];
@@ -101,8 +74,7 @@ test("stopAction reaches the native owner and recovers its original answer", { s
 		await assert.rejects(session.stopAction("9223372036854775807", { idempotencyKey: "stop" }), (error: unknown) => error instanceof RuiRequestError && error.code === "idempotency_key_conflict");
 	} finally {
 		try { await rui?.close(); } finally {
-			for (const connection of connections) connection.destroy();
-			await new Promise<void>((resolve) => provider.close(() => resolve()));
+			await provider.close();
 		}
 	}
 });

@@ -16,7 +16,8 @@ pub const Options = struct {
 
 pub const Ticket = struct { generation: u64, id: u64 };
 pub const Call = struct { name: []const u8, arguments: []const u8, caller: message.Caller };
-pub const Request = union(enum) { list: ?[]const u8, subscribe_tools, call: Call };
+pub const TaskRequest = struct { method: message.Task.Method, task_id: []const u8 };
+pub const Request = union(enum) { list: ?[]const u8, subscribe_tools, call: Call, task: TaskRequest };
 pub const WriteProgress = enum { blocked, pending, sent, ended };
 pub const Notice = union(enum) { acknowledged: bool, tools_changed };
 pub const Failure = union(enum) {
@@ -66,7 +67,7 @@ const io_chunk = 4096;
 const io_budget = 16;
 const probe_timeout_ms = 10_000;
 
-const Kind = enum { discover, list, subscribe_tools, call };
+const Kind = enum { discover, list, subscribe_tools, call, task };
 const Frame = struct {
     allocation: []u8,
     len: usize,
@@ -237,6 +238,7 @@ pub fn queue(self: *Connection, request: Request) !Ticket {
     return switch (request) {
         .list => |cursor| self.insert(slot, .list, try self.encode(message.List{ .client = self.client, .id = id, .cursor = cursor })),
         .subscribe_tools => self.insert(slot, .subscribe_tools, try self.encode(message.Listen{ .client = self.client, .id = id })),
+        .task => |task| self.insert(slot, .task, try self.encode(message.Task{ .client = self.client, .id = id, .method = task.method, .task_id = task.task_id })),
         .call => |call| call: {
             if (call.arguments.len > max_frame_bytes) return error.FrameTooLarge;
             const args = std.mem.trim(u8, call.arguments, " \t\r\n");

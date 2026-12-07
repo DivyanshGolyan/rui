@@ -24,7 +24,7 @@ pub const Input = struct {
     answer: []u8,
 };
 
-const Prepared = struct { call: post.Call, description: ?[]const u8 };
+pub const Prepared = struct { call: post.Call, description: ?[]const u8 };
 
 pub fn prepare(input: post.Call, scratch: []u8) error{NoRoom}!Prepared {
     var filtered: std.Io.Writer = .fixed(scratch);
@@ -41,6 +41,27 @@ pub fn init(self: *Call, input: Input) Error!void {
         else => |other| return other,
     };
     self.description = input.prepared.description;
+    try self.current.init(input.server.target, writer.buffered(), input.id, input.answer);
+}
+
+pub const TaskInput = struct {
+    server: post.Server,
+    client: post.Client,
+    id: u64,
+    method: @import("message.zig").Task.Method,
+    task_id: []const u8,
+    request: []u8,
+    answer: []u8,
+};
+
+/// A `tasks/get` or `tasks/cancel` about a task the server holds; it carries no tool arguments.
+pub fn initTask(self: *Call, input: TaskInput) Error!void {
+    var writer: std.Io.Writer = .fixed(input.request);
+    post.writeTask(&writer, input.server, input.client, input.id, input.method, input.task_id) catch |err| switch (err) {
+        error.WriteFailed => return error.NoRoom,
+        else => |other| return other,
+    };
+    self.description = null;
     try self.current.init(input.server.target, writer.buffered(), input.id, input.answer);
 }
 
@@ -127,7 +148,7 @@ fn keep(outcome: Outcome) Outcome {
             @memcpy(kept[0..failed.body.len], failed.body);
             return .{ .refused = .{ .status = failed.status, .body = kept[0..failed.body.len] } };
         },
-        .waiting => unreachable,
+        .waiting, .task, .task_lost => unreachable,
     }
 }
 
