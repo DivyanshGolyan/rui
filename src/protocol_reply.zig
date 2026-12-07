@@ -4609,6 +4609,7 @@ test "Current reads every field and list the Host writes and writes each back un
         .instructions = text,
         .output_schema = text,
         .label = "label",
+        .compaction_instructions = text,
         .created_at = 1,
         .archive_state = .active,
         .pending_messages = 0,
