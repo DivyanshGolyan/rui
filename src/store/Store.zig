@@ -2711,7 +2711,7 @@ fn IdentityCeiling(comptime column: Identity) type {
     const name = @tagName(column);
     return rsql.Read(.{
         .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT m." ++ name ++ " FROM identity_mark m WHERE m.slot=1) AS mark FROM " ++
-            store_schema.issued_identities[@intFromEnum(column)].table,
+            store_schema.issued_identities[@backingInt(column)].table,
         .Args = struct {},
         .Row = struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,

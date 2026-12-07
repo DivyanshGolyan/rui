@@ -303,7 +303,8 @@ test "a stop cancels its Actions in pages of one write each, in call order at de
         statements.end(storage.sqliteDatabase());
         try std.testing.expect(reply.accepted.completion == .completed);
         const pages = (count + 12) / 13;
-        const expected: u64 = if (count == 0) 13 else 14 + 2 * pages;
+        // One statement of each count saves the identity marks, since the stop issues a command_seq (#2371).
+        const expected: u64 = if (count == 0) 14 else 15 + 2 * pages;
         try std.testing.expectEqual(expected, statements.count);
         try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN action_operation b " ++
