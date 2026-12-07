@@ -470,12 +470,12 @@ pub const CurrentJson = struct {
         };
         const loaded_tools = ",\"loaded_tools\":";
         const tail = .{
-            ",\"permission_mode\":\"", H{ .tag = cli_value.PermissionMode },
-            "\",\"instructions\":",    H{ .json = protocol.AvailableContentJson },
-            ",\"output_schema\":",     H{ .optional_json = protocol.AvailableContentJson },
-            ",\"label\":",             H{ .optional_string = tool_presentation.max_label_bytes },
+            ",\"permission_mode\":\"",       H{ .tag = cli_value.PermissionMode },
+            "\",\"instructions\":",          H{ .json = protocol.AvailableContentJson },
+            ",\"output_schema\":",           H{ .optional_json = protocol.AvailableContentJson },
+            ",\"label\":",                   H{ .optional_string = tool_presentation.max_label_bytes },
             ",\"compaction_instructions\":", H{ .optional_json = protocol.AvailableContentJson },
-            ",\"created_at\":\"",      H.decimal,
+            ",\"created_at\":\"",            H.decimal,
             "\"}",
         };
         const app_tools = ",\"app_tools\":";
