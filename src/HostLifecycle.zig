@@ -165,7 +165,7 @@ fn confirmation(observed: client.HostControlObservation, confirmed: anyerror!cli
 }
 
 test "a Host is confirmed only by the same identity and start time, and a refusal names its cause" {
-    var observed: client.HostControlObservation = .{ .foreign = true, .pid = 7, .facts = .{ .instance = @splat(1), .active_capacity = 1 } };
+    var observed: client.HostControlObservation = .{ .foreign = true, .pid = 7, .facts = .{ .instance = @splat(1) } };
     try observed.facts.store.set("/store");
     var other_pid = observed;
     other_pid.pid = 8;
