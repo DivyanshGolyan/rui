@@ -1,3 +1,4 @@
+const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
 const std = @import("std");
 const replay_recipe = @import("../../replay_recipe.zig");
@@ -153,7 +154,7 @@ pub const AttemptAdmission = struct {
 };
 
 const latest_turn = rsql.Read(.{
-    .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ " " ++
+    .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWrittenSql("current") ++ " AS host " ++
         "FROM turn latest @index(turn_session_latest) LEFT JOIN model_operation current ON current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "WHERE latest.session_ref=?1 ORDER BY latest.turn_id DESC LIMIT 1",
@@ -167,6 +168,7 @@ const latest_turn = rsql.Read(.{
         provider: connection.Name,
         codec: provider_name.Codec,
         model: Bounded(model_capability.max_model_bytes),
+        host: bool,
     },
     .cardinality = .optional,
 });
@@ -267,7 +269,7 @@ pub const CompactionRead = struct {
     fn weigh(read: *CompactionRead, next_first: ?u64) !@TypeOf(read.stage) {
         const latest = read.latest.?;
         const resolution: []const u8 = if (latest.resolution_code) |*code| code.slice() else "";
-        read.facts.previous = previousTurn(latest.purpose == 1, resolution, latest.active, latest.first_admission_id.get(), next_first, replaysCompaction(replay_wire.bindingOf(replay_wire.wireOf(latest.provider, latest.codec), latest.model.slice()), replay_wire.bindingOf(read.wire, read.model)));
+        read.facts.previous = previousTurn(latest.purpose == 1, resolution, latest.active, latest.first_admission_id.get(), next_first, replaysBase(latest.purpose == 1 and latest.host, replay_wire.bindingOf(replay_wire.wireOf(latest.provider, latest.codec), latest.model.slice()), replay_wire.bindingOf(read.wire, read.model)));
         if (turn_policy.forcedPurpose(read.facts.previous, read.facts.trigger, read.facts.compacts) != null) return .done;
         const context = if (read.context_found.get()) &read.context else return error.CorruptStore;
         read.bytes_args = try takeContext(&read.facts, context, replay_wire.bindingOf(read.wire, read.model), read.session) orelse return .done;
@@ -288,9 +290,9 @@ fn previousTurn(compaction: bool, resolution: []const u8, active: bool, latest_f
     };
 }
 
-/// Whether a compaction selected at the `producer` Binding replays into `request`.
-fn replaysCompaction(producer: replay_binding.Binding, request: replay_binding.Binding) bool {
-    return replay_binding.decide(.compaction, producer, request, .selected_base) != .omit;
+/// Whether the latest Operation, made at the `producer` Binding, still applies to `request`: a Host summary does on any binding.
+fn replaysBase(host_summary: bool, producer: replay_binding.Binding, request: replay_binding.Binding) bool {
+    return replay_recipe.Base.replays(if (host_summary) .host else .provider, producer, request);
 }
 
 fn currentRecipe(context: anytype, request: replay_binding.Binding) error{CorruptStore}!replay_recipe.Recipe {
@@ -298,7 +300,7 @@ fn currentRecipe(context: anytype, request: replay_binding.Binding) error{Corrup
         .position = position.get(),
         .floor = if (context.base_floor) |floor| floor.get() else 0,
         .binding = try replay_wire.optionalBinding(context.base_provider, context.base_codec, if (context.base_model) |*model| model.slice() else null),
-        .writer = .provider,
+        .writer = if (context.base_host) .host else .provider,
     } else null, 0);
 }
 
@@ -312,7 +314,7 @@ fn takeContext(compaction: *turn_policy.CompactionFacts, context: anytype, reque
             .position = position.get(),
             .floor = if (context.usage_base_floor) |floor| floor.get() else 0,
             .binding = try replay_wire.optionalBinding(context.usage_base_provider, context.usage_base_codec, if (context.usage_base_model) |*model| model.slice() else null),
-            .writer = .provider,
+            .writer = if (context.usage_base_host) .host else .provider,
         } else null, if (context.usage_floor) |floor| floor.get() else 0);
         const counts: output_format.Usage = .{
             .uncached = uncached,
@@ -353,8 +355,8 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
         entries orelse historyBytesSql(session, usage_position, aggregate),
         "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
             "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
-            "FROM model_operation b @index(model_operation_compaction_bases) JOIN model_output_item anchor ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
-            "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=4),0)))",
+            "FROM model_operation b @index(model_operation_compaction_bases) CROSS JOIN model_output_item anchor ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
+            "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b") ++ "),0)))",
         "(SELECT coalesce(sum(c.byte_length),0) FROM model_operation o @index(model_operation_context_history) " ++
             "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref " ++
             "JOIN content c ON c.content_id=tool_call.rejection_content_id WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
@@ -393,13 +395,13 @@ fn changedSinceBaseSql(comptime session: []const u8, comptime boundary: []const 
 }
 
 const base_columns_sql = "base.admission_position AS base_position," ++
-    "base.history_floor AS base_floor," ++ replay_wire.operationBindingAsSql("base_revision", "base");
+    "base.history_floor AS base_floor," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWrittenSql("base") ++ " AS base_host";
 const base_revision_join_sql = " LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision ";
 
 pub const context_changed = rsql.Read(.{
     .sql = "WITH context_session AS (SELECT ?1 AS session_ref,?2 AS boundary)," ++ baseCteSql("context.session_ref", "context.boundary") ++ ",since AS (SELECT " ++ changedSinceBaseSql("context.session_ref", "context.boundary") ++ " AS changed FROM context_session context) SELECT since.changed," ++ base_columns_sql ++
         "," ++ replay_wire.operationBindingSql("request_revision") ++ "," ++
-        configuration_domain.compactionInstructionsSql("request_operation.session_ref", "request_operation.settings_revision") ++ " IS NOT NULL AS host_compacts" ++
+        compaction_writer.instructionsSql("request_operation.session_ref", "request_operation.settings_revision") ++ " IS NOT NULL AS host_compacts" ++
         " FROM since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
         " LEFT JOIN model_operation request_operation ON request_operation.session_ref=?1 AND request_operation.admission_position=?2" ++
         " LEFT JOIN session_revision request_revision ON request_revision.session_ref=request_operation.session_ref AND request_revision.revision=request_operation.settings_revision",
@@ -411,6 +413,7 @@ pub const context_changed = rsql.Read(.{
         base_provider: ?connection.Name,
         base_codec: ?provider_name.Codec,
         base_model: ?Bounded(model_capability.max_model_bytes),
+        base_host: bool,
         provider: connection.Name,
         codec: provider_name.Codec,
         model: Bounded(model_capability.max_model_bytes),
@@ -488,10 +491,11 @@ fn pendingInstructionsSql(comptime session: []const u8, comptime revision: []con
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
     return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
-        configuration_domain.compactionInstructionsSql("s.session_ref", "s.revision") ++ " IS NOT NULL AS host_compacts," ++
+        compaction_writer.instructionsSql("s.session_ref", "s.revision") ++ " IS NOT NULL AS host_compacts," ++
         "s.tool_set_id,s.loaded_tool_set_id," ++ tool_offer.laneAppSetSql("s") ++ " AS app_tool_set_id," ++ tool_offer.stale_sql ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
+        compaction_writer.hostWrittenSql("current") ++ " AS latest_host," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql(session) ++ " AS agents_md";
 }
@@ -510,16 +514,16 @@ fn contextCtesSql(comptime scope: []const u8) []const u8 {
         "measured AS (SELECT since.changed," ++ base_columns_sql ++
         ",saved.uncached,saved.cache_read,saved.cache_write,saved.output,saved.usage_position,saved.result_admission,saved.usage_floor," ++
         "usage_base.admission_position AS usage_base_position," ++
-        "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ " " ++
+        "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ "," ++ compaction_writer.hostWrittenSql("usage_base") ++ " AS usage_base_host " ++
         "FROM context_session context CROSS JOIN since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
         "LEFT JOIN latest_usage saved ON 1 LEFT JOIN model_operation usage_base ON usage_base.operation_id=" ++
         historical_domain.newestBaseSql(session, "saved.result_admission") ++
         " LEFT JOIN session_revision usage_revision ON usage_revision.session_ref=usage_base.session_ref AND usage_revision.revision=usage_base.settings_revision)";
 }
 
-const context_columns_sql = "measured.changed,measured.base_position,measured.base_floor,measured.base_provider,measured.base_codec,measured.base_model," ++
+const context_columns_sql = "measured.changed,measured.base_position,measured.base_floor,measured.base_provider,measured.base_codec,measured.base_model,measured.base_host," ++
     "measured.uncached,measured.cache_read,measured.cache_write,measured.output,measured.usage_position,measured.result_admission," ++
-    "measured.usage_floor,measured.usage_base_position,measured.usage_base_floor,measured.usage_base_provider,measured.usage_base_codec,measured.usage_base_model";
+    "measured.usage_floor,measured.usage_base_position,measured.usage_base_floor,measured.usage_base_provider,measured.usage_base_codec,measured.usage_base_model,measured.usage_base_host";
 
 const ContextRow = struct {
     model: ?Bounded(model_capability.max_model_bytes),
@@ -529,6 +533,7 @@ const ContextRow = struct {
     base_provider: ?connection.Name,
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
+    base_host: bool,
     uncached: ?u64,
     cache_read: ?u64,
     cache_write: ?u64,
@@ -541,6 +546,7 @@ const ContextRow = struct {
     usage_base_provider: ?connection.Name,
     usage_base_codec: ?provider_name.Codec,
     usage_base_model: ?Bounded(model_capability.max_model_bytes),
+    usage_base_host: bool,
 };
 
 const admission_context = rsql.Read(.{
@@ -574,6 +580,7 @@ const SelectedRow = struct {
     latest_provider: ?connection.Name,
     latest_codec: ?provider_name.Codec,
     latest_model: ?Bounded(model_capability.max_model_bytes),
+    latest_host: bool,
     instructions: u64,
     agents_md: u64,
     changed: bool,
@@ -582,6 +589,7 @@ const SelectedRow = struct {
     base_provider: ?connection.Name,
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
+    base_host: bool,
     uncached: ?u64,
     cache_read: ?u64,
     cache_write: ?u64,
@@ -594,6 +602,7 @@ const SelectedRow = struct {
     usage_base_provider: ?connection.Name,
     usage_base_codec: ?provider_name.Codec,
     usage_base_model: ?Bounded(model_capability.max_model_bytes),
+    usage_base_host: bool,
 };
 
 fn SelectedContext(comptime candidate_sql: []const u8) type {
@@ -1336,7 +1345,7 @@ pub const AdmitModel = struct {
             const resolution: []const u8 = if (facts.latest_resolution) |*code| code.slice() else "";
             const request = replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice());
             const latest_producer = try replay_wire.optionalBinding(facts.latest_provider, facts.latest_codec, if (facts.latest_model) |*model| model.slice() else null);
-            compaction.previous = previousTurn(facts.latest_compaction orelse return error.CorruptStore, resolution, facts.latest_active, latest_first.get(), first_admission, replaysCompaction(latest_producer, request));
+            compaction.previous = previousTurn(facts.latest_compaction orelse return error.CorruptStore, resolution, facts.latest_active, latest_first.get(), first_admission, replaysBase((facts.latest_compaction orelse false) and facts.latest_host, latest_producer, request));
         }
         var purpose = turn_policy.nextPurpose(compaction);
         var weighed: ?PressureGuard = null;

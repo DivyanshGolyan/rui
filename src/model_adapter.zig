@@ -3374,6 +3374,46 @@ test "model switch uses normal compaction pressure without the old base floor or
     try std.testing.expect(std.mem.indexOf(u8, request.bytes, "\"type\":\"compaction\"") == null);
 }
 
+test "a Host summary replays after a model change in place of the outputs it covers" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("switch-summary-create");
+    var instructions: wire_request.ConfigureCommand = .{};
+    try instructions.key.set("switch-summary-instructions");
+    instructions.session = session;
+    instructions.configuration.compaction_instructions = try store.testingBytesContent(&setup.tmp, "switch-summary-text", "Summarize.");
+    defer instructions.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(try setup.storage.configure(&instructions, .{}) == .accepted);
+    try setup.submit("switch-summary-one", "switch-summary-one", session.slice(), "visible original");
+    const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, first, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"covered answer\"}]}"}, "covered answer");
+    try setup.submit("switch-summary-two", "switch-summary-two", session.slice(), "visible second");
+    const second = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try setup.storage.settleModelAttemptFailure(second, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+    const compact = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqual(store.ModelOperationKind.compaction, try setup.storage.modelOperationKind(compact));
+    try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, compact, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"the ledger summary\"}]}"}, "the ledger summary");
+    var revision: wire_request.ConfigureCommand = .{};
+    try revision.key.set("switch-summary-model");
+    revision.session = session;
+    revision.configuration.model.state = .value;
+    try revision.configuration.model.value.set("model-b");
+    // A trigger every request exceeds: nothing changed since the summary, so the Turn is not compacted again.
+    revision.configuration.compaction_trigger.state = .value;
+    try revision.configuration.compaction_trigger.value.set("1");
+    try std.testing.expect(try setup.storage.configure(&revision, .{}) == .accepted);
+    const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqual(store.ModelOperationKind.assistant_response, try setup.storage.modelOperationKind(binding));
+    var entries: [1]history_memo.Table.Entry = @splat(.{});
+    var memos = history_memo.Table.of(&entries, setup.root);
+    defer memos.deinit(std.testing.io);
+    const request = try prepareMemoForTesting(&setup, binding, &memos, .{});
+    defer std.testing.allocator.free(request.bytes);
+    try std.testing.expect(std.mem.indexOf(u8, request.bytes, "the ledger summary") != null);
+    try std.testing.expect(std.mem.indexOf(u8, request.bytes, "covered answer") == null);
+}
+
 test "model switch rebuilds effort only from the requested model binding" {
     var setup: PreparationTestSetup = undefined;
     try setup.init();

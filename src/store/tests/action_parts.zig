@@ -177,7 +177,7 @@ fn exercise(case: *testing.Case, background: bool) !void {
                 const request: action_read.Request = .{ .session = session, .action_id = selected.action_id };
                 if (compound) {
                     try storage.readAction(&request, &read);
-                    try std.testing.expectEqual(@import("../../content_value.zig").Owner{ .action = selected.action_id }, read.status.resolved_parts.content.parts.owner);
+                    try std.testing.expectEqual(@import("../../content_value.zig").Owner{ .action = selected.action_id }, read.status.resolved_without_window.content.value.parts.owner);
                 } else {
                     try storage.readAction(&request, &read);
                     try std.testing.expectEqualStrings(parts[0].bytes, read.status.resolved.window.text.slice());
