@@ -418,6 +418,18 @@ class TerminalProcessTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ScreenCapture(color_scheme="sepia")
 
+    def test_settled_report_names_the_frame_before_it_in_any_split(self):
+        from terminal_screen import SETTLED_PREFIX
+        stream = (b"\x1b[?2026h\x1b[H\x1b[2JBEFORE\x1b[?2026l" + SETTLED_PREFIX + b"7\x1b\\"
+                  + b"\x1b[?2026h\x1b[H\x1b[2JAFTER\x1b[?2026l")
+        for split in range(len(stream) + 1):
+            capture = ScreenCapture(8, 2)
+            capture.feed(stream[:split])
+            capture.feed(stream[split:])
+            self.assertEqual((capture.settled, capture.settled_frame.split("\n")[0]), (7, "BEFORE"))
+            self.assertIn("AFTER", capture.completed)
+            self.assertNotIn("7777", capture.plain)
+
     def test_committed_style_resolves_native_palette_and_blank_backgrounds(self):
         from terminal_screen import Cell
         self.assertEqual(Cell("X", None, False), Cell("X", None, False, False))

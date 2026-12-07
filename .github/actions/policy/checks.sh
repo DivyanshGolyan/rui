@@ -49,12 +49,8 @@ report() {
 workflows() (
   set -euo pipefail
   for workflow in .github/workflows/*.yml; do
-    ignores=()
-    # 1.7.7 predates GitHub's server-enforced cache policy key.
-    case "$workflow" in
-      .github/workflows/qualify-macos.yml|.github/workflows/previous-release-upgrade.yml|.github/workflows/release.yml|.github/workflows/release-build.yml|.github/workflows/release-platform.yml|.github/workflows/race-sweep.yml|.github/workflows/statement-table.yml)
-        ignores+=(-ignore '^unexpected key "cache-mode" for "workflow" section\.') ;;
-    esac
+    # 1.7.7 predates GitHub's server-enforced cache policy key; test_selection owns which workflows set it.
+    ignores=(-ignore '^unexpected key "cache-mode" for "workflow" section\.')
     # 1.7.7 predates GitHub's bounded concurrency queue option.
     if [ "$workflow" = .github/workflows/screens-comment.yml ]; then
       ignores+=(-ignore '^unexpected key "queue" for "concurrency" section\.')

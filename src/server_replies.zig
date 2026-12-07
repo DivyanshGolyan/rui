@@ -1231,9 +1231,9 @@ test "presets seed configure before Store validation and idempotency" {
 test "MCP list routes ask one named server or every server, refuse unknown or fenced asks, and report the Host instance" {
     const io = std.testing.io;
     const instance_hex = "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e";
-    var docs: server_mcp_settings.Server = .{};
+    var docs: server_mcp_settings.Server = .{ .background_after_ms = null };
     try docs.label.set("docs");
-    var notes: server_mcp_settings.Server = .{};
+    var notes: server_mcp_settings.Server = .{ .background_after_ms = null };
     try notes.label.set("notes");
     var servers = [_]server_mcp_settings.Server{ docs, notes };
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);

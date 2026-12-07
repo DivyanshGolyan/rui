@@ -13,6 +13,8 @@ pub const Parts = struct {
     lifecycle: *server_host.Lifecycle,
     probes: *server_host.Probes,
     custody: *execution.CustodyPool,
+    /// How long a call runs before it is backgrounded; null keeps it in the foreground.
+    background_after_ms: ?u64,
 };
 
 pub const Labels = struct {
@@ -70,7 +72,7 @@ pub fn admit(parts: Parts, call: store.ReadyAction, timeout_ms: u64, labels: Lab
         parts.lifecycle.fenceDispatch(labels.custody, err);
         return .unattached;
     };
-    return .{ .attempt = .{ .parts = parts, .token = token, .labels = labels, .binding = binding } };
+    return .{ .attempt = .{ .parts = parts, .token = token, .labels = labels, .binding = binding, .background_after_ms = parts.background_after_ms } };
 }
 
 pub const Attempt = struct {
@@ -78,6 +80,7 @@ pub const Attempt = struct {
     token: execution.CustodyToken,
     labels: Labels,
     binding: store.ActionAttemptBinding,
+    background_after_ms: ?u64,
     stage: Stage = .admitted,
 
     const Stage = enum { admitted, opened, launched };
@@ -91,7 +94,7 @@ pub const Attempt = struct {
     }
 
     pub fn launch(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, context: anytype, comptime begin: anytype) Launch {
-        self.parts.custody.consumeLaunchAuthority(self.token, .{ .action = self.binding }, now) catch |err| return .{ .authority = err };
+        self.parts.custody.consumeLaunchAuthority(self.token, .{ .action = self.binding }, now, self.background_after_ms) catch |err| return .{ .authority = err };
         self.parts.store.withActionLaunchHandoff(self.binding, .{ .attempt = self, .context = context }, struct {
             fn handoff(handoff_context: anytype, watch: store.MessageCutoff) !void {
                 const attempt = handoff_context.attempt;
@@ -124,17 +127,16 @@ pub const Attempt = struct {
     }
 
     pub fn settle(self: *Attempt, resolution: Resolution) Delivered {
-        return switch (resolution) {
-            .text => |text| self.deliver(text.code, .{ .text = text.text }, &.{}, null, self.labels.failure),
-            .result => |result| self.deliver(result.code, result.value, result.agents_md, result.retained, self.labels.result),
-            .failure => |failure| switch (result_fault.classify(failure.fault)) {
-                .storage_full => self.deliver(.storage_failed, .{ .text = result_fault.storage_failed_text }, &.{}, null, self.labels.failure),
-                .suppressed => .lost,
-                .uncertain => self.fenceAt(failure.phase, failure.fault),
-                .rejected, .superseded => unreachable,
-            },
-            .fence => |fence| self.fenceAt(fence.phase, fence.fault),
-        };
+        return settleBinding(self.parts, self.labels, self.binding, self.token, resolution);
+    }
+
+    /// The server took the call as a task: record its handle and background the
+    /// Action in one commit. The Host's custody ends here without a result, so
+    /// close the Attempt next; the task is polled from the Store from now on.
+    pub fn handToServer(self: *Attempt, handle: store.ServerTaskHandle) !void {
+        try self.parts.store.handActionToServer(self.binding, handle, self.parts.probes.storeFaults(.action_result));
+        const claimed = self.parts.custody.claimTerminalDelivery(self.token);
+        std.debug.assert(claimed);
     }
 
     pub fn close(self: *Attempt) Closing {
@@ -142,29 +144,63 @@ pub const Attempt = struct {
         self.parts.custody.detach(self.token) catch unreachable;
         return .{ .custody = self.parts.custody, .token = self.token };
     }
+};
 
-    fn deliver(self: *Attempt, code: store.ActionResolutionCode, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
-        var kept = false;
-        defer if (retained) |result_value| result_value.settleRetention(kept);
-        if (!self.parts.custody.claimTerminalDelivery(self.token)) return .lost;
-        const settlement = tool_delivery.deliver(self.parts.store, .{ .attempt = .{ .binding = self.binding, .agents_md = agents_md } }, code, value, self.parts.probes.storeFaults(.action_result)) catch |err| {
-            return self.fenceAt(phase, .{ .store = err });
+/// An Action a server holds as a task. The Host has no custody of it, so its
+/// one settlement claims none; the Store's binding check keeps it single.
+pub const Held = struct {
+    parts: Parts,
+    labels: Labels,
+    binding: store.ActionAttemptBinding,
+
+    pub fn stopped(self: *Held) Stop {
+        const control = self.parts.store.actionSupersededByStop(self.binding) catch |err| {
+            self.parts.lifecycle.fenceDispatch(self.labels.stop, err);
+            return .fenced;
         };
-        kept = settlement.attempt.kept;
-        return switch (settlement.attempt.outcome) {
-            .effect => .delivered,
-            .session_stop => .session_stop,
-        };
+        return if (control) |value| .{ .stopped = value } else .running;
     }
 
-    fn fenceAt(self: *Attempt, phase: []const u8, fault: result_fault.Failure) Delivered {
-        const err = switch (fault) {
-            inline else => |value| value,
-        };
-        self.parts.lifecycle.fenceDispatch(phase, err);
-        return .fenced;
+    pub fn settle(self: *Held, resolution: Resolution) Delivered {
+        return settleBinding(self.parts, self.labels, self.binding, null, resolution);
     }
 };
+
+fn settleBinding(parts: Parts, labels: Labels, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, resolution: Resolution) Delivered {
+    return switch (resolution) {
+        .text => |text| deliver(parts, binding, custody, text.code, .{ .text = text.text }, &.{}, null, labels.failure),
+        .result => |result| deliver(parts, binding, custody, result.code, result.value, result.agents_md, result.retained, labels.result),
+        .failure => |failure| switch (result_fault.classify(failure.fault)) {
+            .storage_full => deliver(parts, binding, custody, .storage_failed, .{ .text = result_fault.storage_failed_text }, &.{}, null, labels.failure),
+            .suppressed => .lost,
+            .uncertain => fenceAt(parts, failure.phase, failure.fault),
+            .rejected, .superseded => unreachable,
+        },
+        .fence => |fence| fenceAt(parts, fence.phase, fence.fault),
+    };
+}
+
+fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, code: store.ActionResolutionCode, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
+    var kept = false;
+    defer if (retained) |result_value| result_value.settleRetention(kept);
+    if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return .lost;
+    const settlement = tool_delivery.deliver(parts.store, .{ .attempt = .{ .binding = binding, .agents_md = agents_md } }, code, value, parts.probes.storeFaults(.action_result)) catch |err| {
+        return fenceAt(parts, phase, .{ .store = err });
+    };
+    kept = settlement.attempt.kept;
+    return switch (settlement.attempt.outcome) {
+        .effect => .delivered,
+        .session_stop => .session_stop,
+    };
+}
+
+fn fenceAt(parts: Parts, phase: []const u8, fault: result_fault.Failure) Delivered {
+    const err = switch (fault) {
+        inline else => |value| value,
+    };
+    parts.lifecycle.fenceDispatch(phase, err);
+    return .fenced;
+}
 
 pub const Closing = struct {
     custody: *execution.CustodyPool,
@@ -241,7 +277,7 @@ const Fixture = struct {
     }
 
     fn parts(self: *Fixture) Parts {
-        return .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody };
+        return .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody, .background_after_ms = 30_000 };
     }
 
     fn close(self: *Fixture) void {

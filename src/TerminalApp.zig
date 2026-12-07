@@ -77,6 +77,13 @@ pub const Attention = struct {
         try self.vx.queryColor(self.out, .bg);
     }
 
+    /// Tells a test's terminal that the TUI settled after fence `n` (src/tui_settle.zig).
+    pub fn settled(self: *Attention, fence: u16) !void {
+        const settle = @import("tui_settle.zig");
+        try self.out.print(settle.report_prefix ++ "{d}" ++ settle.report_suffix, .{fence});
+        try self.out.flush();
+    }
+
     /// Puts bytes on the system clipboard through the terminal (OSC 52).
     pub fn copy(self: *Attention, gpa: std.mem.Allocator, bytes: []const u8) !void {
         try self.vx.copyToSystemClipboard(self.out, bytes, gpa);

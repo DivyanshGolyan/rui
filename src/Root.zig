@@ -8,6 +8,7 @@ const AppSettings = @import("app_settings.zig");
 const Dialog = @import("Dialog.zig");
 const TerminalApp = @import("TerminalApp.zig");
 const app_input = @import("app_input.zig");
+const tui_settle = @import("tui_settle.zig");
 const ticket_ledger = @import("ticket_ledger.zig");
 const Input = @import("SessionInput.zig");
 const Self = @This();
@@ -51,6 +52,8 @@ tickets: ticket_ledger.Ledger = .{},
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
 pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
+/// Set only in test runs: fence keys are taken here and each settled fence is reported.
+settle: ?struct { state: tui_settle.State = .{}, context: *anyopaque, report: *const fn (*anyopaque, u16) anyerror!void } = null,
 
 overview: vxfw.Widget,
 overview_keys: ?Keys = null,
@@ -304,6 +307,10 @@ pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.settle) |*settle| if (routed == .key_press and settle.state.take(routed.key_press.codepoint)) {
+        ctx.consumeEvent();
+        return;
+    };
     // Every key reaches capture first, so a key hides every hover here, whichever widget then handles it.
     if (routed == .key_press) {
         @import("widgets/Hover.zig").keyPressed();
@@ -399,6 +406,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 ctx.quit = true;
                 return;
             }
+            const drawn = !ctx.redraw;
             const first_command = ctx.cmds.items.len;
             try self.overview.handleEvent(ctx, .tick);
             if (ctx.quit) return;
@@ -408,7 +416,13 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.sign_in) |page| try page.handleEvent(ctx, .tick);
-            if (!ctx.quit) try ctx.tick(16, self.widget());
+            if (ctx.quit) return;
+            if (self.settle) |*settle| if (settle.state.step(.{
+                .drawn = drawn,
+                .changed = ctx.redraw or ctx.cmds.items.len != first_command,
+                .running = @import("ClientTask.zig").running.load(.monotonic),
+            })) |fence| try settle.report(settle.context, fence);
+            try ctx.tick(16, self.widget());
         },
         else => {},
     }

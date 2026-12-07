@@ -69,7 +69,7 @@ pub const ActivityPage = struct {
         const Instruction = struct { turn: ?JsonString(20), revision: ?JsonString(20), content: JsonAvailableContent };
         const Skill = struct { admission: JsonString(20), turn: JsonString(20), ordinal: JsonString(20), name: JsonString(skill_reference.max_name_bytes), content: JsonAvailableContent };
         const AgentsMd = struct { turn: JsonString(20), content: JsonAvailableContent };
-        const ModelCall = struct { model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20) };
+        const ModelCall = struct { operation: JsonString(20), model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20) };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
         const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd } };
         const Items = JsonArray(Item, 16);
@@ -149,6 +149,7 @@ pub const ActivityPage = struct {
                 .model_call => |call| {
                     if (call.model.slice().len == 0 or call.status.slice().len == 0 or (call.served_model != null and call.served_model.?.slice().len == 0)) return error.InvalidActivityPage;
                     fact.value = .{ .model_call = .{
+                        .operation = try id(call.operation, false),
                         .model = call.model.value,
                         .served_model = if (call.served_model) |model| model.value else null,
                         .input_tokens = if (call.input_tokens) |count| try decimalId(count, true) else null,
@@ -4912,6 +4913,7 @@ test "activity golden model call null evidence and zero usage roundtrip" {
     facts.* = .{ .end = 4, .aggregates = .{ .as_of = 4 }, .count = 1, .work = .{ .revision = 1, .workspace = .{ .len = 0 }, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
     try facts.work.workspace.set("/w");
     facts.items[0] = .{ .position = 4, .at = 7, .value = .{ .model_call = .{
+        .operation = 4,
         .model = .{ .len = 0 },
         .served_model = null,
         .input_tokens = null,
@@ -4927,7 +4929,7 @@ test "activity golden model call null evidence and zero usage roundtrip" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try @import("host_reply.zig").renderActivityPage(.{ .writer = &out.writer }, facts);
-    const expected = "{\"model\":\"requested\",\"served_model\":null,\"input_tokens\":null,\"output_tokens\":null,\"cached_tokens\":null,\"latency_ms\":\"0\",\"first_event_ms\":null,\"status\":\"provider_connection_closed\",\"attempts\":\"2\"}";
+    const expected = "{\"operation\":\"4\",\"model\":\"requested\",\"served_model\":null,\"input_tokens\":null,\"output_tokens\":null,\"cached_tokens\":null,\"latency_ms\":\"0\",\"first_event_ms\":null,\"status\":\"provider_connection_closed\",\"attempts\":\"2\"}";
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
     defer parsed.deinit();
     const value = parsed.value.object.get("items").?.array.items[0].object.get("value").?.object.get("model_call").?;
@@ -4940,7 +4942,7 @@ test "activity golden model call null evidence and zero usage roundtrip" {
     native.* = try ActivityPage.parse(out.written(), .{});
     try std.testing.expectEqualStrings(facts.items[0].value.model_call.model.slice(), native.facts.items[0].value.model_call.model.slice());
     try std.testing.expectEqualStrings(facts.items[0].value.model_call.status.slice(), native.facts.items[0].value.model_call.status.slice());
-    inline for (.{ "served_model", "input_tokens", "output_tokens", "cached_tokens", "latency_ms", "first_event_ms", "attempts" }) |field_name| {
+    inline for (.{ "operation", "served_model", "input_tokens", "output_tokens", "cached_tokens", "latency_ms", "first_event_ms", "attempts" }) |field_name| {
         try std.testing.expectEqual(@field(facts.items[0].value.model_call, field_name), @field(native.facts.items[0].value.model_call, field_name));
     }
     facts.items[0].value.model_call.input_tokens = 0;
@@ -4951,7 +4953,7 @@ test "activity golden model call null evidence and zero usage roundtrip" {
     native.* = try ActivityPage.parse(out.written(), .{});
     try std.testing.expectEqualStrings(facts.items[0].value.model_call.model.slice(), native.facts.items[0].value.model_call.model.slice());
     try std.testing.expectEqualStrings(facts.items[0].value.model_call.status.slice(), native.facts.items[0].value.model_call.status.slice());
-    inline for (.{ "served_model", "input_tokens", "output_tokens", "cached_tokens", "latency_ms", "first_event_ms", "attempts" }) |field_name| {
+    inline for (.{ "operation", "served_model", "input_tokens", "output_tokens", "cached_tokens", "latency_ms", "first_event_ms", "attempts" }) |field_name| {
         try std.testing.expectEqual(@field(facts.items[0].value.model_call, field_name), @field(native.facts.items[0].value.model_call, field_name));
     }
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"input_tokens\":\"0\",\"output_tokens\":\"0\",\"cached_tokens\":\"0\"") != null);

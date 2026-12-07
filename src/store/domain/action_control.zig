@@ -162,10 +162,7 @@ pub const Control = struct {
             .selected => |selected| selected,
             .background => selected: {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
-                const content_id = try content_domain.importBytes(r, &t.content, t.text);
-                const position = try (try r.positions(found.session)).take(1);
-                r.write(accept_background, .{ .action_id = request.action_id, .session = found.session, .content_id = content_id, .position = position });
-                turn_domain.queueContinuation(r, found.turn_id.get(), found.session);
+                const position = try background(r, .{ .action_id = request.action_id, .turn_id = found.turn_id.get(), .session = found.session }, &t.content, t.text);
                 break :selected .{ .kind = .background, .position = position };
             },
             .refused => unreachable,
@@ -200,6 +197,18 @@ pub const Control = struct {
         return t.reply;
     }
 };
+
+pub const Live = struct { action_id: u64, turn_id: u64, session: rsql.SessionHead };
+
+/// Background a live Action: `receipt` (looked up in an earlier round) becomes the call's
+/// result for the model and its Turn continues. Returns the receipt's Session position.
+pub fn background(r: anytype, live: Live, receipt: *content_domain.Import, text: []const u8) !u64 {
+    const content_id = try content_domain.importBytes(r, receipt, text);
+    const position = try (try r.positions(live.session)).take(1);
+    r.write(accept_background, .{ .action_id = live.action_id, .session = live.session, .content_id = content_id, .position = position });
+    turn_domain.queueContinuation(r, live.turn_id, live.session);
+    return position;
+}
 
 fn validId(id: u64) bool {
     return id > 0 and id <= std.math.maxInt(i64);

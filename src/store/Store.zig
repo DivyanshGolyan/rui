@@ -22,6 +22,7 @@ const command_input = @import("../command_input.zig");
 const retry_policy = @import("../retry_policy.zig");
 const change_ring = @import("../change_ring.zig");
 const action_domain = @import("domain/action.zig");
+const action_task_domain = @import("domain/action_task.zig");
 const action_control_domain = @import("domain/action_control.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
@@ -603,7 +604,7 @@ pub const Store = struct {
     }
 
     fn readSkillsOn(a: anytype, allocator: std.mem.Allocator, session: []const u8, out: *SkillsState) !void {
-        var row: skills_domain.latest.Row = .{ .workspace = &out.workspace, .session = undefined, .catalog_content_id = null, .byte_length = null, .digest = null };
+        var row: skills_domain.latest.Row = .{ .workspace = &out.workspace, .session = undefined };
         var found: store_access.Found = .missing;
         a.readInto(skills_domain.latest, .{ .session = session }, &row, &found);
         try a.run();
@@ -655,19 +656,22 @@ pub const Store = struct {
     fn readAgentsMdLatestHeld(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: Access(.read, error{SessionNotFound}) = .open(&entry);
+        var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
         defer access.deinit();
+        return entry.finish(error{ SessionNotFound, OutOfMemory }, readAgentsMdLatestOn(&access, arena, session));
+    }
+
+    fn readAgentsMdLatestOn(a: anytype, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
         const workspace = try arena.create(Bounded(workspace_path.max_bytes));
         var row: agents_md_domain.workspace.Row = .{ .workspace = workspace };
         var found: store_access.Found = .missing;
-        access.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
+        a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
         const latest = try arena.create(agents_md_domain.LatestList);
         latest.* = .{ .arena = arena };
-        access.readEach(agents_md_domain.latest, .{ .session = session }, std.math.maxInt(u64), latest);
-        try entry.finish(error{SessionNotFound}, access.run());
+        a.readEach(agents_md_domain.latest, .{ .session = session }, std.math.maxInt(u64), latest);
+        try a.run();
         if (!found.get()) return error.SessionNotFound;
-        if (latest.failed) return error.OutOfMemory;
-        return latest.items.items;
+        return latest.result();
     }
 
     pub fn configure(
@@ -1563,6 +1567,29 @@ pub const Store = struct {
         };
         var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
         return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io }, faults);
+    }
+
+    /// The server answered this Attempt's call with a task: from this commit on the server holds it.
+    pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
+        if (!action_task_domain.validHandle(handle)) return error.InvalidActionTask;
+        return self.queue().write(handActionToServerHeld, .{ self, binding, handle, faults });
+    }
+
+    fn handActionToServerHeld(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
+        return transition.apply(self, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
+    }
+
+    /// The unresolved Actions servers hold after Action `after`, oldest first; see `action_task.readOpen`.
+    pub fn readServerTasks(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
+        return self.queue().run(readServerTasksHeld, .{ self, after, out });
+    }
+
+    fn readServerTasksHeld(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, action_task_domain.readOpen(&access, after, out));
     }
 
     pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {

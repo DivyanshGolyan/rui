@@ -7,6 +7,7 @@ const mutation_answer = @import("../../mutation_answer.zig");
 const message_admission = @import("../../message_admission.zig");
 const configuration_admission = @import("../../configuration_admission.zig");
 const content = @import("content.zig");
+const content_parts = @import("content_parts.zig");
 const rsql = @import("../rsql.zig");
 const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
@@ -18,14 +19,15 @@ pub const Initial = union(enum) {
     unavailable,
 };
 
+/// A catalog instruction entry names its snapshot, and each of the two content rows is public unless a database team
+/// deleted it (#2371): a deleted catalog reads as empty and a deleted instruction as unavailable, never as damage.
 pub fn instructionConsistentSql(comptime e: []const u8) []const u8 {
     return "(" ++ e ++ ".entry_kind=2 AND " ++ e ++ ".turn_id IS NULL AND " ++
         e ++ ".source_revision IS NULL AND " ++ e ++ ".source_admission_id IS NULL AND " ++
         e ++ ".source_operation_id IS NULL AND " ++ e ++ ".source_catalog_position=" ++ e ++ ".session_position AND " ++
-        "EXISTS(SELECT 1 FROM session_skill_catalog catalog_source JOIN content catalog_metadata " ++
-        "ON catalog_metadata.content_id=catalog_source.catalog_content_id JOIN content catalog_text " ++
-        "ON catalog_text.content_id=" ++ e ++ ".content_id WHERE catalog_source.session_ref=" ++ e ++ ".session_ref " ++
-        "AND catalog_source.position=" ++ e ++ ".source_catalog_position AND catalog_metadata.private=0 AND catalog_text.private=0))";
+        "EXISTS(SELECT 1 FROM session_skill_catalog catalog_source " ++ content.Field.join("catalog_metadata", "catalog_source.catalog_content_id") ++
+        content.Field.join("catalog_text", e ++ ".content_id") ++ "WHERE catalog_source.session_ref=" ++ e ++ ".session_ref " ++
+        "AND catalog_source.position=" ++ e ++ ".source_catalog_position AND coalesce(catalog_metadata.private,0)=0 AND coalesce(catalog_text.private,0)=0))";
 }
 
 pub fn sourcesConsistentSql(comptime session: []const u8, comptime scope: []const u8) []const u8 {
@@ -36,20 +38,21 @@ pub fn sourcesConsistentSql(comptime session: []const u8, comptime scope: []cons
 }
 
 pub const latest = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.workspace,c.catalog_content_id,c.position AS catalog_position,content.byte_length,content.digest,content.private," ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.workspace," ++ content.Field.columns("catalog", "c.catalog_content_id") ++ ",c.position AS catalog_position," ++
         "CASE WHEN c.position=0 OR EXISTS(SELECT 1 FROM conversation_entry source_entry WHERE source_entry.session_ref=c.session_ref " ++
         "AND source_entry.source_catalog_position=c.position AND " ++ instructionConsistentSql("source_entry") ++ ") THEN 1 ELSE 0 END AS source_consistent " ++
         "FROM session s LEFT JOIN session_skill_catalog c ON c.session_ref=s.session_ref AND c.position=(SELECT max(last.position) FROM session_skill_catalog last WHERE last.session_ref=s.session_ref) " ++
-        "LEFT JOIN content ON content.content_id=c.catalog_content_id WHERE s.session_ref=?1",
+        content.Field.join("catalog", "c.catalog_content_id") ++ "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
         session: rsql.SessionHead,
         workspace: *Bounded(workspace_path.max_bytes),
-        catalog_content_id: ?rsql.Positive,
+        catalog_ref: ?rsql.Positive = null,
+        catalog_length: ?u64 = null,
+        catalog_digest: ?[32]u8 = null,
+        catalog_private: ?bool = null,
+        catalog_form: ?u8 = null,
         catalog_position: ?u64 = null,
-        byte_length: ?u64,
-        digest: ?[32]u8,
-        private: ?bool = null,
         source_consistent: bool = false,
     },
     .cardinality = .optional,
@@ -143,20 +146,23 @@ pub const Reading = struct {
     pub fn step(reading: *Reading, a: anytype, ran: ?ReadRound) !Step {
         const at = ran orelse {
             const workspace = try reading.allocator.create(Bounded(workspace_path.max_bytes));
-            reading.row = .{ .workspace = workspace, .session = undefined, .catalog_content_id = null, .byte_length = null, .digest = null };
+            reading.row = .{ .workspace = workspace, .session = undefined };
             a.readInto(latest, .{ .session = reading.session }, &reading.row, &reading.found);
             return .{ .round = .latest };
         };
         if (at == .latest) {
             if (!reading.found.get()) return error.SessionNotFound;
             const row = &reading.row;
-            if (row.catalog_content_id == null) return .{ .read = .{ .entries = &.{} } };
-            if (row.private != false or !row.source_consistent) return error.CorruptStore;
+            const field = try content.Field.maybe(row, "catalog") orelse return .{ .read = .{ .entries = &.{} } };
+            if (!row.source_consistent) return error.CorruptStore;
             if (row.catalog_position == null) return error.CorruptStore;
-            const length = row.byte_length orelse return error.CorruptStore;
-            if (row.digest == null) return error.CorruptStore;
-            if (length > catalog.max_catalog_bytes) return error.CorruptStore;
-            reading.bytes = try std.heap.c_allocator.alloc(u8, @intCast(length));
+            // A catalog a database team deleted (#2371) reads as empty, so a reload offers every skill again.
+            const text = switch (try content_parts.publicAvailable(field, null)) {
+                .value => |value| value.identity(),
+                .unavailable => return .{ .read = .{ .entries = &.{} } },
+            };
+            if (text.length > catalog.max_catalog_bytes) return error.CorruptStore;
+            reading.bytes = try std.heap.c_allocator.alloc(u8, @intCast(text.length));
         }
         return reading.nextWindow(a);
     }
@@ -166,12 +172,12 @@ pub const Reading = struct {
         const row = &reading.row;
         if (reading.offset < bytes.len) {
             const end = @min(reading.offset + content.verified_window_bytes, bytes.len);
-            try a.readRaw(row.catalog_content_id.?.get(), reading.offset, bytes[reading.offset..end]);
+            try a.readRaw(row.catalog_ref.?.get(), reading.offset, bytes[reading.offset..end]);
             reading.offset = end;
             return .{ .round = .window };
         }
         defer reading.deinit();
-        if (!std.mem.eql(u8, &content_string.digest(bytes), &row.digest.?)) return error.CorruptStore;
+        if (!std.mem.eql(u8, &content_string.digest(bytes), &row.catalog_digest.?)) return error.CorruptStore;
         const decoded = catalog.decodeCatalog(reading.allocator, bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CorruptStore,

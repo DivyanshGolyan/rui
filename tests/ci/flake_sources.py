@@ -18,7 +18,12 @@ import tokenize
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWANCE = 'tests/ci/flake_sources.json'
-RULES = ('fixed_sleep', 'unsignaled_poll', 'flake_masking', 'test_double')
+RULES = ('fixed_sleep', 'unsignaled_poll', 'flake_masking', 'test_double', 'unfenced_keys', 'screen_wait')
+# Keys reach a TUI through human_cli_fixture.settled_frame, whose write carries a fence; a raw write to a PTY master
+# can't tell when the TUI has handled it. Each of these helpers waits for text on screen instead of the TUI's settled
+# report (#3153).
+SCREEN_WAITS = frozenset(('keyed_frame', 'read_terminal', 'command_frame', 'overview_frame', 'await_screen', 'next_frame',
+                          'open_new_chat', 'model_choice_frame', 'chat_info_frame', 'panel_frame', 'frames_until'))
 
 
 def target(path):
@@ -87,6 +92,12 @@ def inventory_details(source, path):
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 name = call_name(node)
+                if (name == 'os.write' and node.args and re.search(r'master\b', ast.unparse(node.args[0]))
+                        and not any(isinstance(child, ast.Call) and call_name(child).endswith('fence_key')
+                                    for child in ast.walk(node))):
+                    counts['unfenced_keys'] += 1
+                if name.rpartition('.')[2] in SCREEN_WAITS:
+                    counts['screen_wait'] += 1
                 if re.fullmatch(r'(?:subprocess\.(?:run|call|check_call|check_output|Popen)|os\.system)', name):
                     counts['flake_masking'] += sum(1 for child in ast.walk(node)
                         if isinstance(child, ast.Constant) and isinstance(child.value, str)
@@ -263,7 +274,16 @@ def trusted_allowance(root=ROOT):
     paths = git(root, 'ls-tree', '--name-only', base, '--', ALLOWANCE).strip()
     data = json.loads(git(root, 'show', f'{base}:{ALLOWANCE}')) if paths else {}
     if paths:
-        return validate(data)
+        data = validate(data)
+        named = {rule for rules in data.values() for rule in rules}
+        if named >= set(RULES) - {'fixed_sleep'}:
+            return data
+        # A rule the base allowance never names starts from what the base already holds, and only shrinks from there.
+        for path, rules in inventory_sources(trusted_sources(root, base)).items():
+            for rule, count in rules.items():
+                if rule not in named and rule != 'fixed_sleep':
+                    data.setdefault(path, {})[rule] = count
+        return data
     sources = trusted_sources(root, base)
     inventory = inventory_sources(sources)
     for rules in inventory.values():

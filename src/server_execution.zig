@@ -648,10 +648,11 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
 
 fn testAttempt(shared: Shared, custody: *execution.CustodyPool, token: execution.CustodyToken, binding: store_module.ActionAttemptBinding) action_attempt.Attempt {
     return .{
-        .parts = .{ .store = shared.store, .lifecycle = shared.lifecycle, .probes = shared.probes, .custody = custody },
+        .parts = .{ .store = shared.store, .lifecycle = shared.lifecycle, .probes = shared.probes, .custody = custody, .background_after_ms = 30_000 },
         .token = token,
         .labels = bash_labels,
         .binding = binding,
+        .background_after_ms = 30_000,
     };
 }
 
@@ -701,21 +702,13 @@ fn checkSlotCustodyAgreement(slots: []const SlotTable.Entry, custody: *execution
             .detached => try custody.checkDetached(token, slotBinding(slot)),
         }
         represented += 1;
-        if (mcp) |calls| for (calls.entries) |entry| if (entry) |active| {
-            if (std.meta.eql(active.attempt.token, token)) return error.DuplicateExecutionToken;
-        };
+        if (mcp) |calls| if (calls.holdsToken(token)) return error.DuplicateExecutionToken;
         for (slots[i + 1 ..]) |*later| {
             const other = slotToken(&later.slot) orelse continue;
             if (other.index == token.index and other.generation == token.generation) return error.DuplicateExecutionToken;
         }
     }
-    if (mcp) |calls| for (calls.entries, 0..) |entry, i| if (entry) |active| {
-        try custody.checkAttached(active.attempt.token, .{ .action = active.attempt.binding });
-        represented += 1;
-        for (calls.entries[i + 1 ..]) |later| if (later) |other| {
-            if (std.meta.eql(active.attempt.token, other.attempt.token)) return error.DuplicateExecutionToken;
-        };
-    };
+    if (mcp) |calls| represented += try calls.checkCustody(custody);
     if (represented != custody.occupied()) return error.OrphanedExecutionCustody;
 }
 
@@ -842,7 +835,7 @@ const ListingWork = struct {
 };
 
 pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execution_owner.Execution) void {
-    const parts = execution_state.attempts(shared.store, shared.probes);
+    const parts = execution_state.attempts(shared.store, shared.probes, settings.background_after_ms);
     var run: Run = .{ .shared = shared, .settings = settings, .execution = execution_state, .custody = parts.custody };
     const mapped_workspace = pages.Mapped(Workspace).map() catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
@@ -990,7 +983,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     var mcp_calls: server_mcp.Calls = .{};
     var github_pr_watches: server_github_pr_watch.Calls = .{ .environment = run.shared.github_environment };
     github_pr_watches.useFixtureOrigin(run.shared.probes.githubFixtureOrigin());
-    const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes);
+    const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
     workspace.image_calls = .{};
     defer workspace.image_calls.shutdown(toolResults(&run));
     defer shutdownExecution(&run, workspace);
@@ -1205,7 +1198,7 @@ const NativeTurn = struct {
                 break;
             }
         }
-        while (self.run.custody.nextBackgroundDue(observed, self.run.settings.background_after_ms)) |binding| {
+        while (self.run.custody.nextBackgroundDue(observed)) |binding| {
             const reply = self.run.shared.store.backgroundAction(.{ .live_action = binding.action_id }, self.run.shared.probes.storeFaults(.action_result));
             if (reply == .infrastructure_failure or reply == .conflict) {
                 self.run.shared.lifecycle.fenceDispatch("automatic Action promotion", error.ActionPromotionFailed);
@@ -1213,7 +1206,7 @@ const NativeTurn = struct {
             }
         }
         const relist_progress = serviceRelist(self.run);
-        const mcp_progress = self.mcp.service(toolResults(self.run));
+        const mcp_progress = self.mcp.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers);
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
@@ -1937,7 +1930,47 @@ fn advanceBash(run: *Run, workspace: *Workspace) bool {
             made_progress = serviceBash(run, slot, workspace) or made_progress;
         }
     }
-    return quiet.serviceReady(run, workspace) or made_progress;
+    made_progress = quiet.serviceReady(run, workspace) or made_progress;
+    return answerBashGroupChecks(run) or made_progress;
+}
+
+/// Leader checks owed by this pass's observations, answered by one shared /proc scan per batch.
+const BashGroupChecks = struct {
+    checks: [bash.group_check_batch]bash.GroupCheck = undefined,
+    owners: [bash.group_check_batch]*ExecutionSlot = undefined,
+    len: usize = 0,
+
+    fn add(self: *BashGroupChecks, slot: *ExecutionSlot, check: bash.GroupCheck) void {
+        self.checks[self.len] = check;
+        self.owners[self.len] = slot;
+        self.len += 1;
+    }
+
+    /// Answers every gathered check with one scan and applies each owner's answer.
+    fn answer(self: *BashGroupChecks) bool {
+        defer self.len = 0;
+        if (self.len == 0) return false;
+        var alone: [bash.group_check_batch]bool = undefined;
+        bash.groupsAlone(self.checks[0..self.len], alone[0..self.len]);
+        var made_progress = false;
+        for (self.owners[0..self.len], alone[0..self.len]) |owner, is_alone| {
+            made_progress = owner.bash.execution.answerGroupCheck(is_alone) or made_progress;
+        }
+        return made_progress;
+    }
+};
+
+/// Gathers every Bash slot owing a group check, answering them in batches of `bash.group_check_batch`.
+fn answerBashGroupChecks(run: *Run) bool {
+    var gathered: BashGroupChecks = .{};
+    var made_progress = false;
+    var walk = run.slots.each(.bash);
+    while (walk.next()) |slot| {
+        const check = slot.bash.execution.owedGroupCheck() orelse continue;
+        if (gathered.len == gathered.checks.len) made_progress = gathered.answer() or made_progress;
+        gathered.add(slot, check);
+    }
+    return gathered.answer() or made_progress;
 }
 
 /// Quiet Bash slots gathered for one poll; each slot's pipes sit next to each other.
@@ -2991,7 +3024,7 @@ fn launchPreparedRequest(
     run.shared.probes.noteTransferStarted();
     if (comptime test_pause.enabled) reachModel(run, .model_before_handoff, binding);
     run.shared.probes.holdAt(.{ .model_launch = binding });
-    run.custody.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(run.shared.io, .awake)) catch |err| {
+    run.custody.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(run.shared.io, .awake), null) catch |err| {
         active.transfer.deinit();
         stderr.print("rui: provider launch failed for operation {d}: {s}\n", .{ binding.operation_id, @errorName(err) });
         run.shared.lifecycle.fenceDispatch("dispatch handoff", err);
@@ -4718,7 +4751,7 @@ test "execution slots agree with custody across the complete population" {
     var slots = testEntries(2, .{
         .{ .provider = .{ .owner = .{ .token = model_token, .binding = model_binding } } },
         .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .binding = action_binding },
+            .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding },
             .execution = undefined,
         } },
     });
@@ -4844,7 +4877,7 @@ test "compound admission preflight releases transient custody and cancels its re
             .workspace = workspace,
             .measurement = &measurement,
             .mcp = &mcp,
-            .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody },
+            .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 },
             .fenced = false,
         };
         const generation = storage.commitGeneration();
@@ -4968,7 +5001,7 @@ test "no-work admission restores only its temporary custody reservation" {
             var retry_scanned = false;
             var retry_due_ms: ?u64 = null;
             const progress = switch (kind) {
-                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, workspace.value),
+                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, workspace.value),
                 .retry => admitRetryAttempt(&run, store_module.ActiveOperationFilter.empty(), &model_preparation, &retry_scanned, &retry_due_ms),
                 .message => admitNewAttempt(&run, .message, &model_preparation, &admission_preparation),
                 .tool_continuation => admitNewAttempt(&run, .tool_continuation, &model_preparation, &admission_preparation),
@@ -5089,7 +5122,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
             var retry_scanned = false;
             var retry_due_ms: ?u64 = null;
             const progress = switch (kind) {
-                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody }, engine_workspace.value),
+                .bash => admitBashAttempt(&run, run.custody.dispatchCapacity(false), .{ .store = host.store, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, engine_workspace.value),
                 .retry => admitRetryAttempt(&run, store_module.ActiveOperationFilter.empty(), &model_preparation, &retry_scanned, &retry_due_ms),
                 .message => admitNewAttempt(&run, .message, &model_preparation, &admission_preparation),
                 .tool_continuation => admitNewAttempt(&run, .tool_continuation, &model_preparation, &admission_preparation),
@@ -5163,7 +5196,7 @@ test "closed Bash delivery retains its payload with detached custody" {
     const second_binding = try execution_state.custody.attach(second, &second_permit);
     const bad = testEntries(2, .{
         .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = second, .labels = undefined, .binding = second_binding },
+            .attempt = .{ .parts = undefined, .token = second, .labels = undefined, .background_after_ms = null, .binding = second_binding },
             .execution = undefined,
             .delivery = .{ .closed = .{
                 .closing = .{ .custody = &execution_state.custody, .token = second },
@@ -5205,12 +5238,12 @@ test "closed Bash payloads keep their typed binding identity" {
 
     var slots = testEntries(2, .{
         .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = first_token, .labels = undefined, .binding = first_binding },
+            .attempt = .{ .parts = undefined, .token = first_token, .labels = undefined, .background_after_ms = null, .binding = first_binding },
             .execution = undefined,
             .delivery = .{ .closed = .{ .closing = .{ .custody = &custody, .token = first_token }, .reclaim_at = now } },
         } },
         .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = second_token, .labels = undefined, .binding = second_binding },
+            .attempt = .{ .parts = undefined, .token = second_token, .labels = undefined, .background_after_ms = null, .binding = second_binding },
             .execution = undefined,
             .delivery = .{ .closed = .{ .closing = .{ .custody = &custody, .token = second_token }, .reclaim_at = now } },
         } },
@@ -5327,7 +5360,7 @@ test "preparing slots belong to their live preparations" {
         .source = undefined,
     };
     var bash_matched = testEntries(1, .{
-        .{ .bash_preparing = .{ .attempt = .{ .parts = undefined, .token = retoken, .labels = undefined, .binding = .{
+        .{ .bash_preparing = .{ .attempt = .{ .parts = undefined, .token = retoken, .labels = undefined, .background_after_ms = null, .binding = .{
             .turn_id = 1,
             .parent_operation_id = 1,
             .action_id = 7,
@@ -6070,7 +6103,7 @@ test "Host resolves MCP calls without Bash admission and continues the Turn" {
         .reactor = null,
         .workspace = undefined,
         .measurement = undefined,
-        .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody },
+        .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 },
         .fenced = false,
     };
     try std.testing.expect(native.runCoreAction() == .admitted);
@@ -6543,13 +6576,13 @@ test "aggregate custody reconciles MCP and slots and rejects tokens shared acros
     const action_token = custody.reserve().?;
     var action_permit: store_module.ActionDispatchPermit = .{ .binding = .{ .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } };
     const action_binding = try custody.attach(action_token, &action_permit);
-    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .binding = action_binding }, .arena = .init(std.testing.allocator) };
+    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding }, .arena = .init(std.testing.allocator) };
     defer active.arena.deinit();
     var mcp: server_mcp.Calls = .{};
     mcp.entries[0] = &active;
     try checkSlotCustodyAgreement(&slots, &custody, &mcp);
-    try custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
-    try std.testing.expectError(error.DispatchPermitConsumed, custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+    try custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
+    try std.testing.expectError(error.DispatchPermitConsumed, custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
     try std.testing.expect(custody.claimTerminalDelivery(action_token));
     try std.testing.expect(!custody.claimTerminalDelivery(action_token));
     active.attempt.token = model_token;
@@ -6602,7 +6635,7 @@ const PendingOverflowFixture = struct {
         self.host = .{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &self.lease, .store = &self.storage };
         self.parts.attach(&self.host, &self.lease);
         self.execution.init(&self.records, null, &self.parts.lifecycle, &self.host.scratch_used, null);
-        self.run = .{ .shared = testing_parts.sharedOf(&self.host), .settings = testing_parts.settingsOf(&self.host), .execution = &self.execution, .custody = self.execution.attempts(&self.storage, self.host.probes).custody };
+        self.run = .{ .shared = testing_parts.sharedOf(&self.host), .settings = testing_parts.settingsOf(&self.host), .execution = &self.execution, .custody = self.execution.attempts(&self.storage, self.host.probes, null).custody };
         self.retention = output_retention.Queue.initialize(std.testing.io, self.path(), self.budget(), &self.entries);
         self.run.shared.retention = &self.retention;
         self.run.slots = testSlots(&self.slot_entries, &.{});
@@ -6899,7 +6932,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     try script.start();
     defer script.stop();
     var url: [128]u8 = undefined;
-    var server: server_mcp_settings.Server = .{};
+    var server: server_mcp_settings.Server = .{ .background_after_ms = null };
     try server.label.set("docs");
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
