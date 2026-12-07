@@ -50,6 +50,16 @@ pub const CallOutcome = union(enum) {
     result: CallResult,
     server_error: RpcError,
     refused: struct { status: u16, body: []const u8 },
+    /// The server holds the call as a task that has not ended, or that it cancelled.
+    task: Task,
+    /// A `tasks/get` answer that does not describe the task, so its outcome is unknown.
+    task_lost: TaskLost,
+};
+
+/// A `tools/call` was already accepted, so no answer about its task can mean it never ran.
+pub const TaskLost = union(enum) {
+    rpc_error: RpcError,
+    unreadable: struct { status: u16, body: []const u8 },
 };
 
 pub const Message = union(enum) {
@@ -358,6 +368,7 @@ pub fn classify(outcome: CallOutcome) Code {
         .result => |result| if (result.is_error) .failed else .succeeded,
         .server_error => .failed,
         .refused => |failure| if (failure.status >= 400 and failure.status < 500) .failed else .indeterminate,
+        .task, .task_lost => .indeterminate,
     };
 }
 
@@ -383,8 +394,37 @@ fn callAnswer(answer: Answer) CallOutcome {
         .rpc_error => |failure| .{ .server_error = failure },
         .result => switch (callReply(fields.result) catch return refused) {
             .complete => |result| .{ .result = result },
-            // Parsed but not acted on yet (#1911, #1674): the call stays indeterminate.
-            .input_required, .task => refused,
+            .task => |handle| .{ .task = handle },
+            // Parsed but not acted on yet (#1674): the call stays indeterminate.
+            .input_required => refused,
+        },
+    };
+}
+
+/// A `tasks/get` answer as a call outcome: the task's final result or error once it ended,
+/// otherwise the task as the server now reports it.
+pub fn readTaskAnswer(answer: Answer, task_id: []const u8) CallOutcome {
+    std.debug.assert(answer.extent == .complete);
+    const lost: CallOutcome = .{ .task_lost = .{ .unreadable = .{ .status = answer.status, .body = answer.bytes } } };
+    if (answer.format == null) return lost;
+    var fields: AnswerFields = .{ .bytes = answer.bytes };
+    var reader: json.Reader = undefined;
+    reader.read(answer.bytes, &fields) catch return lost;
+    return switch (readEnvelope(fields.envelope, fields.failure, answer.id) catch return lost) {
+        .notification, .progress => lost,
+        .rpc_error => |failure| .{ .task_lost = .{ .rpc_error = failure } },
+        .result => |result| held: {
+            const state = readTask(result, task_id) catch break :held lost;
+            break :held switch (state.status) {
+                .completed => |final| .{ .result = final },
+                .failed => |failure| .{ .server_error = failure },
+                inline .working, .input_required, .cancelled => |_, status| .{ .task = .{
+                    .id = task_id,
+                    .status = status,
+                    .ttl_ms = state.ttl_ms,
+                    .poll_interval_ms = state.poll_interval_ms,
+                } },
+            };
         },
     };
 }
@@ -873,14 +913,47 @@ test "a tools/call result that starts a server task reads as its handle" {
     for (malformed) |bytes| try std.testing.expectError(error.InvalidResult, readCall(bytes));
 }
 
-test "a tools/call answer with questions or a task still ends indeterminate" {
-    const answers = [_][]const u8{
-        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"input_required\",\"requestState\":\"s\"}}",
-        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":null}}",
-    };
-    for (answers) |bytes| {
-        const outcome = readCallAnswer(.{ .bytes = bytes, .id = 7 });
-        try std.testing.expectEqualStrings(bytes, outcome.refused.body);
+test "a tools/call answer with questions ends indeterminate, and a task answer is the server's task" {
+    const questions = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"input_required\",\"requestState\":\"s\"}}";
+    const asked = readCallAnswer(.{ .bytes = questions, .id = 7 });
+    try std.testing.expectEqualStrings(questions, asked.refused.body);
+    try std.testing.expectEqual(Code.indeterminate, classify(asked));
+    const held = readCallAnswer(.{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":null,\"pollIntervalMs\":2000}}", .id = 7 });
+    try std.testing.expectEqualDeep(Task{ .id = "t", .status = .working, .ttl_ms = null, .poll_interval_ms = 2000 }, held.task);
+    try std.testing.expectEqual(Code.indeterminate, classify(held));
+}
+
+test "a tasks/get answer reads as the task's final result, its error, the task still held, or the task lost" {
+    const Case = struct { result: []const u8, tag: std.meta.Tag(CallOutcome) };
+    for ([_]Case{
+        .{ .result = "{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"completed\",\"ttlMs\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}", .tag = .result },
+        .{ .result = "{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"failed\",\"ttlMs\":5,\"error\":{\"code\":-32000,\"message\":\"boom\"}}", .tag = .server_error },
+        .{ .result = "{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":5,\"pollIntervalMs\":10}", .tag = .task },
+        .{ .result = "{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"cancelled\",\"ttlMs\":null}", .tag = .task },
+        .{ .result = "{\"resultType\":\"complete\",\"taskId\":\"other\",\"status\":\"working\",\"ttlMs\":5}", .tag = .task_lost },
+        .{ .result = "{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"bogus\",\"ttlMs\":5}", .tag = .task_lost },
+    }) |case| {
+        var buffer: [512]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{s}}}", .{case.result});
+        try std.testing.expectEqual(case.tag, std.meta.activeTag(readTaskAnswer(.{ .bytes = bytes, .id = 3 }, "t")));
+    }
+    const done = readTaskAnswer(.{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"completed\",\"ttlMs\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}}", .id = 3 }, "t");
+    try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"done\"}]", done.result.content);
+    const working = readTaskAnswer(.{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t\",\"status\":\"input_required\",\"ttlMs\":5,\"pollIntervalMs\":10}}", .id = 3 }, "t");
+    try std.testing.expectEqualDeep(Task{ .id = "t", .status = .input_required, .ttl_ms = 5, .poll_interval_ms = 10 }, working.task);
+    const lost = readTaskAnswer(.{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"unknown task\"}}", .id = 3 }, "t");
+    try std.testing.expectEqual(@as(i64, -32602), lost.task_lost.rpc_error.code);
+    try std.testing.expectEqual(Code.indeterminate, classify(lost));
+    // An accepted call's task never reads as failed, whatever HTTP status or bytes a poll gets.
+    for ([_]Answer{
+        .{ .bytes = "session expired", .id = 3, .status = 404, .format = null },
+        .{ .bytes = "forbidden", .id = 3, .status = 403, .format = null },
+        .{ .bytes = "gateway", .id = 3, .status = 502, .format = null },
+        .{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":", .id = 3 },
+        .{ .bytes = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}", .id = 3 },
+    }) |unreadable| {
+        const outcome = readTaskAnswer(unreadable, "t");
+        try std.testing.expectEqual(unreadable.status, outcome.task_lost.unreadable.status);
         try std.testing.expectEqual(Code.indeterminate, classify(outcome));
     }
 }
