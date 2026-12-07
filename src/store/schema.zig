@@ -10,7 +10,7 @@ const c = sqlite.c;
 const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 108;
+pub const schema_version: u32 = 109;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -81,6 +81,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 106, .digest = 0xedd90e77fb62441f },
     .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
+    .{ .schema_version = 109, .digest = 0x3fcd5be6e057ded5 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1620,6 +1621,17 @@ pub const migrations = [_]Migration{
             "CREATE TABLE action_task(\n action_id BIGINT NOT NULL,\n server TEXT NOT NULL,\n task_id TEXT NOT NULL,\n ttl_ms BIGINT,\n poll_interval_ms BIGINT,\n handed_at BIGINT NOT NULL,\n PRIMARY KEY(action_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
+    // identity_mark keeps the highest identity ever issued for each identity column. The step creates it empty: the
+    // Host's open writes its row from each table's highest row (identity_mark_seed).
+    .{
+        .from = 108,
+        .sqlite = &.{
+            "CREATE TABLE identity_mark(\n slot INTEGER PRIMARY KEY NOT NULL,\n turn_id INTEGER NOT NULL,\n operation_id INTEGER NOT NULL,\n action_id INTEGER NOT NULL,\n content_id INTEGER NOT NULL,\n created_seq INTEGER NOT NULL,\n command_seq INTEGER NOT NULL,\n admission_id INTEGER NOT NULL,\n tool_record_id INTEGER NOT NULL,\n tool_set_id INTEGER NOT NULL,\n forward_id INTEGER NOT NULL\n) STRICT",
+        },
+        .mysql = &.{
+            "CREATE TABLE identity_mark(\n slot BIGINT NOT NULL,\n turn_id BIGINT NOT NULL,\n operation_id BIGINT NOT NULL,\n action_id BIGINT NOT NULL,\n content_id BIGINT NOT NULL,\n created_seq BIGINT NOT NULL,\n command_seq BIGINT NOT NULL,\n admission_id BIGINT NOT NULL,\n tool_record_id BIGINT NOT NULL,\n tool_set_id BIGINT NOT NULL,\n forward_id BIGINT NOT NULL,\n PRIMARY KEY(slot)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
 };
 
 comptime {
@@ -1753,6 +1765,21 @@ pub const tables = catalog.tables;
 const references = catalog.references;
 pub const indexes = catalog.indexes;
 
+pub const issued_identities = catalog.issued_identities;
+
+/// Writes identity_mark's one row when it is missing, marking each identity at its table's highest row. Each engine's
+/// open runs it, so a new Store, a MySQL Store a database team created from the DDL alone and a Store that format 109
+/// gave the table all start from their rows.
+pub const identity_mark_seed = blk: {
+    var columns: []const u8 = "slot";
+    var values: []const u8 = "1";
+    for (issued_identities) |issued| {
+        columns = columns ++ "," ++ issued.column;
+        values = values ++ ",(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ")";
+    }
+    break :blk std.fmt.comptimePrint("INSERT INTO identity_mark({s}) SELECT {s} WHERE NOT EXISTS(SELECT 1 FROM identity_mark WHERE slot=1)", .{ columns, values });
+};
+
 pub const MetaKey = catalog.MetaKey;
 pub const MetaPresence = std.EnumSet(MetaKey);
 
@@ -1807,6 +1834,7 @@ pub fn carriesSessions(comptime table: []const u8) bool {
 }
 
 const session_ownership = std.StaticStringMap(bool).initComptime(blk: {
+    @setEvalBranchQuota(4000);
     var entries: [tables.len]struct { []const u8, bool } = undefined;
     for (tables, &entries) |table, *entry| entry.* = .{ table.name, tableCarriesSessions(table) };
     break :blk entries;
@@ -3906,7 +3934,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         const database = raw.?;
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus and format number.
-        try sqlite.exec(database, "DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, "DROP TABLE identity_mark;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);

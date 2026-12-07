@@ -474,6 +474,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             if (mode != .single and a.obligation_count != 0) {
                 try a.reconcileObligations();
             }
+            if (mode != .single) if (store_core.identityMarks(a.store)) |marks| a.write(store_core.IdentityMarks, marks);
             const commits = a.bindCommit();
             if (commits and transacts) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;

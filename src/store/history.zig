@@ -297,6 +297,24 @@ test "format 106 preserves bound and queued Messages and replays the queued rece
     }.run);
 }
 
+test "a Store from format 108 marks each identity at its table's highest row when it first opens" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store_core.Store = undefined;
+            try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 108 });
+            defer storage.close() catch unreachable;
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM identity_mark", .{}));
+            try std.testing.expect(try store_testing.queryU64(&storage, "SELECT content_id FROM identity_mark", .{}) != 0);
+            inline for (schema.issued_identities) |issued| try std.testing.expectEqual(
+                try store_testing.queryU64(&storage, "SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table, .{}),
+                try store_testing.queryU64(&storage, "SELECT " ++ issued.column ++ " FROM identity_mark WHERE slot=1", .{}),
+            );
+        }
+    }.run);
+}
+
 test "a Store built at every format from the baseline to the current one upgrades to a current Store" {
     const io = std.testing.io;
     {
