@@ -521,8 +521,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
         });
     };
     self.stopApp();
-    var stored: StoredImages = .{ .overview = self };
-    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, &stored);
+    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
     if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
     app.deinit();
     return self.finishApp(ended);
@@ -1073,25 +1072,16 @@ fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation,
 fn showThumbnails(raw: *anyopaque, held: []const @import("SessionInput.zig").Image) @import("composer_thumbnails.zig").Shown {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.sweepDroppedImages();
-    var stored: StoredImages = .{ .overview = self };
-    return self.thumbnails.reconcile(self.init.gpa, held, &stored);
+    return self.thumbnails.reconcile(self.init.gpa, held, self.attention, StoredImages{ .overview = self });
 }
 
-/// Uploads a held image to the terminal from its file in the draft image store.
+/// Reads a held image's bytes from its file in the draft image store.
 const StoredImages = struct {
     overview: *Self,
 
-    pub fn upload(self: *StoredImages, gpa: std.mem.Allocator, digest: draft_image_store.Digest, width: u16, height: u16) !?vaxis.Image {
-        const attention = self.overview.attention;
-        if (!attention.showsImages()) return null;
+    pub fn read(self: StoredImages, gpa: std.mem.Allocator, digest: draft_image_store.Digest) ![]u8 {
         const store = self.overview.image_store orelse return error.NoDraftImageStore;
-        const png = try store.read(gpa, self.overview.init.io, digest);
-        defer gpa.free(png);
-        return attention.upload(gpa, png, width, height);
-    }
-
-    pub fn forget(self: *StoredImages, id: u32) void {
-        self.overview.attention.forget(id);
+        return store.read(gpa, self.overview.init.io, digest);
     }
 };
 
@@ -1175,7 +1165,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     }
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6] };
     const frontend = try self.init.gpa.create(SessionFrontend);
-    const lender: SessionFrontend.Lender = .{ .context = self, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
+    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.image_directory[0..self.image_directory_len], .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     if (creation) |draft| {
@@ -1183,7 +1173,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .image_directory = self.image_directory[0..self.image_directory_len], .thumbnails = showThumbnails, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
         self.follow.return_to = null;
@@ -1197,8 +1187,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
 
 fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFrontend.Outcome) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    var stored: StoredImages = .{ .overview = self };
-    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, &stored);
+    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
     const left = &self.app_session.?;
     const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;
     if (from == null) if (self.prospect) |retained| {
