@@ -2142,12 +2142,9 @@ fn leaving(self: *const Self) departure.Leaving {
 }
 
 pub fn writeDeparture(self: *Self, result: Departure) void {
-    if (self.reading.diagnostic.owing()) |owed| {
-        var bytes: [1024]u8 = undefined;
-        var out = std.Io.Writer.fixed(&bytes);
-        writeReadDiagnostic(owed.failure, &out) catch unreachable;
-        stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
-    }
+    var bytes: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    if (self.reading.diagnostic.writeFailure(&out) catch unreachable) stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
     if (result.recovery_before_notice) self.recoveryGuide();
     if (self.inspection.running() and self.inspection.kind() == .command) self.commandOutputGuide();
     if (result.failure) |err| switch (err) {
@@ -4138,46 +4135,15 @@ fn joinReader(self: *Self) ReadEnd {
             .failure = failure,
             .phase = self.job.request.phase,
             .recoverable = end.preparationFailure(),
-            .fenced = failure.status == 503 and failure.diagnostic.code.eql("dispatch_fenced"),
+            .fenced = failure.fenced(),
         } });
     }
     return end;
 }
 
-fn writeReadDiagnostic(failure: protocol_reply.ReadFailure, out: *std.Io.Writer) !void {
-    try out.print("HTTP {d}; type: ", .{failure.status});
-    var text: TerminalText = .{ .mode = .line };
-    try text.feed(out, failure.diagnostic.type.slice());
-    try text.finish(out);
-    try out.writeAll("; code: ");
-    try text.feed(out, failure.diagnostic.code.slice());
-    try text.finish(out);
-}
-
-test "read diagnostic shows the Host's type and code as escaped line text" {
-    var failure: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
-    try failure.diagnostic.type.set("busy");
-    var bytes: [1024]u8 = undefined;
-    for ([_][2][]const u8{
-        .{ "classification_capacity_exhausted", "HTTP 503; type: busy; code: classification_capacity_exhausted" },
-        .{ "other\x1b\n", "HTTP 503; type: busy; code: other\\x1b\\n" },
-    }) |case| {
-        try failure.diagnostic.code.set(case[0]);
-        var out = std.Io.Writer.fixed(&bytes);
-        try writeReadDiagnostic(failure, &out);
-        try std.testing.expectEqualStrings(case[1], out.buffered());
-    }
-}
-
 fn presentReadDiagnostic(self: *Self) !void {
-    const pending = self.reading.diagnostic.owing().?;
     var out = self.notice.compose();
-    try out.writeAll(switch (reader_policy.unavailable(pending.phase, self.readInspection())) {
-        .say => |said| said.words,
-        .copy => reader_policy.copy_unavailable.words,
-    });
-    try out.writeAll(" ");
-    try writeReadDiagnostic(pending.failure, &out);
+    try self.reading.diagnostic.writeNotice(self.readInspection(), &out);
     self.notice.update(.{ .post = Say.attention(out.buffered()) });
     self.reading.diagnostic.update(.presented);
 }

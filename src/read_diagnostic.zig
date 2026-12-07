@@ -1,5 +1,6 @@
 const std = @import("std");
 const ReadPhase = @import("session_departure.zig").ReadPhase;
+const reading = @import("session_reading.zig");
 
 /// The Host's account of why a read failed, held until the chat says it. A read that failed while
 /// preparing says it at once; any other waits for the reader to be free, and a lost Host drops it.
@@ -36,6 +37,24 @@ pub fn Owed(comptime Failure: type) type {
 
         pub fn fenced(self: *const Self) bool {
             return if (self.pending) |pending| pending.fenced else false;
+        }
+
+        /// Writes the owed failure for the log, if any is owed.
+        pub fn writeFailure(self: *const Self, out: *std.Io.Writer) !bool {
+            const pending = self.pending orelse return false;
+            try pending.failure.write(out);
+            return true;
+        }
+
+        /// Writes the notice the chat says for the owed failure: what is unavailable, then why.
+        pub fn writeNotice(self: *const Self, inspection: reading.Inspection, out: *std.Io.Writer) !void {
+            const pending = self.pending.?;
+            try out.writeAll(switch (reading.unavailable(pending.phase, inspection)) {
+                .say => |said| said.words,
+                .copy => reading.copy_unavailable.words,
+            });
+            try out.writeAll(" ");
+            try pending.failure.write(out);
         }
     };
 }
