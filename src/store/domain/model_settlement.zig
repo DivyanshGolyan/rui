@@ -1890,20 +1890,11 @@ fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.C
     try writeChecked(sink, &decoded.hash, decoded.window[0..count], written, length);
 }
 
-/// A tool Rui does not run itself has no line of its own (tool_line reads its saved label), so its call saves
-/// the words its `description` argument gives, or else its name.
-fn showsOwnWords(runner: tool_record.Runner) bool {
-    return switch (runner) {
-        .mcp, .app, .imported => true,
-        .bash, .read_image, .github_pr_watch, .core, .provider, .timer => false,
-    };
-}
-
 noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.Io.File, arguments: OutputMetadataRecord) !?tool_record.Description {
-    if (facts.tool) |*tool| if (showsOwnWords(tool.runner())) {
+    if (facts.tool) |*tool| if (tool.runner().takesForeignArguments()) {
         var fallback: tool_record.Description = .{ .len = 0 };
         try fallback.set(tool.name);
-        if (facts.invalid_mcp_arguments) return fallback;
+        if (facts.invalid_json_arguments) return fallback;
         var source: output_format.JsonStringSource = .{
             .encoded = .{ .io = io, .file = file, .position = arguments.start, .end = try arguments.end() },
         };

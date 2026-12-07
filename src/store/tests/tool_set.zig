@@ -2439,3 +2439,36 @@ test "SH-197 after a real Store reopen clears every claim, recovery still offers
         }
     }.run);
 }
+
+test "SH-198 an app call's line is its tool's name, and arguments that are not one JSON object are refused, not a failed settlement" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("sh198-root", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            create.configuration.tools = .{};
+            try create.configuration.permission_mode.value.set("bypass");
+            declareAppTools(&create.configuration, two_app_tools);
+            const reply = try storage.configure(&create, .{});
+            try std.testing.expect(reply == .accepted);
+            const root = copyRef(&buffer, reply.accepted.session.slice());
+            const operation = try admitMessage(&storage, &tmp, "sh198-message", root);
+            var calls = [_]TestingCall{
+                .{ .item_id = "plain", .name = "ask", .encoded_call_id = "plain", .decoded_call_id = "plain", .encoded_arguments = "{\\\"q\\\":1}", .decoded_arguments = "{\"q\":1}" },
+                .{ .item_id = "cut", .name = "ask", .encoded_call_id = "cut", .decoded_call_id = "cut", .encoded_arguments = "{\\\"q\\\":", .decoded_arguments = "{\"q\":" },
+            };
+            try settleCallsForTesting(&storage, &tmp, operation, "sh198-calls", &calls);
+            const row = "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=?2 AND label=?3 AND ";
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, row ++ "rejection_code IS NULL", .{ operation.operation_id, @as(u64, 0), "ask" }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, row ++ "rejection_code='invalid_arguments'", .{ operation.operation_id, @as(u64, 1), "ask" }));
+            var request: protocol.ActivityPage = .{};
+            try request.session.set(root);
+            _ = try store_core.activityPageForTesting(&storage, request);
+        }
+    }.run);
+}
