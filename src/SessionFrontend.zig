@@ -1335,6 +1335,8 @@ fn pasteLocalImage(self: *Self) !void {
 }
 
 fn attachImage(self: *Self, bytes: []u8) void {
+    // A paste never opens the viewer: a place left from images since removed is gone before the count grows again.
+    self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
     const retained = if (self.app_hooks.drafts) |drafts| drafts.imageBytes() else 0;
     const parked = if (self.app_hooks.parked_image_bytes) |count| count(self.app_hooks.context) else 0;
     if (bytes.len > Input.image_budget -| (retained + parked + self.input.heldImageBytes())) {
@@ -1421,6 +1423,7 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.notice.update(.withdraw);
     self.input.dropImage(index);
+    self.viewing = null;
     ctx.consumeAndRedraw();
 }
 
@@ -1580,6 +1583,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
+    // A place the draft no longer holds closes the viewer for good, so a later paste cannot reopen it without a click.
+    self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
     self.app_input.composer.present(.{
         .caps = caps,
         .images = @intCast(self.input.images().len),
@@ -2260,6 +2265,35 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .mods = .{ .ctrl = true, .shift = true } }));
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .mods = .{ .alt = true, .shift = true } }));
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .text = "v" }));
+}
+
+test "an opened draft image takes the viewer's keys, and a place left by removals elsewhere never reopens it" {
+    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    var ctx = held.context();
+    for (0..3) |_| held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+    try imageOpened(&held.self, &ctx, 1);
+    // Right moves on and stops at the end; typing waits; backspace removes the shown image and shows the one before it.
+    try held.keys("\x1b[C\x1b[Cx");
+    try std.testing.expectEqual(@as(?u8, 2), held.self.viewing);
+    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
+    try held.keys("\x7f");
+    try std.testing.expectEqual(2, held.self.input.images().len);
+    try std.testing.expectEqual(@as(?u8, 1), held.self.viewing);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?u8, null), held.self.viewing);
+    try held.keys("y");
+    try std.testing.expectEqualStrings("y", held.self.input.composition().bytes);
+    // Removing the images from their tiles while a place is stored, then pasting again, leaves the viewer closed.
+    held.self.viewing = 1;
+    try imageRemoved(&held.self, &ctx, 1);
+    try imageRemoved(&held.self, &ctx, 0);
+    for (0..2) |_| held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+    try std.testing.expectEqual(@as(?u8, null), held.self.viewing);
+    try held.keys("z");
+    try std.testing.expectEqualStrings("yz", held.self.input.composition().bytes);
 }
 
 test "Root paste delivery keeps a pending recall from replacing the pasted draft" {
