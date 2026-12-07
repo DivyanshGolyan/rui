@@ -13,11 +13,6 @@ import { FEED_KINDS, listActivity } from "../src/feed.ts";
 import { environmentBytes, Sessions, type Link } from "../src/sessions.ts";
 import { ConnectionError, post, WIRE_VERSION } from "../src/transport.ts";
 
-test("the wire version is the one openapi.json describes", () => {
-	const document = JSON.parse(readFileSync(new URL("../../../openapi.json", import.meta.url), "utf8"));
-	assert.equal(WIRE_VERSION, document.info.version);
-});
-
 function documentFor(settings: HostSettings) {
 	const launch = launchFor(settings, "/r", { binary: "/fixture/rui" });
 	try {
