@@ -4787,7 +4787,7 @@ test "Host recovery availability is independent of admission pause for the whole
             overview.disposeSession(overview.app_session.?);
             overview.app_session = null;
         }
-        frontend.reading.opening.owed = false;
+        frontend.reading.opening.on(.{ .landed = .opening });
         frontend.pace.update(.hold);
         frontend.live.work = .{ .state = .{ .bash = .{ .since = 1, .call = 0, .description = null, .running = 1, .approvals = 1 } }, .turn = 1, .operation = 2, .first_action = 0xa };
         frontend.queue.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
@@ -7108,7 +7108,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                         const frontend = if (overview.app_session) |left| left.frontend else null;
                         const same = retained and std.mem.eql(u8, &target, "k7m2qx");
                         if (frontend) |held| {
-                            held.reading.opening.owed = false;
+                            held.reading.opening.on(.{ .landed = .opening });
                             switch (guard) {
                                 .allowed => {},
                                 .pending => {
@@ -7775,7 +7775,7 @@ fn sidebarLateListing() !void {
         overview.retired.deinit(std.testing.allocator);
         overview.retired = .empty;
     }
-    overview.app_session.?.frontend.?.reading.opening.owed = false;
+    overview.app_session.?.frontend.?.reading.opening.on(.{ .landed = .opening });
     for ([_]bool{ false, true }) |listed| {
         if (listed) {
             Seen.now.listed = listed_references.len;
@@ -8278,7 +8278,7 @@ test "chat info Archive receives its worker answer after the ordinary ledger ent
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
-        frontend.reading.opening.owed = false;
+        frontend.reading.opening.on(.{ .landed = .opening });
         const backend = frontend.app_info.backend;
         _ = try backend.archive(backend.context);
         try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, backend.state(backend.context));
@@ -8323,7 +8323,7 @@ test "chat info Archive backend forwards exact core ledger admission through the
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
-        frontend.reading.opening.owed = false;
+        frontend.reading.opening.on(.{ .landed = .opening });
         frontend.line.archive_state = archive;
         if (held != .none) {
             overview.state.requests[0] = .{ .kind = .archive, .session = overview.opened, .status = if (held == .pending) .pending else .unknown };
@@ -8747,7 +8747,7 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
             overview.hooks.scratch = Nav.scratch;
             overview.ops.open = openSession;
             try std.testing.expect(try rig.next(.{ .open = .{ .reference = "k7m2qx".* } }) == null);
-            overview.app_session.?.frontend.?.reading.opening.owed = false;
+            overview.app_session.?.frontend.?.reading.opening.on(.{ .landed = .opening });
         }
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -8972,7 +8972,7 @@ test "new and clear retire the old chat through the lender and open a prospectiv
         }
         try std.testing.expect(try rig.settle() == null);
         const frontend = overview.app_session.?.frontend.?;
-        frontend.reading.opening.owed = false;
+        frontend.reading.opening.on(.{ .landed = .opening });
         frontend.pace.update(.hold);
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
@@ -9187,7 +9187,7 @@ const EmptySessionOwner = struct {
         };
         chat.job.request.phase = .activity;
         chat.job.request.feed_read = .scan;
-        chat.reading.opening.owed = false;
+        chat.reading.opening.on(.{ .landed = .opening });
         chat.screen.feed.at_start = true;
         chat.screen.feed.at_end = true;
         try chat.reader.start(std.testing.io, &chat.job, answer);
@@ -10156,7 +10156,7 @@ test "Option session navigation switches immediately and restores each sessions 
             .{ .text = "", .chord = "\x1b[1;3B", .destination = second, .restored = "second", .cursor = 5 },
         }) |case| {
             const frontend = overview.app_session.?.frontend.?;
-            frontend.reading.opening.owed = false;
+            frontend.reading.opening.on(.{ .landed = .opening });
             frontend.pace.update(.hold);
             try app_events.send(&ctx, case.text, overview.root.widget(), frontend.widget());
             ctx.cmds.clearRetainingCapacity();
@@ -10799,7 +10799,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
     try std.testing.expect(try rig.press("\x1b[H\r") == null);
     try std.testing.expect(try rig.settle() == null);
     const frontend = overview.app_session.?.frontend.?;
-    frontend.reading.opening.owed = false;
+    frontend.reading.opening.on(.{ .landed = .opening });
     frontend.pace.update(.hold);
     frontend.line.read = .{ .revision = 1, .end = 0 };
     frontend.line.folder = .{};

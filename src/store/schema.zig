@@ -10,7 +10,7 @@ const c = sqlite.c;
 const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 110;
+pub const schema_version: u32 = 111;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -82,7 +82,8 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
     .{ .schema_version = 109, .digest = 0x5f4f0399a629e0e0 },
-    .{ .schema_version = 110, .digest = 0xc613532a3037e367 },
+    .{ .schema_version = 110, .digest = 0x8526911bb90b95f5 },
+    .{ .schema_version = 111, .digest = 0x0 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1631,10 +1632,26 @@ pub const migrations = [_]Migration{
             "CREATE TABLE history_import(\n import_id BIGINT NOT NULL,\n session_ref VARCHAR(6) NOT NULL,\n source_system VARCHAR(64) NOT NULL,\n source_version TEXT NOT NULL,\n source_id VARCHAR(256) NOT NULL,\n transcript_version BIGINT NOT NULL,\n next_ordinal BIGINT NOT NULL,\n lost_calls BIGINT NOT NULL,\n dropped_reasoning BIGINT NOT NULL,\n begun_at BIGINT NOT NULL,\n sealed_at BIGINT,\n PRIMARY KEY(import_id),\n UNIQUE(session_ref),\n UNIQUE(source_system,source_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
+    .{
+        .from = 109,
+        .sqlite = &.{
+            // Host-written compaction instructions (#1650) are a Session setting kept beside the revision it belongs to.
+            "CREATE TABLE session_compaction_instructions(\n session_ref TEXT NOT NULL,\n revision INTEGER NOT NULL,\n content_id INTEGER,\n PRIMARY KEY(session_ref,revision)\n) STRICT, WITHOUT ROWID",
+            // A strict Store's field CHECK is generated from revision_fields, so the new tag rebuilds session_change.
+            "ALTER TABLE session_change RENAME TO session_change_before_110",
+            "CREATE TABLE session_change(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n revision INTEGER NOT NULL CHECK(revision>1),\n field TEXT NOT NULL CHECK((field='provider' OR field='model' OR field='instructions' OR field='tools' OR field='loaded_tools' OR field='permission_mode' OR field='output_schema' OR field='compaction_trigger' OR field='output_reservation' OR field='reasoning_effort' OR field='label' OR field='reasoning_effort_refused' OR field='app_tools' OR field='compaction_instructions')),\n changed_at INTEGER NOT NULL CHECK(changed_at>0),\n provider_text TEXT CHECK(provider_text IS NULL OR length(CAST(provider_text AS BLOB))<=520),\n refused_operation_id INTEGER,\n PRIMARY KEY(session_ref,position,ordinal),\n UNIQUE(session_ref,revision,field),\n FOREIGN KEY(session_ref,revision) REFERENCES session_revision(session_ref,revision),\n FOREIGN KEY(refused_operation_id,session_ref,revision) REFERENCES model_operation(operation_id,session_ref,effort_source_revision),\n CHECK((field='reasoning_effort_refused')=(provider_text IS NOT NULL)),\n CHECK((field='reasoning_effort_refused')=(refused_operation_id IS NOT NULL))\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) SELECT session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id FROM session_change_before_110",
+            "DROP TABLE session_change_before_110",
+            "CREATE INDEX session_change_refused_operation ON session_change(refused_operation_id,session_ref,revision)",
+        },
+        .mysql = &.{
+            "CREATE TABLE session_compaction_instructions(\n session_ref VARCHAR(6) NOT NULL,\n revision BIGINT NOT NULL,\n content_id BIGINT,\n PRIMARY KEY(session_ref,revision),\n KEY(content_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
     // identity_mark keeps the highest identity ever issued for each identity column. The step creates it empty: the
     // Host's open writes its row from each table's highest row (identity_mark_seed).
     .{
-        .from = 109,
+        .from = 110,
         .sqlite = &.{
             "CREATE TABLE identity_mark(\n slot INTEGER PRIMARY KEY NOT NULL,\n turn_id INTEGER NOT NULL,\n operation_id INTEGER NOT NULL,\n action_id INTEGER NOT NULL,\n content_id INTEGER NOT NULL,\n created_seq INTEGER NOT NULL,\n command_seq INTEGER NOT NULL,\n admission_id INTEGER NOT NULL,\n tool_record_id INTEGER NOT NULL,\n tool_set_id INTEGER NOT NULL,\n forward_id INTEGER NOT NULL\n) STRICT",
         },
@@ -1778,7 +1795,7 @@ pub const indexes = catalog.indexes;
 pub const issued_identities = catalog.issued_identities;
 
 /// Writes identity_mark's one row when it is missing, marking each identity at its table's highest row. Each engine's
-/// open runs it, so a new Store, a MySQL Store a database team created from the DDL alone and a Store that format 109
+/// open runs it, so a new Store, a MySQL Store a database team created from the DDL alone and a Store that format 110
 /// gave the table all start from their rows.
 pub const identity_mark_seed = blk: {
     var columns: []const u8 = "slot";
@@ -3943,8 +3960,9 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        // Recreate format 106: its catalog and metadata differ only by the tables later steps create and the format number.
-        try sqlite.exec(database, "DROP TABLE identity_mark;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
+        // number (the step from 108 rebuilds session_change whatever its field CHECK).
+        try sqlite.exec(database, "DROP TABLE identity_mark;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);

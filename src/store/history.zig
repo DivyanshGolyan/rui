@@ -303,7 +303,7 @@ test "a Store from format 109 marks each identity at its table's highest row whe
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: store_core.Store = undefined;
-            try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 109 });
+            try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 110 });
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM identity_mark", .{}));
             try std.testing.expect(try store_testing.queryU64(&storage, "SELECT content_id FROM identity_mark", .{}) != 0);
