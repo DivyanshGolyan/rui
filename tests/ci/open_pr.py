@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-from conflict_alert import gh, github
+from conflict_alert import gh, github, pages
 from pr_overlap import branch_changes, origin_repo, overlaps, report
 from pr_shape import ready_refusal as shape_ready_refusal, screens_required
 
@@ -96,10 +96,19 @@ def arm_auto_merge(repo, number, run=None):
                      "PUT", "auto_merge", run)
 
 
-def land_clean(repo, pr, run=None):
-    """After a clean verdict: ready the draft, and arm auto-merge, which only a PR based on main may carry."""
+def pr_changes(repo, number):
+    """A PR's changed paths as GitHub has them, for a review posted from a checkout of another branch."""
+    return {row["filename"] for row in pages(github, f"repos/{repo}/pulls/{number}/files?")}, []
+
+
+def land_clean(repo, pr, run=None, refuse=None):
+    """After a clean verdict: ready the draft, and arm auto-merge, which only a PR based on main may carry.
+
+    A draft whose body would fail admission stays a draft, as `open_pr.py ready` would leave it."""
     number, base = pr["number"], pr["base"]["ref"]
     if pr["draft"]:
+        if reason := (refuse or (lambda pr, repo: body_refusal(pr, repo, lambda _: pr_changes(repo, number))))(pr, repo):
+            return f"{reason} Fix the body, then run `open_pr.py ready` and arm auto-merge."
         mark_ready(repo, number, run)
     if base != "main":
         return f"PR #{number} is ready; it is stacked on {base}, so arm auto-merge once GitHub retargets it to main."

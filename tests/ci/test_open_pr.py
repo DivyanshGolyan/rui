@@ -253,9 +253,15 @@ class OpenPrTest(unittest.TestCase):
             with self.subTest(draft=draft, base=base):
                 ran = []
                 message = open_pr.land_clean("o/r", {"number": 9, "draft": draft, "base": {"ref": base}},
-                                             run=lambda *args: ran.append(args) or "")
+                                             run=lambda *args: ran.append(args) or "", refuse=lambda pr, repo: None)
                 self.assertEqual(ran, calls)
                 self.assertIn("parent" if base != "main" else "auto-merge armed", message)
+        ran = []
+        message = open_pr.land_clean("o/r", {"number": 9, "draft": True, "base": {"ref": "main"}},
+                                     run=lambda *args: ran.append(args) or "",
+                                     refuse=lambda pr, repo: "PR #9 would fail admission on its body: no Goal.")
+        self.assertEqual(ran, [])
+        self.assertIn("would fail admission", message)
 
     def test_pr_actions_take_the_proxys_rest_route_only_when_it_refuses_graphql(self):
         def refusing(stderr):
