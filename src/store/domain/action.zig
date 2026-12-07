@@ -60,7 +60,7 @@ pub fn liveByHandle(a: anytype, handle: []const u8, result: anytype) void {
 const action_attempted_sql = std.fmt.comptimePrint("attempt_ordinal={d}", .{attempt.action_attempt_ordinal});
 
 fn callNameSql(comptime test_sql: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM model_tool_call tool_call JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++
+    return "EXISTS(SELECT 1 FROM model_tool_call tool_call " ++ content_domain.Field.joinStored("call_name", "tool_call.name_content_id") ++
         "WHERE tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal AND call_name.digest" ++ test_sql ++ ")";
 }
 
@@ -142,16 +142,16 @@ fn mcpOfferJoinsSql(comptime operation_alias: []const u8) []const u8 {
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id ";
 }
 
-const mcp_name_sql = "AND @bytes(tool.name)=@payload(name) AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp);
+const mcp_name_sql = "AND @bytes(tool.name)=" ++ content_domain.Field.bytes("name") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp);
 
 fn mcpToolSelectSql(comptime operation_alias: []const u8, comptime name_content: []const u8, comptime selected: []const u8) []const u8 {
-    return "SELECT " ++ selected ++ " FROM content name " ++ mcpOfferJoinsSql(operation_alias) ++
-        "WHERE name.content_id=" ++ name_content ++ " " ++ mcp_name_sql;
+    return "SELECT " ++ selected ++ " FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
+        "WHERE member.tool_set_id=" ++ operation_alias ++ ".tool_set_id AND @bytes(tool.name)=" ++ content_domain.Field.bytesOf(name_content) ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp);
 }
 
 fn mcpCallSelectSql(comptime action_alias: []const u8, comptime operation_alias: []const u8, comptime selected: []const u8) []const u8 {
     return "SELECT " ++ selected ++ " FROM model_tool_call tool_call " ++
-        "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation_alias) ++
+        content_domain.Field.joinStored("name", "tool_call.name_content_id") ++ mcpOfferJoinsSql(operation_alias) ++
         "WHERE tool_call.operation_id=" ++ action_alias ++ ".parent_operation_id AND tool_call.call_ordinal=" ++ action_alias ++ ".call_ordinal " ++ mcp_name_sql;
 }
 
@@ -159,10 +159,10 @@ fn builtinCallSql(comptime runner: tool_defs.Runner) []const u8 {
     return "EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", runner) ++ ")";
 }
 
-pub const offered_name_sql = "@bytes(tool.name)=@payload(name)";
+pub const offered_name_sql = "@bytes(tool.name)=" ++ content_domain.Field.bytes("name");
 
 pub fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
-    return "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation);
+    return content_domain.Field.joinStored("name", "tool_call.name_content_id") ++ mcpOfferJoinsSql(operation);
 }
 
 pub fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []const u8, comptime selected: []const u8) []const u8 {
@@ -1272,15 +1272,15 @@ pub const AdmitSelected = struct {
     }
 };
 const mcp_input = rsql.Read(.{
-    .sql = "SELECT item.session_position AS position,action.session_ref AS session,action.sender_handle,@payload(name) AS name,tool.remote_name,tool.server," ++ content_domain.Field.textColumns("input_schema", "tool.input_schema_content_id") ++ ",action.attempt_timeout_ms AS timeout_ms," ++
+    .sql = "SELECT item.session_position AS position,action.session_ref AS session,action.sender_handle," ++ content_domain.Field.bytes("name") ++ " AS name,tool.remote_name,tool.server," ++ content_domain.Field.textColumns("input_schema", "tool.input_schema_content_id") ++ ",action.attempt_timeout_ms AS timeout_ms," ++
         "EXISTS(SELECT 1 FROM tool_set_member bash_member JOIN tool_record bash_tool ON bash_tool.tool_record_id=bash_member.tool_record_id " ++
         "WHERE bash_member.tool_set_id=operation.tool_set_id AND bash_tool.name='bash') AS bash_offered," ++
         "(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=action.session_ref AND m.revision<=operation.settings_revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
-        "JOIN content name ON name.content_id=tool_call.name_content_id " ++
+        content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
         "JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id AND @bytes(tool.name)=@payload(name) AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp) ++ " " ++
+        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id AND @bytes(tool.name)=" ++ content_domain.Field.bytes("name") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp) ++ " " ++
         content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
         "LEFT JOIN model_output_item item ON item.operation_id=tool_call.operation_id AND item.item_ordinal=tool_call.item_ordinal " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
