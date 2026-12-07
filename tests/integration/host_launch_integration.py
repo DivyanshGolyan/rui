@@ -328,7 +328,8 @@ def startup_limits(root, env):
             assert json.loads(started.stdout) == reported, (started, reported)
             limit = int(reported["descriptor_limit"])
             assert limit >= minimum and (hard is None or limit == hard), reported
-            calls = 1 + (limit - minimum) // 5
+            # Each further running call can be a Bash: two pipes, three capture files and its exit watch.
+            calls = 1 + (limit - minimum) // 6
             assert reported["active_capacity"] == str(calls), (calls, reported)
             capacity = int(reported["intake_capacity"])
             assert capacity == INTAKE, reported

@@ -41,7 +41,7 @@ pub inline fn oneOf(comptime column: []const u8, comptime set: anytype) []const 
 pub const accepted_resolutions = [_]turn_policy.Resolution{ .answer, .compacted, .tool_proposals };
 comptime {
     if (!std.mem.eql(turn_policy.Resolution, &accepted_resolutions, &turn_policy.accepted))
-        @compileError("turn_policy.accepted changed: change accepted_resolutions and bootstrap_digests' last row");
+        @compileError("turn_policy.accepted changed: change accepted_resolutions and append a step to migrations.zig");
 }
 
 pub inline fn resolutionIs(comptime column: []const u8, comptime resolution: turn_policy.Resolution) []const u8 {

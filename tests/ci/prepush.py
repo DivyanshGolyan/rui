@@ -455,7 +455,6 @@ def checks(paths, available, base, mode="default", mysql=False):
     if any(matches(path, DEEP_MODULES_ALLOWANCE_INPUTS) for path in paths):
         yield "deep-modules allowance", [sys.executable, "-B", "tests/ci/deep_modules_allowance.py"]
     if any(source in paths for source in SCHEMA_SOURCES):
-        yield "schema number", [sys.executable, "-B", "tests/ci/schema_number.py", "--check"]
         yield "schema rules", [sys.executable, "-B", "tests/ci/schema_rules.py", "check"]
     generation = {"openapi.json", *GENERATED[1:], "clients/ts/scripts/generate-settings.mjs"}
     if any(path.startswith("src/") for path in paths):

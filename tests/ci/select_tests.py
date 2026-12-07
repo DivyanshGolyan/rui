@@ -25,7 +25,7 @@ from import_architecture import scoped_imports
 from platform_boundary import mac_path
 from qualification import RESOURCES
 from strict_paths import strict
-from release_numbers import SCHEMA as STORE_SCHEMA, SCHEMA_SOURCES, digest_rows, migration_steps, schema_version, touches_mysql_migration
+from release_numbers import STEPS_OWNER, SCHEMA_SOURCES, code_changed, touches_mysql_migration
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -367,12 +367,8 @@ UPGRADE_CHECK_PATHS = (UPGRADE, "src/Installation.zig", "src/installation_path.z
                        ".github/workflows/previous-release-upgrade.yml")
 
 
-def store_format(source):
-    return schema_version(source), digest_rows(source), migration_steps(source)
-
-
 def store_format_changed(path, before, after):
-    return before is None or after is None or store_format(before) != store_format(after)
+    return code_changed(before, after)
 
 
 CACHE_CONFIG = ("build.zig", "build/*.zig", ".github/actions/*", ".github/workflows/*.yml")
@@ -424,7 +420,7 @@ def cache_policy_changed(path, before, after):
 
 
 CONTENT_RULES = {
-    "store_format": ((STORE_SCHEMA,), store_format_changed),
+    "store_format": ((STEPS_OWNER,), store_format_changed),
     "cache_policy": (CACHE_CONFIG, cache_policy_changed),
 }
 
