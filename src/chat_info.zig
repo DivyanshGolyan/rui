@@ -38,24 +38,7 @@ const context_row = account_row + 1;
 const row_count = copy_row + 1;
 
 pub const SaveState = enum { idle, pending, saved, failed, unconfirmed };
-pub const Edit = union(enum) {
-    effort: ?catalog.ReasoningEffort,
-    permission: @FieldType(status.Session, "permission"),
-    tools: @import("configuration_admission.zig").ToolEdit,
-    model: []const u8,
-    label: []const u8,
-
-    pub fn copiedInto(self: Edit, buffer: []u8) error{ValueTooLong}!Edit {
-        switch (self) {
-            inline .label, .model => |text, tag| {
-                if (text.len > buffer.len) return error.ValueTooLong;
-                @memcpy(buffer[0..text.len], text);
-                return @unionInit(Edit, @tagName(tag), buffer[0..text.len]);
-            },
-            else => return self,
-        }
-    }
-};
+pub const Edit = @import("pending_command.zig").Edit;
 
 pub const DraftEdit = union(enum) {
     connection: connection.Name,
