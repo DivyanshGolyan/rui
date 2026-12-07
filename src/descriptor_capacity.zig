@@ -121,7 +121,8 @@ pub fn calculate(
 fn executionPopulation(calls: usize) !ExecutionPopulation {
     std.debug.assert(calls != 0);
     const model_slot = try add(1, try add(2, 1));
-    const bash_slot = try add(2, 3);
+    // Two output pipes, three capture files and the leader's exit watch.
+    const bash_slot = try add(3, 3);
     const occupied_slot = @max(model_slot, bash_slot);
     const other_slots = try multiply(calls - 1, occupied_slot);
     const model_full = try multiply(calls, model_slot);
@@ -163,28 +164,28 @@ test "requirement uses simultaneous owner populations rather than summing exclus
     try std.testing.expectEqual(@as(usize, 3), linux.inherited);
     try std.testing.expectEqual(@as(usize, 8), linux.fixed_host);
     try std.testing.expectEqual(@as(usize, 72), linux.clients);
-    try std.testing.expectEqual(@as(usize, 15), linux.execution);
+    try std.testing.expectEqual(@as(usize, 16), linux.execution);
     try std.testing.expectEqual(@as(usize, 0), linux.authentication);
     try std.testing.expectEqual(@as(usize, 2), linux.self_wake);
     try std.testing.expectEqual(@as(usize, 32), linux.lines);
-    try std.testing.expectEqual(@as(usize, 132), linux.total);
+    try std.testing.expectEqual(@as(usize, 133), linux.total);
 
     const managed = try calculate(3, 2, 32, 10, 2, .requests, true, .linux);
     try std.testing.expectEqual(@as(usize, 6), managed.authentication);
-    try std.testing.expectEqual(@as(usize, 138), managed.total);
+    try std.testing.expectEqual(@as(usize, 139), managed.total);
 
     const listing = try calculate(3, 2, 32, 10, 2, .requests_and_model_list, false, .linux);
     try std.testing.expectEqual(@as(usize, 9), listing.fixed_host);
-    try std.testing.expectEqual(@as(usize, 133), listing.total);
+    try std.testing.expectEqual(@as(usize, 134), listing.total);
 
     const without_transport = try calculate(3, 2, 32, 10, 2, .none, false, .linux);
     try std.testing.expectEqual(@as(usize, 7), without_transport.fixed_host);
-    try std.testing.expectEqual(@as(usize, 131), without_transport.total);
+    try std.testing.expectEqual(@as(usize, 132), without_transport.total);
 
     const macos = try calculate(3, 2, 32, 10, 2, .requests, true, .macos);
     try std.testing.expectEqual(@as(usize, 9), macos.fixed_host);
     try std.testing.expectEqual(@as(usize, 7), macos.authentication);
-    try std.testing.expectEqual(@as(usize, 140), macos.total);
+    try std.testing.expectEqual(@as(usize, 141), macos.total);
 }
 
 test "reserve is the same for every call count at least one" {
@@ -199,12 +200,12 @@ test "reserve is the same for every call count at least one" {
 test "execution population compares exclusive steady and shared transition overlaps" {
     const population = try executionPopulation(2);
     try std.testing.expectEqual(@as(usize, 8), population.model_full);
-    try std.testing.expectEqual(@as(usize, 10), population.bash_full);
-    try std.testing.expectEqual(@as(usize, 8), population.model_preparation);
-    try std.testing.expectEqual(@as(usize, 11), population.bash_preparation);
-    try std.testing.expectEqual(@as(usize, 9), population.cleanup);
-    try std.testing.expectEqual(@as(usize, 15), population.bash_spawn);
-    try std.testing.expectEqual(@as(usize, 15), population.maximum);
+    try std.testing.expectEqual(@as(usize, 12), population.bash_full);
+    try std.testing.expectEqual(@as(usize, 9), population.model_preparation);
+    try std.testing.expectEqual(@as(usize, 12), population.bash_preparation);
+    try std.testing.expectEqual(@as(usize, 10), population.cleanup);
+    try std.testing.expectEqual(@as(usize, 16), population.bash_spawn);
+    try std.testing.expectEqual(@as(usize, 16), population.maximum);
 }
 
 test "requirement arithmetic rejects overflow" {
@@ -257,7 +258,7 @@ test "catalog discovery reserves its sockets beyond model capacity" {
 
 test "default managed Host budgets all creating-Message contents at a typical Linux limit" {
     const requirement = try calculate(3, 100, 32, 100, 3, .{ .listings = 0 }, true, .linux);
-    try std.testing.expectEqual(@as(usize, 1260), requirement.total);
+    try std.testing.expectEqual(@as(usize, 1359), requirement.total);
     const reserve = requirement.total - try callDescriptors(100);
-    try std.testing.expectEqual(@as(usize, 52), try fitCalls(reserve, 1024));
+    try std.testing.expectEqual(@as(usize, 44), try fitCalls(reserve, 1024));
 }

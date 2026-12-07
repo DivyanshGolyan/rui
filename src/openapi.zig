@@ -1023,7 +1023,8 @@ pub const Document = struct {
                 var properties: ObjectMap = .empty;
                 var required: std.json.Array = .init(d.arena);
                 for (source.keys(), source.values()) |name, value| {
-                    try properties.put(d.arena, name, try d.fromJson(value, holes, lists));
+                    const versioned = std.mem.eql(u8, name, "version") and value == .string and std.mem.eql(u8, value.string, protocol.wire_version);
+                    try properties.put(d.arena, name, if (versioned) try d.wireVersion() else try d.fromJson(value, holes, lists));
                     try required.append(.{ .string = name });
                 }
                 return d.object(.{
@@ -1081,6 +1082,16 @@ pub const Document = struct {
             .decimal, .tag, .hex => @compileError("this hole renders inside a JSON string: " ++ @tagName(hole)),
             .text => unreachable,
         };
+    }
+
+    /// The document never names its own wire version, so the version can be derived from the document.
+    fn wireVersion(d: *Document) !Value {
+        if (!d.schemas.contains("WireVersion")) try d.schemas.put(d.arena, "WireVersion", try d.object(.{
+            .type = Value{ .string = "string" },
+            .pattern = Value{ .string = std.fmt.comptimePrint("^[0-9a-f]{{{d}}}$", .{protocol.wire_version.len}) },
+            .description = Value{ .string = std.fmt.comptimePrint("The first {d} hex digits of SHA-256 over this document's bytes. Any other version is refused.", .{protocol.wire_version.len}) },
+        }));
+        return d.ref("WireVersion");
     }
 
     fn decimal(d: *Document) !Value {
@@ -1179,7 +1190,7 @@ pub const Document = struct {
             .openapi = Value{ .string = "3.1.0" },
             .info = try d.object(.{
                 .title = Value{ .string = "Rui Host" },
-                .version = Value{ .string = protocol.wire_version },
+                .version = Value{ .string = "rui" },
                 .description = Value{ .string = description },
             }),
             .paths = Value{ .object = paths },
@@ -1206,8 +1217,8 @@ pub const Document = struct {
                 .name = Value{ .string = "X-Rui-Wire-Version" },
                 .in = Value{ .string = "header" },
                 .required = Value{ .bool = true },
-                .description = Value{ .string = "The wire version this document describes. Any other version is refused." },
-                .schema = try d.object(.{ .type = Value{ .string = "string" }, .@"const" = Value{ .string = protocol.wire_version } }),
+                .description = Value{ .string = "The Host's wire version. Any other version is refused." },
+                .schema = try d.wireVersion(),
             }),
             .HostInstance = try d.object(.{
                 .name = Value{ .string = "X-Rui-Host-Instance" },
@@ -1466,6 +1477,14 @@ test "openapi.json is what the wire types emit" {
         std.debug.print("openapi.json is stale: run `zig build openapi` and commit it.\n", .{});
         return error.StaleOpenApi;
     }
+}
+
+test "the wire version is the hash of openapi.json" {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(@embedFile("openapi.json"), &digest, .{});
+    var hex: [protocol.wire_version.len]u8 = undefined;
+    _ = try std.fmt.bufPrint(&hex, "{x}", .{digest[0 .. hex.len / 2]});
+    try std.testing.expectEqualStrings(&hex, protocol.wire_version);
 }
 
 test "Full frozen offers have their own limits while Current and revision settings keep configuration limits" {

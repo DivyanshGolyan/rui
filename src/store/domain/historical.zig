@@ -1,3 +1,4 @@
+const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
 const replay_binding = @import("../../replay_binding.zig");
@@ -21,7 +22,6 @@ const historical_domain = @This();
 const operation_effort = @import("operation_effort.zig");
 const action_read_domain = @import("action_read.zig");
 const content_domain = @import("content.zig");
-const configuration_domain = @import("configuration.zig");
 const content_parts = @import("content_parts.zig");
 const input_parts = @import("../../input_parts.zig");
 const Mapped = @import("../../os/pages.zig").Mapped;
@@ -29,7 +29,6 @@ const model_settlement_domain = @import("model_settlement.zig");
 const skills_domain = @import("skills.zig");
 const history_floor_domain = @import("history_floor.zig");
 const turn_policy = @import("../../turn_policy.zig");
-const codecs = @import("../../codecs.zig");
 const reads_domain = @import("reads.zig");
 const sourced_input = @import("sourced_input.zig");
 const rsql = @import("../rsql.zig");
@@ -71,7 +70,8 @@ pub const HistoricalContent = struct {
         }, .verified = true, .stand_in = stand_in };
     }
 
-    fn of(view: *RequestPage, field: content_domain.Field, private: bool, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
+    /// `private` null accepts either flag.
+    fn of(view: *RequestPage, field: content_domain.Field, private: ?bool, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
         return switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, private),
             .unavailable => unavailable(view, stand_in),
@@ -112,8 +112,9 @@ pub const HistoricalSettings = struct {
     compaction_instructions: ?HistoricalContent = null,
     tool_count: u64,
 
-    pub fn compactionWriter(settings: *const HistoricalSettings) ?turn_policy.Writer {
-        return turn_policy.compactionWriter(codecs.compacts(settings.codec), settings.compaction_instructions != null);
+    /// What the response to this Operation decodes as.
+    pub fn decodedAs(settings: *const HistoricalSettings) ModelOperationKind {
+        return turn_policy.decodedAs(settings.operation, settings.compaction_instructions != null);
     }
 };
 
@@ -800,7 +801,7 @@ const historical_settings = rsql.Read(.{
         "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
         "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
         content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
-        content_domain.Field.join("summary_instructions", configuration_domain.compactionInstructionsSql("o.session_ref", "o.settings_revision")) ++ "WHERE o.operation_id=?1",
+        content_domain.Field.join("summary_instructions", compaction_writer.instructionsSql("o.session_ref", "o.settings_revision")) ++ "WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct {
         model: *Bounded(model_capability.max_model_bytes),
@@ -1178,9 +1179,9 @@ pub fn newestBaseSql(comptime session: []const u8, comptime boundary: []const u8
 const selected_base_sql = newestBaseSql("current.session_ref", "current.admission_position");
 
 pub fn effortBeforeSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side, comptime own_floor: []const u8, comptime first_effort: []const u8) []const u8 {
-    const same = replay_wire.baseReplaysSql("effort_base", replay_wire.revisionSide("effort_base_model"), request);
+    const same = compaction_writer.replaysSql("effort_base", replay_wire.revisionSide("effort_base_model"), request);
     const floor = replay_recipe.Recipe.floorSql(same, "effort_base.history_floor", own_floor);
-    const anchor = replay_recipe.Recipe.anchorSql(same, "(SELECT min(anchor.session_position) FROM model_output_item anchor WHERE anchor.operation_id=effort_base.operation_id AND anchor.session_ref=" ++ session ++ " AND anchor.session_position>effort_base.admission_position AND anchor.item_kind=" ++ replay_wire.baseItemKindSql("effort_base") ++ ")");
+    const anchor = replay_recipe.Recipe.anchorSql(same, "(SELECT min(anchor.session_position) FROM model_output_item anchor WHERE anchor.operation_id=effort_base.operation_id AND anchor.session_ref=" ++ session ++ " AND anchor.session_position>effort_base.admission_position AND anchor.item_kind=" ++ compaction_writer.itemKindSql("effort_base") ++ ")");
     return "(SELECT CASE WHEN retained.operation_id IS NOT NULL THEN " ++ operation_effort.effectiveSql("retained") ++ " WHEN first_effort.operation_id IS NOT NULL THEN first_effort.reasoning_effort ELSE " ++ first_effort ++ " END FROM session effort_seed " ++
         "LEFT JOIN model_operation effort_base ON effort_base.operation_id=" ++ newestBaseSql(session, boundary) ++ " AND effort_base.session_ref=" ++ session ++ " " ++
         "LEFT JOIN session_revision effort_base_model ON effort_base_model.session_ref=effort_base.session_ref AND effort_base_model.revision=effort_base.settings_revision " ++
@@ -1189,15 +1190,15 @@ pub fn effortBeforeSql(comptime session: []const u8, comptime boundary: []const 
 }
 
 const base_anchors_from = "FROM model_output_item anchor ";
-const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ replay_wire.baseItemKindSql("base");
+const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base");
 
-const selected_floor_sql = replay_recipe.Recipe.floorSql(replay_wire.baseReplaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
+const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
 const first_message_sql = "CASE WHEN coalesce(current.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
     "FROM conversation_entry first @index(conversation_entry_history) WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) END";
 
 const output_boundary = rsql.Read(.{
     .sql = "SELECT current.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
-        "current.history_floor AS own_floor,base.history_floor AS base_floor," ++ replay_wire.hostWrittenSql("base") ++ " AS base_host,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
+        "current.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWrittenSql("base") ++ " AS base_host,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
         "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchors," ++
         "(SELECT min(anchor.session_position) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchor_position," ++
         "(SELECT count(*) " ++ base_anchors_from ++ "JOIN content bag ON bag.content_id=coalesce(anchor.extras_content_id,anchor.message_content_id) " ++ base_anchors_where ++ ") AS anchor_bags," ++
@@ -2443,7 +2444,8 @@ fn nextPart(view: *RequestPage) error{CorruptStore}!?HistoricalPart {
         .summary_text, .reasoning_text => if (row.text_length != null) return error.CorruptStore else try HistoricalContent.of(
             view,
             try content_domain.Field.maybe(row, "own") orelse return error.CorruptStore,
-            true,
+            // Readable reasoning is public; a Store written before #1656 holds it private.
+            null,
             "",
         ),
     };
@@ -2557,7 +2559,7 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
     return .{ .call_id = call_id, .output = output, .input = input };
 }
 
-fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata.Row, private: bool) error{CorruptStore}!HistoricalContent {
-    if (row.private != private) return error.CorruptStore;
+fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata.Row, private: ?bool) error{CorruptStore}!HistoricalContent {
+    if (private) |want| if (row.private != want) return error.CorruptStore;
     return .{ .view = view, .content_id = @intCast(content_id), .length = row.byte_length, .digest = row.digest };
 }

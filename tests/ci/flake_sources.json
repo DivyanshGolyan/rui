@@ -152,9 +152,6 @@
   "tests/ci/test_quarantine.py": {
     "test_double": 5
   },
-  "tests/ci/test_recheck_wire_prs.py": {
-    "test_double": 14
-  },
   "tests/ci/test_release.py": {
     "test_double": 5
   },

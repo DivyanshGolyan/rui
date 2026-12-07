@@ -41,7 +41,7 @@ pub inline fn oneOf(comptime column: []const u8, comptime set: anytype) []const 
 pub const accepted_resolutions = [_]turn_policy.Resolution{ .answer, .compacted, .tool_proposals };
 comptime {
     if (!std.mem.eql(turn_policy.Resolution, &accepted_resolutions, &turn_policy.accepted))
-        @compileError("turn_policy.accepted changed: change accepted_resolutions and bootstrap_digests' last row");
+        @compileError("turn_policy.accepted changed: change accepted_resolutions and append a step to migrations.zig");
 }
 
 pub inline fn resolutionIs(comptime column: []const u8, comptime resolution: turn_policy.Resolution) []const u8 {
@@ -623,6 +623,17 @@ pub const tables = blk: {
             .without_rowid = true,
         },
         .{
+            .name = "app_call",
+            .columns = &.{
+                .{ .name = "action_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "wait_ms", .type = .int, .range = .{ .min = tool_defs.min_app_wait_ms, .max = tool_defs.max_app_wait_ms } },
+                .{ .name = "wait_until", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+            },
+            .primary_key = &.{"action_id"},
+            .foreign_keys = &.{references("action_id", "action_operation", &.{"action_id"})},
+            .without_rowid = true,
+        },
+        .{
             .name = "session_compaction_choice",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = null } },
@@ -1089,6 +1100,7 @@ pub const indexes = [_]Index{
     .{ .name = "conversation_entry_activity_user", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "source_kind", "session_position" } },
     .{ .name = "conversation_entry_activity_assistant", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "session_position" } },
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },
+    .{ .name = "app_call_due", .table = "app_call", .columns = &.{ "wait_until", "action_id" } },
     .{ .name = "content_part_by_part", .table = "content_part", .columns = &.{"part_content_id"} },
     .{ .name = "session_obligation_parent", .table = "session", .columns = &.{ "parent_ref", "obligation_since", "session_ref" }, .where = "obligation_since IS NOT NULL" },
     .{ .name = "session_forward_owed_message", .table = "session_forward", .columns = &.{ "target_ref", "message_delivered" } },
@@ -1150,6 +1162,7 @@ pub const indexes = [_]Index{
     .{ .name = "model_output_call_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=3" },
     .{ .name = "model_output_hosted_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=5" },
     .{ .name = "model_output_compaction_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=4" },
+    .{ .name = "model_output_reasoning_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=1" },
     .{ .name = "model_output_compaction_anchor", .table = "model_output_item", .columns = &.{ "operation_id", "item_ordinal" }, .where = "item_kind=4" },
     .{ .name = "turn_session_latest", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" } },
     .{ .name = "turn_unpositioned", .table = "turn", .columns = &.{"session_ref"}, .where = "(outcome_code IS NULL)!=(outcome_position IS NULL)" },
