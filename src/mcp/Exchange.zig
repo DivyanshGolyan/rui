@@ -101,15 +101,29 @@ pub fn deinit(self: *Exchange) void {
     self.transport.client.cancel(&self.stream);
     self.stream.deinit();
     // A cancelled HTTP/1.1 request's connection closes on the next drive; close it now.
-    self.transport.drive();
+    drive(self.transport);
     pages.unmapZeroed(self.sink);
     self.sink = &.{};
     self.state = self.state.next(.finished);
 }
 
-pub fn ofStream(stream: *http.Stream) *Exchange {
+fn ofStream(stream: *http.Stream) *Exchange {
     return @fieldParentPtr("stream", stream);
 }
+
+/// Moves every open request on `transport` as far as its bytes allow, without blocking.
+fn drive(transport: *Transport) void {
+    var routes: Routes = .{};
+    transport.client.drive(&routes) catch return;
+    while (transport.client.nextFinished()) |stream| ofStream(stream).collected = true;
+}
+
+/// Hands each stream's events to the exchange that owns it.
+const Routes = struct {
+    pub fn observe(_: *Routes, stream: *http.Stream, event: http.Event) http.Verdict {
+        return ofStream(stream).observe(event);
+    }
+};
 
 /// Whether the request was handed to the client; it may send from then on.
 pub fn launched(self: *const Exchange) bool {
@@ -121,7 +135,7 @@ pub fn requestSent(self: *const Exchange) bool {
     return if (self.sink.len == 0) self.sent else self.stream.requestSent();
 }
 
-pub fn observe(self: *Exchange, event: http.Event) http.Verdict {
+fn observe(self: *Exchange, event: http.Event) http.Verdict {
     switch (event) {
         .head => |head| if (head.kind == .final) {
             self.status = head.status;
@@ -136,10 +150,6 @@ pub fn observe(self: *Exchange, event: http.Event) http.Verdict {
     return .accept;
 }
 
-pub fn finished(self: *Exchange) void {
-    self.collected = true;
-}
-
 pub fn advance(self: *Exchange) Error!Event {
     if (self.state == .done) return .end;
     if (self.given != 0) {
@@ -150,7 +160,7 @@ pub fn advance(self: *Exchange) Error!Event {
         self.transport.client.launch(&self.stream);
         self.state = self.state.next(.launched);
     }
-    self.transport.drive();
+    drive(self.transport);
     if (self.status != 0 and !self.head_given) {
         self.head_given = true;
         return .{ .head = .{ .status = self.status, .content_type = if (self.content_type_len) |length| self.content_type[0..length] else null } };

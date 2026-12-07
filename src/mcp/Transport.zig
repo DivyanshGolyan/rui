@@ -1,9 +1,8 @@
 //! The Host's one HTTP client for MCP servers: TLS with the Host's trust, the
 //! environment's proxy, HTTP/1.1 or HTTP/2. Each configured server is one endpoint;
-//! each request is an `Exchange` whose stream this client drives.
+//! each request is an `Exchange`, which drives this client.
 const std = @import("std");
 const http = @import("http");
-const Exchange = @import("Exchange.zig");
 
 const Transport = @This();
 
@@ -50,19 +49,9 @@ pub fn addServer(self: *Transport, url: []const u8) http.EndpointError!http.Endp
     return self.client.addEndpoint(url);
 }
 
-/// Moves every open request as far as its bytes allow, without blocking.
-pub fn drive(self: *Transport) void {
-    self.client.drive(self) catch return;
-    while (self.client.nextFinished()) |stream| Exchange.ofStream(stream).finished();
-}
-
 /// Blocks until a request may move or `timeout_ms` passes.
 pub fn wait(self: *Transport, timeout_ms: u32) void {
     self.client.wait(timeout_ms) catch {};
-}
-
-pub fn observe(_: *Transport, stream: *http.Stream, event: http.Event) http.Verdict {
-    return Exchange.ofStream(stream).observe(event);
 }
 
 /// A server on a loopback test port, for tests that drive this client.
