@@ -523,6 +523,13 @@ fn notifyReader(raw: *anyopaque, io: std.Io) void {
     wake.notify(io);
 }
 
+fn reportSettled(raw: *anyopaque, fence: u16) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const settle = @import("tui_settle.zig");
+    try self.attention.out.print(settle.report_prefix ++ "{d}" ++ settle.report_suffix, .{fence});
+    try self.attention.out.flush();
+}
+
 fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const current = self.app_session orelse return;
@@ -1645,6 +1652,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .interrupted = interrupted,
     };
     self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
+    if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled };
     self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
