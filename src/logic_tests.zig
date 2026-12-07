@@ -145,6 +145,7 @@ const cores = .{
     .{ "http/connection_state.zig", @import("http/connection_state.zig") },
     .{ "http/job_state.zig", @import("http/job_state.zig") },
     .{ "idempotency_key.zig", @import("idempotency_key.zig") },
+    .{ "import_transcript.zig", @import("import_transcript.zig") },
     .{ "input_media.zig", @import("input_media.zig") },
     .{ "input_parts.zig", @import("input_parts.zig") },
     .{ "intake_transitions.zig", @import("intake_transitions.zig") },

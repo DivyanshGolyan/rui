@@ -1243,19 +1243,31 @@ fn rejectionText(io: std.Io, output: *const ValidatedOutput, code: tool_proposal
     return tool_defs.rejectionResult(code, facts, &rejected_name, name.decoded_length, name.content_digest, buffer);
 }
 
-fn validateCandidate(io: std.Io, output: *const ValidatedOutput, purpose: ModelOperationKind) !void {
-    var candidate_metadata = try OutputMetadataReader.init(io, output.metadata);
-    var compaction_count: u64 = 0;
-    while (try candidate_metadata.next()) |record| {
-        if (record.tag == .item and record.kind == .compaction) {
-            if (record.length == 0) return error.InvalidProviderEnvelope;
-            compaction_count += 1;
-        }
-        if (purpose == .compaction and (record.kind == .function_call or record.kind == .web_search_call)) return error.InvalidProviderEnvelope;
-    }
-    if (purpose == .compaction) {
-        if (compaction_count != 1 or output.call_count != 0) return error.InvalidProviderEnvelope;
-    } else if (compaction_count != 0) return error.InvalidProviderEnvelope;
+fn validateCandidate(io: std.Io, output: *const ValidatedOutput, candidate: turn_policy.Candidate) !void {
+    var reader = try OutputMetadataReader.init(io, output.metadata);
+    var shape: turn_policy.OutputShape = .{ .calls = output.call_count };
+    while (try reader.next()) |record| switch (record.tag) {
+        .item => {
+            switch (record.kind) {
+                .compaction => if (record.length == 0) {
+                    shape.empty_compactions += 1;
+                } else {
+                    shape.compactions += 1;
+                },
+                .function_call => shape.calls = @max(shape.calls, 1),
+                .web_search_call => shape.web_searches += 1,
+                .message => shape.messages += 1,
+                .reasoning => {},
+            }
+        },
+        .part => if (record.kind == .message) switch (record.part_kind) {
+            .output_text => shape.message_text_bytes += record.decoded_length,
+            .refusal => shape.refusals += 1,
+            else => {},
+        },
+        else => {},
+    };
+    if (!turn_policy.accepts(candidate, shape)) return error.InvalidProviderEnvelope;
 }
 
 pub const SettleSuccess = struct {
@@ -1332,7 +1344,7 @@ pub const SettleSuccess = struct {
         if (t.success.frozen_revision == null) return error.StaleAttemptBinding;
         if (t.success.invalid_owner) return error.CorruptStore;
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
-        try validateCandidate(io, output, purpose);
+        try validateCandidate(io, output, .of(purpose, .provider));
         try t.input.batch.checkReads();
 
         const batch = t.input.batch;

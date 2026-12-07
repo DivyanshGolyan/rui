@@ -113,7 +113,8 @@ pub const Call = struct {
     pub fn write(self: Call, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const caller = self.caller;
         try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{", .{self.id});
-        try writeMeta(writer, self.client);
+        // Every call may become a task: an HTTP server gets no discover to learn it once.
+        try writeMetaWith(writer, self.client, .tasks);
         try writer.writeAll(",\"dev.rui/sessionId\":");
         try document.writeString(writer, caller.session_id);
         if (caller.parent_session_id) |parent| {
@@ -192,6 +193,9 @@ test "MCP message bodies preserve request bytes independently of transport" {
     const meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
         "\"io.modelcontextprotocol/clientCapabilities\":{}," ++
         "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}";
+    const tasks_meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
+        "\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}," ++
+        "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}";
     var buf: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buf);
     const list: List = .{ .client = client, .id = 2, .cursor = "page\\u0032" };
@@ -206,6 +210,6 @@ test "MCP message bodies preserve request bytes independently of transport" {
     writer = .fixed(&buf);
     const call: Call = .{ .client = client, .id = 9, .name = "execute_sql", .arguments = "{\"q\":\"select \\\"1\\\"\"}", .caller = .{ .session_id = "child", .parent_session_id = "parent", .root_session_id = "root", .turn_id = "turn" } };
     try call.write(&writer);
-    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{" ++ meta ++ ",\"dev.rui/sessionId\":\"child\",\"dev.rui/parentSessionId\":\"parent\",\"dev.rui/rootSessionId\":\"root\",\"dev.rui/turnId\":\"turn\"},\"name\":\"execute_sql\",\"arguments\":{\"q\":\"select \\\"1\\\"\"}}}", writer.buffered());
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{" ++ tasks_meta ++ ",\"dev.rui/sessionId\":\"child\",\"dev.rui/parentSessionId\":\"parent\",\"dev.rui/rootSessionId\":\"root\",\"dev.rui/turnId\":\"turn\"},\"name\":\"execute_sql\",\"arguments\":{\"q\":\"select \\\"1\\\"\"}}}", writer.buffered());
     try std.testing.expectEqual(writer.buffered().len, call.length());
 }

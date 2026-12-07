@@ -3050,6 +3050,9 @@
                   "model_call": {
                     "type": "object",
                     "properties": {
+                      "operation": {
+                        "$ref": "#/components/schemas/Decimal"
+                      },
                       "model": {
                         "type": "string",
                         "maxLength": 256,
@@ -3127,6 +3130,7 @@
                       }
                     },
                     "required": [
+                      "operation",
                       "model",
                       "served_model",
                       "input_tokens",
