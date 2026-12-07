@@ -62,6 +62,8 @@ pub const Query = struct {
     state: ?[]const u8 = null,
     client_id: ?[]const u8 = null,
     @"error": ?[]const u8 = null,
+    /// The issuer that answered (RFC 9207); each sign-in decides whether it checks it.
+    iss: ?[]const u8 = null,
 };
 
 /// Reads the callback from what the listener received or the person pasted: a
@@ -151,6 +153,8 @@ test "a callback's query comes from a path or this port's address, each paramete
     for ([_][]const u8{ "http://127.0.0.1:1456/auth/callback?code=c", "http://localhost:1455/auth/callback?code=c", "/other?code=c" }) |elsewhere|
         try std.testing.expectError(error.NotCallbackAddress, callbackQuery(1455, &state, elsewhere));
     try std.testing.expectError(error.InvalidCallback, callbackQuery(1455, &state, "/auth/callback?code=a&code=b"));
+    try std.testing.expectEqualStrings("x", (try callbackQuery(1455, &state, "/auth/callback?code=c&iss=x&state=" ++ state)).iss.?);
+    try std.testing.expectError(error.InvalidCallback, callbackQuery(1455, &state, "/auth/callback?code=c&iss=x&iss=y&state=" ++ state));
     for ([_][]const u8{ "/auth/callback?code=c", "/auth/callback?code=c&state=t", "/auth/callback?code=c&state=" ++ state ++ "s" }) |forged|
         try std.testing.expectError(error.StateMismatch, callbackQuery(1455, &state, forged));
     var decoded: [8]u8 = undefined;
