@@ -91,14 +91,21 @@ class PlanTest(unittest.TestCase):
             record.update(json.loads(input))
         return json.dumps(record)
 
-    def commit(self, schema, path="src/store/schema.zig", digest=None, wire=None):
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    def commit(self, schema, path=None, steps=(), wire=None):
+        """Commit a Store at `schema`: migrations.zig with `steps` ending there, or before the steps moved there,
+        a schema_version literal in `path`."""
+        Path(path or "src/store").parent.mkdir(parents=True, exist_ok=True)
+        Path("src/store").mkdir(parents=True, exist_ok=True)
         if wire is not None:
             version, document = wire
             Path("src/wire_version.zig").write_text(f'pub const wire_version = "{version}";\n')
             Path("openapi.json").write_text(json.dumps(document))
-        row = "" if digest is None else f"    .{{ .schema_version = {schema}, .digest = 0x{digest:016x} }},\n"
-        Path(path).write_text(f"const x = 1;\npub const schema_version: u32 = {schema};\n{row}")
+        if path is None:
+            body = "".join(f'    .{{ .sqlite = &.{{"{step}"}}, .mysql = &.{{}} }},\n' for step in steps)
+            Path("src/store/migrations.zig").write_text(
+                f"pub const baseline: u32 = {schema - len(steps)};\n\npub const steps = [_]Step{{\n{body}}};\n")
+        else:
+            Path(path).write_text(f"const x = 1;\npub const schema_version: u32 = {schema};\n")
         with open("history", "a") as history:
             history.write(f"{schema}\n")
         git("add", "-A")
@@ -265,16 +272,16 @@ class PlanTest(unittest.TestCase):
             release.publish("0.48.0", second, Path("missing"), Path("missing"))
         self.assertFalse(any("--method" in call for call in self.gh_calls))
 
-    def test_refuses_to_ship_a_released_schema_whose_bootstrap_changed(self):
-        shipped = self.commit(48, digest=0xaa)
-        drifted = self.commit(48, digest=0xbb)
+    def test_refuses_to_ship_a_released_migration_step_with_other_text(self):
+        shipped = self.commit(48, steps=["CREATE TABLE a(x)"])
+        drifted = self.commit(48, steps=["CREATE TABLE a(y)"])
         self.main(drifted)
         self.published("v0.48.0", shipped)
-        with self.assertRaisesRegex(SystemExit, "restore row 48 to 0x00000000000000aa, set schema_version to 49"):
+        with self.assertRaisesRegex(SystemExit, "changes the migration steps from \\[47\\] that v0.48.0 shipped"):
             self.plan(drifted)
-        repaired = self.commit(48, digest=0xaa)
-        self.main(repaired)
-        self.assertEqual(self.plan(repaired), "0.48.1")
+        appended = self.commit(49, steps=["CREATE TABLE a(x)", "ALTER TABLE a RENAME x TO y"])
+        self.main(appended)
+        self.assertEqual(self.plan(appended), "0.49.0")
 
     def test_refuses_to_release_a_wire_version_main_has_changed_under(self):
         qualified = self.commit(48, wire=(46, {"enum": ["old"]}))
@@ -316,12 +323,12 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(self.plan(bumped), "0.48.1")
 
     def test_pending_draft_cannot_mask_drift_from_last_public_schema(self):
-        shipped = self.commit(48, digest=0xaa)
-        drifted = self.commit(48, digest=0xbb)
+        shipped = self.commit(48, steps=["CREATE TABLE a(x)"])
+        drifted = self.commit(48, steps=["CREATE TABLE a(y)"])
         self.main(drifted)
         self.published("v0.48.0", shipped)
         self.published("v0.48.1", drifted, draft=True)
-        with self.assertRaisesRegex(SystemExit, "restore row 48"):
+        with self.assertRaisesRegex(SystemExit, "that v0.48.0 shipped"):
             self.plan(drifted)
 
     def test_local_only_tag_does_not_reserve_a_release_version(self):
@@ -344,7 +351,7 @@ class PlanTest(unittest.TestCase):
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "no schema")
         sha = git("rev-parse", "HEAD")
         self.main(sha)
-        with self.assertRaisesRegex(SystemExit, "src/store/schema.zig has no schema_version"):
+        with self.assertRaisesRegex(SystemExit, "declares neither migration steps nor a schema_version"):
             self.plan(sha)
         for ref in ("main", "refs/pull/1/head", "--all"):
             with self.subTest(ref=ref), self.assertRaisesRegex(SystemExit, "commit SHA"):
