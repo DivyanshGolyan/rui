@@ -1169,6 +1169,54 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
     }.run);
 }
 
+test "a host tool whose description and schema a database team deleted reads back with stand-ins, through readHostToolSet, the offer and the selection" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const gone: tool_record.Record = .{ .name = "gone_tool", .owner = .mcp, .server = "docs", .description = "Gone tool #2371.", .input_schema = "{\"type\":\"object\",\"title\":\"gone #2371\"}" };
+            const records = store_testing.hostToolRecordsWith(&.{gone});
+            var digests: [records.len][32]u8 = undefined;
+            for (&records, &digests) |*record, *digest| digest.* = tool_record.recordDigest(record);
+            const host: tool_record.HostToolSet = .{ .records = &records, .digests = &digests };
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
+            defer storage.close() catch unreachable;
+            inline for (.{ "description_content_id", "input_schema_content_id" }) |column| {
+                const content_id = try store_testing.queryU64(&storage, "SELECT " ++ column ++ " FROM tool_record WHERE name='gone_tool'", .{});
+                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+                try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+            }
+
+            var saved = (try storage.readHostToolSet(std.testing.allocator)).?;
+            defer saved.deinit(std.testing.allocator);
+            try std.testing.expect(!storage.isFenced());
+            const at = saved.toolSet().find("gone_tool").?;
+            const stand_in: tool_record.Record = .{ .name = "gone_tool", .owner = .mcp, .server = "docs", .description = "", .input_schema = "{\"type\":\"object\"}" };
+            try std.testing.expectEqualStrings(stand_in.description, saved.records[at].description);
+            try std.testing.expectEqualStrings(stand_in.input_schema, saved.records[at].input_schema);
+            try std.testing.expectEqual(store_core.SavedHostToolSet.Unavailable{ .description = true, .input_schema = true }, saved.unavailable[at]);
+            const kept = saved.toolSet().find("bash").?;
+            try std.testing.expectEqual(store_core.SavedHostToolSet.Unavailable{}, saved.unavailable[kept]);
+            try std.testing.expectEqualSlices(u8, &tool_record.recordDigest(&stand_in), &saved.digests[at]);
+
+            const set = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM host_tool_set WHERE slot=1", .{});
+            const names = try command_input.ToolsField.of(&.{"gone_tool"});
+            var offer: tool_offer_domain.Freeze = .{};
+            var selection: tool_set_domain.SavedSelection = .of(&names);
+            try storage.readToolDigestsForTesting(set, &offer, &selection);
+            var offered: ?[32]u8 = null;
+            for (offer.projection.members[0..offer.projection.count]) |member| {
+                if (std.mem.eql(u8, member.name.slice(), "gone_tool")) offered = member.digest;
+            }
+            try std.testing.expectEqualSlices(u8, &saved.digests[at], &(offered orelse return error.TestUnexpectedResult));
+            var expected: tool_record.SetDigest = .init();
+            expected.add(&saved.digests[at]);
+            try std.testing.expectEqualSlices(u8, &expected.final(), &(try selection.selection()).digest);
+        }
+    }.run);
+}
+
 fn declareAppTools(configuration: *wire_request.Configuration, bytes: []const u8) void {
     configuration.app_tools = .{ .state = .value, .borrowed = bytes.ptr, .length = bytes.len, .digest = protocol.contentDigest(bytes) };
 }

@@ -21,9 +21,11 @@ HASH = r"[0-9a-f]{32}"
 ALLOWED = {
     "b": re.compile(rf"b/{HASH}/builtin\.zig"),
     "h": re.compile(rf"h/(?:{HASH}|timestamp)"),
-    "o": re.compile(rf"o/{HASH}/maker"),
+    # The command driver links compiler_rt, a sub-compilation with its own
+    # manifest. A manifest without its output is a cache hit for a missing file.
+    "o": re.compile(rf"o/{HASH}/(?:maker|libcompiler_rt\.a)"),
 }
-COUNTS = {"b": 2, "h": 3, "o": 1}
+COUNTS = {"b": 2, "h": 3, "o": 2}
 RECEIPT = "stock-maker.json"
 PUBLISH_STEP = "Publish pinned stock Zig driver independently of Actions cache"
 PUBLISHER_JOBS = ("stock_maker_arm", "runner (mac)", *(f"runner ({slot})" for slot in range(1, 7)))
@@ -46,7 +48,10 @@ def maker_files(root, *, isolated=False):
                 raise ValueError(f"Unexpected stock Maker cache entry: {relative}")
     if Counter(path.parts[0] for path in files) != COUNTS:
         raise ValueError("Stock Maker cache does not contain the expected compiler-only inventory")
-    if not os.access(root / files[-1], os.X_OK):
+    manifests = {path.name for path in files if path.parts[0] == "h" and path.name != "timestamp"}
+    if len({path.parts[1] for path in files if path.parts[0] == "o"}) != len(manifests):
+        raise ValueError("Stock Maker cache has a manifest without its output")
+    if not any(path.name == "maker" and os.access(root / path, os.X_OK) for path in files):
         raise ValueError("Stock Maker cache has no executable command driver")
     return files
 
