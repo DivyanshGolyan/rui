@@ -35,8 +35,6 @@ RULE = ("read content through src/store/domain/content.zig (Field.columns, Field
 
 CONTENT_READERS = {
     "src/server_read_image.zig": 4,
-    "src/store/domain/historical.zig": 5,
-    "src/store/domain/history_floor.zig": 11,
 }
 
 TOKEN = re.compile(

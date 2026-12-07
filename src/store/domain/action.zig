@@ -11,6 +11,7 @@ const tool_name = @import("../../tool_name.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const change_ring = @import("../../change_ring.zig");
+const ready_set = @import("../../ready_set.zig");
 const session_id = @import("../../session_id.zig");
 const app_call = @import("app_call.zig");
 const tool_defs = @import("../../tool_record.zig");
@@ -278,8 +279,32 @@ fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
 /// waits for an open MCP lane, a Bash call for the Bash preparation lane, and a built-in stop_action for its targets.
 const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ " OR " ++ runnerIs(.imported) ++ ") " ++
     "AND (?2=1 OR NOT " ++ runnerIs(.mcp) ++ ") AND (?3=1 OR NOT " ++ runnerIs(.bash) ++ ") " ++
-    "AND (NOT " ++ runnerIs(.core) ++ " OR NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
-    "WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL))";
+    "AND (NOT " ++ runnerIs(.core) ++ " OR " ++ stop_targets_settled_sql ++ ")";
+
+const stop_targets_settled_sql = "NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
+    "WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL)";
+
+/// Which ready-set lane a call's runner starts it in; a lane that is not open now holds its calls back.
+fn laneSql(comptime lane: ready_set.Lane) []const u8 {
+    return switch (lane) {
+        .core => runnerIs(.core) ++ " AND " ++ stop_targets_settled_sql,
+        .mcp => runnerIs(.mcp),
+        .bash => runnerIs(.bash),
+        .local => "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ " OR " ++ runnerIs(.core) ++ " OR " ++ runnerIs(.mcp) ++ " OR " ++ runnerIs(.bash) ++ ")",
+    };
+}
+
+/// The Session's oldest call ready in `lane`, packed as its action_id times two plus one when a database team deleted
+/// its arguments (#2371); `ready_set_row.unpackCall` reads it back.
+pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane) []const u8 {
+    return "(SELECT min(action.action_id*2+(CASE WHEN arguments.content_id IS NULL THEN 1 ELSE 0 END)) " ++ ready_call_from_sql ++
+        "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
+}
+
+const ready_call_from_sql = "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+    "JOIN turn active ON active.turn_id=operation.turn_id " ++
+    "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
+    content_domain.Field.join("arguments", "tool_call.arguments_content_id");
 
 /// Every call takes a free execution slot to start, whatever its runner (Divyansh 12-05: no exemption for stop_action).
 const slot_sql = "?1=1";
@@ -318,13 +343,21 @@ fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Resul
 }
 
 /// A Message that arrived after an approval was asked declines it; the Host records that decline, which is not a tool call.
+/// The Session's oldest approval that a later Message declines.
+pub fn readyDeclineSql(comptime session: []const u8) []const u8 {
+    return "(SELECT min(action.action_id) FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+        "JOIN turn active ON active.turn_id=operation.turn_id WHERE action.session_ref=" ++ session ++ " AND " ++ declined_sql ++ ")";
+}
+
+const declined_sql = "action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL " ++
+    "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
+    "AND " ++ rules.render(messageDeclinesApproval("action", null));
+
 const message_declined_action = rsql.Read(.{
     .sql = "SELECT action.action_id,s.session_ref AS session " ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL " ++
-        "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
-        "AND " ++ rules.render(messageDeclinesApproval("action", null)) ++ " ORDER BY action.action_id LIMIT 1",
+        "WHERE " ++ declined_sql ++ " ORDER BY action.action_id LIMIT 1",
     .Args = struct {},
     .Row = struct { action_id: rsql.Positive, session: Bounded(session_id.max_reference_bytes) },
     .cardinality = .optional,

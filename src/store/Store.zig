@@ -40,6 +40,7 @@ const model_catalog = @import("../model_catalog.zig");
 const tool_record = @import("../tool_record.zig");
 const historical_domain = @import("domain/historical.zig");
 const model_admission_domain = @import("domain/model_admission.zig");
+const readiness_domain = @import("domain/readiness.zig");
 const model_settlement_domain = @import("domain/model_settlement.zig");
 const action_read_domain = @import("domain/action_read.zig");
 const reads_domain = @import("domain/reads.zig");
@@ -509,6 +510,7 @@ pub const Store = struct {
         self.queue().closing();
         self.syncer().stop();
         const closed = self.engine.close();
+        self.identities().ready.deinit();
         destroyRing(self.changes);
         try closed;
         self.* = undefined;
@@ -569,13 +571,13 @@ pub const Store = struct {
         return owned.settled_generation.load(.acquire);
     }
 
-    /// The execution loop calls this before waiting. One settle covers the commits of the turn.
-    pub fn settleForLines(self: *Store) error{StoreFenced}!void {
+    /// The execution loop calls this before waiting. One sync covers the commits of the turn;
+    /// the loop does not wait for it, and lines hear the commits once it lands.
+    pub fn requestSyncForLines(self: *Store) error{StoreFenced}!void {
         const subscriber = self.commitSubscriber().load(.acquire) orelse return;
         const has_lines = subscriber.has_lines orelse return;
         if (!has_lines(subscriber.context) or self.settledGeneration() == self.commitGeneration()) return;
-        try self.queue().callHeld(settle, .{self});
-        self.queue().release();
+        _ = try self.durableTicket();
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
@@ -1847,9 +1849,28 @@ pub const Store = struct {
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
         var through: u64 = undefined;
-        const surveyed = try entry.finish(Ordinary.none, model_admission_domain.dispatchWork(&access, paused, capacity, self.idleScope(&through)));
+        const ready = &self.identities().ready;
+        const queued = self.catchUpReady(&access, false);
+        var oracle: readiness_domain.Oracle = .{};
+        defer if (@import("builtin").is_test) oracle.deinit();
+        if (@import("builtin").is_test) oracle.queue(&access, self.servedSet());
+        const surveyed = entry.finish(Ordinary.none, model_admission_domain.dispatchWork(&access, paused, capacity, self.idleScope(&through))) catch |err| {
+            ready.distrust();
+            return err;
+        };
         if (surveyed.clean) self.identities().idle_checked = through;
+        ready.settle(queued, self.servedSet());
+        if (@import("builtin").is_test) if (ready.trusted())
+            oracle.expectWork(ready, surveyed.work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
         return surveyed.work;
+    }
+
+    /// Queues what brings the ready set up to the newest recorded commit, with this commit's touched Sessions when
+    /// `touching` (a commit's tail).
+    fn catchUpReady(self: *Store, reader: anytype, touching: bool) ?readiness_domain.Ready.Queued {
+        self.lockChanges();
+        defer self.unlockChanges();
+        return self.identities().ready.catchUp(reader, self.servedSet(), self.changes, if (touching) &self.touched else null);
     }
 
     /// The open Turns a survey's idle check reads: those of the Sessions recorded since the last clean check, and the
@@ -2609,6 +2630,7 @@ pub const Entry = struct {
             store.recordCommit(generation, &store.touched);
         }
         self.trace.mark(.complete);
+        if (@import("builtin").is_test) store.identities().hand_edits.left(store.engine.totalChanges());
         if (@import("builtin").is_test) if (self.borrowed) store.queue().giveBack();
     }
 
@@ -2639,6 +2661,7 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
     } else std.debug.assert(self.queue().owned());
     self.touched = .{};
     if (@import("builtin").is_test) clearTouchOracleForTesting(self);
+    if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
     const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
@@ -2740,18 +2763,30 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     var survey: model_admission_domain.DispatchSurvey = .{};
     var through: u64 = undefined;
     if (surveyed) survey.queue(&reads, kept.asked == .paused, kept.capacity, self.idleScope(&through));
+    const ready = &self.identities().ready;
+    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
+    var oracle: readiness_domain.Oracle = .{};
+    defer if (@import("builtin").is_test) oracle.deinit();
+    if (@import("builtin").is_test) if (surveyed and ready.trusted()) oracle.queue(&reads, self.servedSet());
     if (reads.failure != null) {
+        ready.distrust();
         self.engine.dropTail();
         return writer.passCommit(null);
     }
     writer.passCommit(reads.asTail());
-    if (writer.failure != null) return;
+    if (writer.failure != null) return ready.distrust();
     if (reads.failure) |err| {
+        ready.distrust();
         @as(anyerror!void, fence(self, err)) catch {};
         return;
     }
     if (follow) |after| after.followed();
     if (!surveyed) return;
+    if (ready.trusted()) {
+        ready.settle(queued, self.servedSet());
+        if (@import("builtin").is_test) if (ready.trusted())
+            oracle.expect(ready, &survey, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.asked == .paused, kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+    }
     const work = survey.work() catch |err| {
         @as(anyerror!void, fence(self, err)) catch {};
         return;
@@ -2967,6 +3002,8 @@ const HostValues = struct {
     idle_checked: ?u64 = null,
     /// Room for the Sessions an idle check reads; more than this many changed Sessions fall back to every open Turn.
     idle_sessions: [256]change_ring.Id = undefined,
+    ready: readiness_domain.Ready = .{},
+    hand_edits: readiness_domain.HandEdits = .{},
 };
 
 const Survey = packed struct(u16) {

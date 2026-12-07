@@ -61,6 +61,7 @@ const cores = .{
     .{ "chat_choice.zig", @import("chat_choice.zig") },
     .{ "chat_compose.zig", @import("chat_compose.zig") },
     .{ "chat_core.zig", @import("chat_core.zig") },
+    .{ "chat_creation.zig", @import("chat_creation.zig") },
     .{ "chat_info_focus.zig", @import("chat_info_focus.zig") },
     .{ "chat_info_save.zig", @import("chat_info_save.zig") },
     .{ "chat_open.zig", @import("chat_open.zig") },
@@ -145,6 +146,8 @@ const cores = .{
     .{ "http/connection_state.zig", @import("http/connection_state.zig") },
     .{ "http/job_state.zig", @import("http/job_state.zig") },
     .{ "idempotency_key.zig", @import("idempotency_key.zig") },
+    .{ "image_tiles.zig", @import("image_tiles.zig") },
+    .{ "image_viewer.zig", @import("image_viewer.zig") },
     .{ "import_transcript.zig", @import("import_transcript.zig") },
     .{ "input_media.zig", @import("input_media.zig") },
     .{ "input_parts.zig", @import("input_parts.zig") },
@@ -162,6 +165,7 @@ const cores = .{
     .{ "MarkdownInline.zig", @import("MarkdownInline.zig") },
     .{ "marks.zig", @import("marks.zig") },
     .{ "mcp/arguments.zig", @import("mcp/arguments.zig") },
+    .{ "mcp/auth_machine.zig", @import("mcp/auth_machine.zig") },
     .{ "mcp/auth_record.zig", @import("mcp/auth_record.zig") },
     .{ "mcp/EventStream.zig", @import("mcp/EventStream.zig") },
     .{ "mcp/headers.zig", @import("mcp/headers.zig") },
@@ -198,6 +202,7 @@ const cores = .{
     .{ "mysql_limits.zig", @import("mysql_limits") },
     .{ "mysql_url_value.zig", @import("mysql_url_value.zig") },
     .{ "oauth/authorize.zig", @import("oauth/authorize.zig") },
+    .{ "oauth/challenge.zig", @import("oauth/challenge.zig") },
     .{ "oauth/discovery.zig", @import("oauth/discovery.zig") },
     .{ "oauth/grant.zig", @import("oauth/grant.zig") },
     .{ "oauth/registration.zig", @import("oauth/registration.zig") },
@@ -208,6 +213,7 @@ const cores = .{
     .{ "overview_view.zig", @import("overview_view.zig") },
     .{ "part_text.zig", @import("part_text.zig") },
     .{ "path_list.zig", @import("path_list.zig") },
+    .{ "pending_command.zig", @import("pending_command.zig") },
     .{ "plain_value.zig", @import("plain_value.zig") },
     .{ "preference_document.zig", @import("preference_document.zig") },
     .{ "preset_value.zig", @import("preset_value.zig") },
@@ -345,7 +351,7 @@ test {
     _ = @import("session_drafts.zig");
     _ = @import("SessionInput.zig");
     _ = @import("composer_thumbnails.zig");
-    _ = @import("image_viewer.zig");
+    _ = @import("image_tiles.zig");
     _ = @import("TerminalEditor.zig");
     _ = @import("DraftEditor.zig");
     _ = @import("keypress.zig");
