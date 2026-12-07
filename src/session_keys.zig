@@ -330,46 +330,96 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
     };
 }
 
+/// What an editor action from the chat box means. The chat box is the only owner of this decision:
+/// every route that reaches the editor asks here, and the shell only runs the answer.
+pub const Editing = union(enum) {
+    /// Step the recall toward older messages (true) or newer ones (false).
+    recall: bool,
+    /// The key keeps its own meaning: an open slash menu moves, or the chat scrolls.
+    perform: Action,
+};
+
 /// Up and Down step through sent messages only when the draft is empty or shows one of them, and
-/// never over an open slash menu or a paste. Otherwise they keep their own meaning: the menu moves
-/// or the chat scrolls. Returns true to step toward older messages and false toward newer ones.
-pub fn recallAt(action: Action, facts: Facts) ?bool {
-    if (facts.menu_open or facts.pasting) return null;
-    return switch (action) {
-        .previous => if (facts.draft_empty or facts.recalled) true else null,
-        .next => if (facts.recalled) false else null,
-        else => null,
+/// never over an open slash menu or a paste. Otherwise they keep their own meaning.
+pub fn editorAction(action: Action, facts: Facts) Editing {
+    if (!facts.menu_open and !facts.pasting) switch (action) {
+        .previous => if (facts.draft_empty or facts.recalled) return .{ .recall = true },
+        .next => if (facts.recalled) return .{ .recall = false },
+        else => {},
     };
+    return .{ .perform = action };
 }
 
-test "Up and Down browse sent messages only from an empty draft or a recalled one, and keep their meaning otherwise" {
-    const empty: Facts = .{ .draft_empty = true };
-    const typed: Facts = .{ .draft_empty = false };
-    const recalled: Facts = .{ .draft_empty = false, .recalled = true };
-    const menu: Facts = .{ .draft_empty = false, .menu_open = true };
-    const menu_empty: Facts = .{ .draft_empty = true, .menu_open = true };
-    const menu_recalled: Facts = .{ .draft_empty = false, .recalled = true, .menu_open = true };
-    const pasting: Facts = .{ .draft_empty = true, .pasting = true };
-    const rows = [_]struct { name: []const u8, facts: Facts, action: Action, want: ?bool }{
-        .{ .name = "empty draft, Up recalls older", .facts = empty, .action = .previous, .want = true },
-        .{ .name = "empty draft, Down keeps scrolling", .facts = empty, .action = .next, .want = null },
-        .{ .name = "typed draft, Up keeps moving", .facts = typed, .action = .previous, .want = null },
-        .{ .name = "typed draft, Down keeps moving", .facts = typed, .action = .next, .want = null },
-        .{ .name = "recalled draft, Up recalls older", .facts = recalled, .action = .previous, .want = true },
-        .{ .name = "recalled draft, Down recalls newer", .facts = recalled, .action = .next, .want = false },
-        .{ .name = "open menu over a typed draft, Up moves the menu", .facts = menu, .action = .previous, .want = null },
-        .{ .name = "open menu over a typed draft, Down moves the menu", .facts = menu, .action = .next, .want = null },
-        .{ .name = "open menu over an empty draft, Up moves the menu", .facts = menu_empty, .action = .previous, .want = null },
-        .{ .name = "open menu over a recalled draft, Up moves the menu", .facts = menu_recalled, .action = .previous, .want = null },
-        .{ .name = "open menu over a recalled draft, Down moves the menu", .facts = menu_recalled, .action = .next, .want = null },
-        .{ .name = "paste in an empty draft, Up stays with the paste", .facts = pasting, .action = .previous, .want = null },
-        .{ .name = "empty draft, another action is not recall", .facts = empty, .action = .page_up, .want = null },
-        .{ .name = "recalled draft, another action is not recall", .facts = recalled, .action = .scroll_up, .want = null },
+test "Up and Down are decided once for every route: recall, keep their meaning, or are ignored" {
+    const Route = enum { edit, consent_draft, first_pending };
+    const Draft = enum { empty, typed, recalled, recalled_then_edited };
+    const Overlay = enum { none, menu, paste };
+    const Direction = enum { up, down };
+    const Result = enum { recall_older, recall_newer, keeps_up, keeps_down, ignored, unexpected };
+    const Cell = struct { draft: Draft, overlay: Overlay, up: Result, down: Result };
+    // Every draft and overlay pair; a recalled draft that was then edited has the facts of a typed one.
+    const cells = [_]Cell{
+        .{ .draft = .empty, .overlay = .none, .up = .recall_older, .down = .keeps_down },
+        .{ .draft = .typed, .overlay = .none, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .recalled, .overlay = .none, .up = .recall_older, .down = .recall_newer },
+        .{ .draft = .recalled_then_edited, .overlay = .none, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .empty, .overlay = .menu, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .typed, .overlay = .menu, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .recalled, .overlay = .menu, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .recalled_then_edited, .overlay = .menu, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .empty, .overlay = .paste, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .typed, .overlay = .paste, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .recalled, .overlay = .paste, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .recalled_then_edited, .overlay = .paste, .up = .keeps_up, .down = .keeps_down },
     };
-    for (rows) |row| {
-        errdefer std.debug.print("case: {s}\n", .{row.name});
-        try std.testing.expectEqual(row.want, recallAt(row.action, row.facts));
-    }
+    for (std.enums.values(Route)) |route| for (std.enums.values(Draft)) |draft| for (std.enums.values(Overlay)) |overlay| for (std.enums.values(Direction)) |key| {
+        errdefer std.debug.print("route={s} draft={s} overlay={s} key={s}\n", .{ @tagName(route), @tagName(draft), @tagName(overlay), @tagName(key) });
+        var matched: ?Cell = null;
+        for (cells) |cell| {
+            if (cell.draft != draft or cell.overlay != overlay) continue;
+            try std.testing.expect(matched == null);
+            matched = cell;
+        }
+        const cell = matched.?;
+        const want: Result = if (route == .first_pending) .ignored else switch (key) {
+            .up => cell.up,
+            .down => cell.down,
+        };
+
+        const facts: Facts = .{
+            .draft_empty = draft == .empty,
+            .recalled = draft == .recalled,
+            .menu_open = overlay == .menu,
+            .pasting = overlay == .paste,
+            .first_pending = route == .first_pending,
+        };
+        const named: Input = .{ .key = .{ .named = switch (key) {
+            .up => .up,
+            .down => .down,
+        } } };
+        var focus_owner: @import("app_input.zig").State = .{ .field = .input };
+        var footer_state: session_chrome.Footer = .{};
+        var consent: ActionConsent = .{};
+        consent.apply(.{ .adopt = 17 });
+        consent.row = if (route == .consent_draft) .draft else .selector;
+        const take = step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (route == .consent_draft) &consent else null }, facts, named);
+        const want_take: std.meta.Tag(Take) = switch (route) {
+            .edit => .edit,
+            .consent_draft => .consent_draft,
+            .first_pending => .ignored,
+        };
+        try std.testing.expectEqual(want_take, std.meta.activeTag(take));
+
+        const got: Result = switch (take) {
+            .edit, .consent_draft => switch (editorAction(named.action().?, facts)) {
+                .recall => |older| if (older) .recall_older else .recall_newer,
+                .perform => |action| if (action == .previous) .keeps_up else .keeps_down,
+            },
+            .ignored => .ignored,
+            else => .unexpected,
+        };
+        try std.testing.expectEqual(want, got);
+    };
 }
 
 pub const FooterTake = enum {

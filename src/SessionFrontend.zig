@@ -1210,13 +1210,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .needs_decision => self.notice.update(.{ .post = Say.quiet("Not sent: this Action needs a decision") }),
         .consent_draft => switch (self.input.appEvent(conversation_keys, event, delivery.pasted, false)) {
             .busy => self.notice.update(.{ .post = Say.quiet("Not sent: this Action needs a decision") }),
-            .editor => |outcome| switch (outcome) {
-                .action => |action| try self.perform(action),
-                .refused => |why| if (why != .unbound) {
-                    self.notice.update(.{ .post = refusedNotice(why) });
-                },
-                .none, .append, .redraw, .submit => {},
-            },
+            .editor => |outcome| try self.editorOutcome(outcome, facts),
             .message, .command => unreachable,
         },
         .paste_image => {
@@ -1237,13 +1231,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
                 .message => |ticket| try self.beginMessage(.{ .message = ticket }),
                 .command => try self.runLine(),
                 .busy => self.sayBusy(null, false),
-                .editor => |outcome| switch (outcome) {
-                    .action => |action| if (session_keys.recallAt(action, facts)) |older| self.input.press(older) else try self.perform(action),
-                    .refused => |why| if (why != .unbound) {
-                        self.notice.update(.{ .post = refusedNotice(why) });
-                    },
-                    .none, .append, .redraw, .submit => {},
-                },
+                .editor => |outcome| try self.editorOutcome(outcome, facts),
             }
         },
     }
@@ -1950,6 +1938,26 @@ test "App Session approval routing gives the draft editor first refusal for sing
         try std.testing.expect(self.submission.intent == null);
         try std.testing.expectEqual(@as(?u64, 0xa), self.app_consent.request);
     };
+}
+
+test "App Session Up on a waiting Action's draft asks for a recall from an empty or recalled draft" {
+    const Draft = enum { empty, recalled };
+    for (std.enums.values(Draft)) |draft| {
+        errdefer std.debug.print("draft={s}\n", .{@tagName(draft)});
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        const file = try held.adopt(3);
+        defer file.close(std.testing.io);
+        try held.keys("x\x7f");
+        try std.testing.expectEqual(ConsentPolicy.Row.draft, self.app_consent.row);
+        if (draft == .recalled) self.input.restore(.{ .bytes = "original", .cursor = 4, .anchor = .{ .position = 7, .end = 9 } });
+        try std.testing.expectEqual(draft == .recalled, self.input.recalled());
+        try std.testing.expectEqual(draft == .empty, self.input.draftEmpty());
+        try held.keys("\x1b[A");
+        try std.testing.expect(self.input.nextStep() != null);
+        try std.testing.expect(self.submission.intent == null);
+    }
 }
 
 test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps the hidden draft" {
@@ -3339,6 +3347,20 @@ fn commandActive(self: *const Self) bool {
 
 const ConversationAction = session_keys.Action;
 const conversation_keys = session_keys.keys;
+
+/// Runs what the session core decided for an editor outcome: a recall step, or the action itself.
+fn editorOutcome(self: *Self, outcome: keymap.Outcome(ConversationAction), facts: session_keys.Facts) !void {
+    switch (outcome) {
+        .action => |action| switch (session_keys.editorAction(action, facts)) {
+            .recall => |older| self.input.press(older),
+            .perform => |kept| try self.perform(kept),
+        },
+        .refused => |why| if (why != .unbound) {
+            self.notice.update(.{ .post = refusedNotice(why) });
+        },
+        .none, .append, .redraw, .submit => {},
+    }
+}
 
 fn perform(self: *Self, action: ConversationAction) !void {
     if (self.upgradeHeld() and (action == .recover or action == .expand)) {
