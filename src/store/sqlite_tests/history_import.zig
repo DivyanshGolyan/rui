@@ -133,3 +133,37 @@ fn childCommand(key: []const u8, parent: []const u8) !wire_request.ConfigureComm
 test "a Session refuses Messages while its import runs and takes them once it is sealed" {
     try store_testing.forEachEngine(sessionTakesMessagesOnlyOnceItsImportIsSealed);
 }
+
+/// Marks `session` as importing the way an unfinished Append leaves it: Begin refuses a
+/// Session that already holds input, so the test writes the record itself.
+fn markImporting(storage: *Store, import_id: u64, session: []const u8) !void {
+    try store_testing.exec(storage, "INSERT INTO history_import(import_id,session_ref,source_system,source_version,source_id,transcript_version,next_ordinal,lost_calls,dropped_reasoning,begun_at) VALUES(?1,?2,'pi-durable','1.6.0',?2,1,0,0,0,1)", .{ import_id, session });
+}
+
+fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+
+    // Queued input waits.
+    const queued = try configure(&storage, "import-queued");
+    try store_testing.submitTestMessage(&storage, &tmp, "import-queued-input", "import-queued-input", queued.slice(), "start");
+    try markImporting(&storage, 1, queued.slice());
+    try std.testing.expectEqual(null, try storage.admitModelAttempt(.message, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
+    const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+
+    // A Turn whose calls all ended waits too, though it would otherwise continue.
+    const calls = [_]fixtures.TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+    try fixtures.settleCallsForTesting(&storage, &tmp, first, "import-continuation-output", &calls);
+    try store_testing.exec(&storage, "UPDATE history_import SET sealed_at=NULL WHERE import_id=1", .{});
+    try std.testing.expectEqual(null, try storage.admitModelAttempt(.tool_continuation, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
+    try std.testing.expectEqual(first.turn_id, (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding.turn_id);
+}
+
+test "no model call starts in a Session while its import runs" {
+    try store_testing.forEachEngine(noModelCallStartsWhileImporting);
+}

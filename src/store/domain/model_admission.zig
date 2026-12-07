@@ -36,6 +36,7 @@ const reads_domain = @import("reads.zig");
 const tool_offer = @import("tool_offer.zig");
 const store_schema = @import("../schema.zig");
 const turn_domain = @import("turn.zig");
+const history_import_domain = @import("history_import.zig");
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const AttemptBinding = store_core.AttemptBinding;
 const Faults = store_core.Faults;
@@ -98,7 +99,7 @@ const batch_end = "CASE WHEN m.retry_turn_id IS NULL THEN " ++ std.fmt.comptimeP
 
 fn runnableCandidateSql(comptime eligibility: []const u8) []const u8 {
     return "SELECT m.session_ref," ++ batch_end ++ " AS batch_end FROM session_admission m @index(session_admission_pending) WHERE " ++
-        "@admits((SELECT provider FROM session WHERE session_ref=m.session_ref))" ++ " AND " ++ eligibility ++
+        "@admits((SELECT provider FROM session WHERE session_ref=m.session_ref))" ++ " AND NOT " ++ history_import_domain.importingSql("m.session_ref") ++ " AND " ++ eligibility ++
         " ORDER BY m.admission_id LIMIT 1";
 }
 
@@ -127,6 +128,7 @@ pub const tool_continuation_selection = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,0 AS selected,0 AS session_retry,0 AS skills,active.turn_id " ++
         "FROM turn active @index(turn_tool_continuation) JOIN session s ON s.session_ref=active.session_ref " ++
         "WHERE active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id AND " ++ "@admits(s.provider)" ++
+        " AND NOT " ++ history_import_domain.importingSql("active.session_ref") ++
         " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
         " AND NOT EXISTS(SELECT 1 FROM session_admission m " ++
         "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++

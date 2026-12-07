@@ -47,6 +47,7 @@ const sqlite = @import("../sqlite.zig");
 const tool_set = @import("tool_set.zig");
 const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
+const history_import_domain = @import("history_import.zig");
 const AcceptedMessageQueue = reads_domain.AcceptedMessageQueue;
 const AttemptBinding = store_core.AttemptBinding;
 const ContentReference = content_domain.ContentReference;
@@ -2109,7 +2110,7 @@ const selected_model = rsql.Read(.{
 
 const target_session = rsql.Read(.{
     .sql = "SELECT session_ref,workspace_key,next_position,@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
-        "EXISTS(SELECT 1 FROM history_import i WHERE i.session_ref=session.session_ref AND i.sealed_at IS NULL) AS importing FROM session WHERE session_ref=?1",
+        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,
