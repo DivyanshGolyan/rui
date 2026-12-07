@@ -211,7 +211,7 @@ def needs(paths, contents, reach):
 def cover(needs, chosen, reach):
     """The fewest more fixtures that, with `chosen`, run every needed function: Promote runs the rest, so a PR
     proves only that its edited code runs. Ties go to the fixture that runs least, the most specific one."""
-    size = {fixture: sum(map(len, files.values())) for fixture, files in reach["fixtures"].items()}
+    size = {fixture: sum(map(len, files.values())) for fixture, files in (reach["fixtures"] or {}).items()}
     open_needs, picked = [need for need in needs if need and not need & set(chosen)], set()
     while open_needs:
         best = max(sorted(set().union(*open_needs)), key=lambda fixture: (sum(fixture in need for need in open_needs), -size.get(fixture, 0)))
