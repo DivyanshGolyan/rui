@@ -395,6 +395,8 @@ last_move: ?struct { name: @import("connection.zig").Name, what: @import("connec
 caps: Caps,
 animation_time_ms: ?*const u64 = null,
 attention: *TerminalApp.Attention = undefined,
+/// The open chat draft's image thumbnails in the terminal; none while no chat is open.
+thumbnails: @import("composer_thumbnails.zig") = .{},
 root: Root = undefined,
 sign_in: SignIn = .{},
 app_screen: AppScreen.Overview = undefined,
@@ -509,6 +511,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
         });
     };
     self.stopApp();
+    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention);
     if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
     app.deinit();
     return self.finishApp(ended);
@@ -1056,6 +1059,11 @@ fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation,
     self.prospect = .{ .creation = creation.*, .input = retained };
 }
 
+fn showThumbnails(raw: *anyopaque, held: []const @import("SessionInput.zig").Image) @import("composer_thumbnails.zig").Shown {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return self.thumbnails.reconcile(self.init.gpa, held, self.attention);
+}
+
 fn parkedImageBytes(raw: *anyopaque) usize {
     const self: *Self = @ptrCast(@alignCast(raw));
     const retained = self.prospect orelse return 0;
@@ -1087,7 +1095,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .parked_image_bytes = parkedImageBytes, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .parked_image_bytes = parkedImageBytes, .thumbnails = showThumbnails, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
         self.follow.return_to = null;
@@ -1101,6 +1109,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
 
 fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFrontend.Outcome) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention);
     const left = &self.app_session.?;
     const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;
     if (from == null) if (self.prospect) |retained| {

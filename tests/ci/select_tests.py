@@ -856,7 +856,7 @@ def shared_helper_importers(paths, graph):
 
 
 def fast_tier(targets, paths, bootstrap_only=False, linked=frozenset(), unclassified=False, importers=frozenset(),
-              ran=frozenset()):
+              needs=(), reach=None):
     targets = set(targets)
     fast = targets & PR_UNIT_ROOTS
     if targets & WHOLE_SUITE_GATES:
@@ -870,7 +870,8 @@ def fast_tier(targets, paths, bootstrap_only=False, linked=frozenset(), unclassi
              if touches_own_files(target, paths)}
     fast |= targets & PR_SELECTED_TARGETS
     fast |= set(importers) - PR_UNIT_ROOTS
-    fast |= set(ran) - PR_UNIT_ROOTS
+    if needs:
+        fast |= fixture_reach.cover([need - PR_UNIT_ROOTS for need in needs], fast, reach)
     for broad, covered in FIXTURE_COVERS.items():
         if broad in fast:
             fast -= covered
@@ -1109,11 +1110,11 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
     product = [path for path in changed if path not in bootstrap]
     bootstrap_only = bool(whole_suite_gates and bootstrap) and not (
         product and select(product, phase, available, graph, contents, fixture_literals)["whole_suite_gates"])
-    ran = fixture_reach.reached_by(paths, contents, reach) & targets if reach is not None else set()
-    if ran:
-        reasons.add("Fixture reach: fixtures that ran a function this change edits (tests/ci/fixture_reach.py)")
+    needs = [need & targets for need in fixture_reach.needs(paths, contents, reach)] if reach is not None else []
+    if any(needs):
+        reasons.add("Fixture reach: at least one fixture that ran each function this change edits (tests/ci/fixture_reach.py)")
     fast_targets = fast_tier(targets, paths, bootstrap_only, linked or set(), unclassified,
-                             shared_helper_importers(paths, graph), ran)
+                             shared_helper_importers(paths, graph), [need for need in needs if need], reach)
     mysql_legs = mysql_leg_tests(changed, contents)
     mysql_migration = touches_mysql_migration(changed, contents) or bool(mysql_legs)
     if mysql_migration:

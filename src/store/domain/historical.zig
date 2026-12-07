@@ -1612,8 +1612,11 @@ fn nextOrdinaryHistoricalEntry(a: *ReadAccess, view: *RequestPage, after_positio
     return if (view.entries_end == 0) null else &view.entries[0];
 }
 
+/// The largest content a page carries inline; longer content is read through a window.
+const page_inline_bytes = 16 * 1024;
+
 fn pageBytesSql(comptime table: []const u8, comptime name: []const u8) []const u8 {
-    return "CASE WHEN " ++ table ++ ".byte_length BETWEEN 1 AND " ++ std.fmt.comptimePrint("{d}", .{Page.inline_bytes}) ++ " THEN @payload(" ++ table ++ ") END AS " ++ name;
+    return "CASE WHEN " ++ table ++ ".byte_length BETWEEN 1 AND " ++ std.fmt.comptimePrint("{d}", .{page_inline_bytes}) ++ " THEN @payload(" ++ table ++ ") END AS " ++ name;
 }
 
 fn servedItemSql(comptime floor: []const u8, comptime base: []const u8) []const u8 {
@@ -1734,7 +1737,7 @@ const Page = struct {
     held: Shelf(tool_batch * 2),
     bytes: [arena_bytes]u8,
 
-    const inline_bytes = 16 * 1024;
+    const inline_bytes = page_inline_bytes;
     const Bytes = rsql.Blob(inline_bytes);
     const part_batch = 32;
     const tool_batch = 16;
