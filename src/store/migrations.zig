@@ -1549,4 +1549,9 @@ pub const steps = [_]Step{
             "CREATE TABLE session_metadata(\n session_ref VARCHAR(6) NOT NULL,\n revision BIGINT NOT NULL,\n content_id BIGINT,\n PRIMARY KEY(session_ref,revision),\n KEY(content_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
+    // A replay-safe app call keeps the restarts it has left, so a cut-off claim is offered again; null for an unsafe one.
+    .{
+        .sqlite = &.{"ALTER TABLE app_call ADD COLUMN restarts_left INTEGER"},
+        .mysql = &.{"ALTER TABLE app_call ADD COLUMN restarts_left BIGINT AFTER wait_until"},
+    },
 };

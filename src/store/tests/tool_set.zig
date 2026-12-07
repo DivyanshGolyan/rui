@@ -2320,3 +2320,61 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
         }
     }.run);
 }
+
+const safe_ask_tool = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":1}]";
+
+fn safeAskDigest() [32]u8 {
+    return tool_record.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}", .app = .{ .replay = .safe, .restart_limit = 1 } });
+}
+
+const offered_again_text = "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL AND attempt_ordinal=0 AND sender_handle IS NULL";
+
+test "SH-195 a cut-off safe call is offered again under its id while it has restarts left, then fails at its limit; a stopped one is not" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const call = try appCall(&storage, &tmp, "sh195", "bypass", safe_ask_tool, &buffer);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT restarts_left FROM app_call WHERE action_id=?1", .{call.action_id}));
+            const now = (try waitUntil(&storage, call.action_id)).? - 1;
+            storage.instance[0..4].* = .{ 0, 0, 0, 7 };
+            const first = (app_call_domain.Claimant{ .instance = 7, .line = 1 }).handle(1);
+            const second = (app_call_domain.Claimant{ .instance = 7, .line = 2 }).handle(1);
+            const binding = (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &first, now, .{})).?.binding;
+            // Its line closes: the call is offered again, with one restart spent and its wait started over.
+            const NoLine = struct {
+                fn contains(_: *const anyopaque, _: u64) bool {
+                    return false;
+                }
+            };
+            try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = NoLine.contains }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{call.action_id}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT restarts_left FROM app_call WHERE action_id=?1", .{call.action_id}));
+            try std.testing.expect((try waitUntil(&storage, call.action_id)) != null);
+            // The first claimant's late answer settles nothing; a new claim gets the same call.
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "late" }, .claimant = &first }, .{}));
+            try std.testing.expectEqual(call.action_id, (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &second, now, .{})).?.binding.action_id);
+            // A Host start finds it held by an earlier instance, with no restarts left: it fails at its limit.
+            storage.instance[0..4].* = .{ 0, 0, 0, 8 };
+            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{call.action_id}));
+            try resolutionText(&storage, call.action_id, app_call_domain.restart_limit_text);
+
+            // A claimed safe call in a stopped Session ends as before and is never offered again.
+            var stopped_buffer: [128]u8 = undefined;
+            const stopped = try appCall(&storage, &tmp, "sh195-stopped", "bypass", safe_ask_tool, &stopped_buffer);
+            const held = (app_call_domain.Claimant{ .instance = 8, .line = 3 }).handle(1);
+            _ = (try storage.claimAppCall(stopped.root, &.{safeAskDigest()}, &held, now, .{})).?;
+            var stop = try shared_fixtures.completeSessionStop("sh195-stop", stopped.root);
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = NoLine.contains }));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, offered_again_text, .{stopped.action_id}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{stopped.action_id}));
+        }
+    }.run);
+}
