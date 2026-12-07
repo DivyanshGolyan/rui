@@ -22,6 +22,7 @@ OWNERS = {
     "src/store/domain/content_parts.zig",
     "src/store/rsql.zig",
     "src/store/schema.zig",
+    "src/store/migrations.zig",
     "src/store/catalog.zig",
     "src/store/engine/mysql_content.zig",
     "src/store/rsql_table.zig",

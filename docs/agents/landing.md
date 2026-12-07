@@ -18,7 +18,7 @@ An earlier review thread stays open until its author resolves it; after a fix pu
 Keep clean Codex evidence through unchanged semantics as permitted below; a production or operational change invalidates it and needs `@codex review` again.
 A fix whose diff since Codex's clean review changes only test files or blocks (`tests/**/test_*.py`, integration fixtures and their data, `*_test.zig`/test-only Zig roots, or `test "..."` blocks in source) merges once `admission` is green, without another Codex review.
 Documentation-only edits that preserve the reviewed contract also reuse the clean review, with the semantic comparison recorded in the PR.
-Two more changes merge on green `admission` without another Codex review: a commit that only applies the Store format renumber `tests/ci/schema_number.py` computes, and a pure revert of the one merged PR that broke `main`.
+A pure revert of the one merged PR that broke `main` also merges on green `admission` without another Codex review.
 Any other non-test change, including CI, build, release or other operational scripts (the rest of `tests/ci/`, workflows and `build.zig`), needs Codex clean on the new head again.
 Performance changes include A/B numbers.
 
@@ -97,4 +97,4 @@ Dispatch a promotion by hand without asking once the merged batch holds a fix us
 Whoever dispatches a promotion watches it to the end and reports the result unprompted. A failed step means the promotion is red; report it at once, since its suspects are in the run's log.
 Fix forward through an ordinary PR, then promote again.
 A Promote run whose only failure is its `Fail a scheduled run whose main HEAD is red` step is a reminder, not a new red: triage the run its error names, file nothing, and leave it out of green-rate counts.
-Recover a red Release as [Release publication](../verification/release.md#release-publication) says; a red wire recheck there follows publication, not a failed one.
+Recover a red Release as [Release publication](../verification/release.md#release-publication) says.

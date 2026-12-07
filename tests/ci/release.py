@@ -15,10 +15,9 @@ from typing import NamedTuple
 
 from git_command import git
 import release_publication as publication
-from release_numbers import WIRE_OWNER, digest_rows, drifted_row_fix, wire_contract_at, wire_contract_difference
+from release_numbers import format_source, migration_steps, schema_version
 
 TAG = re.compile(r"v0\.([0-9]+)\.([0-9]+)")
-SCHEMA = re.compile(r"^pub const schema_version: u32 = ([0-9]+);$", re.MULTILINE)
 PUBLISH = re.compile(r"^@PUBLISH@\n", re.MULTILINE)
 PLATFORMS = ("darwin-arm64", "linux-x86_64", "linux-arm64")
 
@@ -94,16 +93,11 @@ def plan(sha):
     for tag, (_, _, commit) in releases.items():
         if commit != sha and contains(commit, sha):
             raise SystemExit(f"{sha} would rewind pending release {tag} at {commit}")
-    path = "src/store/schema.zig" if git("ls-tree", "--name-only", sha, "--", "src/store/schema.zig") else "src/store.zig"
-    match = SCHEMA.search(git("show", f"{sha}:{path}"))
-    if not match:
-        raise SystemExit(f"{path} has no schema_version declaration")
-    schema = int(match[1])
+    schema = store_format(sha)
     if releases and schema < max(minor for minor, _, _ in releases.values()):
         raise SystemExit(f"{sha} would release a lower schema and rewind the release channel")
     published = {tag: releases[tag] for tag, record in records.items() if not record["draft"]}
-    refuse_drifted_schema(sha, path, schema, published)
-    refuse_drifted_wire(sha, published)
+    refuse_drifted_steps(sha, published)
     reserved = [tag for tag, (_, _, commit) in releases.items() if commit == sha]
     if reserved:
         if len(reserved) != 1:
@@ -140,50 +134,26 @@ def publish(version, sha, directory, notes):
     publication.repair_stable(sha)
 
 
-def refuse_drifted_schema(sha, path, schema, releases):
-    shipped = [tag for tag, (minor, _, _) in releases.items() if minor == schema]
-    if not shipped:
-        return
-    last = max(shipped, key=lambda tag: releases[tag][1])
-    released_sha = releases[last][2]
-    if not git("ls-tree", "--name-only", released_sha, "--", path):
-        return
-    released = digest_rows(git("show", f"{released_sha}:{path}")).get(schema)
-    current = digest_rows(git("show", f"{sha}:{path}")).get(schema)
-    if released is not None and current is not None and released != current:
-        raise SystemExit(f"{sha} would ship {last}'s schema with another bootstrap; "
-                         + drifted_row_fix(schema, released, current))
+def store_format(sha):
+    try:
+        return schema_version(format_source(Path.cwd(), sha))
+    except AssertionError as error:
+        raise SystemExit(str(error)) from None
 
 
-def refuse_drifted_wire(sha, releases):
-    """A released wire_version names one wire contract. Publishing `sha` releases its wire_version V, so refuse when
-    the newest published release already shipped V with another contract, or when main has changed the contract
-    while still at V: PRs read V as unreleased until the tag exists, so one could merge while this commit qualified."""
-    shipped = wire_contract_at(".", sha)
-    if shipped is None:
+def refuse_drifted_steps(sha, releases):
+    """A Store that a release migrated must migrate the same way in every later release: refuse `sha` when it
+    changes the text of a migration step the newest published release shipped."""
+    if not releases:
         return
-    version, contract = shipped
-    released_version = None
-    if releases:
-        last = max(releases, key=lambda tag: releases[tag][:2])
-        released = wire_contract_at(".", releases[last][2])
-        released_version = released[0] if released is not None else None
-        if released is not None and released[0] == version:
-            if difference := wire_contract_difference(released[1], contract):
-                raise SystemExit(f"{sha} would ship {last}'s wire_version {version} with another wire contract "
-                                 f"(first difference at {difference}); set {WIRE_OWNER} to {version + 1} on main, "
-                                 "regenerate openapi.json and promote that commit")
-    main = git("rev-parse", "origin/main")
-    ahead = wire_contract_at(".", main)
-    if ahead is not None and ahead[0] == version:
-        if difference := wire_contract_difference(contract, ahead[1]):
-            # Main may move past a released version only (test_wire_version.py), so an unreleased one ships from main.
-            fix = (f"merge a PR that sets {WIRE_OWNER} to {version + 1} and regenerates openapi.json, then rerun this "
-                   "promotion's failed jobs" if released_version == version else
-                   f"promote main instead, which releases wire_version {version} with main's contract")
-            raise SystemExit(f"main at {main} changed the wire contract (first difference at {difference}) under "
-                             f"wire_version {version}, which publishing {sha} would release, leaving main at a released "
-                             f"wire_version with another contract; {fix}")
+    last = max(releases, key=lambda tag: releases[tag][:2])
+    released_schema, _, released_sha = releases[last]
+    shipped = migration_steps(format_source(Path.cwd(), released_sha))
+    current = migration_steps(format_source(Path.cwd(), sha))
+    edited = sorted(start for start in shipped if start < released_schema and current.get(start) != shipped[start])
+    if edited:
+        raise SystemExit(f"{sha} changes the migration steps from {edited} that {last} shipped: restore them, "
+                         "and put the change in a new step")
 
 
 class DownloadPolicy(NamedTuple):

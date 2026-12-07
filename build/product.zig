@@ -21,20 +21,45 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
     compile.root_module.addOptions("build_options", options);
 }
 
+var wire_version: ?[]const u8 = null;
+
+/// The one `wire_identity` import src/wire_version.zig reads. Every module graph that holds the wire types needs it.
+pub fn addWireIdentity(b: *std.Build) *std.Build.Module {
+    if (wire_identity) |module| return module;
+    const options = b.addOptions();
+    options.addOption([]const u8, "wire_version", wireVersion(b));
+    wire_identity = options.createModule();
+    return wire_identity.?;
+}
+
+var wire_identity: ?*std.Build.Module = null;
+
+/// The wire identity (src/wire_version.zig): the first 4 bytes of SHA-256 over openapi.json, as 8 lowercase hex digits.
+fn wireVersion(b: *std.Build) []const u8 {
+    if (wire_version) |known| return known;
+    const contract = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "openapi.json" }), b.allocator, .limited(64 * 1024 * 1024)) catch
+        std.debug.panic("cannot read openapi.json", .{});
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(contract, &digest, .{});
+    wire_version = b.fmt("{x}", .{digest[0..4]});
+    return wire_version.?;
+}
+
 /// The files the comptime statement checks and schema rendering read: rsql.zig, schema.zig and their
 /// direct imports. Their contents fingerprint the generated table (src/store/rsql_table.zig): an edit
 /// to any of them makes every statement and schema value miss until tests/ci/rsql_table.py regenerates it.
 pub const rsql_table_inputs = [_][]const u8{
-    "src/store/rsql.zig",       "src/store/schema.zig",                 "src/provider_name.zig",    "src/change_ring.zig",
-    "src/session_settings.zig", "src/store_path.zig",                   "src/store_id.zig",         "src/tool_name.zig",
-    "src/bounded.zig",          "src/tool_record.zig",                  "src/prefix_seal.zig",      "src/retry_policy.zig",
-    "src/turn_policy.zig",      "src/store/domain/model_admission.zig", "src/store/sqlite.zig",     "src/store/mysql_literal.zig",
-    "src/outcome_code.zig",     "src/store/catalog.zig",                "src/store/rules/rule.zig", "src/store/corpus_schema.zig",
+    "src/store/rsql.zig",          "src/store/schema.zig",        "src/store/migrations.zig", "src/provider_name.zig", "src/change_ring.zig",
+    "src/session_settings.zig",    "src/store_path.zig",          "src/store_id.zig",         "src/tool_name.zig",     "src/bounded.zig",
+    "src/tool_record.zig",         "src/prefix_seal.zig",         "src/retry_policy.zig",     "src/turn_policy.zig",   "src/store/domain/model_admission.zig",
+    "src/store/sqlite.zig",        "src/store/mysql_literal.zig", "src/outcome_code.zig",     "src/store/catalog.zig", "src/store/rules/rule.zig",
+    "src/store/corpus_schema.zig",
 };
 
 /// The statement table's keys. `checker` digests the code the comptime statement check runs: rsql.zig,
 /// schema.zig and every file they import outside tests, less catalog.zig (each table a statement reads keys
-/// that statement itself). `schema` digests the same walk through catalog.zig, for the rendered schema.
+/// that statement itself) and migrations.zig (only the schema block renders steps). `schema` digests the
+/// same walk through both, for the rendered schema.
 /// Comments and tests move neither (src/code_digest.zig).
 const RsqlKeys = struct { checker: []const u8, schema: []const u8 };
 var rsql_keys: ?RsqlKeys = null;
@@ -43,7 +68,7 @@ fn rsqlKeys(b: *std.Build) RsqlKeys {
     if (rsql_keys) |known| return known;
     const roots = [_][]const u8{ "src/store/rsql.zig", "src/store/schema.zig" };
     rsql_keys = .{
-        .checker = codeKey(b, &roots, &.{ "src/store/rsql_table.zig", "src/store/catalog.zig" }),
+        .checker = codeKey(b, &roots, &.{ "src/store/rsql_table.zig", "src/store/catalog.zig", "src/store/migrations.zig" }),
         .schema = codeKey(b, &roots, &.{"src/store/rsql_table.zig"}),
     };
     return rsql_keys.?;
@@ -127,6 +152,11 @@ pub fn schemaVersion(b: *std.Build) u32 {
     const end = std.mem.indexOfScalarPos(u8, source, start, ';') orelse std.debug.panic("src/store/schema.zig: unterminated schema_version", .{});
     return std.fmt.parseInt(u32, source[start..end], 10) catch std.debug.panic("src/store/schema.zig: schema_version is not a number", .{});
 }
+const store_migrations = @import("../src/store/migrations.zig");
+
+/// The Store format number: the format the last migration step reaches (src/store/schema.zig derives it alike).
+/// migrations.zig is plain data, so importing it here compiles none of the Store's comptime schema.
+pub const schema_version: u32 = store_migrations.baseline + store_migrations.steps.len;
 
 const RsqlTable = struct { inputs: []const u8, collect: bool };
 var rsql_table: ?RsqlTable = null;
@@ -479,6 +509,7 @@ fn configureTransportWithIdentity(
     const http1 = addHttp1(b);
     compile.root_module.addImport("http1", http1);
     compile.root_module.addImport("mysql_limits", addMysqlLimits(b));
+    compile.root_module.addImport("wire_identity", addWireIdentity(b));
     const os = useOs(b, compile.root_module);
     const tls = addTlsClient(b, target, optimize, maybe_pinned, url, os);
     const environment = if (tls) |module| module.import_table.get("transport_environment").? else addTransportEnvironment(b);
@@ -534,6 +565,7 @@ pub fn configureSettingsImports(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("url", addUrl(b));
     module.addImport("mysql_limits", addMysqlLimits(b));
     module.addImport("http1", addHttp1(b));
+    module.addImport("wire_identity", addWireIdentity(b));
 }
 
 /// The MySQL credential bounds. A named module because the `mysql_connection` module roots at

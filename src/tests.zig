@@ -53,6 +53,7 @@ test {
     _ = @import("BackgroundTools.zig");
     _ = @import("skill_palette_tests.zig");
     _ = @import("Composer.zig");
+    _ = @import("draft_image_store.zig");
     _ = @import("DocumentView.zig");
     _ = @import("FeedView.zig");
     _ = @import("Root.zig");
@@ -176,6 +177,7 @@ test {
     _ = @import("preferences.zig");
     _ = @import("codecs_tests.zig");
     _ = @import("output_decode.zig");
+    _ = @import("import_output.zig");
     _ = @import("output_format.zig");
     _ = @import("request_encoding.zig");
     _ = @import("tools.zig");
