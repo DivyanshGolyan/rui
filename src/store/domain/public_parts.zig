@@ -88,7 +88,8 @@ fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content
             if (!found.consistent or (found.private orelse return error.CorruptStore)) return error.CorruptStore;
             break :blk try content.Value.of(found.content_id.get(), found.form orelse return error.CorruptStore, found.byte_length orelse return error.CorruptStore, found.digest orelse return error.CorruptStore);
         },
-        .action => |action| (try action_read.readPublicResolution(a, session, action)).value,
+        // A Resolution a database team deleted (#2371) has no parts to open.
+        .action => |action| try (try action_read.readPublicResolution(a, session, action)).value() orelse return error.ContentNotFound,
     };
     if (value.reference == .bytes) return error.ContentIsText;
     return value;

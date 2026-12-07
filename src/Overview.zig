@@ -64,6 +64,7 @@ const new_session_selection = @import("new_session_selection.zig");
 const preferences = @import("preferences.zig");
 const marks = @import("marks.zig");
 const handoff = @import("relaunch_handoff.zig");
+const draft_image_store = @import("draft_image_store.zig");
 
 const Self = @This();
 
@@ -397,6 +398,14 @@ animation_time_ms: ?*const u64 = null,
 attention: *TerminalApp.Attention = undefined,
 /// The open chat draft's image thumbnails in the terminal; none while no chat is open.
 thumbnails: @import("composer_thumbnails.zig") = .{},
+/// Where pasted draft images are kept, named by digest; null without a home folder or when it could not be opened.
+image_store: ?draft_image_store.Store = null,
+image_directory: [std.Io.Dir.max_path_bytes]u8 = undefined,
+image_directory_len: usize = 0,
+/// Set once the store's descriptor is handed to the relaunched TUI, which then owns the folder and its lock.
+image_store_handed: bool = false,
+/// How many images the open chat's input held at the last draw, so a drop sweeps the store once.
+images_held: usize = 0,
 root: Root = undefined,
 sign_in: SignIn = .{},
 app_screen: AppScreen.Overview = undefined,
@@ -488,6 +497,7 @@ test "launch intent maps the command line to one launch choice" {
 pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     const self = try create(init, options, hooks, client_operations, &Signals.cancellation);
     defer self.destroy();
+    self.openImageStore();
     try self.restoreRelaunch();
     const screen = try init.gpa.create(SessionScreen);
     defer init.gpa.destroy(screen);
@@ -511,7 +521,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
         });
     };
     self.stopApp();
-    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention);
+    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
     if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
     app.deinit();
     return self.finishApp(ended);
@@ -1061,13 +1071,79 @@ fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation,
 
 fn showThumbnails(raw: *anyopaque, held: []const @import("SessionInput.zig").Image) @import("composer_thumbnails.zig").Shown {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.thumbnails.reconcile(self.init.gpa, held, self.attention);
+    self.sweepDroppedImages();
+    return self.thumbnails.reconcile(self.init.gpa, held, self.attention, StoredImages{ .overview = self });
 }
 
-fn parkedImageBytes(raw: *anyopaque) usize {
+/// Reads a held image's bytes from its file in the draft image store.
+const StoredImages = struct {
+    overview: *Self,
+
+    pub fn read(self: StoredImages, gpa: std.mem.Allocator, digest: draft_image_store.Digest) ![]u8 {
+        const store = self.overview.image_store orelse return error.NoDraftImageStore;
+        return store.read(gpa, self.overview.init.io, digest);
+    }
+};
+
+fn openImageStore(self: *Self) void {
+    if (self.options.home.len == 0) return;
+    const io = self.init.io;
+    const handed = if (self.options.restoration) |value| value.image_store else null;
+    const store = (if (handed) |held| draft_image_store.Store.inherit(io, self.options.home, held.owner, held.fd) else draft_image_store.Store.open(io, self.options.home)) catch |err| {
+        std.log.warn("opening the draft image store: {}", .{err});
+        return;
+    };
+    const directory = store.path(io, &self.image_directory) catch |err| {
+        std.log.warn("naming the draft image store: {}", .{err});
+        store.remove(io) catch {};
+        return;
+    };
+    self.image_directory_len = directory.len;
+    self.image_store = store;
+}
+
+/// Keeps a pasted image's bytes in the store under its digest, first deleting images no draft holds any more.
+fn keepImage(raw: *anyopaque, image: @import("SessionInput.zig").Image, bytes: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const retained = self.prospect orelse return 0;
-    return retained.input.images.byteCount();
+    const store = self.image_store orelse return error.NoDraftImageStore;
+    self.sweepImages();
+    try store.put(self.init.io, image.digest(), bytes);
+}
+
+/// Sweeps the store once the open chat's input holds fewer images than at the last draw: one was removed or sent.
+fn sweepDroppedImages(self: *Self) void {
+    const held = self.openHeldImages();
+    const count = held[0].len + held[1].len;
+    defer self.images_held = count;
+    if (count < self.images_held) self.sweepImages();
+}
+
+fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Image {
+    const left = self.app_session orelse return .{ &.{}, &.{} };
+    const frontend = left.frontend orelse return .{ &.{}, &.{} };
+    return frontend.input.heldImages();
+}
+
+/// Deletes every stored image that neither the open chat's input, a parked draft nor the new chat's draft holds.
+fn sweepImages(self: *Self) void {
+    const store = self.image_store orelse return;
+    const gpa = self.init.gpa;
+    var live: std.ArrayList(draft_image_store.Digest) = .empty;
+    defer live.deinit(gpa);
+    collect: {
+        for (self.openHeldImages()) |images| for (images) |image| live.append(gpa, image.digest()) catch break :collect;
+        var drafts = self.session_drafts.iterator();
+        while (drafts.next()) |entry| for (entry.images) |image| live.append(gpa, image.digest()) catch break :collect;
+        if (self.prospect) |*retained| for (retained.input.images.slice()) |image| live.append(gpa, image.digest()) catch break :collect;
+        store.sweep(self.init.io, live.items) catch |err| std.log.warn("sweeping the draft image store: {}", .{err});
+    }
+}
+
+fn closeImageStore(self: *Self) void {
+    const store = self.image_store orelse return;
+    self.image_store = null;
+    if (self.image_store_handed) return;
+    store.remove(self.init.io) catch |err| std.log.warn("removing the draft image store: {}", .{err});
 }
 
 fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Reference, creation: ?SessionFrontend.FirstCreation) !void {
@@ -1087,7 +1163,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     }
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6] };
     const frontend = try self.init.gpa.create(SessionFrontend);
-    const lender: SessionFrontend.Lender = .{ .context = self, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
+    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.image_directory[0..self.image_directory_len], .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     if (creation) |draft| {
@@ -1095,7 +1171,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .parked_image_bytes = parkedImageBytes, .thumbnails = showThumbnails, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
         self.follow.return_to = null;
@@ -1109,7 +1185,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
 
 fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFrontend.Outcome) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention);
+    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
     const left = &self.app_session.?;
     const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;
     if (from == null) if (self.prospect) |retained| {
@@ -1349,7 +1425,7 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     var version: u8 = 1;
     while (drafts.next()) |entry| {
         if (entry.images.len != 0) version = 2;
-        try entries.append(temporary, .{ .id = entry.id, .snapshot = entry.snapshot, .images_base64 = try encodeImages(temporary, entry.images) });
+        try entries.append(temporary, .{ .id = entry.id, .snapshot = entry.snapshot, .images = try imageNames(temporary, entry.images) });
     }
     const draft_open = if (left) |held| held.session[0] == 0 else false;
     const open: ?view.Reference = if (left) |held| if (draft_open) null else held.session else null;
@@ -1362,8 +1438,10 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
         .preferred_effort = retained.creation.preferences.reasoning_effort,
         .permission = retained.creation.preferences.permission_mode,
         .snapshot = retained.input.snapshot,
-        .images_base64 = try encodeImages(temporary, retained.input.images.slice()),
+        .images = try imageNames(temporary, retained.input.images.slice()),
     } else null;
+    // The relaunched TUI inherits the store still locked; without one, no draft holds an image.
+    const image_store: ?handoff.ImageStore = if (self.image_store) |store| .{ .owner = &store.owner, .fd = store.descriptor() } else null;
     const bytes = try handoff.encode(gpa, .{
         .v = if (prospect != null) 3 else version,
         .store = self.options.store,
@@ -1372,11 +1450,18 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
         .drafts = entries.items,
         .line = self.relaunch_line[0..self.relaunch_line_len],
         .prospect = prospect,
+        .image_store = image_store,
     });
     errdefer gpa.free(bytes);
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.relaunch_build.?});
     errdefer gpa.free(executable);
     const receipt = try gpa.dupe(u8, if (self.upgrade_report) |*report| report.written() else "");
+    errdefer gpa.free(receipt);
+    // Last, so a failure before it leaves the folder private to this TUI and deleted when it exits.
+    if (self.image_store) |store| {
+        try store.handOver();
+        self.image_store_handed = true;
+    }
     return .{ .executable = executable, .handoff = bytes, .receipt = receipt, .open = open };
 }
 
@@ -1384,12 +1469,12 @@ fn restoreRelaunch(self: *Self) !void {
     const value = self.options.restoration orelse return;
     self.options.restoration = null;
     for (value.drafts) |entry| {
-        var images = try restoreImages(entry.images_base64);
+        var images = try self.restoreImages(entry.images);
         defer images.deinit();
         try self.session_drafts.putDraft(self.init.gpa, entry.id, entry.snapshot, images.slice());
     }
     if (value.prospect) |saved| {
-        var images = try restoreImages(saved.images_base64);
+        var images = try self.restoreImages(saved.images);
         defer images.deinit();
         const creation: SessionFrontend.FirstCreation = .{
             .route = .{
@@ -1406,24 +1491,26 @@ fn restoreRelaunch(self: *Self) !void {
     if (value.open) |id| self.options.open = id[0..session_id.bytes].*;
 }
 
-fn encodeImages(arena: std.mem.Allocator, images: []const @import("SessionInput.zig").Image) ![]const []const u8 {
-    const encoder = std.base64.standard.Encoder;
-    const encoded = try arena.alloc([]const u8, images.len);
-    for (images, encoded) |image, *text| text.* = encoder.encode(try arena.alloc(u8, encoder.calcSize(image.bytes.len)), image.bytes);
-    return encoded;
+fn imageNames(arena: std.mem.Allocator, images: []const @import("SessionInput.zig").Image) ![]const []const u8 {
+    const names = try arena.alloc([]const u8, images.len);
+    for (images, names) |image, *name| name.* = try arena.dupe(u8, &draft_image_store.fileName(image.digest()));
+    return names;
 }
 
-fn restoreImages(encoded: []const []const u8) !@import("SessionInput.zig").Images {
+/// Reads each handed-over image back from the inherited store; an image it no longer holds fails the restoration.
+fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.zig").Images {
     const Input = @import("SessionInput.zig");
     var images: Input.Images = .{};
-    errdefer images.deinit();
-    if (encoded.len > Input.max_images) return error.InvalidHandoffDraft;
-    const decoder = std.base64.standard.Decoder;
-    for (encoded) |text| {
-        const bytes = try std.heap.page_allocator.alloc(u8, try decoder.calcSizeForSlice(text));
-        errdefer std.heap.page_allocator.free(bytes);
-        try decoder.decode(bytes, text);
-        images.items[images.len] = try Input.Image.validate(bytes);
+    if (names.len > Input.max_images) return error.InvalidHandoffDraft;
+    if (names.len == 0) return images;
+    const store = self.image_store orelse return error.InvalidHandoffDraft;
+    for (names) |name| {
+        const digest = handoff.parseDigest(name) orelse return error.InvalidHandoffDraft;
+        const bytes = try store.read(self.init.gpa, self.init.io, digest);
+        defer self.init.gpa.free(bytes);
+        const image = try Input.Image.validate(bytes);
+        if (!std.mem.eql(u8, &image.digest(), &digest)) return error.InvalidHandoffDraft;
+        images.items[images.len] = image;
         images.len += 1;
     }
     return images;
@@ -1879,6 +1966,7 @@ fn destroy(self: *Self) void {
     self.sign_in.deinit();
     self.session_drafts.deinit(self.init.gpa);
     if (self.prospect) |retained| retained.input.deinit(self.init.gpa);
+    self.closeImageStore();
     std.debug.assert(self.worker.thread == null);
     self.upgrade_job.deinit();
     self.release_watch.deinit();
@@ -8081,6 +8169,56 @@ test "relaunch startup restores chat drafts and open conversation without upgrad
     try rig.overview.restoreRelaunch();
     try std.testing.expect(rig.overview.session_drafts.first == null);
     try std.testing.expect(rig.overview.options.restoration == null);
+}
+
+test "draft images cross a relaunch in the handed-over store, and a paste sweeps images no draft holds" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buffer[0..try tmp.dir.realPath(io, &home_buffer)];
+    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+    const jpeg = @embedFile("testing/fixtures/input-baseline.jpg");
+    const image = try SessionInput.Image.validate(png);
+    const other = try SessionInput.Image.validate(jpeg);
+    var cancellation: client.Cancellation = .{};
+    const options: Options = .{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests" };
+    const parsed = parsed: {
+        const old = try Rig.open(options, fake_operations, &cancellation);
+        defer old.close();
+        old.overview.openImageStore();
+        try keepImage(old.overview, image, png);
+        try old.overview.session_drafts.putDraft(gpa, "aaaaaa", .{ .bytes = "look", .cursor = 4 }, &.{image});
+        old.overview.relaunch_build = try gpa.dupe(u8, "/build");
+        const request = try old.overview.makeRelaunch(null);
+        defer request.deinit(gpa);
+        break :parsed try handoff.decode(gpa, request.handoff, "/store");
+    };
+    defer parsed.deinit();
+    // The old TUI left its folder to the new one, which reads the image back from it.
+    const new = try Rig.open(options, fake_operations, &cancellation);
+    new.overview.options.restoration = &parsed.value;
+    new.overview.openImageStore();
+    try new.overview.restoreRelaunch();
+    const store = new.overview.image_store.?;
+    try std.testing.expectEqualStrings(parsed.value.image_store.?.owner, &store.owner);
+    {
+        const draft = new.overview.session_drafts.take(gpa, "aaaaaa").?;
+        defer draft.deinit(gpa);
+        try std.testing.expectEqual(image.digest(), draft.images.slice()[0].digest());
+        // With the draft gone, the next paste deletes the image no draft holds.
+        try keepImage(new.overview, other, jpeg);
+    }
+    const kept = try store.read(gpa, io, other.digest());
+    gpa.free(kept);
+    try std.testing.expectError(error.FileNotFound, store.read(gpa, io, image.digest()));
+    new.close();
+    // Leaving removes the folder.
+    var drafts = try tmp.dir.openDir(io, draft_image_store.directory_name, .{ .iterate = true });
+    defer drafts.close(io);
+    var entries = drafts.iterate();
+    try std.testing.expect(try entries.next(io) == null);
 }
 
 // A replaced menu rebinds the open picker by entry id, so a focused row that survives is still chosen by Enter.

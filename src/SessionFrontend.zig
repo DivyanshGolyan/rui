@@ -7,6 +7,7 @@ const host_endpoint = @import("host_endpoint.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const session_list = @import("session_list.zig");
 const vaxis = @import("vaxis");
+const image_viewer = @import("image_viewer.zig");
 const vxfw = vaxis.vxfw;
 const AppScreen = @import("AppScreen.zig");
 const InputArea = @import("InputArea.zig");
@@ -112,6 +113,9 @@ app_body: AppScreen.Content = undefined,
 app_input: InputArea = undefined,
 /// The draft images' thumbnails the composer draws this frame.
 thumbnails_shown: composer_thumbnails.Shown = @splat(null),
+/// The place of the draft image opened big, while one is.
+viewing: ?u8 = null,
+image_view: @import("ImageViewer.zig") = .{},
 app_screen: AppScreen.Session = undefined,
 app_preview: DocumentView = undefined,
 app_consent: ActionConsent = .{},
@@ -336,6 +340,8 @@ fn launch(self: *Self, job: *const Job, worker: Task.Run) !void {
 
 pub const Lender = struct {
     context: *anyopaque,
+    /// The folder where `AppHooks.keep_image` keeps each pasted image, in a file named by its digest.
+    image_directory: []const u8 = "",
     step: *const fn (context: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) anyerror!overview_view.IntentAdmission,
     service: *const fn (context: *anyopaque) anyerror!bool,
     line: *const fn (context: *anyopaque, can_stop: bool) Said,
@@ -364,7 +370,7 @@ pub const Outcome = departure.Outcome;
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []const u8, directory: []const u8, files: Files, command: Command, requests: Requests, status: Status, screen: *Screen, interrupted: *client.Cancellation, lender: Lender) void {
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender, .colour = screen.colour };
     self.startInput();
-    self.submission = .{ .io = init.io, .store = store, .destination = if (session.len == 0) .prospective else .{ .existing = session }, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
+    self.submission = .{ .io = init.io, .store = store, .destination = if (session.len == 0) .prospective else .{ .existing = session }, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
@@ -418,7 +424,8 @@ pub const AppHooks = struct {
     defaults_revision: ?*const fn (*anyopaque) anyerror!u64 = null,
     connections: ?*const fn (*anyopaque) @import("connection_names.zig").NameSet = null,
     keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, []const Input.Image) anyerror!void = null,
-    parked_image_bytes: ?*const fn (*anyopaque) usize = null,
+    /// Keeps a pasted image's bytes in the draft image store, named by its digest.
+    keep_image: ?*const fn (*anyopaque, Input.Image, []const u8) anyerror!void = null,
     /// Brings the terminal's thumbnails in line with the draft's images and returns them in order.
     thumbnails: ?*const fn (*anyopaque, []const Input.Image) composer_thumbnails.Shown = null,
     notice: ?Say = null,
@@ -491,7 +498,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_hooks = hooks;
     if (hooks.notice) |said| self.notice.update(.{ .post = said }) else self.notice.update(.withdraw);
     self.app_input.bottom = &hooks.root.bottom;
-    hooks.root.session_focus = .{ .context = self, .changed = focusChanged, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } };
+    hooks.root.session_focus = .{ .context = self, .changed = focusChanged, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } };
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
     if (self.prospective == null) if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
@@ -1135,6 +1142,7 @@ pub fn keyOwner(self: *Self) Root.Keys {
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
+    if (image_viewer.shown(self.viewing, self.input.images().len)) |at| return self.viewerKey(ctx, event, at);
     const quote_held = self.app_content.cancelQuote();
     if (quote_held) ctx.redraw = true;
     const input: session_keys.Input = .{
@@ -1277,9 +1285,12 @@ fn imagePasteKey(key: vaxis.Key) bool {
         (!clipboard_image.command_key and key.matchExact('v', .{ .alt = true }));
 }
 
+/// The image bytes one Message may carry, which the Host enforces; a clipboard image past it could never be sent.
+const image_limit = (@import("input_media.zig").Limits{}).max_bytes;
+
 pub const clipboard_choices: []const vxfw.clipboard.Choice = &.{
-    .{ .read = .{ .mime = .png, .max_bytes = Input.max_image_bytes } },
-    .{ .read = .{ .mime = .jpeg, .max_bytes = Input.max_image_bytes } },
+    .{ .read = .{ .mime = .png, .max_bytes = image_limit } },
+    .{ .read = .{ .mime = .jpeg, .max_bytes = image_limit } },
     .{ .read = .{ .mime = .text, .max_bytes = Input.capacity + 1 } },
     .{ .delegate = .tiff },
 };
@@ -1302,7 +1313,7 @@ fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipbo
         .delegated => try self.pasteLocalImage(),
         .failure => |reason| self.notice.update(.{ .post = switch (reason) {
             .text_too_long => refusedNotice(.paste_overflow),
-            .image_too_large => .attention("Clipboard image exceeds 16 MiB"),
+            .image_too_large => .attention(std.fmt.comptimePrint("Clipboard image exceeds the {d} MB a message carries", .{image_limit / 1_000_000})),
             .invalid => .attention("Clipboard paste is invalid"),
             .unavailable => .attention("Could not read the clipboard"),
             .timed_out => .attention("Clipboard read timed out"),
@@ -1330,17 +1341,21 @@ fn pasteLocalImage(self: *Self) !void {
     self.attachImage(bytes);
 }
 
+/// Keeps a pasted image's bytes in the draft image store and adds the image to the draft; the bytes are freed here.
 fn attachImage(self: *Self, bytes: []u8) void {
-    const retained = if (self.app_hooks.drafts) |drafts| drafts.imageBytes() else 0;
-    const parked = if (self.app_hooks.parked_image_bytes) |count| count(self.app_hooks.context) else 0;
-    if (bytes.len > Input.image_budget -| (retained + parked + self.input.heldImageBytes())) {
-        std.heap.page_allocator.free(bytes);
-        self.notice.update(.{ .post = Say.attention("Clipboard image exceeds the draft storage limit") });
-        return;
-    }
+    defer std.heap.page_allocator.free(bytes);
+    // A paste never opens the viewer: a place left from images since removed is gone before the count grows again.
+    self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
     const attachment = Input.Image.validate(bytes) catch {
-        std.heap.page_allocator.free(bytes);
         self.notice.update(.{ .post = Say.attention("Clipboard image is invalid or too large") });
+        return;
+    };
+    const keep = self.app_hooks.keep_image orelse {
+        self.notice.update(.{ .post = Say.attention("Images need a home folder to keep them in") });
+        return;
+    };
+    keep(self.app_hooks.context, attachment, bytes) catch {
+        self.notice.update(.{ .post = Say.attention("Could not save the clipboard image") });
         return;
     };
     self.input.addImage(attachment) catch self.notice.update(.{ .post = Say.attention(std.fmt.comptimePrint("A message holds at most {d} images", .{Input.max_images})) });
@@ -1417,7 +1432,47 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.notice.update(.withdraw);
     self.input.dropImage(index);
+    self.viewing = null;
     ctx.consumeAndRedraw();
+}
+
+/// A click on a tile's image opens it big.
+fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: u8) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.viewing = index;
+    ctx.consumeAndRedraw();
+}
+
+/// The opened image over the whole screen, while the draft still holds it.
+fn imageCover(raw: *anyopaque) ?vxfw.Widget {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const held = self.input.images().len;
+    const at = image_viewer.shown(self.viewing, held) orelse return null;
+    self.image_view.present(.{ .image = self.thumbnails_shown[at], .at = at, .count = @intCast(held), .caps = self.app_hooks.caps.* });
+    return self.image_view.widget();
+}
+
+/// While an image is open its keys move between the held images, remove the shown one or close; every other key waits.
+fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: u8) void {
+    ctx.consumeEvent();
+    const press = switch (event) {
+        .key_press => |press| press,
+        else => return,
+    };
+    const key: image_viewer.Key = switch (press.codepoint) {
+        vaxis.Key.left => .previous,
+        vaxis.Key.right => .next,
+        vaxis.Key.backspace, vaxis.Key.delete => .remove,
+        vaxis.Key.escape => .close,
+        else => return,
+    };
+    const outcome = image_viewer.step(at, @intCast(self.input.images().len), key);
+    if (outcome.removed) |index| {
+        self.notice.update(.withdraw);
+        self.input.dropImage(index);
+    }
+    self.viewing = outcome.shown;
+    ctx.redraw = true;
 }
 
 /// A notification may have been made by a reader already settled by a tick or departure.
@@ -1537,11 +1592,13 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
+    // A place the draft no longer holds closes the viewer for good, so a later paste cannot reopen it without a click.
+    self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
     self.app_input.composer.present(.{
         .caps = caps,
         .images = @intCast(self.input.images().len),
         .thumbnails = self.thumbnails_shown[0..self.input.images().len],
-        .on_remove = .{ .userdata = self, .removed = imageRemoved },
+        .on_images = .{ .userdata = self, .removed = imageRemoved, .opened = imageOpened },
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or self.line.empty()) "What shall we work on?" else "",
@@ -2197,7 +2254,7 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     };
     try root.handleEvent(&ctx, .{ .clipboard_read = &failure });
     try std.testing.expect((try rowWith(held, "Could not read the clipboard")) != null);
-    try std.testing.expectEqualSlices(u8, png, held.self.input.images()[0].bytes);
+    try std.testing.expectEqual(protocol.contentDigest(png), held.self.input.images()[0].digest());
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
     // Each later paste adds the next image up to the limit; one more is refused and the held images stay.
     for (2..Input.max_images + 2) |number| {
@@ -2217,6 +2274,35 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .mods = .{ .ctrl = true, .shift = true } }));
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .mods = .{ .alt = true, .shift = true } }));
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .text = "v" }));
+}
+
+test "an opened draft image takes the viewer's keys, and a place left by removals elsewhere never reopens it" {
+    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    var ctx = held.context();
+    for (0..3) |_| held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+    try imageOpened(&held.self, &ctx, 1);
+    // Right moves on and stops at the end; typing waits; backspace removes the shown image and shows the one before it.
+    try held.keys("\x1b[C\x1b[Cx");
+    try std.testing.expectEqual(@as(?u8, 2), held.self.viewing);
+    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
+    try held.keys("\x7f");
+    try std.testing.expectEqual(2, held.self.input.images().len);
+    try std.testing.expectEqual(@as(?u8, 1), held.self.viewing);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?u8, null), held.self.viewing);
+    try held.keys("y");
+    try std.testing.expectEqualStrings("y", held.self.input.composition().bytes);
+    // Removing the images from their tiles while a place is stored, then pasting again, leaves the viewer closed.
+    held.self.viewing = 1;
+    try imageRemoved(&held.self, &ctx, 1);
+    try imageRemoved(&held.self, &ctx, 0);
+    for (0..2) |_| held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+    try std.testing.expectEqual(@as(?u8, null), held.self.viewing);
+    try held.keys("z");
+    try std.testing.expectEqualStrings("yz", held.self.input.composition().bytes);
 }
 
 test "Root paste delivery keeps a pending recall from replacing the pasted draft" {
@@ -2265,7 +2351,7 @@ test "SUI-129 Ctrl-D detaches only an empty draft and otherwise deletes text at 
             defer held.destroy();
             try held.settle();
             const input = &held.self.input;
-            if (attached) try input.addImage(try image.clone());
+            if (attached) try input.addImage(image);
             if (captioned) try held.keys("abc\x1b[D");
             try held.keys(key);
             try std.testing.expectEqual(if (attached or captioned) null else @as(?Outcome, .detached), held.left);
@@ -4462,13 +4548,14 @@ const HeldFrontend = struct {
         var lender = quiet_overview;
         lender.context = held;
         lender.upgrade = shownUpgrade;
+        lender.image_directory = held.directory[0..directory];
         held.self.begin(init, "unused", id, held.directory[0..directory], undefined, undefined, undefined, undefined, screen, &held.interrupted, lender);
         held.self.reading.opening.on(.{ .landed = .opening });
         screen.feed.at_end = true;
         screen.feed.at_start = true;
         held.self.pace.next_ns = std.math.maxInt(i96);
         held.self.submission.environment = .empty;
-        const child = held.self.attach(.{ .drafts = drafts, .root = &held.root, .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen, .caps = &held.caps });
+        const child = held.self.attach(.{ .drafts = drafts, .root = &held.root, .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen, .caps = &held.caps, .keep_image = keepImage });
         held.root.session = child;
         held.root.session_keys = held.self.keyOwner();
         return held;
@@ -4492,6 +4579,12 @@ const HeldFrontend = struct {
     fn onLeave(raw: *anyopaque, _: *vxfw.EventContext, outcome: Outcome) !void {
         const held: *HeldFrontend = @ptrCast(@alignCast(raw));
         held.left = outcome;
+    }
+
+    /// Keeps a pasted image in the fixture's folder under its digest, as the draft image store does.
+    fn keepImage(raw: *anyopaque, image: Input.Image, bytes: []const u8) !void {
+        const held: *HeldFrontend = @ptrCast(@alignCast(raw));
+        try held.tmp.dir.writeFile(std.testing.io, .{ .sub_path = &@import("draft_image_store.zig").fileName(image.digest()), .data = bytes });
     }
 
     fn shownUpgrade(raw: *anyopaque) session_upgrade.Upgrade {
@@ -9505,7 +9598,7 @@ fn localQueueImage() !void {
     defer fixture.destroy();
     const self = &fixture.held.self;
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
-    try self.input.addImage(try image.clone());
+    try self.input.addImage(image);
     const ticket = self.input.submitText("caption");
     self.submission.intent = .{ .message = ticket };
     self.submission.key = @splat('K');
