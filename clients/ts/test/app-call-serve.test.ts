@@ -26,23 +26,29 @@ test("an app computes the record digests the Host stores for its declaration", (
 
 type Call = { handle: string; session: string; action: string; name: string };
 
-function scripted(options: { calls: Call[]; resolved?: Set<string>; argumentsText?: string }) {
+function scripted(options: { calls: Call[]; resolved?: Set<string>; argumentsText?: string; claim?: (request: Record<string, unknown>) => Promise<Buffer> | undefined; openedClosed?: boolean }) {
 	const requests: Record<string, unknown>[] = [];
 	let handler: LineHandler | undefined;
-	let closed = false;
-	const line = {
-		watchAll() {},
-		close() {
-			closed = true;
-		},
-	} as unknown as Line;
+	let opens = 0;
+	const lines: { isOpen: boolean }[] = [];
+	const newLine = () => {
+		const state = { isOpen: true };
+		lines.push(state);
+		return Object.assign(state, {
+			watchAll() {},
+			close() {
+				state.isOpen = false;
+			},
+		}) as unknown as Line;
+	};
+	let current: Line | undefined;
 	const link: ServeLink = {
 		async exchange(path, build) {
 			const request = JSON.parse(build("/store")) as Record<string, unknown>;
 			requests.push({ path, ...request });
 			switch (path) {
 				case "/v1/app-call-claim":
-					return Buffer.from(JSON.stringify({ call: options.calls.shift() ?? null }));
+					return (await options.claim?.(request)) ?? Buffer.from(JSON.stringify({ call: options.calls.shift() ?? null }));
 				case "/v1/read-action-arguments":
 					return Buffer.from(options.argumentsText ?? '{"text":"hi"}');
 				case "/v1/app-call-result":
@@ -57,17 +63,26 @@ function scripted(options: { calls: Call[]; resolved?: Set<string>; argumentsTex
 		},
 		async openLine(lineHandler) {
 			handler = lineHandler;
-			return line;
+			current = newLine();
+			// The first line ends before serve sees it open: its close is reported while the open is still awaited.
+			if (options.openedClosed && opens++ === 0) {
+				(current as unknown as { isOpen: boolean }).isOpen = false;
+				lineHandler.closed(current, undefined);
+			}
+			return current;
 		},
 	};
 	return {
 		link,
 		requests,
-		line,
-		hello: () => handler!.frame({ type: "hello", line: 7, instance: "ab" }),
+		opens: () => lines.length,
+		hello: (line = 7) => handler!.frame({ type: "hello", line, instance: "ab" }),
 		changed: (session: string) => handler!.frame({ type: "changed", session }),
-		closeLine: () => handler!.closed(line, undefined),
-		isClosed: () => closed,
+		closeLine: () => {
+			(current as unknown as { isOpen: boolean }).isOpen = false;
+			handler!.closed(current!, undefined);
+		},
+		isClosed: () => lines.every((line) => !line.isOpen),
 	};
 }
 
@@ -149,6 +164,67 @@ test("a held call aborts and sends no answer once its Action resolves elsewhere 
 	for (const release of releases) release();
 	await settle();
 	assert.equal(host.requests.filter((request) => request.path === "/v1/app-call-result").length, 0);
+	server.close();
+	await server.done;
+});
+
+test("a claim whose reply is lost is sent again under the same number, so the call it took is answered", async () => {
+	let failures = 1;
+	const host = scripted({
+		calls: [{ handle: "h1", session: "abc123", action: "4", name: "alpha" }],
+		claim: () => (failures-- > 0 ? Promise.reject(new Error("connection reset")) : undefined),
+	});
+	const server = serveAppTools(host.link, "abc123", [alpha]);
+	await settle();
+	host.hello();
+	await new Promise((resolve) => setTimeout(resolve, 400));
+	await settle();
+	const claims = host.requests.filter((request) => request.path === "/v1/app-call-claim").map((request) => request.claim);
+	assert.deepEqual(claims, ["1", "1", "2"]);
+	assert.ok(host.requests.some((request) => request.path === "/v1/app-call-result" && request.handle === "h1"));
+	server.close();
+	await server.done;
+});
+
+test("a call claimed under a line that closed before the reply is not run, and the next line claims under its own token", async () => {
+	let release: (() => void) | undefined;
+	let first = true;
+	const runs: string[] = [];
+	const counted: AppTool = { ...beta, name: "counted", run: (_input, context) => (runs.push(context.action), "ok") };
+	const host = scripted({
+		calls: [{ handle: "h1", session: "abc123", action: "1", name: "counted" }],
+		claim: () => {
+			if (!first) return undefined;
+			first = false;
+			return new Promise<Buffer>((resolve) => {
+				release = () => resolve(Buffer.from(JSON.stringify({ call: { handle: "h0", session: "abc123", action: "0", name: "counted" } })));
+			});
+		},
+	});
+	const server = serveAppTools(host.link, "abc123", [counted]);
+	await settle();
+	host.hello(7);
+	await settle();
+	host.closeLine();
+	release!();
+	await settle();
+	assert.deepEqual(runs, [], "the Host cut that call off with its line");
+	await new Promise((resolve) => setTimeout(resolve, 600));
+	assert.equal(host.opens(), 2);
+	host.hello(8);
+	await settle();
+	assert.deepEqual(runs, ["1"]);
+	const lastClaim = host.requests.filter((request) => request.path === "/v1/app-call-claim").at(-1);
+	assert.equal(lastClaim!.line, "8");
+	server.close();
+	await server.done;
+});
+
+test("a line that ended before serve saw it open is reopened", async () => {
+	const host = scripted({ calls: [], openedClosed: true });
+	const server = serveAppTools(host.link, "abc123", [beta]);
+	await new Promise((resolve) => setTimeout(resolve, 600));
+	assert.equal(host.opens(), 2);
 	server.close();
 	await server.done;
 });

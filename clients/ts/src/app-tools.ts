@@ -49,6 +49,7 @@ export interface AppToolServer {
 }
 
 const REOPEN_MS = 250;
+const MAX_RETRY_MS = 8_000;
 
 /** Claims and answers `tools`' calls in `lane` until closed. A call made against another declaration
  * of a tool (an older or newer deploy) is never claimed here, since the claim names record digests. */
@@ -58,12 +59,23 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	if (tools.length === 0) throw new TypeError("serve: no app tools to serve");
 	const served = tools.map((tool) => recordDigest(tool));
 	const stop = new AbortController();
+	const stopped = new Promise<void>((resolve) => stop.signal.addEventListener("abort", () => resolve(), { once: true }));
 	const held = new Map<string, { session: string; action: string; controller: AbortController }>();
 	let line: Line | undefined;
+	// The open line's token, and a count that moves whenever a line opens or closes: a claim belongs to
+	// the line it was sent under, and a reply that comes back after that line closed is not run.
 	let lineNumber: number | undefined;
+	let generation = 0;
 	let claims = 0;
 	let claiming: Promise<void> | undefined;
 	let again = false;
+
+	const lineClosed = () => {
+		line = undefined;
+		lineNumber = undefined;
+		generation++;
+		endHeld();
+	};
 
 	const endHeld = () => {
 		for (const call of held.values()) call.controller.abort(new Error("the app's line closed"));
@@ -106,12 +118,28 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	};
 
 	const claimAll = async () => {
-		while (lineNumber !== undefined && !stop.signal.aborted) {
-			const claim = String(++claims);
-			const reply = JSON.parse((await link.exchange("/v1/app-call-claim", (store) => JSON.stringify({
-				version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: String(lineNumber), claim, served,
-			} satisfies Schemas["AppCallClaimRequest"]))).toString("utf8")) as Schemas["AppCallClaimReply"];
-			if (reply.call === null) return;
+		let claim: string | undefined;
+		for (let delay = REOPEN_MS; lineNumber !== undefined && !stop.signal.aborted;) {
+			const sentUnder = generation;
+			const token = String(lineNumber);
+			// A claim keeps its number until a reply arrives: the Host answers a repeated number with the call it
+			// already took under it, so a lost reply never strands a call.
+			const number = (claim ??= String(++claims));
+			let reply: Schemas["AppCallClaimReply"];
+			try {
+				reply = JSON.parse((await link.exchange("/v1/app-call-claim", (store) => JSON.stringify({
+					version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: token, claim: number, served,
+				} satisfies Schemas["AppCallClaimRequest"]))).toString("utf8")) as Schemas["AppCallClaimReply"];
+			} catch {
+				if (generation !== sentUnder) return;
+				await Promise.race([new Promise((resolve) => setTimeout(resolve, delay).unref()), stopped]);
+				delay = Math.min(delay * 2, MAX_RETRY_MS);
+				continue;
+			}
+			claim = undefined;
+			delay = REOPEN_MS;
+			// The line closed while the claim was out: the Host cut the call off, so it must not run here.
+			if (reply.call === null || generation !== sentUnder) return;
 			void answer(reply.call).catch(() => {});
 		}
 	};
@@ -148,6 +176,7 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 			switch (frame.type) {
 				case "hello":
 					lineNumber = frame.line;
+					generation++;
 					kick();
 					return;
 				case "changed":
@@ -164,30 +193,32 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 		},
 		closed(closedLine) {
 			if (line !== closedLine) return;
-			line = undefined;
-			lineNumber = undefined;
-			endHeld();
+			lineClosed();
 		},
 	};
 
 	const done = (async () => {
-		const stopped = new Promise<void>((resolve) => stop.signal.addEventListener("abort", () => resolve(), { once: true }));
 		while (!stop.signal.aborted) {
 			try {
-				line = await link.openLine(handler, stop.signal);
-				line.watchAll();
+				const opened = await link.openLine(handler, stop.signal);
+				line = opened;
+				// The line may have ended before this await returned, when its close was not yet ours to see.
+				if (!opened.isOpen) lineClosed();
+				else opened.watchAll();
 				await new Promise<void>((resolve) => {
 					const poll = setInterval(() => {
-						if (!line || stop.signal.aborted) {
+						if (line !== opened || !opened.isOpen || stop.signal.aborted) {
 							clearInterval(poll);
 							resolve();
 						}
 					}, REOPEN_MS);
 				});
+				if (stop.signal.aborted) opened.close();
+				if (line === opened) lineClosed();
 			} catch {
 				if (stop.signal.aborted) break;
 			}
-			await Promise.race([new Promise((resolve) => setTimeout(resolve, REOPEN_MS)), stopped]);
+			await Promise.race([new Promise((resolve) => setTimeout(resolve, REOPEN_MS).unref()), stopped]);
 		}
 		line?.close();
 		endHeld();
