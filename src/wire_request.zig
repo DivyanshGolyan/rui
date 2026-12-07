@@ -272,7 +272,7 @@ pub const Ingress = struct {
 
     fn takeConfiguration(self: *Ingress, configuration: *Configuration) usize {
         var moved: usize = 0;
-        for ([_]*ContentField{ &configuration.instructions, &configuration.output_schema, &configuration.app_tools }) |field| {
+        for ([_]*ContentField{ &configuration.instructions, &configuration.output_schema, &configuration.compaction_instructions, &configuration.app_tools }) |field| {
             if (field.state != .value) continue;
             self.take(field);
             moved += 1;
@@ -515,7 +515,7 @@ test "captured content cleanup closes sealed custody" {
     try std.testing.expect(!content.hasFile());
 }
 
-test "creating Message content sealing peaks at five descriptors with its socket" {
+test "creating Message content sealing peaks at six descriptors with its socket" {
     const Probe = struct {
         var live_files: usize = 0;
         var maximum_live_files: usize = 0;
@@ -595,9 +595,13 @@ test "creating Message content sealing peaks at five descriptors with its socket
     var app_tools = ContentField{};
     errdefer app_tools.removeTemporaryContent(io) catch unreachable;
     try captureForTest(&app_tools, options, 4, "\"app_tools\"");
-    try std.testing.expectEqual(@as(usize, 6), 1 + Probe.maximum_live_files);
+    var compaction_instructions = ContentField{};
+    errdefer compaction_instructions.removeTemporaryContent(io) catch unreachable;
+    try captureForTest(&compaction_instructions, options, 5, "\"summary\"");
+    try std.testing.expectEqual(@as(usize, 7), 1 + Probe.maximum_live_files);
     try std.testing.expectEqual(@import("descriptor_capacity.zig").ordinary_exchange_descriptors, 1 + Probe.maximum_live_files);
     try std.testing.expectEqual(@as(usize, 0), Probe.directory_opens);
+    try compaction_instructions.removeTemporaryContent(io);
     try app_tools.removeTemporaryContent(io);
     try text.removeTemporaryContent(io);
     try output_schema.removeTemporaryContent(io);

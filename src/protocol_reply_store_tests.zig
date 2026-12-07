@@ -83,6 +83,7 @@ test "Session settings Current report and typed Settings round trip every settin
     var command = try store.testingCompleteConfiguration("settings-roundtrip", "", workspace, "gpt-5.5");
     command.configuration.instructions = try store.testingBytesContent(&tmp, "settings-instructions", "Every setting instructions.");
     command.configuration.output_schema = try store.testingBytesContent(&tmp, "settings-schema", "{}");
+    command.configuration.compaction_instructions = try store.testingBytesContent(&tmp, "settings-compaction", "Keep the ledger.");
     defer command.removeTemporaryContent(io) catch unreachable;
     command.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
     command.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
