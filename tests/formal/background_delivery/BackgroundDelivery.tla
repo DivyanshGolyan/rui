@@ -106,7 +106,8 @@ Settle(a) ==
 (* records the handle and backgrounds the Action; the Host's custody ends  *)
 (* there, so the credit is free. A stopped Action is refused.              *)
 HandToServer(a) ==
-    /\ hostUp /\ phase[a] \in {"fg", "bg"} /\ ~orphan[a] /\ ~actStopped[a]
+    /\ hostUp /\ phase[a] \in {"fg", "bg"} /\ ~orphan[a]
+    /\ ~actStopped[a] /\ ~(AdmitChecksOwed /\ owed)   \* action.actionStopped
     /\ phase' = [phase EXCEPT ![a] = "server"]
     /\ UNCHANGED <<orphan, admitted, resolutions, nextId, stopCut, actStopped,
                    owed, stopAsked, turnOpen, hostUp, waiter>>

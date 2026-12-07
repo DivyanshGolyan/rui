@@ -74,7 +74,7 @@ Host infrastructure suppression may discard unlaunched work and keep cleanup cus
 Every later control or settlement rechecks its own canonical authority.
 
 An MCP server that answers a call with a task takes custody of it: one commit records the task handle and backgrounds the Action, and the Host's custody ends there.
-A server-held Action survives Host death, recovery skips it, and whichever Host runs polls it until its result, its time to live, a stop or a question settles it once; a stop or question settles first and then sends one best-effort cancel.
+A server-held Action survives Host death, recovery skips it, and whichever Host runs polls it until its result, its time to live, a stop, a question or its server leaving the configuration settles it once; a stop or question settles first and then sends one best-effort cancel.
 
 ### Effect interfaces and evidence
 
