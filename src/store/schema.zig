@@ -82,7 +82,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
     .{ .schema_version = 109, .digest = 0x5f4f0399a629e0e0 },
-    .{ .schema_version = 110, .digest = 0x3fcd5be6e057ded5 },
+    .{ .schema_version = 110, .digest = 0xc613532a3037e367 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1629,6 +1629,8 @@ pub const migrations = [_]Migration{
         },
         .mysql = &.{
             "CREATE TABLE history_import(\n import_id BIGINT NOT NULL,\n session_ref VARCHAR(6) NOT NULL,\n source_system VARCHAR(64) NOT NULL,\n source_version TEXT NOT NULL,\n source_id VARCHAR(256) NOT NULL,\n transcript_version BIGINT NOT NULL,\n next_ordinal BIGINT NOT NULL,\n lost_calls BIGINT NOT NULL,\n dropped_reasoning BIGINT NOT NULL,\n begun_at BIGINT NOT NULL,\n sealed_at BIGINT,\n PRIMARY KEY(import_id),\n UNIQUE(session_ref),\n UNIQUE(source_system,source_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
     // identity_mark keeps the highest identity ever issued for each identity column. The step creates it empty: the
     // Host's open writes its row from each table's highest row (identity_mark_seed).
     .{
