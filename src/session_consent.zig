@@ -126,3 +126,13 @@ test "only a draft of exactly one choice letter is refused as a reason" {
     for ([_][]const u8{ "a", "d", "y", "n", "A", "D", "Y", "N", " y ", "\tn\n", "  a\r\n" }) |draft| try std.testing.expect(choiceLetter(draft));
     for ([_][]const u8{ "", " ", "b", "aa", "no", "yes", "a d", "é", "/a", "x" }) |draft| try std.testing.expect(!choiceLetter(draft));
 }
+
+test "a consent card is awaited only while the Host waits on its own Action, and previews until the request is complete" {
+    for ([_]Presentation{ .complete, .preview }) |presentation| {
+        const pending: Pending = .{ .action = 7, .presentation = presentation, .row = .selector };
+        try std.testing.expect(pending.awaited(7));
+        try std.testing.expect(!pending.awaited(8));
+        try std.testing.expect(!pending.awaited(null));
+        try std.testing.expectEqual(presentation == .preview, pending.previewed());
+    }
+}
