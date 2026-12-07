@@ -1019,7 +1019,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try store_testing.exec(&storage, "UPDATE action_operation SET resolution_content_id=?1 WHERE action_id=?2", .{ id, resolved_action });
             var result: @import("../../action_read.zig").Read = undefined;
             try storage.readAction(&.{ .session = action_session, .action_id = resolved_action }, &result);
-            try std.testing.expectEqualDeep(content_value.Value{ .parts = .{ .identity = manifest, .owner = .{ .action = resolved_action } } }, result.status.resolved_parts.content);
+            try std.testing.expectEqualDeep(content_value.Available{ .value = .{ .parts = .{ .identity = manifest, .owner = .{ .action = resolved_action } } } }, result.status.resolved_without_window.content);
             for ([_]protocol.ReportProfile{ .current, .full }) |profile| {
                 const report = try shared_fixtures.testingSessionReportWithProfile(&storage, &tmp, action_session.slice(), 1024 * 1024, profile);
                 defer std.testing.allocator.free(report);

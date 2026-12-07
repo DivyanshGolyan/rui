@@ -1024,8 +1024,8 @@ test "Action read covers permission queue attempt and immutable final paging" {
                 try std.testing.expect(result.status == .resolved);
                 const first = result.status.resolved;
                 try std.testing.expectEqualStrings("succeeded", first.resolution.code.slice());
-                try std.testing.expectEqual(bytes.len, first.resolution.content.text.length);
-                try std.testing.expectEqualSlices(u8, &protocol.contentDigest(bytes), &first.resolution.content.text.digest);
+                try std.testing.expectEqual(bytes.len, first.resolution.content.value.text.length);
+                try std.testing.expectEqualSlices(u8, &protocol.contentDigest(bytes), &first.resolution.content.value.text.digest);
                 try std.testing.expectEqualSlices(u8, bytes[0..first.window.next], first.window.text.slice());
                 try std.testing.expect(first.window.more == (bytes.len > status.window_bytes));
                 try std.testing.expect(std.unicode.utf8ValidateSlice(first.window.text.slice()));
@@ -2209,8 +2209,8 @@ test "EXR-10 an Action read projects a compound Resolution as its owned parts va
                     .after = if (damage == .none) 1 else 0,
                 };
                 try storage.readAction(&request, &result);
-                try std.testing.expect(result.status == .resolved_parts);
-                const projected = result.status.resolved_parts.content;
+                try std.testing.expect(result.status == .resolved_without_window);
+                const projected = result.status.resolved_without_window.content.value;
                 try std.testing.expectEqual(@import("../../content_value.zig").Owner{ .action = binding.action_id }, projected.parts.owner);
                 try std.testing.expectEqual(length, projected.parts.identity.length);
                 if (damage == .none) {
@@ -2226,6 +2226,106 @@ test "EXR-10 an Action read projects a compound Resolution as its owned parts va
                 try std.testing.expectError(error.InvalidCursor, storage.readAction(&request, &result));
                 try std.testing.expect(!storage.isFenced());
             }
+        }
+    }.run);
+}
+
+test "an Action Resolution or value a database team deleted reads as unavailable on every route, and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        const action_read = @import("../../action_read.zig");
+        const Route = enum { resolution_read, resolution_history, resolution_part, value_page, value_replay };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Route)) |route| for ([_]bool{ false, true }) |private| {
+                errdefer std.debug.print("route {s} private {}\n", .{ @tagName(route), private });
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, "gone-session", "bypass");
+                const action = try NativePromotion.promoted(&storage, &tmp, session.slice());
+                const effect = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+                var input: action_domain.ActionExecutionInput = undefined;
+                try storage.readActionExecutionInput(.bash, effect, &input);
+                const handle = input.sender_handle.slice();
+                var next: ?store_core.AttemptBinding = null;
+                const content_id = switch (route) {
+                    .resolution_read, .resolution_history, .resolution_part => id: {
+                        const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                        try NativePromotion.finishModel(&storage, &tmp, current);
+                        _ = try storage.settleActionAttempt(effect, .succeeded, "final words", .{});
+                        if (route == .resolution_history) next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                        break :id try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{action});
+                    },
+                    .value_page, .value_replay => id: {
+                        for ([_][]const u8{ "kept", "gone", "last" }, [_][]const u8{ "kept value", "gone value", "last value" }) |key, text|
+                            try std.testing.expect((try storage.publishActionValue(handle, key, text)) == .accepted);
+                        break :id try store_testing.queryU64(&storage, "SELECT content_id FROM action_value WHERE action_id=?1 AND publication_key='gone'", .{action});
+                    },
+                };
+                if (private) {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                } else {
+                    if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+                }
+                const result = try std.testing.allocator.create(action_read.Read);
+                defer std.testing.allocator.destroy(result);
+                const outcome: anyerror!void = switch (route) {
+                    .resolution_read => if (storage.readAction(&.{ .session = session, .action_id = action }, result)) {
+                        try std.testing.expect(result.status == .resolved_without_window);
+                        try std.testing.expectEqualStrings("succeeded", result.status.resolved_without_window.code.slice());
+                        try std.testing.expect(result.status.resolved_without_window.content == .unavailable);
+                        try std.testing.expectError(error.InvalidCursor, storage.readAction(&.{ .session = session, .action_id = action, .offset = 1 }, result));
+                    } else |err| err,
+                    .resolution_history => history(&storage, next.?, action),
+                    .resolution_part => if (storage.openPublicPart(session.slice(), .{ .action = action }, 0, 0)) |_| error.UnexpectedPart else |err| switch (err) {
+                        error.ContentNotFound => {},
+                        else => err,
+                    },
+                    .value_page => if (storage.readAction(&.{ .session = session, .action_id = action }, result)) {
+                        try std.testing.expectEqual(@as(usize, 3), result.values.count);
+                        try std.testing.expectEqual(@as(u64, 3), result.values.next);
+                        for (result.values.items[0..3], [_][]const u8{ "kept", "gone", "last" }, [_][]const u8{ "kept value", "", "last value" }) |item, key, text| {
+                            try std.testing.expectEqualStrings(key, item.key.slice());
+                            try std.testing.expectEqual(text.len == 0, item.content == .unavailable);
+                            try std.testing.expectEqualStrings(text, result.values.bytes[item.start..][0..item.length]);
+                        }
+                    } else |err| err,
+                    .value_replay => if (storage.publishActionValue(handle, "gone", "gone value")) |replayed| {
+                        try std.testing.expect(replayed == .accepted and replayed.accepted.replayed);
+                        try std.testing.expectEqual(@as(u64, 2), replayed.accepted.ordinal);
+                    } else |err| err,
+                };
+                if (private) {
+                    try std.testing.expectError(error.CorruptStore, outcome);
+                    try std.testing.expect(storage.isFenced());
+                } else {
+                    try outcome;
+                    try std.testing.expect(!storage.isFenced());
+                }
+            };
+        }
+
+        /// The next Turn's history holds the Action's final as a user entry: deleted, it reads as the model's stand-in.
+        fn history(storage: *Store, binding: store_core.AttemptBinding, action: u64) !void {
+            var page: store_testing.TestingPage = undefined;
+            page.open(storage, binding);
+            defer page.close();
+            var position: u64 = 0;
+            var finals: usize = 0;
+            while (try page.nextEntry(position)) |entry| {
+                position = entry.position;
+                if (entry.kind == .tool_results) {
+                    while (try page.nextToolResult()) |_| {}
+                }
+                const source = entry.source_action orelse continue;
+                if (source.id != action or source.ordinal() != null) continue;
+                try std.testing.expect(entry.input == null and entry.content.?.stand_in != null);
+                finals += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), finals);
         }
     }.run);
 }

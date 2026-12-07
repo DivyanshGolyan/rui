@@ -90,9 +90,12 @@ pub const Attention = struct {
     }
 
     /// Sends a PNG to the terminal's image store (kitty graphics), or returns null when the terminal did not answer the graphics query.
-    pub fn upload(self: *Attention, gpa: std.mem.Allocator, png: []const u8, width: u16, height: u16) !?vaxis.Image {
+    /// `png.read(gpa)` returns the image's bytes; it runs only when the terminal shows images, and the bytes are freed here.
+    pub fn upload(self: *Attention, gpa: std.mem.Allocator, png: anytype, width: u16, height: u16) !?vaxis.Image {
         if (!self.vx.caps.kitty_graphics) return null;
-        return try self.vx.transmitImage(gpa, self.out, png, width, height, .png);
+        const bytes = try png.read(gpa);
+        defer gpa.free(bytes);
+        return try self.vx.transmitImage(gpa, self.out, bytes, width, height, .png);
     }
 
     /// Deletes an uploaded image from the terminal's store.
@@ -250,7 +253,15 @@ test "SUI-256 a rendered frame leaves no colour or attribute set on the terminal
     try std.testing.expect(std.mem.endsWith(u8, captured.written(), "\x1b[m\x1b[?2026l"));
 }
 
-test "TerminalApp Attention sends thumbnails only to a terminal that answered the graphics query" {
+test "TerminalApp Attention reads and sends thumbnails only for a terminal that answered the graphics query" {
+    const Png = struct {
+        reads: *u32,
+        fn read(self: @This(), gpa: std.mem.Allocator) ![]u8 {
+            self.reads.* += 1;
+            return gpa.dupe(u8, "png");
+        }
+    };
+    var reads: u32 = 0;
     const allocator = std.testing.allocator;
     var environment: std.process.Environ.Map = .init(allocator);
     defer environment.deinit();
@@ -261,10 +272,12 @@ test "TerminalApp Attention sends thumbnails only to a terminal that answered th
     var bytes: [256]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
     var attention: Attention = .{ .vx = &vx, .out = &out };
-    try std.testing.expectEqual(null, try attention.upload(allocator, "png", 3, 2));
+    try std.testing.expectEqual(null, try attention.upload(allocator, Png{ .reads = &reads }, 3, 2));
     try std.testing.expectEqualStrings("", out.buffered());
+    try std.testing.expectEqual(0, reads);
     vx.caps.kitty_graphics = true;
-    const sent = (try attention.upload(allocator, "png", 3, 2)).?;
+    const sent = (try attention.upload(allocator, Png{ .reads = &reads }, 3, 2)).?;
+    try std.testing.expectEqual(1, reads);
     try std.testing.expectEqualStrings(try std.fmt.bufPrint(&discard_bytes, "\x1b_Gf=100,s=3,v=2,i={d};cG5n\x1b\\", .{sent.id}), out.buffered());
     out.end = 0;
     attention.forget(sent.id);
