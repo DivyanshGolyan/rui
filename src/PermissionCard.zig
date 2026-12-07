@@ -171,9 +171,9 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
-    consent.adopt(41);
+    consent.apply(.{ .adopt = 41 });
     _ = try card.widget().draw(ctx);
-    consent.adopt(52);
+    consent.apply(.{ .adopt = 52 });
     try card.take(&events, .enter, false);
     try std.testing.expectEqual(null, owner.decision);
     for ([_]vxfw.Size{ .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 }, .{ .width = 1, .height = 1 }, .{ .width = 40, .height = 5 } }) |size| {
@@ -194,7 +194,7 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     try card.take(&events, .enter, false);
     try std.testing.expectEqual(Policy.Decision{ .action = 52, .choice = .deny }, owner.decision.?);
     owner.decision = null;
-    consent.adopt(63);
+    consent.apply(.{ .adopt = 63 });
     const shown = try card.widget().draw(ctx);
     try std.testing.expectEqualStrings("╭", shown.readCell(0, 2).char.grapheme);
     try std.testing.expectEqualStrings("│", shown.readCell(0, 3).char.grapheme);
@@ -216,12 +216,12 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     try std.testing.expectEqual(null, owner.decision);
     deny.type = .press;
     try card.widget().handleEvent(&events, .{ .mouse = deny });
-    consent.adopt(74);
+    consent.apply(.{ .adopt = 74 });
     _ = try card.widget().draw(ctx);
     deny.type = .release;
     try card.widget().handleEvent(&events, .{ .mouse = deny });
     try std.testing.expectEqual(null, owner.decision);
-    consent.adopt(63);
+    consent.apply(.{ .adopt = 63 });
     _ = try card.widget().draw(ctx);
     deny.type = .press;
     try card.widget().handleEvent(&events, .{ .mouse = deny });
@@ -246,11 +246,11 @@ test "PermissionCard takes no choice from a key handed inside a paste, across re
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
-    consent.adopt(17);
+    consent.apply(.{ .adopt = 17 });
     _ = try card.widget().draw(ctx);
     try card.take(&events, .enter, true);
     consent.apply(.withdraw);
-    consent.adopt(29);
+    consent.apply(.{ .adopt = 29 });
     _ = try card.widget().draw(ctx);
     try card.take(&events, .enter, true);
     try std.testing.expectEqual(null, owner.decision);
@@ -274,7 +274,7 @@ test "PermissionCard hover is quieter than the choice selection and changes neit
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
-    consent.adopt(41);
+    consent.apply(.{ .adopt = 41 });
     _ = try card.widget().draw(ctx);
     for ([_]Policy.Choice{ .deny, .allow_once }) |choice| {
         card.present(.{ .depth = .none }, true);
@@ -382,7 +382,7 @@ test "SUI-236 a permission card draws its box with its caps' styles and signals 
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
 
         // A shown choice draws in its caps' styles and signals readiness once, however often it ticks.
-        consent.adopt(41);
+        consent.apply(.{ .adopt = 41 });
         const shown = try card.widget().draw(ctx);
         // The choices sit in the composer's closed box: rounded corners and both sides, indigo while the keyboard is on it.
         try expectBox(shown, caps, keyboard);
@@ -400,7 +400,7 @@ test "SUI-236 a permission card draws its box with its caps' styles and signals 
         try std.testing.expectEqual(@as(usize, 0), try readySignals(fds[0]));
 
         // A withdrawn choice draws its row still, and never signals a readiness it had not yet delivered.
-        consent.adopt(42);
+        consent.apply(.{ .adopt = 42 });
         _ = try card.widget().draw(ctx);
         card.withdraw();
         try std.testing.expectEqual(@as(?u64, null), consent.request);
