@@ -24,6 +24,7 @@ const rsql = @import("../rsql.zig");
 const store_schema = @import("../schema.zig");
 const rules = @import("../rules/rule.zig");
 const action_domain = @import("action.zig");
+const app_call_domain = @import("app_call.zig");
 const command_domain = @import("command.zig");
 const operation_effort = @import("operation_effort.zig");
 const configuration_domain = @import("configuration.zig");
@@ -1219,9 +1220,6 @@ noinline fn collectCalls(batch: *Batch, output: *const ValidatedOutput, io: std.
                             const fits = batch.add(.ofBytes(text, false));
                             std.debug.assert(fits);
                         } else |_| {}
-                    } else if (facts.tool != null and facts.tool.?.owner == .app) {
-                        const fits = batch.add(.ofBytes(tool_record.Runner.app.unservedText(), false));
-                        std.debug.assert(fits);
                     }
                 } else |_| {}
                 batch.ids.digests[batch.digest_count] = call_id_record.content_digest;
@@ -1740,7 +1738,6 @@ const Settlement = struct {
         if (batch.duplicate(index)) return error.InvalidProviderEnvelope;
         const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
         const rejection_code = tool_defs.classifyCall(&call_facts);
-        const app_call = if (call_facts.tool) |tool| rejection_code == null and tool.owner == .app else false;
         const rejection_content_id: ?u64 = if (rejection_code) |code| id: {
             var buffer: [192]u8 = undefined;
             const text = try rejectionText(s.io, s.output, code, &call_facts, name, &buffer);
@@ -1753,23 +1750,10 @@ const Settlement = struct {
             }
             break :id row.id;
         } else null;
-        const unserved_content_id: ?u64 = if (app_call) try s.unservedContent(a, batch) else null;
-        try s.recordCall(a, &fields, .{ name_content_id, call_id_content_id, arguments_content_id }, &call_facts, rejection_code, rejection_content_id, unserved_content_id);
+        try s.recordCall(a, &fields, .{ name_content_id, call_id_content_id, arguments_content_id }, &call_facts, rejection_code, rejection_content_id);
     }
 
-    noinline fn unservedContent(s: *Settlement, a: anytype, batch: *Batch) !u64 {
-        const text = tool_record.Runner.app.unservedText();
-        if (s.faults.output_import) return error.InjectedContentImportFailure;
-        const value: content_domain.Import = .ofBytes(text, false);
-        const row = try content(a, batch, value);
-        if (try sinkFor(a, row, value.length)) |sink| {
-            defer sink.close();
-            try sink.write(text, 0);
-        }
-        return row.id;
-    }
-
-    noinline fn recordCall(s: *Settlement, a: anytype, fields: *const [3]OutputMetadataRecord, content_ids: [3]u64, call_facts: *const tool_defs.CallFacts, rejection_code: ?tool_proposal.Rejection, rejection_content_id: ?u64, unserved_content_id: ?u64) !void {
+    noinline fn recordCall(s: *Settlement, a: anytype, fields: *const [3]OutputMetadataRecord, content_ids: [3]u64, call_facts: *const tool_defs.CallFacts, rejection_code: ?tool_proposal.Rejection, rejection_content_id: ?u64) !void {
         const record = fields[2];
         const name_content_id, const call_id_content_id, const arguments_content_id = content_ids;
         var field_metadata: FieldCertificate.Bytes = undefined;
@@ -1795,7 +1779,8 @@ const Settlement = struct {
             .session = s.session,
         });
         if (rejection_code != null) return;
-        const authorized = call_facts.tool.?.runner() == .core or s.settling.permission_mode or unserved_content_id != null;
+        const tool = &call_facts.tool.?;
+        const authorized = tool.runner() == .core or s.settling.permission_mode;
         const action_id = try a.identity(.action_id);
         a.write(insert_action, .{
             .action_id = action_id,
@@ -1807,10 +1792,7 @@ const Settlement = struct {
             .timeout_ms = if (call_facts.bashArguments()) |arguments| arguments.timeout_ms else null,
             .approval_position = if (authorized) null else s.first_item_position + record.ordinal,
         });
-        if (unserved_content_id) |content_id| {
-            try action_domain.queueResolution(a, .{ .action_id = action_id, .parent_operation_id = s.binding.operation_id, .turn_id = s.binding.turn_id }, s.session, .failed, content_id, .call_line);
-            return;
-        }
+        if (tool.owner == .app) app_call_domain.record(a, action_id, s.binding.operation_id, tool.name, authorized);
         if (!authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
     }
 };
