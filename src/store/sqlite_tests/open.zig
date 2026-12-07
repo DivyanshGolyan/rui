@@ -155,6 +155,38 @@ test "settle syncs on the helper thread, once for every write since the last req
     try std.testing.expect(!storage.isFenced());
 }
 
+test "a launch's ticket is durable once synced, pending until then, and lost once the Store is fenced" {
+    for ([_]enum { sync_failed, other_fence }{ .sync_failed, .other_fence }) |cause| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch {};
+        try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE ticket_probe(x)");
+        try storage.settle();
+        try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO ticket_probe VALUES (1)");
+        const landed = try storage.durableTicket();
+        try std.testing.expect(storage.syncerForTesting().wait(landed));
+        try std.testing.expectEqual(.durable, storage.ticketState(landed));
+        // Nothing has asked for this ticket yet, so no sync covers it.
+        try std.testing.expectEqual(.pending, storage.ticketState(landed + 1));
+        switch (cause) {
+            .sync_failed => {
+                var fault: store_testing.TestingWalSyncFault = undefined;
+                try fault.arm(&storage);
+                defer fault.disarm();
+                try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO ticket_probe VALUES (2)");
+                // Off the execution loop, taking a ticket also waits for it, so the failure shows here.
+                try std.testing.expectError(error.StoreFenced, storage.durableTicket());
+            },
+            .other_fence => store_core.fence(&storage, error.CanonicalStorageFull) catch {},
+        }
+        try std.testing.expectEqual(.lost, storage.ticketState(landed + 1));
+        try std.testing.expectEqual(.durable, storage.ticketState(landed));
+        try std.testing.expectError(error.StoreFenced, storage.durableTicket());
+    }
+}
+
 test "production Store applies finite durable SQLite settings" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -166,7 +198,11 @@ test "production Store applies finite durable SQLite settings" {
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA mmap_size"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA temp_store"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA synchronous"));
-    try std.testing.expectEqual(@as(u32, 4194304), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA journal_size_limit"));
+    const Sqlite = @import("../engine/Sqlite.zig");
+    try std.testing.expectEqual(@as(u32, Sqlite.checkpoint_frames), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA wal_autocheckpoint"));
+    try std.testing.expectEqual(@as(u32, Sqlite.wal_size_limit), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA journal_size_limit"));
+    // The limit holds a full checkpoint interval of frames, so a restart does not shrink the file.
+    try std.testing.expect(Sqlite.wal_size_limit >= Sqlite.checkpoint_frames * (4096 + 24) + 32);
     try std.testing.expectEqualStrings("exclusive", (sqlite.diagnosticTextPragma(storage.sqliteDatabase(), "PRAGMA locking_mode") orelse return error.TestUnexpectedResult).slice());
     try std.testing.expectEqual(@as(u32, 4096), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA page_size"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA trusted_schema"));
@@ -258,10 +294,14 @@ test "Store WAL lifecycle at the maximum path: sidecars, lock ownership, crash c
     try cwd.copyFile(wal, tmp.dir, "crash/rui.sqlite3-wal", io, .{});
     try cwd.copyFile(database, tmp.dir, "database-only/rui.sqlite3", io, .{});
 
-    try store_testing.sqlite_only.exec(&storage, "INSERT INTO content(digest,byte_length,private,payload) VALUES(randomblob(32),6291456,0,zeroblob(6291456))", .{});
+    // Write past one checkpoint interval, so a checkpoint copies the pages and the WAL restarts within its limit.
+    const Sqlite = @import("../engine/Sqlite.zig");
+    for (0..Sqlite.checkpoint_frames * 4096 / 6291456 + 1) |_| {
+        try store_testing.sqlite_only.exec(&storage, "INSERT INTO content(digest,byte_length,private,payload) VALUES(randomblob(32),6291456,0,zeroblob(6291456))", .{});
+    }
     try store_testing.sqlite_only.exec(&storage, "INSERT INTO content(digest,byte_length,private,payload) VALUES(randomblob(32),0,0,zeroblob(0))", .{});
     try std.testing.expect((try cwd.statFile(io, database, .{})).size > 6291456);
-    try std.testing.expect((try cwd.statFile(io, wal, .{})).size <= 4194304);
+    try std.testing.expect((try cwd.statFile(io, wal, .{})).size <= Sqlite.wal_size_limit);
     try storage.close();
     storage_open = false;
     try std.testing.expectError(error.FileNotFound, cwd.statFile(io, wal, .{}));

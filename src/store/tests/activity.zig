@@ -1243,6 +1243,58 @@ test "a hosted search whose saved facts cannot have come from a settlement reads
     }.run);
 }
 
+test "a hosted target or pattern a database team deleted reads as unavailable, and the rest of the call as before" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try settleHostedItems(&storage, &tmp, &.{
+                "{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"queries\":[\"first-target\",\"second-target\"]}}",
+                "{\"type\":\"web_search_call\",\"id\":\"ws2\",\"action\":{\"type\":\"find_in_page\",\"url\":\"site.example\",\"pattern\":\"the-pattern\"}}",
+            });
+            const first = try store_testing.queryU64(&storage, "SELECT content_id FROM hosted_target WHERE item_ordinal=0 AND target_ordinal=0", .{});
+            const pattern = try store_testing.queryU64(&storage, "SELECT hosted_pattern_content_id FROM model_output_item WHERE item_ordinal=1 AND item_kind=5", .{});
+            for ([_]u64{ first, pattern }) |content_id| {
+                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+                try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+            }
+            const activity = try store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward });
+            var seen: usize = 0;
+            for (activity.items[0..activity.count]) |item| switch (item.value) {
+                .hosted_call => |hosted| switch (hosted.action.kind) {
+                    .search => {
+                        const served = hosted.action.targets.served();
+                        try std.testing.expectEqual(@as(usize, 2), served.len);
+                        try std.testing.expect(served[0] == .unavailable);
+                        try std.testing.expectEqual(@as(u64, "second-target".len), served[1].text.length);
+                        try std.testing.expectEqual(@as(usize, 1), item.body().hosted.refs().len);
+                        try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = session, .position = item.position, .field = 0 }));
+                        var reader: content_domain.ContentReader = undefined;
+                        reader.open(try storage.openActivityContent(&.{ .session = session, .position = item.position, .field = 1 }));
+                        defer reader.close();
+                        var bytes: [16]u8 = undefined;
+                        try std.testing.expectEqualStrings("second-target", bytes[0..try reader.read(0, &bytes)]);
+                        seen += 1;
+                    },
+                    .find_in_page => {
+                        try std.testing.expect(hosted.action.pattern.? == .unavailable);
+                        try std.testing.expectEqual(@as(usize, 1), hosted.action.targets.served().len);
+                        try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = session, .position = item.position, .field = 1 }));
+                        seen += 1;
+                    },
+                    else => return error.TestUnexpectedResult,
+                },
+                else => {},
+            };
+            try std.testing.expectEqual(@as(usize, 2), seen);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "a hosted action outside the four kinds cannot be saved" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
