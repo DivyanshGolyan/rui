@@ -136,6 +136,16 @@ run_case() {
     if [ "$phase" = serial ]; then
         run_timed "$@"
     elif [ "$phase" = batch ]; then
+        if [ "${RUI_DIAG_CAP:-0}" -gt 0 ]; then
+            while :; do
+                alive=0
+                for running in $pids; do
+                    if kill -0 "$running" 2>/dev/null; then alive=$((alive + 1)); fi
+                done
+                [ "$alive" -lt "$RUI_DIAG_CAP" ] && break
+                sleep 0.2
+            done
+        fi
         run_timed "$@" >"$output/$name.log" 2>&1 &
         pids="$pids $!"
         names="$names $name"

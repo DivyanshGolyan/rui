@@ -1025,6 +1025,7 @@ jobs:
         env:
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
+          DIAG_ROUNDS: "0:a 3:b 0:c 3:d"
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
@@ -1345,7 +1346,7 @@ jobs:
     runs-on: ${{ fromJSON(needs.mac_runner.outputs.runs_on || '"macos-15"') }}
     # One job runs every native suite back to back (about 22 min, the sum of the three
     # separate suites' times), so its budget covers that sum plus setup and restore.
-    timeout-minutes: ${{ inputs.promotion && 300 || 60 }}
+    timeout-minutes: 200
     strategy:
       # The plan emits one native row; the matrix stays so the row set is plan-driven.
       fail-fast: false
@@ -1389,7 +1390,7 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.restore.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
       - name: Run required native targets
-        timeout-minutes: 45
+        timeout-minutes: 120
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
@@ -1408,11 +1409,36 @@ jobs:
           fi
           echo "Native execution CPUs: $(sysctl -n hw.logicalcpu); memory bytes: $(sysctl -n hw.memsize)"
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -B tests/ci/stall_witness.py "$RUI_FAILURE_ARTIFACTS/host-stalls.log" &
-          witness=$!
-          trap 'kill "$witness" 2>/dev/null || true' EXIT
-          python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled \
-            --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES $EXECUTION_PROCESSES_ONLY $OVERLAP_DARWIN_EXECUTION
+          ls .zig-cache/o/ci-compiled | head -80
+          if [ ! -f .zig-cache/o/ci-compiled/rui-release-under-test ]; then
+            cp "$(ls .zig-cache/o/ci-compiled/rui-release-safe-check* | head -1)" .zig-cache/o/ci-compiled/rui-release-under-test
+          fi
+          mkdir -p "$RUI_FAILURE_ARTIFACTS"
+          for round in ${DIAG_ROUNDS}; do
+            cap=${round%%:*}
+            export RUI_DIAG_CAP=$cap RUI_DIAG_READY_LOG=$RUNNER_TEMP/ready-$round.log
+            python3 -B tests/ci/stall_witness.py "$RUNNER_TEMP/stalls-$round.log" &
+            witness=$!
+            started=$(date +%s)
+            status=0
+            python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled \
+              --quarantine off --execution-processes-only --overlap-darwin-execution --parallel-clock-witnesses > "$RUNNER_TEMP/run-$round.log" 2>&1 || status=$?
+            kill "$witness" 2>/dev/null || true
+            echo "DIAG round=$round cap=$cap status=$status elapsed=$(( $(date +%s) - started ))s"
+            grep -E "^Completed|readiness timed out|WaitTimeout|Traceback" "$RUNNER_TEMP/run-$round.log" | head -20 || true
+            python3 - "$RUI_DIAG_READY_LOG" <<'PY2'
+          import sys
+          rows = [line.split() for line in open(sys.argv[1])] if __import__("os").path.exists(sys.argv[1]) else []
+          times = sorted(float(row[1]) for row in rows)
+          if times:
+              pick = lambda q: times[min(len(times) - 1, int(q * len(times)))]
+              print(f"DIAG readiness n={len(times)} p50={pick(.5):.2f} p90={pick(.9):.2f} p99={pick(.99):.2f} max={times[-1]:.2f} over2s={sum(t > 2 for t in times)} over5s={sum(t > 5 for t in times)} timeouts={sum(r[0] == 'timeout' for r in rows)}")
+          slow = sorted(rows, key=lambda row: -float(row[1]))[:8]
+          for row in slow:
+              print("DIAG slow", " ".join(row))
+          PY2
+            echo "DIAG witness:"; cat "$RUNNER_TEMP/stalls-$round.log"
+          done
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1378,6 +1378,13 @@ def isolated_host_arguments(args):
     return args
 
 
+def _diag_ready(kind, began, args):
+    path = os.environ.get("RUI_DIAG_READY_LOG")
+    if path:
+        with open(path, "a") as log:
+            log.write(f"{kind} {time.monotonic() - began:.3f} {os.path.basename(str(args[0]))} {os.path.basename(sys.argv[0])}\n")
+
+
 def start_ready_process(args, *, timeout=10, required_fields=None, env=None, stderr_pipe=None, observations=None, isolate_settings=True, pause=None):
     args = list(map(str, args))
     if isolate_settings:
@@ -1452,9 +1459,11 @@ def start_ready_process(args, *, timeout=10, required_fields=None, env=None, std
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ, name)
         deadline = time.monotonic() + timeout
+        _diag_began = time.monotonic()
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                _diag_ready("timeout", _diag_began, args)
                 raise _start_error("Host readiness timed out", process, stdout, stderr_tail)
             for key, _ in selector.select(min(remaining, 0.1)):
                 try:
@@ -1507,6 +1516,7 @@ def start_ready_process(args, *, timeout=10, required_fields=None, env=None, std
                 os.set_blocking(process.stdout.fileno(), True)
                 os.set_blocking(process.stderr.fileno(), True)
                 process.rui_ready_fields = fields
+                _diag_ready("ready", _diag_began, args)
                 return process, fields
             if process.poll() is not None:
                 raise _start_error(
