@@ -269,7 +269,7 @@ const PromotedAction = struct {
                         try std.testing.expectEqual(self_.action, row.action.value);
                         try std.testing.expectEqualStrings(final.code.slice(), row.code.slice());
                         try std.testing.expectEqual(final.position, row.acceptance_position.value);
-                        try std.testing.expectEqualDeep(@import("content_value.zig").Available{ .value = final.content }, row.result.value);
+                        try std.testing.expectEqualDeep(final.content, row.result.value);
                         try std.testing.expect(row.presentation.value.publication_position == null);
                         self_.resolved += 1;
                     },

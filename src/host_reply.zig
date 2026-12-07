@@ -160,14 +160,15 @@ pub fn renderActionRead(response: protocol.JsonOut, value: *const @import("actio
     try response.appendShape(shapes.head, .{ value.session.slice(), value.action_id });
     switch (value.status) {
         .pending => |state| try response.appendShape(shapes.pending, .{state}),
-        .resolved => |*final| try response.appendShape(shapes.final, .{ final.resolution.position, final.resolution.code.slice(), protocol.ContentValueJson{ .value = final.resolution.content }, final.window.offset, final.window.next, final.window.more, final.window.text.slice() }),
-        .resolved_parts => |*final| try response.appendShape(shapes.parts, .{ final.position, final.code.slice(), protocol.ContentValueJson{ .value = final.content } }),
+        .resolved => |*final| try response.appendShape(shapes.final, .{ final.resolution.position, final.resolution.code.slice(), protocol.ContentValueJson{ .value = final.resolution.content.value }, final.window.offset, final.window.next, final.window.more, final.window.text.slice() }),
+        .resolved_without_window => |*final| try response.appendShape(shapes.without_window, .{ final.position, final.code.slice(), protocol.AvailableContentJson{ .value = final.content } }),
     }
     try response.writer.writeAll(shapes.values_head);
     try response.writer.writeByte('[');
     for (value.values.items[0..value.values.count], 0..) |item, index| {
         if (index != 0) try response.writer.writeByte(',');
-        try response.appendShape(shapes.item, .{ item.ordinal, item.key.slice(), item.published_at, value.values.bytes[item.start..][0..item.length] });
+        const text: ?[]const u8 = if (item.content == .unavailable) null else value.values.bytes[item.start..][0..item.length];
+        try response.appendShape(shapes.item, .{ item.ordinal, item.key.slice(), item.published_at, protocol.AvailableContentJson{ .value = item.content }, text });
     }
     try response.writer.writeByte(']');
     try response.appendShape(shapes.values_tail, .{ value.values.next, value.values.more });
@@ -688,11 +689,12 @@ test "Action read JSON reaches its exact bound with an escaped final window" {
     const value = try std.testing.allocator.create(Read);
     defer std.testing.allocator.destroy(value);
     const max = std.math.maxInt(u64);
+    const widest: protocol.content_value.Available = .{ .value = .{ .parts = .{ .identity = .{ .length = max, .digest = @splat(0xff) }, .owner = .{ .message = max } } } };
     value.* = .{
         .session = .{ .bytes = @splat(1), .len = protocol.max_session_bytes },
         .action_id = max,
         .status = .{ .resolved = .{
-            .resolution = .{ .position = max, .code = .{ .bytes = @splat(1), .len = protocol.max_code_bytes }, .content = .{ .parts = .{ .identity = .{ .length = max, .digest = @splat(0xff) }, .owner = .{ .message = max } } } },
+            .resolution = .{ .position = max, .code = .{ .bytes = @splat(1), .len = protocol.max_code_bytes }, .content = widest },
             .window = .{ .offset = max, .next = max, .more = false, .text = .{ .bytes = @splat(1), .len = @import("action_read.zig").window_bytes } },
         } },
     };
@@ -701,7 +703,7 @@ test "Action read JSON reaches its exact bound with an escaped final window" {
     value.values.next = max;
     @memset(&value.values.bytes, 1);
     for (&value.values.items, 0..) |*item, i| {
-        item.* = .{ .ordinal = max, .published_at = max, .key = .{ .bytes = @splat(1), .len = 128 }, .start = 0, .length = if (i == 0) value.values.length else 0 };
+        item.* = .{ .ordinal = max, .published_at = max, .key = .{ .bytes = @splat(1), .len = 128 }, .content = widest, .start = 0, .length = if (i == 0) value.values.length else 0 };
     }
     const bytes = try std.testing.allocator.alloc(u8, protocol.action_read_reply.max_bytes);
     defer std.testing.allocator.free(bytes);

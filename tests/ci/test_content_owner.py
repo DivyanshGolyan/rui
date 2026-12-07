@@ -35,8 +35,6 @@ RULE = ("read content through src/store/domain/content.zig (Field.columns, Field
 CONTENT_READERS = {
     "src/server_read_image.zig": 4,
     "src/store/domain/action.zig": 11,
-    "src/store/domain/action_read.zig": 2,
-    "src/store/domain/action_value.zig": 1,
     "src/store/domain/agents_md.zig": 1,
     "src/store/domain/command.zig": 6,
     "src/store/domain/historical.zig": 5,
@@ -144,8 +142,9 @@ class ContentOwnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             shutil.copytree(ROOT / SOURCES, root / SOURCES)
-            (root / SOURCES / "store/domain/action_value.zig").write_text("const std = @import(\"std\");\n")
-            self.assertEqual(violations(root), ["src/store/domain/action_value.zig names the content table 0 times, 1 allowed; "
+            name, allowed = min(CONTENT_READERS.items())
+            (root / name).write_text("const std = @import(\"std\");\n")
+            self.assertEqual(violations(root), [f"{name} names the content table 0 times, {allowed} allowed; "
                                                 "lower its CONTENT_READERS entry"])
 
 
