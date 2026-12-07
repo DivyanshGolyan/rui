@@ -3,7 +3,7 @@
 //! its signature and `inputs` match, so a stale line costs compile time, never a different render.
 const rsql = @import("rsql.zig");
 
-pub const inputs = "0bf11c03bcd406e250ea58d08143c035";
+pub const inputs = "a3844272b81cd8b42d72b6dcd4c3fd03";
 
 pub const entries = struct {
     pub const @"INSERT INTO action_control_command(command_key,action_id,selected_action_id,selection,selection_position) VALUES(?1,?2,?3,?4,?5)": rsql.TableEntry = .{ .variants = &.{.{ .signature = "w0:.....", .sqlite = "INSERT INTO action_control_command(command_key,action_id,selected_action_id,selection,selection_position) VALUES(?1,?2,?3,?4,?5)" }}, .mysql = .{ .parts = &.{ "INSERT INTO action_control_command(command_key,action_id,selected_action_id,selection,selection_position) VALUES(", ",", ",", ",", ",", ")" }, .slots = &.{ .{ .argument = 0 }, .{ .argument = 1 }, .{ .argument = 2 }, .{ .argument = 3 }, .{ .argument = 4 } } }, .facts = .{ .uses_now = false, .shape = .insert_row, .single_row = false, .bound = &.{ .{ .arg = 1, .table = "action_control_command", .column = "command_key" }, .{ .arg = 2, .table = "action_control_command", .column = "action_id" }, .{ .arg = 3, .table = "action_control_command", .column = "selected_action_id" }, .{ .arg = 4, .table = "action_control_command", .column = "selection" }, .{ .arg = 5, .table = "action_control_command", .column = "selection_position" } } } };

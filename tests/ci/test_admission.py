@@ -634,7 +634,7 @@ class CandidatePlanTest(unittest.TestCase):
 
     def test_ready_prs_run_the_upgrade_only_for_what_it_exercises(self):
         available = set(build_files.steps())
-        for path, required in (('src/store/schema.zig', True), ('src/upgrade_process.zig', True),
+        for path, required in (('src/store/migrations.zig', True), ('src/upgrade_process.zig', True),
                                ('install.sh', True), ('build.zig', True),
                                ('.github/workflows/previous-release-upgrade.yml', True),
                                ('tests/ci/historical_upgrade_artifact.py', True),
@@ -647,29 +647,28 @@ class CandidatePlanTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(select([path], 'review', available)['upgrade_required'])
 
-    def test_schema_edits_run_the_upgrade_only_when_the_store_format_changes(self):
+    def test_step_edits_run_the_upgrade_only_when_the_store_format_changes(self):
         available = set(build_files.steps())
-        schema = 'src/store/schema.zig'
-        source = (ROOT / schema).read_text()
-        version = int(re.search(r'^pub const schema_version: u32 = (\d+);$', source, re.M)[1])
-        last_row = re.findall(r'\.\{ \.schema_version = \d+, \.digest = 0x[0-9a-f]+ \},\n', source)[-1]
-        bumped = (source.replace(f'schema_version: u32 = {version};', f'schema_version: u32 = {version + 1};')
-                  .replace(last_row, last_row + f'    .{{ .schema_version = {version + 1}, .digest = 0x0123456789abcdef }},\n'))
+        steps = 'src/store/migrations.zig'
+        source = (ROOT / steps).read_text()
+        appended = source.removesuffix('};\n') + '    .{ .sqlite = &.{"SELECT 1"}, .mysql = &.{"SELECT 1"} },\n};\n'
         for after, required in (
-                ('const unused = @import("std");\n' + source, False),
-                (source.replace('/// `digest()` of each', '/// The `digest()` of each'), False),
-                (bumped, True),
-                (source.replace(last_row, last_row.replace('.digest = 0x', '.digest = 0x1')), True),
+                (source + '// a note\n', False),
+                (source.replace('pub const steps', '/// Each step.\npub const steps'), False),
+                (appended, True),
+                (source.replace('"DROP TABLE tool_record_51"', '"DROP TABLE  tool_record_51"'), True),
                 (None, True)):
             with self.subTest(required=required):
-                self.assertEqual(select([schema], 'review', available, contents={schema: (source, after)})
+                self.assertEqual(select([steps], 'review', available, contents={steps: (source, after)})
                                  ['upgrade_required'], required)
+        self.assertFalse(select(['src/store/schema.zig'], 'review', available)['upgrade_required'],
+                         "the Store format moves only with a step")
 
     def test_plan_reads_the_store_format_from_both_revisions(self):
-        schema = 'src/store/schema.zig'
+        schema = 'src/store/migrations.zig'
         source = (ROOT / schema).read_text()
-        for after, upgrade in (('const unused = @import("std");\n' + source, 'false'),
-                               (source.replace('.digest = 0x', '.digest = 0x1', 1), 'true')):
+        for after, upgrade in (('// a note\n' + source, 'false'),
+                               (source.replace('"DROP TABLE tool_record_51"', '"DROP TABLE  tool_record_51"'), 'true')):
             with self.subTest(upgrade=upgrade), PlanFixture() as fixture:
                 fixture.write(schema, after)
                 output = fixture.plan(self, candidate=fixture.commit())

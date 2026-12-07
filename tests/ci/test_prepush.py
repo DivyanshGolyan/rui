@@ -89,7 +89,7 @@ class PrepushTest(unittest.TestCase):
                 commands = dict(prepush.checks(paths, AVAILABLE, "BASE", mode))
                 self.assertFalse({"development selection", "macOS type check", "unfiltered unit compile",
                                   "TypeScript client", "tests/ci"} & commands.keys())
-                self.assertTrue({"whitespace", "zig fmt", "schema number", "undefined Python names"} <= commands.keys())
+                self.assertTrue({"whitespace", "zig fmt", "schema rules", "undefined Python names"} <= commands.keys())
                 self.assertIsInstance(commands["hosted acceptance"], prepush.Skipped)
                 self.assertIn("not evaluated", commands["hosted acceptance"].reason)
 
