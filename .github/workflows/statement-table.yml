@@ -45,9 +45,9 @@ jobs:
       - name: Compare the table with a collect build
         id: check
         run: |
-          set -uo pipefail
-          python3 -B tests/ci/rsql_table.py check --zig "$(command -v zig)"
-          status=$?
+          set -euo pipefail
+          status=0
+          python3 -B tests/ci/rsql_table.py check --zig "$(command -v zig)" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
           # 1: stale, regenerate below. 2: a key holds over a changed rendering, so a key misses an input.
           if [ "$status" -ge 2 ]; then exit "$status"; fi
