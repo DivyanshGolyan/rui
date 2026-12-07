@@ -94,6 +94,7 @@ test {
     _ = @import("chatgpt_plan_login.zig");
     _ = @import("codex_auth.zig");
     _ = @import("codex_credentials.zig");
+    _ = @import("mcp/auth_file.zig");
     _ = @import("model_adapter.zig");
     _ = @import("model_capability.zig");
     _ = @import("model_catalog.zig");
@@ -167,6 +168,7 @@ test {
     _ = @import("execution.zig");
     _ = @import("execution_owner.zig");
     _ = @import("bash.zig");
+    _ = @import("bash_group_scan.zig");
     _ = @import("named_scratch.zig");
     _ = @import("output_retention.zig");
     _ = @import("failed_responses.zig");

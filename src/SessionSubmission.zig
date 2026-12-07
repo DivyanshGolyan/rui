@@ -10,6 +10,8 @@ const queue_lifecycle = @import("queue_lifecycle.zig");
 const ConfigureInput = @import("configure_input.zig").ConfigureInput;
 const Connection = @import("connection.zig").Name;
 const session_id = @import("session_id.zig");
+const session_line = @import("session_line.zig");
+const NameSet = @import("connection_names.zig").NameSet;
 const Self = @This();
 
 pub const Choice = @import("chat_choice.zig").Choice;
@@ -19,6 +21,65 @@ pub const FirstCreation = struct {
     workspace: protocol.Bounded(protocol.max_workspace_bytes),
     preferences: ConfigureInput.Preferences,
     defaults_revision: ?u64 = null,
+
+    /// Whether the draft can be created: a model is chosen and its connection is served. `served`
+    /// is null when the chat cannot tell, which counts as served.
+    pub fn ready(self: *const FirstCreation, served: ?*const NameSet) bool {
+        return self.route.model.len != 0 and self.servedBy(served);
+    }
+
+    /// What the person must choose before the draft can be created.
+    pub fn missing(self: *const FirstCreation, served: ?*const NameSet) []const u8 {
+        return if (self.servedBy(served)) "Choose a model first." else "Choose an available connection.";
+    }
+
+    /// The footer's view of the draft: `pending` while its creation is under way.
+    pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool) session_line.Line.Draft {
+        return .{
+            .connection = &self.route.connection,
+            .model = self.route.model.slice(),
+            .effort = self.route.effort,
+            .saved_effort = self.preferences.reasoning_effort,
+            .folder = self.workspace.slice(),
+            .pending = pending,
+            .ready = self.ready(served),
+        };
+    }
+
+    /// Picks the draft's connection. A new connection clears the model, and the result says so,
+    /// so the person is asked for one next.
+    pub fn chooseConnection(self: *FirstCreation, connection: Connection, served: ?*const NameSet) error{ConnectionUnavailable}!enum { kept, model_cleared } {
+        if (!offered(served, connection)) return error.ConnectionUnavailable;
+        if (self.route.connection.eql(connection)) return .kept;
+        self.route = .{ .connection = connection, .model = .{} };
+        return .model_cleared;
+    }
+
+    /// Picks the draft's model on its connection. A new model clears the chosen effort.
+    pub fn chooseModel(self: *FirstCreation, model: []const u8, served: ?*const NameSet) !void {
+        if (!self.servedBy(served)) return error.ConnectionUnavailable;
+        if (!@import("model_catalog.zig").validModelSyntax(model)) return error.InvalidModel;
+        if (self.route.model.eql(model)) return;
+        try self.route.model.set(model);
+        self.route.effort = null;
+    }
+
+    /// Picks the draft's effort once it is ready; clearing it also drops the saved default.
+    pub fn chooseEffort(self: *FirstCreation, effort: ?@import("model_capability.zig").ReasoningEffort, served: ?*const NameSet) error{ModelRequired}!void {
+        if (!self.ready(served)) return error.ModelRequired;
+        self.route.effort = effort;
+        if (effort == null) self.preferences.reasoning_effort = null;
+    }
+
+    fn servedBy(self: *const FirstCreation, served: ?*const NameSet) bool {
+        return offered(served, self.route.connection);
+    }
+
+    /// The one rule for a draft's connection: served when the chat cannot tell.
+    fn offered(served: ?*const NameSet, connection: Connection) bool {
+        const names = served orelse return true;
+        return names.contains(connection);
+    }
 
     fn configuration(self: *const FirstCreation, store: []const u8) ConfigureInput {
         return .{
@@ -45,7 +106,7 @@ pub const Intent = union(enum) {
     message: Input.Ticket,
     first_message: struct { ticket: Input.Ticket, creation: FirstCreation },
     message_then_deny: struct { ticket: Input.Ticket, action: u64 },
-    decision: struct { action: u64, decision: protocol.PermissionDecision },
+    decision: @import("session_consent.zig").Decision,
 
     pub fn kind(self: Intent) Kind {
         return switch (self) {
@@ -218,7 +279,7 @@ test "submission bounded gestures consume only the original and do not requeue f
             input.init();
             var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty };
             try self.requestRecovery(null);
-            self.intent = if (kind == 0) .{ .message = input.submitText("B") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+            self.intent = if (kind == 0) .{ .message = input.submitText("B") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
             self.key = @splat('B');
             self.progress.state = .unconfirmed;
             self.progress.publication = .published;
@@ -267,7 +328,7 @@ test "submission bounded joined outcomes precede retry and retire original autho
                 var input: Input = undefined;
                 input.init();
                 var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = .published } };
-                self.intent = if (kind == 0) .{ .message = input.submitText("original B") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+                self.intent = if (kind == 0) .{ .message = input.submitText("original B") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
                 self.reply = .{ .status = 200, .context = .{ .kind = if (kind == 0) .message else .permission_decision }, .target = if (kind == 0) .{ .message = .{ .bytes = 10, .digest = protocol.contentDigest("original B") } } else .{ .permission_decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } }, .answer = .{ .replayed = false, .result = switch (outcome) {
                     .accepted => .{ .accepted = if (kind == 0) .{ .message = .{ .admission = 37 } } else .permission_decision },
                     .rejected => .{ .rejected = .{} },
@@ -323,7 +384,7 @@ test "submission bounded joined outcomes precede retry and retire original autho
                         try self.discardRejected();
                     },
                 }
-                self.intent = if (kind == 0) .{ .message = input.submitText("replacement C") } else .{ .decision = .{ .action = 20, .decision = if (kind == 1) .allow_once else .deny } };
+                self.intent = if (kind == 0) .{ .message = input.submitText("replacement C") } else .{ .decision = .{ .action = 20, .choice = if (kind == 1) .allow_once else .deny } };
                 self.key = @splat('C');
                 self.progress.state = .unconfirmed;
                 self.progress.publication = .published;
@@ -558,7 +619,7 @@ fn submit(raw: *anyopaque, task: *Task) !void {
         .message, .message_then_deny => try self.captureDraft(task.io, intent.ticket().?, null),
         .first_message => |*first| try self.captureDraft(task.io, first.ticket, first.creation.configuration(self.store)),
         .session_retry => |offer| try client.captureSessionRetry(task.io, .{ .store = self.store, .session = self.sessionReference(), .retry_offer = offer }, self.target),
-        .decision => |decision| try client.capturePermissionDecision(task.io, .{ .store = self.store, .session = self.sessionReference(), .action_id = decision.action, .decision = decision.decision }, self.target),
+        .decision => |decision| try client.capturePermissionDecision(task.io, .{ .store = self.store, .session = self.sessionReference(), .action_id = decision.action, .decision = decision.choice }, self.target),
     };
     self.markPublished();
     self.reply = try task.requests().sendCaptured(&self.captured.?, self.environment, &self.reply_buffer).get();
@@ -578,15 +639,19 @@ fn captureDraft(self: *Self, io: std.Io, ticket: Input.Ticket, configuration: ?C
         .configuration = configuration,
         .require_model = true,
     };
-    var operands: [1 + Input.max_images]client.MessageOperand = undefined;
-    var paths: [Input.max_images][std.Io.Dir.max_path_bytes]u8 = undefined;
     const images = try self.input.messageImages(ticket);
+    // A draft can hold up to `Input.max_images` paths of `max_path_bytes` each, far too much for the stack; the arena
+    // lives until the capture below has read the operands.
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
     if (images.len != 0) {
+        const operands = try arena.allocator().alloc(client.MessageOperand, 1 + images.len);
+        const paths = try arena.allocator().alloc([std.Io.Dir.max_path_bytes]u8, images.len);
         operands[0] = .{ .text = text };
-        for (images, operands[1..][0..images.len], paths[0..images.len]) |image, *operand, *path|
+        for (images, operands[1..], paths) |image, *operand, *path|
             operand.* = .{ .image = try imagePath(path, self.image_directory, image) };
         message.text = null;
-        message.operands = operands[@intFromBool(text.len == 0) .. 1 + images.len];
+        message.operands = operands[@intFromBool(text.len == 0)..];
         message.operand_stdin = .none;
     }
     return client.captureMessage(io, message, self.target).get();
@@ -624,7 +689,7 @@ test "submission reservation failure retains unsent intent ahead of accepted his
         var input: Input = undefined;
         input.init();
         var self: Self = .{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .key = @splat('A'), .queue = .{ .message = .{ .key = @splat('A'), .before_newest = null, .phase = .represented } }, .accepted = .{ .kind = .message, .key = @splat('A') } };
-        const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 9, .decision = if (kind == 1) .allow_once else .deny } };
+        const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 9, .choice = if (kind == 1) .allow_once else .deny } };
         _ = input.typed("next té!\x1b[D");
         try std.testing.expectError(error.EntropyUnavailable, self.begin(intent, null));
         try std.testing.expectEqual(.not_started, self.view().?.state);
@@ -731,7 +796,7 @@ test "submission cancelled and failed joins preserve independent publication fac
                 var input: Input = undefined;
                 input.init();
                 var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .accepted = .{ .kind = .message, .key = @splat('A') }, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = publication } };
-                self.intent = if (kind == 0) .{ .message = input.submitText("original B café!") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+                self.intent = if (kind == 0) .{ .message = input.submitText("original B café!") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
                 _ = input.typed("newer té!\x1b[D");
                 try self.task.start(self.io, &self, run);
                 const end = self.join();
@@ -1005,7 +1070,7 @@ test "submission recovery validates reopened originals and pins the saved reader
             vtable.fileSync = Failure.sync;
             var self: Self = .{ .io = .{ .userdata = io.userdata, .vtable = &vtable }, .store = root, .destination = .{ .existing = "k7m2qx" }, .directory = root, .input = &input, .environment = .empty };
             defer self.close();
-            const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+            const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
             try self.begin(intent, null);
             try std.testing.expectEqual(error.NoSpaceLeft, self.join().failed.err);
             const key = self.view().?.key;
@@ -1074,7 +1139,7 @@ fn resend(raw: *anyopaque, task: *Task) !void {
             .message, .message_then_deny => try self.draftTarget(self.intent.?.ticket().?),
             .first_message => unreachable,
             .session_retry => |offer| .{ .session_retry = .{ .retry_offer = offer } },
-            .decision => |decision| .{ .permission_decision = .{ .action = decision.action, .decision = decision.decision } },
+            .decision => |decision| .{ .permission_decision = .{ .action = decision.action, .decision = decision.choice } },
         };
         const expected: client.Binding = .{ .store = self.store, .session = self.sessionReference(), .key = &self.key, .target = original };
         if (!self.captured.?.matchesBinding(expected)) return error.OriginalBindingMismatch;
@@ -1128,7 +1193,7 @@ test "submission settles wire Admission only after join and releases only accept
                 _ = self.join();
                 self.close();
             }
-            const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } };
+            const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
             try self.begin(intent, null);
             const peer = try listener.accept(io);
             defer peer.close(io);
@@ -1293,7 +1358,7 @@ test "accepted reason presentation loan never delays or borrows the denial autho
     const end = try self.apply({});
     try std.testing.expectEqual(@as(?u64, 19), end.accepted.denies);
     try std.testing.expect(self.intent == null and self.messageHeld());
-    self.intent = .{ .decision = .{ .action = 19, .decision = .deny } };
+    self.intent = .{ .decision = .{ .action = 19, .choice = .deny } };
     self.key = @splat('B');
     self.progress.state = .submitting;
     self.reply = .{ .status = 200, .context = .{ .kind = .permission_decision }, .target = .{ .permission_decision = .{ .action = 19, .decision = .deny } }, .answer = .{ .replayed = false, .result = .{ .accepted = .permission_decision } } };
@@ -1315,10 +1380,64 @@ test "leaving disposes accepted presentation custody without changing current or
     var input: Input = undefined;
     input.init();
     const ticket = input.submitText("accepted reason");
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .deny } }, .key = @splat('B'), .settled_message = .{ .ticket = ticket, .key = @splat('A') }, .progress = .{ .state = .unconfirmed, .publication = .published } };
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .choice = .deny } }, .key = @splat('B'), .settled_message = .{ .ticket = ticket, .key = @splat('A') }, .progress = .{ .state = .unconfirmed, .publication = .published } };
     self.disposeMessage();
     self.disposeMessage();
     try std.testing.expect(input.submitted == null);
     try std.testing.expectEqual(Kind.decision, self.view().?.kind);
     try std.testing.expectEqual(@as([36]u8, @splat('B')), self.recovery().saved.original.key);
+}
+
+test "a draft is ready once a model is chosen and its connection is served, and says what is missing" {
+    const codex = Connection.parse("codex").?;
+    const claude = Connection.parse("claude").?;
+    const Case = struct { model: []const u8, served: ?[]const Connection, ready: bool, missing: []const u8 };
+    const cases = [_]Case{
+        .{ .model = "", .served = null, .ready = false, .missing = "Choose a model first." },
+        .{ .model = "gpt", .served = null, .ready = true, .missing = "Choose a model first." },
+        .{ .model = "gpt", .served = &.{codex}, .ready = true, .missing = "Choose a model first." },
+        .{ .model = "gpt", .served = &.{claude}, .ready = false, .missing = "Choose an available connection." },
+        .{ .model = "", .served = &.{claude}, .ready = false, .missing = "Choose an available connection." },
+        .{ .model = "gpt", .served = &.{}, .ready = false, .missing = "Choose an available connection." },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+        try draft.route.model.set(case.model);
+        const names: ?NameSet = if (case.served) |served| .of(served) else null;
+        const served: ?*const NameSet = if (names) |*set| set else null;
+        try std.testing.expectEqual(case.ready, draft.ready(served));
+        try std.testing.expectEqualStrings(case.missing, draft.missing(served));
+        const footer = draft.footer(served, true);
+        try std.testing.expectEqual(case.ready, footer.ready);
+        try std.testing.expect(footer.pending);
+        try std.testing.expectEqualStrings(case.model, footer.model);
+        try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), footer.saved_effort);
+    }
+}
+
+test "a draft's choices refuse an unserved connection, clear what a new pick outdates, and need a model before effort" {
+    const codex = Connection.parse("codex").?;
+    const claude = Connection.parse("claude").?;
+    const only_codex: NameSet = .of(&.{codex});
+    var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+
+    try std.testing.expectError(error.ModelRequired, draft.chooseEffort(.high, &only_codex));
+    try std.testing.expectError(error.ConnectionUnavailable, draft.chooseConnection(claude, &only_codex));
+    try std.testing.expect(try draft.chooseConnection(codex, &only_codex) == .kept);
+    try std.testing.expectError(error.InvalidModel, draft.chooseModel("", &only_codex));
+    try draft.chooseModel("gpt", &only_codex);
+    try draft.chooseEffort(.high, &only_codex);
+    try draft.chooseModel("gpt", &only_codex);
+    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .high), draft.route.effort);
+    try draft.chooseModel("gpt-mini", &only_codex);
+    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, null), draft.route.effort);
+    try draft.chooseEffort(null, &only_codex);
+    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, null), draft.preferences.reasoning_effort);
+
+    // The chat cannot tell what is served: every connection counts as served.
+    try std.testing.expect(try draft.chooseConnection(claude, null) == .model_cleared);
+    try std.testing.expectEqualStrings("", draft.route.model.slice());
+    // The draft's own connection stops being served: its model can no longer be picked.
+    try std.testing.expectError(error.ConnectionUnavailable, draft.chooseModel("gpt", &only_codex));
 }

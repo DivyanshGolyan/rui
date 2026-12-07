@@ -19,11 +19,27 @@ pub const Footer = struct {
     pending: ?FooterField = null,
 
     pub fn step(self: *Footer, focus: *@import("app_input.zig").State, has_effort: bool, input: FooterInput) FooterDecision {
-        const waiting = self.pending != null;
+        const was_waiting = self.waiting();
         var decision = @import("app_input.zig").step(focus, .{}, .{ .footer = .{ .has_effort = has_effort, .input = input } }).footer.?;
         self.pending = decision.open_choice;
-        if (waiting and input == .escape) decision.forward = false;
+        if (was_waiting and input == .escape) decision.forward = false;
         return decision;
+    }
+
+    /// Whether a footer choice waits to open.
+    pub fn waiting(self: *const Footer) bool {
+        return self.pending != null;
+    }
+
+    /// Whether the waiting choice is the model, whose list a draft asks for before it opens.
+    pub fn waitsForModels(self: *const Footer) bool {
+        return self.pending == .model;
+    }
+
+    /// Whether the footer offers an effort to choose: one is set, or the model's default is shown.
+    pub fn offersEffort(facts: ?session_line.Facts) bool {
+        const shown = facts orelse return false;
+        return shown.effort != null or shown.show_default_effort;
     }
 
     /// What the chat can say about opening a waiting choice: whether chat info has read the
@@ -900,4 +916,23 @@ test "SUI-14 send state and transient notice occupy their intended footer slots"
     try std.testing.expectEqualStrings("Usage: /new", notice.current(100).?.words);
     notice.dismiss();
     try std.testing.expectEqual(@as(?Say, null), notice.current(101));
+}
+
+test "the footer says whether a choice waits, whether it waits for models, and whether it offers an effort" {
+    for ([_]?FooterField{ null, .model, .effort }) |pending| {
+        const footer: Footer = .{ .pending = pending };
+        try std.testing.expectEqual(pending != null, footer.waiting());
+        try std.testing.expectEqual(pending == .model, footer.waitsForModels());
+    }
+    const Case = struct { facts: ?session_line.Facts, offers: bool };
+    const cases = [_]Case{
+        .{ .facts = null, .offers = false },
+        .{ .facts = .{ .model = "m" }, .offers = false },
+        .{ .facts = .{ .model = "m", .effort = .high }, .offers = true },
+        .{ .facts = .{ .model = "m", .show_default_effort = true }, .offers = true },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        try std.testing.expectEqual(case.offers, Footer.offersEffort(case.facts));
+    }
 }

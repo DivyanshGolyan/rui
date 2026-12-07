@@ -8,23 +8,27 @@ const Self = @This();
 /// A held image the terminal was sent; `image` is null when sending failed, so the image is not sent again while held.
 const Entry = struct { digest: [32]u8, image: ?vaxis.Image };
 
-/// Each held image's thumbnail, in paste order; null where the terminal shows none (no kitty graphics, not a PNG).
-pub const Shown = [Input.max_images]?vaxis.Image;
+/// The thumbnails the composer shows and the terminal holds at once. Images past the first `max_tiles` in paste order
+/// get a label only, so the terminal's memory does not grow with the draft's cap.
+pub const max_tiles = 32;
 
-entries: [Input.max_images]?Entry = @splat(null),
+/// Each shown image's thumbnail, in paste order; null where the terminal shows none (no kitty graphics, not a PNG).
+pub const Shown = [max_tiles]?vaxis.Image;
 
-/// Brings `terminal`'s thumbnails in line with `held` and returns them. `terminal` has
+entries: [max_tiles]?Entry = @splat(null),
+
+/// Brings `terminal`'s thumbnails in line with the first `max_tiles` of `held` and returns them. `terminal` has
 /// `upload(gpa, png, width, height) !?vaxis.Image`, which calls `png.read(gpa)` only when it will send the bytes, and
 /// `forget(id)`; `files.read(gpa, digest)` returns a held image's bytes.
 pub fn reconcile(self: *Self, gpa: std.mem.Allocator, held: []const Input.Image, terminal: anytype, files: anytype) Shown {
-    std.debug.assert(held.len <= Input.max_images);
+    const window = held[0..@min(held.len, max_tiles)];
     for (&self.entries) |*slot| if (slot.*) |entry| {
-        if (heldDigest(held, entry.digest)) continue;
+        if (heldDigest(window, entry.digest)) continue;
         if (entry.image) |image| terminal.forget(image.id);
         slot.* = null;
     };
     var shown: Shown = @splat(null);
-    for (held, shown[0..held.len]) |image, *thumbnail| {
+    for (window, shown[0..window.len]) |image, *thumbnail| {
         if (self.remembered(image.identity.digest)) |known| {
             thumbnail.* = known.image;
             continue;
@@ -38,7 +42,7 @@ pub fn reconcile(self: *Self, gpa: std.mem.Allocator, held: []const Input.Image,
             std.log.warn("sending an image thumbnail to the terminal: {}", .{err});
             break :failed null;
         };
-        // Every entry not held was forgotten above, so a held image without one finds a free slot.
+        // Every entry outside the window was forgotten above, so a shown image without one finds a free slot.
         for (&self.entries) |*slot| if (slot.* == null) {
             slot.* = .{ .digest = image.identity.digest, .image = sent };
             break;
@@ -151,4 +155,24 @@ test "composer thumbnails upload each held PNG once, skip JPEG and plain termina
     broken.fail = false;
     try std.testing.expect(failing.reconcile(gpa, &.{a}, &broken, no_files)[0] != null);
     try std.testing.expectEqual(2, broken.uploads);
+}
+
+test "composer thumbnails cover only the first max_tiles held images and forget one that leaves that window" {
+    const gpa = std.testing.allocator;
+    var terminal: FakeTerminal = .{};
+    defer terminal.forgotten.deinit(gpa);
+    var thumbnails: Self = .{};
+    var held: [max_tiles + 1]Input.Image = undefined;
+    for (&held, 0..) |*image, seed| image.* = testImage("p", .png, @intCast(seed));
+
+    const first = thumbnails.reconcile(gpa, &held, &terminal, no_files);
+    try std.testing.expectEqual(max_tiles, terminal.uploads);
+    try std.testing.expectEqual(max_tiles, first.len);
+    try std.testing.expectEqual(max_tiles, first[max_tiles - 1].?.id);
+
+    // Dropping the first image moves the one past the window into it; the first image's thumbnail is forgotten.
+    const second = thumbnails.reconcile(gpa, held[1..], &terminal, no_files);
+    try std.testing.expectEqual(max_tiles + 1, terminal.uploads);
+    try std.testing.expectEqual(max_tiles + 1, second[max_tiles - 1].?.id);
+    try std.testing.expectEqualSlices(u32, &.{1}, terminal.forgotten.items);
 }

@@ -824,8 +824,15 @@ test "runner action seam covers selection admission input settlement stop and re
                             try std.testing.expectEqualStrings(session.slice(), input.runner.mcp.root.slice());
                             try std.testing.expectEqualStrings("fetch_page", input.runner.mcp.name.slice());
                             try std.testing.expectEqualStrings("docs", input.runner.mcp.server.slice());
-                            try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"type\":\"object\"}"), &input.runner.mcp.input_schema.digest);
+                            try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"type\":\"object\"}"), &input.runner.mcp.input_schema.?.digest);
                             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"drift/map\":\"1234\"}"), &input.runner.mcp.metadata.?.digest);
+                            // A schema a database team deleted (#2371) still reaches the runner, as no schema.
+                            const schema = input.runner.mcp.input_schema.?.digest;
+                            if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=(SELECT content_id FROM content WHERE digest=?1)", .{store_testing.Blob{ .bytes = &schema }});
+                            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE digest=?1", .{store_testing.Blob{ .bytes = &schema }});
+                            try storage.readActionExecutionInput(runner, binding, &input);
+                            try std.testing.expectEqual(null, input.runner.mcp.input_schema);
+                            try std.testing.expectEqualStrings("fetch_page", input.runner.mcp.name.slice());
                         }
                         if (scenario == 0) {
                             try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(binding, .succeeded, expected_text, .{})).outcome);
@@ -2104,7 +2111,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 const running = (try storage.admitActionAttempt(.{ .action_id = running_id, .runner = .bash }, 30_000, .{})).?.permit.binding;
                 try std.testing.expectEqual(running_id, running.action_id);
                 var watch: MessageCutoff = undefined;
-                try storage.withActionLaunchHandoff(running, &watch, struct {
+                try storage.withActionLaunchHandoff(running, null, &watch, struct {
                     fn capture(out: *MessageCutoff, value: MessageCutoff) !void {
                         out.* = value;
                     }
@@ -2160,8 +2167,8 @@ test "interrupt regression: Message promotion watches running calls and ignores 
                         out.* = watch.cutoff;
                     }
                 }.handoff;
-                try storage.withActionLaunchHandoff(first, &cutoffs[0], capture);
-                try storage.withActionLaunchHandoff(second, &cutoffs[1], capture);
+                try storage.withActionLaunchHandoff(first, null, &cutoffs[0], capture);
+                try storage.withActionLaunchHandoff(second, null, &cutoffs[1], capture);
                 switch (scenario) {
                     0 => {
                         try submitTestMessage(&storage, &tmp, "watch-message", "watch-message", session.slice(), "interrupt both");

@@ -27,15 +27,15 @@ runs:
         platform="$RUNNER_OS-$RUNNER_ARCH"
         case "$platform" in
           Linux-X64)
-            prefix=rui-stock-maker-v1
+            prefix=rui-stock-maker-v3
             cpu=$(sed -n '1,/^$/p' /proc/cpuinfo | awk -F: '/^(vendor_id|cpu family|model[[:space:]]|flags)[[:space:]]*:/{print $2}')
             ;;
           Linux-ARM64)
-            prefix=rui-stock-maker-v2
+            prefix=rui-stock-maker-v3
             cpu=$(sed -n '1,/^$/p' /proc/cpuinfo | awk -F: '/^(Features|CPU (implementer|architecture|variant|part|revision))[[:space:]]*:/{print $0}')
             ;;
           macOS-ARM64)
-            prefix=rui-stock-maker-v2
+            prefix=rui-stock-maker-v3
             cpu=$(
               sysctl -n machdep.cpu.brand_string
               sysctl hw.optional

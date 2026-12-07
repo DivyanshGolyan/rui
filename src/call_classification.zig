@@ -39,7 +39,7 @@ pub const CallFacts = struct {
     bash: ?BashCheck,
     message_agent: ?core_tools.MessageAgentCheck = null,
     removed: bool = false,
-    invalid_mcp_arguments: bool = false,
+    invalid_json_arguments: bool = false,
     read_image: ?bool = null,
     github_pr_watch: ?bool = null,
     timer: ?bool = null,
@@ -128,7 +128,7 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
         .read_image = if (runner == .read_image) try @import("read_image_arguments.zig").valid(arguments) else null,
         .github_pr_watch = if (runner == .github_pr_watch) (try @import("github_pr_watch_descriptor.zig").parseSource(arguments)) != null else null,
         .timer = if (runner == .timer) try @import("timer_arguments.zig").valid(arguments) else null,
-        .invalid_mcp_arguments = if (runner == .mcp) !try checkMcpArguments(arguments) else false,
+        .invalid_json_arguments = if (runner != null and runner.?.takesForeignArguments()) !try checkJsonObjectArguments(arguments) else false,
         .read_transcript = transcript and (runner == null or runner == .core),
         .transcript_id = if (transcript and (runner == null or runner == .core)) try transcriptDescriptionId(arguments) else null,
         .find_tools = finding and (runner == null or runner == .core),
@@ -136,7 +136,7 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
     };
 }
 
-fn checkMcpArguments(source: anytype) !bool {
+fn checkJsonObjectArguments(source: anytype) !bool {
     const Json = @import("codecs/json.zig");
     const Ignore = struct {
         pub fn key(_: @This(), _: *Json.Reader, _: u8) void {}
@@ -242,7 +242,7 @@ pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, n
             if (facts.timer == false) return @import("timer_arguments.zig").invalid_text;
             if (facts.github_pr_watch == false) return "Invalid arguments for tool 'watch_github_pr': expected a GitHub.com pull request URL and optional GitHub login.";
             if (facts.read_image == false) return "Invalid arguments for tool 'read_image': expected only a nonempty Host-local path string of at most 4096 UTF-8 bytes.";
-            if (facts.invalid_mcp_arguments) return std.fmt.bufPrint(buffer, "Invalid arguments for tool '{s}': the arguments are not one well-formed JSON object.", .{facts.tool.?.name});
+            if (facts.invalid_json_arguments) return std.fmt.bufPrint(buffer, "Invalid arguments for tool '{s}': the arguments are not one well-formed JSON object.", .{facts.tool.?.name});
             if (facts.message_agent) |check| return switch (check.rejected) {
                 inline else => |value| "Invalid arguments for tool 'message_agent': " ++ comptime value.text() ++ ".",
             };
@@ -269,7 +269,7 @@ pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, n
 pub fn classifyCall(facts: *const CallFacts) ?tool_proposal.Rejection {
     if (facts.tool == null) return .unknown_tool;
     if (facts.read_image == false or facts.github_pr_watch == false or facts.timer == false) return .invalid_arguments;
-    if (facts.invalid_mcp_arguments) return .invalid_arguments;
+    if (facts.invalid_json_arguments) return .invalid_arguments;
     if (facts.bash) |check| if (check == .rejected) return .invalid_arguments;
     if (facts.message_agent) |check| if (check == .rejected) return .invalid_arguments;
     return null;
@@ -836,7 +836,7 @@ test "MCP argument validation preserves source read failures" {
         }
     };
     var source: Source = .{};
-    try std.testing.expectError(error.InjectedReadFailure, checkMcpArguments(&source));
+    try std.testing.expectError(error.InjectedReadFailure, checkJsonObjectArguments(&source));
 }
 
 test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejection whether fed one byte at a time or all at once" {
