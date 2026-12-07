@@ -75,8 +75,10 @@ const AuthWorker = struct {
     credential: providers.Lease = undefined,
     work: providers.Work = undefined,
     stopping: bool = false,
-    /// MCP sign-in refreshes: a lane of their own, so a provider's credential
-    /// work never waits on one and the reverse.
+    /// MCP sign-in refreshes, in their own lane on this one thread (the Host adds
+    /// no threads): a provider's credential job requested while a refresh runs
+    /// waits for it, at most the refresh's 60 s timeout; a pending provider job
+    /// goes first.
     mcp: McpLane = .idle,
     /// Present when some MCP server signs in.
     mcp_room: ?*auth_refresh.Room = null,
