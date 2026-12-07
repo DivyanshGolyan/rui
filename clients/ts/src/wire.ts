@@ -242,6 +242,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/app-call-claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. A retry with the same line and claim answers the call that claim holds; read its arguments with /v1/read-action-arguments. */
+        post: operations["appCallClaim"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/app-call-result": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Answers a claimed call. `settled` is false when the handle no longer holds the call. */
+        post: operations["appCallResult"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/read-action": {
         parameters: {
             query?: never;
@@ -1001,6 +1035,32 @@ export interface components {
             call_activity: components["schemas"]["CallActivity"];
             queued: components["schemas"]["Queued"];
         };
+        AppCallClaimReply: {
+            call: components["schemas"]["ClaimedAppCall"] | null;
+        };
+        AppCallClaimRequest: {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "app_call_claim";
+            store: string;
+            lane: string;
+            line: components["schemas"]["Decimal"];
+            claim: components["schemas"]["Decimal"];
+            served: string[];
+        };
+        AppCallResultReply: {
+            settled: boolean;
+        };
+        AppCallResultRequest: {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "app_call_result";
+            store: string;
+            handle: string;
+            /** @enum {string} */
+            outcome: "succeeded" | "failed";
+            value: string;
+        };
         ArchivedRowFields: {
             reference: string;
             archive_seq: components["schemas"]["Decimal"];
@@ -1037,6 +1097,12 @@ export interface components {
             model: string;
             /** @enum {unknown} */
             effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+        };
+        ClaimedAppCall: {
+            handle: string;
+            session: string;
+            action: components["schemas"]["Decimal"];
+            name: string;
         };
         Configuration: {
             workspace?: string;
@@ -4565,6 +4631,82 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ActionPublishReply"];
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    appCallClaim: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The Host's wire version. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppCallClaimRequest"];
+            };
+        };
+        responses: {
+            /** @description The reply. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppCallClaimReply"];
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    appCallResult: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The Host's wire version. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AppCallResultRequest"];
+            };
+        };
+        responses: {
+            /** @description The reply. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppCallResultReply"];
                 };
             };
             /** @description A refusal or failure. */

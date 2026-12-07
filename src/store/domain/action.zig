@@ -165,7 +165,7 @@ pub fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
     return "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation);
 }
 
-fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []const u8, comptime selected: []const u8) []const u8 {
+pub fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []const u8, comptime selected: []const u8) []const u8 {
     return "SELECT " ++ selected ++ " FROM model_tool_call tool_call " ++ callOfferJoinsSql(operation) ++
         "WHERE tool_call.operation_id=" ++ action ++ ".parent_operation_id AND tool_call.call_ordinal=" ++ action ++ ".call_ordinal AND " ++ offered_name_sql;
 }
