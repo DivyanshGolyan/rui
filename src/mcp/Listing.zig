@@ -56,15 +56,29 @@ arena_used: usize,
 left_out: usize,
 ttl_ms: ?u64,
 
+/// Over HTTP, `storage.request` must also hold the bearer token: every page
+/// sends it, and the sign-in it was read from may change between pages, so the
+/// listing keeps its own copy at the end of that buffer.
 pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Client, storage: Storage) !void {
+    var own = storage;
+    const current: @FieldType(Listing, "current") = switch (source) {
+        .http => |server| http: {
+            const token = server.bearer_token;
+            if (token.len > own.request.len) return error.NoRoom;
+            const keep = own.request.len - token.len;
+            @memcpy(own.request[keep..], token);
+            var kept = server;
+            kept.bearer_token = own.request[keep..];
+            own.request = own.request[0..keep];
+            break :http .{ .http = .{ .server = kept } };
+        },
+        .stdio => |connection| .{ .stdio = .{ .connection = connection } },
+    };
     self.* = .{
         .client = client,
         .label = label,
-        .storage = storage,
-        .current = switch (source) {
-            .http => |server| .{ .http = .{ .server = server } },
-            .stdio => |connection| .{ .stdio = .{ .connection = connection } },
-        },
+        .storage = own,
+        .current = current,
         .page_open = false,
         .pages = 0,
         .cursor_len = null,
@@ -86,7 +100,6 @@ pub fn deinit(self: *Listing, now_ms: u64) void {
     self.page_open = false;
 }
 
-/// Whether a page is being fetched over the Host's MCP HTTP client.
 /// The MCP client whose sockets carry the open page, when it goes over HTTP.
 pub fn httpClient(self: *const Listing) ?*Transport {
     return if (self.page_open and self.current == .http) self.current.http.server.transport else null;
@@ -353,4 +366,29 @@ test "EXR-70 a listing keeps the smallest positive ttlMs over its pages" {
     var none_listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&none, none_room.storage(), &none_listing));
     try std.testing.expectEqual(@as(?u64, null), none_listing.ttlMs());
+}
+
+test "every page carries the token the listing started with, whatever its source holds later" {
+    var script: Script = .{ .reply = pageOf(search, "p2"), .more = &.{pageId(2, write)} };
+    try script.start();
+    defer script.stop();
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    var room: TestRoom = .{};
+    var listing: Listing = undefined;
+    // The sign-in's buffer: a sign-out wipes it before page 2 is built.
+    var source = "access.one".*;
+    try listing.init(.{ .http = try transport.testingServer(script.port, &source) }, "test", .{ .name = "rui", .version = "test" }, room.storage());
+    defer listing.deinit(0);
+    @memset(&source, 0);
+    const outcome = for (0..1000) |_| {
+        const step = try listing.advance(0);
+        if (step != .waiting) break step;
+        transport.wait(10);
+    } else return error.ConnectionLost;
+    try std.testing.expectEqual(Outcome.listed, outcome);
+    const page_two = script.seen[0..script.seen_len];
+    try std.testing.expect(std.mem.indexOf(u8, page_two, "\"cursor\":\"p2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page_two, "authorization: Bearer access.one\r\n") != null);
 }

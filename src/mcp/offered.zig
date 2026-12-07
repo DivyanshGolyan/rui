@@ -181,7 +181,7 @@ pub const Pending = struct {
     pub const Step = union(enum) { waiting, listed, failed };
 
     pub fn start(scratch: std.mem.Allocator, target: Listing.Target, label: []const u8, client: post.Client, now_ms: u64) ?*Pending {
-        const extra_room: usize = if (target == .http) answer_bytes + request_bytes else 0;
+        const extra_room: usize = if (target == .http) answer_bytes + request_bytes + target.http.bearer_token.len else 0;
         const entries = scratch.alloc(Listing.Entry, entries_per_server) catch return null;
         const room = pages.mapZeroed(u8, arena_bytes + extra_room) catch {
             scratch.free(entries);
