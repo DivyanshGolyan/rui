@@ -473,6 +473,7 @@ pub const Replies = struct {
             error.ResultNotFound => return refuse(fd, 409, .result_unavailable, "result_not_found"),
             error.ResultNotReady => return refuse(fd, 409, .result_unavailable, "result_not_ready"),
             error.ResultFailed => return refuse(fd, 409, .result_unavailable, "result_failed"),
+            error.ResultDeleted => return refuse(fd, 409, .result_unavailable, "result_deleted"),
             else => return Replies.refuseRead(self, fd, "result observation", err),
         };
         const location = self.store.openContent(reference) catch |err| return Replies.refuseRead(self, fd, "result content read", err);
@@ -1696,7 +1697,7 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     try std.testing.expectEqualDeep(@import("content_value.zig").Owner{ .message = result.accepted.admission_id }, content.parts.owner);
     var observed: store_module.Observed = undefined;
     try storage.observeCommand(command.key.slice(), null, &observed);
-    try std.testing.expectEqualDeep(content, observed.full.observation.kind.message.?.content);
+    try std.testing.expectEqualDeep(@import("content_value.zig").Available{ .value = content }, observed.full.observation.kind.message.?.content);
 }
 
 pub const MutationWitness = struct {

@@ -214,7 +214,7 @@ pub fn renderFullCommandObservation(
         .message => |*maybe_message| if (observation.status == .accepted) {
             const message = if (maybe_message.*) |*value| value else return error.InvalidCommandObservation;
             const accepted = message.queue orelse return error.InvalidCommandObservation;
-            try response.appendShape(shapes.input, .{protocol.MessageInputJson{ .value = message.content }});
+            try response.appendShape(shapes.input, .{protocol.AvailableMessageInputJson{ .value = message.content }});
             try response.appendShape(shapes.queue, .{ accepted.admission_id, message.admitted_at });
             const binding: ?AttemptBinding = switch (accepted.state) {
                 .processing => |value| value,
@@ -225,7 +225,7 @@ pub fn renderFullCommandObservation(
             };
             if (binding) |bound| try response.appendShape(shapes.binding, .{ bound.turn_id, bound.operation_id, bound.attempt_ordinal });
             switch (accepted.state) {
-                .completed => |value| try response.appendShape(shapes.completed, .{ value.answer.length, value.answer.digest }),
+                .completed => |value| try response.appendShape(shapes.completed, .{protocol.AvailableContentJson{ .value = if (value.answer) |answer| .{ .value = .{ .text = .{ .length = answer.length, .digest = answer.digest } } } else .unavailable }}),
                 .cancelled => |value| try response.appendShape(shapes.cancelled, .{value.code.slice()}),
                 .excluded => |value| try response.appendShape(shapes.cancelled, .{value.code.slice()}),
                 .failed => |value| try response.appendShape(shapes.failed, .{value.code.slice()}),
@@ -525,7 +525,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
 
     const observations = protocol.command_observation_reply;
     const message: command_reply.CommandObservation = .{ .status = .accepted, .target = session, .kind = .{ .message = .{
-        .content = parts,
+        .content = .{ .value = parts },
         .queue = .{ .admission_id = max, .state = .queued },
         .admitted_at = max,
         .work = .{ .state = .{ .pending = .{ .since = max } } },
@@ -760,7 +760,7 @@ test "SH-60 Message replies and observations preserve the input form" {
         try std.testing.expect(std.mem.indexOf(u8, reply.slice(), case.receipt) != null);
 
         const observation: command_reply.CommandObservation = .{ .status = .accepted, .target = session, .kind = .{ .message = .{
-            .content = case.content,
+            .content = .{ .value = case.content },
             .queue = .{ .admission_id = admission, .state = .queued },
             .work = .{ .state = .{ .pending = .{ .since = 10 } } },
         } } };

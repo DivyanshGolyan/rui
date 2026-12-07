@@ -1812,11 +1812,13 @@ pub const CommandObservation = struct {
     revision: ?u64 = null,
     created: ?bool = null,
     choice: ?@import("chat_choice.zig").Choice = null,
-    input: ?content_value.Value = null,
+    /// A Message's input; `.unavailable` when a database team deleted it (#2371).
+    input: ?content_value.Available = null,
     state: ?protocol.MessageRequestState = null,
     queue: ?struct { admission: u64, admitted_at: u64 } = null,
     binding: ?struct { turn: u64, operation: u64, attempt: u64 } = null,
-    result: ?struct { status: enum { completed, failed, cancelled }, code: ?protocol.Bounded(protocol.max_code_bytes), text: ?ContentReference } = null,
+    /// A completed result's `text` is `.unavailable` when a database team deleted the answer (#2371).
+    result: ?struct { status: enum { completed, failed, cancelled }, code: ?protocol.Bounded(protocol.max_code_bytes), text: ?TextAnswer } = null,
     work: ?struct { state: protocol.WorkState, first_action: ?u64, actions: @import("session_work.zig").Actions } = null,
     recovery: ?Recovery = null,
     selection: ?struct { turn: ?u64, admission_cutoff: u64 } = null,
@@ -1831,6 +1833,7 @@ pub const CommandObservation = struct {
     resolution_position: ?u64 = null,
 
     pub const ContentReference = mutation_answer.ContentReference;
+    pub const TextAnswer = union(enum) { text: ContentReference, unavailable };
 
     pub const Recovery = struct {
         unknown_outcomes: [protocol.message_recovery_limit]protocol.MessageUnknownOutcome = undefined,
@@ -1864,7 +1867,7 @@ pub const CommandObservation = struct {
         if (self.choice) |choice| try protocol.writeShape(writer, protocol.ChatChoiceJson.member, .{protocol.ChatChoiceJson{ .value = choice }});
         if (self.input) |input| {
             try writer.writeAll(",\"input\":");
-            try (protocol.MessageInputJson{ .value = input }).writeJson(writer);
+            try (protocol.AvailableMessageInputJson{ .value = input }).writeJson(writer);
         }
         if (self.queue) |queue| try writer.print(",\"queue\":{{\"admission\":\"{d}\",\"admitted_at\":\"{d}\"}}", .{ queue.admission, queue.admitted_at });
         if (self.binding) |binding| try writer.print(",\"binding\":{{\"turn\":\"{d}\",\"operation\":\"{d}\",\"attempt\":\"{d}\"}}", .{ binding.turn, binding.operation, binding.attempt });
@@ -1876,7 +1879,10 @@ pub const CommandObservation = struct {
             }
             if (result.text) |text| {
                 try writer.writeAll(",\"text\":");
-                try protocol.ContentValueJson.text(.{ .length = text.bytes, .digest = text.digest }).writeJson(writer);
+                try (protocol.AvailableContentJson{ .value = switch (text) {
+                    .text => |found| .{ .value = .{ .text = .{ .length = found.bytes, .digest = found.digest } } },
+                    .unavailable => .unavailable,
+                } }).writeJson(writer);
             }
             try writer.writeByte('}');
         }
@@ -1934,7 +1940,7 @@ pub const CommandObservation = struct {
         const universe = comptime shapes ++ .{ protocol.error_reply, protocol.session_pin_reply.accepted };
         const JsonTypes = struct {
             pub fn Type(comptime T: type) type {
-                if (T == protocol.MessageInputJson) return mutation_answer.InputWire;
+                if (T == protocol.AvailableContentJson or T == protocol.AvailableMessageInputJson) return JsonAvailableContent;
                 if (T == protocol.WorkStateJson) return JsonWorkState;
                 if (T == protocol.WorkActionsJson) return JsonWorkActions;
                 if (T == protocol.MessageRecoveryJson) return JsonMessageRecovery;
@@ -1984,14 +1990,14 @@ pub const CommandObservation = struct {
         if (comptime @hasField(Facts, "revision")) observed.revision = try decimalId(facts.revision, false);
         if (comptime @hasField(Facts, "choice")) observed.choice = facts.choice.value;
         if (comptime @hasField(Facts, "retry_offer")) observed.retry_offer = try decimalId(facts.retry_offer, false);
-        if (comptime @hasField(Facts, "input")) observed.input = facts.input.contentValue(protocol.max_sqlite_content_bytes) catch return error.InvalidObservation;
+        if (comptime @hasField(Facts, "input")) observed.input = facts.input.value;
         if (comptime @hasField(Facts, "state")) observed.state = std.meta.stringToEnum(protocol.MessageRequestState, facts.state.slice()) orelse return error.InvalidObservation;
         if (comptime @hasField(Facts, "queue")) observed.queue = .{ .admission = try decimalId(facts.queue.admission, false), .admitted_at = try decimalId(facts.queue.admitted_at, false) };
         if (comptime @hasField(Facts, "binding")) observed.binding = .{ .turn = try decimalId(facts.binding.turn, false), .operation = try decimalId(facts.binding.operation, false), .attempt = try decimalId(facts.binding.attempt, true) };
         if (comptime @hasField(Facts, "result")) observed.result = .{
             .status = std.meta.stringToEnum(@FieldType(@typeInfo(@FieldType(CommandObservation, "result")).optional.child, "status"), facts.result.status.slice()) orelse return error.InvalidObservation,
             .code = if (@hasField(@TypeOf(facts.result), "code")) facts.result.code.value else null,
-            .text = if (@hasField(@TypeOf(facts.result), "text")) try decodeReference(facts.result.text) else null,
+            .text = if (@hasField(@TypeOf(facts.result), "text")) try textAnswer(facts.result.text.value) else null,
         };
         if (comptime @hasField(Facts, "work")) observed.work = .{ .state = facts.work.state.value, .first_action = if (facts.work.first_action) |action| try decimalId(action, false) else null, .actions = try readWorkActions(facts.work.actions) };
         if (comptime @hasField(Facts, "recovery")) {
@@ -2024,11 +2030,14 @@ pub const CommandObservation = struct {
         return .{ .observation = .{ .facts = observed, .since = since } };
     }
 
-    fn decodeReference(value: anytype) !ContentReference {
-        var result: ContentReference = .{ .bytes = try decimalId(value.bytes, true), .digest = undefined };
-        if (value.sha256.slice().len != 64) return error.InvalidObservation;
-        _ = std.fmt.hexToBytes(&result.digest, value.sha256.slice()) catch return error.InvalidObservation;
-        return result;
+    fn textAnswer(value: content_value.Available) !TextAnswer {
+        return switch (value) {
+            .value => |found| switch (found) {
+                .text => |text| .{ .text = .{ .bytes = text.length, .digest = text.digest } },
+                .parts => error.InvalidObservation,
+            },
+            .unavailable => .unavailable,
+        };
     }
 
     fn validate(self: *const CommandObservation) !void {
@@ -2050,7 +2059,8 @@ pub const CommandObservation = struct {
         }
         const input = self.input orelse return error.InvalidObservation;
         const queue = self.queue orelse return error.InvalidObservation;
-        if (state == .rejected or !mutation_answer.matchesMessageAdmission(input, queue.admission)) return error.InvalidObservation;
+        if (state == .rejected) return error.InvalidObservation;
+        if (input == .value and !mutation_answer.matchesMessageAdmission(input.value, queue.admission)) return error.InvalidObservation;
         if (self.result) |result| {
             if (self.work != null or !std.mem.eql(u8, @tagName(state), @tagName(result.status))) return error.InvalidObservation;
             if (result.status != .cancelled and self.binding == null) return error.InvalidObservation;
@@ -3173,7 +3183,7 @@ pub fn decodeReadFailure(reply: CommandReply, result_read: bool) !ReadFailure {
     const failure: ReadFailure = .{ .status = reply.status, .diagnostic = .{ .type = wire.type.value, .code = wire.code.value } };
     try validateInvocationDiagnostic(reply.status, wire.version.slice(), failure.diagnostic);
     if (wire.type.eql("result_unavailable") and (!result_read or reply.status != 409 or
-        (!wire.code.eql("result_not_found") and !wire.code.eql("result_not_ready") and !wire.code.eql("result_failed")))) return error.InvalidResponse;
+        (!wire.code.eql("result_not_found") and !wire.code.eql("result_not_ready") and !wire.code.eql("result_failed") and !wire.code.eql("result_deleted")))) return error.InvalidResponse;
     return failure;
 }
 
@@ -3873,6 +3883,15 @@ const testing_observation_binding = ",\"binding\":{\"turn\":\"37\",\"operation\"
 const testing_observation_prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"command_observation\",\"key\":\"k\",\"delta\":\"full\",\"since\":null,\"observation\":";
 const testing_observation_message = "{\"status\":\"accepted\",\"kind\":\"message\",\"target\":\"k7m2qx\"";
 
+test "an observation reads a deleted input and a deleted answer as unavailable (#2371)" {
+    const address = try MessageAddress.init("/store", "k7m2qx", "k");
+    const facts = testing_observation_message ++ ",\"state\":\"completed\",\"input\":{\"type\":\"unavailable\"}" ++ testing_observation_queue ++ testing_observation_binding ++
+        ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"unavailable\"}}}";
+    const observed = try (try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ facts ++ "}" }, "k")).forMessage(&address);
+    try std.testing.expect(observed.input.? == .unavailable);
+    try std.testing.expect(observed.result.?.text.? == .unavailable);
+}
+
 test "ADM-27 keyed observation preserves input identity across states" {
     const address = try MessageAddress.init("/store", "k7m2qx", "k");
     inline for (.{
@@ -3892,7 +3911,7 @@ test "ADM-27 keyed observation preserves input identity across states" {
             const facts = testing_observation_message ++ ",\"state\":\"" ++ case[0] ++ "\"" ++ input ++ testing_observation_queue ++ case[1] ++ case[2] ++ "}";
             const observed = try (try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ facts ++ "}" }, "k")).forMessage(&address);
             try std.testing.expectEqual(.accepted, observed.status);
-            const value = observed.input.?;
+            const value = observed.input.?.value;
             try std.testing.expectEqualStrings(form, @tagName(value));
             try std.testing.expectEqualDeep(content_value.Reference{ .length = 11, .digest = @splat(0xaa) }, value.identity());
             if (parts) try std.testing.expectEqualDeep(content_value.Owner{ .message = 23 }, value.parts.owner);
@@ -4249,7 +4268,7 @@ test "keyed observation read diagnostics are owned without claiming admission" {
     try std.testing.expectEqual(error.HostInvocationFailed, busy.err());
     const fatal = try decodeReadFailure(.{ .status = 500, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}" }, false);
     try std.testing.expectEqual(error.CanonicalStoreFailure, fatal.err());
-    inline for (.{ "result_not_found", "result_not_ready", "result_failed" }) |code| {
+    inline for (.{ "result_not_found", "result_not_ready", "result_failed", "result_deleted" }) |code| {
         const reply: CommandReply = .{ .status = 409, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"result_unavailable\",\"code\":\"" ++ code ++ "\"}" };
         try std.testing.expectEqualStrings(code, (try decodeReadFailure(reply, true)).diagnostic.code.slice());
         try std.testing.expectError(error.InvalidResponse, decodeReadFailure(reply, false));

@@ -1208,7 +1208,7 @@ pub const TestingAttempt = struct {
         try submitTestMessage(storage, tmp, "attempt-input", "attempt-message", session.slice(), "work");
         return .{
             .binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding,
-            .content = (try store_testing.observeCommandForTesting(storage, "attempt-message")).kind.message.?.content.text,
+            .content = (try store_testing.observeCommandForTesting(storage, "attempt-message")).kind.message.?.content.value.text,
         };
     }
 

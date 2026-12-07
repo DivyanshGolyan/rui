@@ -1087,6 +1087,23 @@ export interface components {
             /** @constant */
             type: "unavailable";
         };
+        AvailableMessageInput: {
+            /** @constant */
+            type: "text";
+            bytes: components["schemas"]["Decimal"];
+            sha256: string;
+        } | {
+            /** @constant */
+            type: "parts";
+            bytes: components["schemas"]["Decimal"];
+            sha256: string;
+            owner: {
+                message: components["schemas"]["Decimal"];
+            };
+        } | {
+            /** @constant */
+            type: "unavailable";
+        };
         CallActivity: {
             total: components["schemas"]["Decimal"];
             entries: {
@@ -2136,7 +2153,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "queued";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2163,7 +2180,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "processing";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2195,7 +2212,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "processing";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2228,7 +2245,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "waiting_for_permission";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2259,7 +2276,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "waiting_for_permission";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2295,7 +2312,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "waiting_for_permission";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2332,7 +2349,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "cancelled";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2359,7 +2376,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "completed";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2372,12 +2389,7 @@ export interface components {
                 result: {
                     /** @constant */
                     status: "completed";
-                    text: {
-                        /** @constant */
-                        type: "text";
-                        bytes: components["schemas"]["Decimal"];
-                        sha256: string;
-                    };
+                    text: components["schemas"]["AvailableContent"];
                 };
             };
         } | {
@@ -2396,7 +2408,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "completed";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2409,12 +2421,7 @@ export interface components {
                 result: {
                     /** @constant */
                     status: "completed";
-                    text: {
-                        /** @constant */
-                        type: "text";
-                        bytes: components["schemas"]["Decimal"];
-                        sha256: string;
-                    };
+                    text: components["schemas"]["AvailableContent"];
                 };
                 recovery: components["schemas"]["MessageRecoveryJson"];
             };
@@ -2434,7 +2441,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "cancelled";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2466,7 +2473,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "cancelled";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2499,7 +2506,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "failed";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];
@@ -2531,7 +2538,7 @@ export interface components {
                 target: string;
                 /** @constant */
                 state: "failed";
-                input: components["schemas"]["MessageInput"];
+                input: components["schemas"]["AvailableMessageInput"];
                 queue: {
                     admission: components["schemas"]["Decimal"];
                     admitted_at: components["schemas"]["Decimal"];

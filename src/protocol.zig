@@ -2689,6 +2689,22 @@ pub const MessageInputJson = struct {
     }
 };
 
+/// A Message's input a database team may have deleted (#2371): a MessageInput, or `{"type":"unavailable"}`.
+pub const AvailableMessageInputJson = struct {
+    value: content_value.Available,
+
+    pub const openapi_name = "AvailableMessageInput";
+    pub const openapi_shapes = MessageInputJson.openapi_shapes ++ .{AvailableContentJson.unavailable_shape};
+    pub const max_json_bytes = maxShapeBytes(openapi_shapes);
+
+    pub fn writeJson(self: *const AvailableMessageInputJson, out: *std.Io.Writer) !void {
+        switch (self.value) {
+            .value => |value| try (MessageInputJson{ .value = value }).writeJson(out),
+            .unavailable => try writeShape(out, AvailableContentJson.unavailable_shape, .{}),
+        }
+    }
+};
+
 pub const public_parts_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"public_parts\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"owner\":", Hole{ .json = OwnerJson }, "}" };
 pub const public_part_content_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"public_part_content\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"owner\":", Hole{ .json = OwnerJson }, ",\"part\":\"", Hole.decimal, "\",\"start\":\"", Hole.decimal, "\"" };
@@ -2994,11 +3010,11 @@ pub const command_observation_reply = struct {
     const revision_head = .{ ",\"revision\":\"", Hole.decimal };
     pub const revision = revision_head ++ .{ "\",\"created\":", Hole.boolean };
     pub const revision_with_choice = revision_head ++ .{"\",\"created\":false"} ++ ChatChoiceJson.member;
-    pub const input = .{ ",\"input\":", Hole{ .json = MessageInputJson } };
+    pub const input = .{ ",\"input\":", Hole{ .json = AvailableMessageInputJson } };
     pub const state = .{ ",\"state\":\"", Hole{ .tag = MessageRequestState }, "\"" };
     pub const queue = .{ ",\"queue\":{\"admission\":\"", Hole.decimal, "\",\"admitted_at\":\"", Hole.decimal, "\"}" };
     pub const binding = .{ ",\"binding\":{\"turn\":\"", Hole.decimal, "\",\"operation\":\"", Hole.decimal, "\",\"attempt\":\"", Hole.decimal, "\"}" };
-    pub const completed = .{",\"result\":{\"status\":\"completed\",\"text\":"} ++ content_reference_shape ++ .{"}"};
+    pub const completed = .{ ",\"result\":{\"status\":\"completed\",\"text\":", Hole{ .json = AvailableContentJson }, "}" };
     pub const cancelled = .{ ",\"result\":{\"status\":\"cancelled\",\"code\":", Hole{ .string = max_code_bytes }, "}" };
     pub const failed = .{ ",\"result\":{\"status\":\"failed\",\"code\":", Hole{ .string = max_code_bytes }, "}" };
     pub const work_base = .{ ",\"work\":{\"state\":", Hole{ .json = WorkStateJson }, ",\"first_action\":", Hole.optional_id };
