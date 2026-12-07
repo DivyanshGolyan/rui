@@ -1,6 +1,7 @@
 const std = @import("std");
 const codec_abi = @import("../codec_abi.zig");
 const json = @import("json.zig");
+const import_transcript = @import("../import_transcript.zig");
 
 const Range = codec_abi.Range;
 const Reason = codec_abi.Reason;
@@ -1494,4 +1495,55 @@ test "CM-85 an event is whole, ready to emit alone, exactly when it closes a blo
     normalize(&fault_stream, &fault_scratch, malformed, &fault);
     try std.testing.expect(!std.mem.eql(u8, accepted, streamOutcome(&fault)));
     try std.testing.expectEqual(true, fault.whole);
+}
+
+/// Writes one imported assistant item as the stream this codec would have received for it, so
+/// the importer settles it through the same decoder as a live response. A reasoning bag must be
+/// the `thinking` or `redacted_thinking` content block exactly as the provider sent it.
+pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
+    try writer.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"imported\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"model\":");
+    try std.json.Stringify.value(model, .{}, writer);
+    try writer.writeAll("}}\n\n");
+    var calls = false;
+    for (replies, 0..) |reply, index| {
+        try writer.print("data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":", .{index});
+        switch (reply) {
+            .text => |text| {
+                try writer.writeAll("{\"type\":\"text\",\"text\":\"\"}}\n\n");
+                try blockDeltaFrame(writer, index, "text_delta", "text", text);
+            },
+            .reasoning => |bag| {
+                const Bag = struct { type: []const u8, thinking: ?[]const u8 = null, signature: ?[]const u8 = null };
+                const parsed = std.json.parseFromSliceLeaky(Bag, arena, bag, .{ .ignore_unknown_fields = true }) catch |err| return codec_abi.foreignBag(err);
+                if (std.mem.eql(u8, parsed.type, "redacted_thinking")) {
+                    try writer.writeAll(bag);
+                    try writer.writeAll("}\n\n");
+                } else if (std.mem.eql(u8, parsed.type, "thinking")) {
+                    const thinking = parsed.thinking orelse return error.ForeignReasoning;
+                    const signature = parsed.signature orelse return error.ForeignReasoning;
+                    try writer.writeAll("{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n");
+                    if (thinking.len != 0) try blockDeltaFrame(writer, index, "thinking_delta", "thinking", thinking);
+                    try blockDeltaFrame(writer, index, "signature_delta", "signature", signature);
+                } else return error.ForeignReasoning;
+            },
+            .call => |call| {
+                calls = true;
+                try writer.writeAll("{\"type\":\"tool_use\",\"input\":{},\"id\":");
+                try std.json.Stringify.value(call.call_id, .{}, writer);
+                try writer.writeAll(",\"name\":");
+                try std.json.Stringify.value(call.name, .{}, writer);
+                try writer.writeAll("}}\n\n");
+                try blockDeltaFrame(writer, index, "input_json_delta", "partial_json", call.arguments);
+            },
+        }
+        try writer.print("data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try writer.print("data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\",\"stop_sequence\":null}}}}\n\n", .{if (calls) "tool_use" else "end_turn"});
+    try writer.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+}
+
+fn blockDeltaFrame(writer: *std.Io.Writer, index: usize, kind: []const u8, member: []const u8, text: []const u8) std.Io.Writer.Error!void {
+    try writer.print("data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"{s}\",\"{s}\":", .{ index, kind, member });
+    try std.json.Stringify.value(text, .{}, writer);
+    try writer.writeAll("}}\n\n");
 }

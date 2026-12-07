@@ -69,6 +69,16 @@ pub const PartArray = enum(u8) { none = 0, content = 1, summary = 2 };
 
 pub const Dialect = enum(u8) { openai_responses, anthropic_messages };
 
+/// How framing an imported assistant item fails. `ForeignReasoning`: a reasoning bag is not
+/// one this codec's provider sends, so the importer drops it and frames the item again.
+pub const FrameError = std.Io.Writer.Error || error{ ForeignReasoning, OutOfMemory };
+
+/// Maps a bag's parse failure: running out of memory stays itself, anything else means the bag
+/// is not this codec's.
+pub fn foreignBag(err: anyerror) FrameError {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.ForeignReasoning;
+}
+
 pub const Item = union(ItemKind) {
     settings: Settings,
     message: Author,
