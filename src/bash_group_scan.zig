@@ -106,40 +106,52 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
         extern "c" fn setpgid(pid: c_int, pgid: c_int) c_int;
         extern fn rui_bash_exit_watch(pid: c_int) c_int;
 
-        /// Forks a child that joins group `pgid` (0: its own) and then exits or waits forever.
-        fn start(pgid: c_int, exits: bool) !c_int {
+        pid: c_int,
+        /// Registered while the child still runs: Darwin refuses a watch on an exited process.
+        watch: c_int,
+
+        /// Forks a child that joins group `pgid` (0: its own) and waits until killed.
+        fn start(pgid: c_int) !@This() {
             const pid = std.c.fork();
             if (pid < 0) return error.TestForkFailed;
             if (pid == 0) {
                 _ = setpgid(0, pgid);
-                if (exits) std.c._exit(0);
                 while (true) _ = pause();
             }
             _ = setpgid(pid, if (pgid == 0) pid else pgid);
-            return pid;
+            const watch = rui_bash_exit_watch(pid);
+            if (watch < 0) {
+                _ = std.c.kill(pid, std.posix.SIG.KILL);
+                _ = std.c.waitpid(pid, null, 0);
+                return error.TestExitWatchFailed;
+            }
+            return .{ .pid = pid, .watch = watch };
         }
 
-        /// Returns once `pid` has exited, leaving it unreaped so its group id stays taken.
-        fn awaitExit(pid: c_int) !void {
-            const watch = rui_bash_exit_watch(pid);
-            if (watch < 0) return error.TestExitWatchFailed;
-            defer _ = std.c.close(watch);
-            var entry = [_]std.posix.pollfd{.{ .fd = watch, .events = std.posix.POLL.IN, .revents = 0 }};
+        /// Kills the child and returns once it has exited, leaving it unreaped so its group id
+        /// stays taken.
+        fn exit(self: @This()) !void {
+            _ = std.c.kill(self.pid, std.posix.SIG.KILL);
+            var entry = [_]std.posix.pollfd{.{ .fd = self.watch, .events = std.posix.POLL.IN, .revents = 0 }};
             if (try std.posix.poll(&entry, 10_000) != 1) return error.TestExitNotSeen;
         }
+
+        fn reap(self: @This()) void {
+            _ = std.c.kill(self.pid, std.posix.SIG.KILL);
+            _ = std.c.waitpid(self.pid, null, 0);
+            _ = std.c.close(self.watch);
+        }
     };
-    const lone = try Process.start(0, true);
-    defer _ = std.c.waitpid(lone, null, 0);
-    const held = try Process.start(0, false);
-    defer _ = std.c.waitpid(held, null, 0);
-    const member = try Process.start(held, false);
-    defer {
-        _ = std.c.kill(member, std.posix.SIG.KILL);
-        _ = std.c.waitpid(member, null, 0);
-    }
-    _ = std.c.kill(held, std.posix.SIG.KILL);
-    try Process.awaitExit(lone);
-    try Process.awaitExit(held);
+    const lone_child = try Process.start(0);
+    defer lone_child.reap();
+    const held_child = try Process.start(0);
+    defer held_child.reap();
+    const member = try Process.start(held_child.pid);
+    defer member.reap();
+    try lone_child.exit();
+    try held_child.exit();
+    const lone = lone_child.pid;
+    const held = held_child.pid;
 
     var event: std.Io.Event = .unset;
     var scanner: Scanner = .{ .io = std.testing.io, .wake = &event };
