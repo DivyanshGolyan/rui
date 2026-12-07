@@ -1467,7 +1467,7 @@ pub const Store = struct {
             .bash => self.queue().run(readBashExecutionInputHeld, .{ self, binding, out }),
             .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, .{ self, runner, binding, out }),
             .mcp => self.queue().run(readMcpExecutionInputHeld, .{ self, binding, out }),
-            .core, .provider, .app => @compileError("only Action runners have execution input"),
+            .core, .provider, .app, .imported => @compileError("only Action runners have execution input"),
         };
     }
 
@@ -1867,7 +1867,7 @@ pub const Store = struct {
         defer access.deinit();
         return entry.finish(Ordinary.none, switch (runner) {
             inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| action_domain.nextAction(&access, action_runner, capacity),
-            .core, .provider, .app => unreachable,
+            .core, .provider, .app, .imported => unreachable,
         });
     }
     pub fn resolveAction(self: *Store, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {

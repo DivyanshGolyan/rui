@@ -182,7 +182,7 @@ pub fn pendingCountSql(comptime session: []const u8) []const u8 {
 
 /// Bytes of captures not yet in the Conversation, for context pressure.
 pub fn pendingBytesSql(comptime session: []const u8) []const u8 {
-    return "(SELECT coalesce(sum(body.byte_length),0) FROM agents_md_capture c JOIN content body ON body.content_id=c.content_id " ++
+    return "(SELECT coalesce(sum(body.byte_length),0) FROM agents_md_capture c " ++ content.Field.join("body", "c.content_id") ++
         "WHERE c.session_ref=" ++ session ++ " AND c.sequence>" ++ projectedSql(session) ++ ")";
 }
 

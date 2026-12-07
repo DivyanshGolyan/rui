@@ -21,8 +21,9 @@ permissions:
 cache-mode: read
 concurrency:
   group: statement-table
-  # A newer main supersedes a running regeneration.
-  cancel-in-progress: true
+  # A run takes ~13 min and Store PRs merge more often, so cancelling would starve it.
+  # The running regeneration finishes; GitHub keeps one pending run and replaces it with newer pushes.
+  cancel-in-progress: false
 jobs:
   regenerate:
     if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
