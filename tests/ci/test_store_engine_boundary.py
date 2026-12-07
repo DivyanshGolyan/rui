@@ -45,7 +45,7 @@ DOMAIN_REACH = {
 
 FORMAT_SOURCES = "src"
 FORMAT_SUFFIXES = (".zig", ".sql")
-FORMAT_OWNERS = {"src/store/history.zig", "src/store/schema.zig"}
+FORMAT_OWNERS = {"src/store/history.zig", "src/store/schema.zig", "src/store/migrations.zig"}
 FORMAT_GENERATED = {"src/store/rsql_table.zig"}
 FORMAT_WRITE = {
     "user_version": re.compile(r"PRAGMA\s+user_version\s*="),
@@ -53,7 +53,7 @@ FORMAT_WRITE = {
     "format insert": re.compile(r"(?:INSERT|REPLACE)\s+INTO\s+store_meta\b(?:(?!;).)*?\(\s*'format'\s*,"),
     "drop column": re.compile(r"\bDROP\s+COLUMN\b"),
 }
-FORMAT_RULE = ("only src/store/history.zig and src/store/schema.zig write the Store format; build an old format with "
+FORMAT_RULE = ("only src/store/history.zig, src/store/schema.zig and src/store/migrations.zig write the Store format; build an old format with "
                "history.openAt or history.build (src/store/history.zig)")
 FORMAT_WRITERS = {
     ("src/store/mysql_dialect_check.zig", "format insert"): 12,

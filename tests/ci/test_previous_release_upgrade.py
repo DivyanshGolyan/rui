@@ -224,6 +224,12 @@ class SupportedRangeTest(unittest.TestCase):
             source.write_text("pub const schema_version: u32 = 56;\n"
                               "pub const migration_baseline: u32 = 51;\n")
             self.assertEqual(upgrade.supported_range(checkout), (51, 56))
+            (checkout / "src/store/migrations.zig").write_text(
+                "pub const baseline: u32 = 52;\npub const steps = [_]Step{\n    .{\n        .sqlite = &.{},\n"
+                "        .mysql = &.{},\n    },\n};\n")
+            self.assertEqual(upgrade.supported_range(checkout), (52, 53), "migrations.zig owns both once it exists")
+            self.assertEqual(upgrade.supported_format(checkout), 53)
+            self.assertEqual(upgrade.supported_range(ROOT)[1], upgrade.supported_format(ROOT))
 
     def test_historical_source_build_uses_current_native_publisher_not_old_installer(self):
         with tempfile.TemporaryDirectory() as directory:
