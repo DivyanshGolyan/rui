@@ -61,6 +61,7 @@ pub const OpenImported = struct {
             .attempt_ordinal = (found.unresolved_attempt orelse return error.CorruptStore).get(),
         } } };
         const opened = try model_admission.queueImportedOpen(r, found, t.input.tool_set_id) orelse return .{ .done = .{ .refused = .nothing_to_answer } };
+        if (found.open_turn == null) t.input.step.queueTurn(r, opened.binding.turn_id);
         t.binding = opened.binding;
         return .commit;
     }
