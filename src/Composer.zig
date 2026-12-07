@@ -9,6 +9,8 @@ const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const commands = @import("slash_commands.zig");
 const session_line = @import("session_line.zig");
+const Chip = @import("Chip.zig");
+const Hover = @import("widgets/Hover.zig");
 
 editor: *Editor,
 method: vaxis.gwidth.Method = .unicode,
@@ -21,6 +23,10 @@ placeholder: []const u8 = "",
 images: u8 = 0,
 /// Each held image's terminal thumbnail in paste order (null: none); empty when the terminal shows no images.
 thumbnails: []const ?vaxis.Image = &.{},
+/// Who removes a held image when its tile's ✕ is clicked; without one the tiles show no ✕.
+on_remove: ?Remove = null,
+/// The ✕ beside each tile, kept across frames so a press and its release reach the same one.
+removers: [max_images]Remover = @splat(.{}),
 ascii: bool = false,
 caret: bool = true,
 /// The chat name on the top edge (empty when it is not shown); the legend style draws it on the ground.
@@ -37,6 +43,7 @@ pub const Props = struct {
     caps: Caps,
     images: u8 = 0,
     thumbnails: []const ?vaxis.Image = &.{},
+    on_remove: ?Remove = null,
     caret: bool = true,
     placeholder: []const u8 = "",
     editor: *Editor,
@@ -50,6 +57,7 @@ pub fn present(self: *Self, props: Props) void {
     self.editor = props.editor;
     self.images = props.images;
     self.thumbnails = props.thumbnails;
+    self.on_remove = props.on_remove;
     self.caret = props.caret;
     self.placeholder = props.placeholder;
     self.known_word = props.known_word;
@@ -62,6 +70,24 @@ pub fn present(self: *Self, props: Props) void {
     self.method = caps.width;
     self.ascii = !caps.unicode;
 }
+
+/// Removes the held image at `index` in paste order.
+pub const Remove = struct {
+    userdata: *anyopaque,
+    removed: *const fn (*anyopaque, *vxfw.EventContext, index: u8) anyerror!void,
+};
+
+const Remover = struct {
+    chip: Chip = .{ .label = "", .userdata = undefined, .on_click = click },
+    composer: *const Self = undefined,
+    index: u8 = 0,
+
+    fn click(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
+        const self: *Remover = @ptrCast(@alignCast(raw));
+        const remove = self.composer.on_remove orelse return;
+        try remove.removed(remove.userdata, ctx, self.index);
+    }
+};
 
 /// Lays the composer out in an input area `area_height` rows tall with `panel` above the text and `marker` on the top edge;
 /// the text takes at most a third (draft_layout.cap).
@@ -102,13 +128,15 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const rule: u16 = @intFromBool(boxed);
     const side: u16 = if (boxed) box_side else 0;
     const inner: u16 = width - 2 * side;
-    const labelled = self.draft == .shown and self.images != 0 and height > 2 * rule + 1;
-    const labels: ImageLabels = if (labelled) imageLabels(try ctx.cell_arena.create([image_labels_capacity]u8), self.images, inner) else .{ .text = "", .shown = 0 };
-    const pictured = labelled and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and height > 2 * rule + 1 + thumbnail_rows and
-        for (self.thumbnails[0..@min(labels.shown, self.thumbnails.len)]) |thumbnail| {
+    const held = self.draft == .shown and self.images != 0;
+    // With a thumbnail to show, the images are tiles that replace the labels; otherwise each is a compact label.
+    const pictured = held and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and height > 2 * rule + thumbnail_rows and
+        for (self.thumbnails) |thumbnail| {
             if (thumbnail != null) break true;
         } else false;
-    const image_rows: u16 = @as(u16, @intFromBool(labelled)) + if (pictured) thumbnail_rows else 0;
+    const labelled = held and !pictured and height > 2 * rule + 1;
+    const labels: ImageLabels = if (labelled) imageLabels(try ctx.cell_arena.create([image_labels_capacity]u8), self.images, inner) else .{ .text = "", .shown = 0 };
+    const image_rows: u16 = if (pictured) thumbnail_rows else @intFromBool(labelled);
     const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
     const text = if (self.draft == .hidden) try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = inner, .height = 0 }) else text_drawn.surface;
     const shown = if (self.draft == .hidden) @TypeOf(text_drawn.shown){} else text_drawn.shown;
@@ -176,18 +204,49 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = window.child(.{ .x_off = @intCast(right_end - title_cells), .height = 1 }).printSegment(.{ .text = title_text, .style = self.legend }, .{ .wrap = .none });
         }
     }
-    if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = labels.text, .style = self.quiet }, .{ .wrap = .none });
-    // Each thumbnail sits in the slot above its label: label_len columns from the label's first column, thumbnail_rows high.
-    if (pictured) for (self.thumbnails[0..@min(labels.shown, self.thumbnails.len)], 0..) |thumbnail, index| {
-        const image = thumbnail orelse continue;
-        const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
-        placement.* = .{ .img_id = image.id, .options = .{ .size = fitted(image, ctx.cell_size) } };
-        surface.writeCell(@intCast(side + index * (label_len + 1)), text_row - 1 - thumbnail_rows, .{ .image = placement, .style = widget_style.of(self.caps, .{}) });
-    };
+    if (labelled) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = labels.text, .style = self.quiet }, .{ .wrap = .none });
+    // Each tile is its thumbnail fitted inside tile_cols by thumbnail_rows (or its label when it has none), then its ✕
+    // beside the top-right corner and two cells of ground; "+N" after the last whole tile counts the images with no room.
+    var removers: [max_images]vxfw.SubSurface = undefined;
+    var removers_shown: usize = 0;
+    if (pictured) {
+        const top = text_row - thumbnail_rows;
+        var widths: [max_images]u16 = undefined;
+        for (widths[0..self.images], 0..) |*cols, index| cols.* = tileWidth(self.thumbnailAt(index), ctx.cell_size);
+        const tiles = tilesShown(widths[0..self.images], inner);
+        var column: u16 = side;
+        for (0..tiles) |index| {
+            if (self.thumbnailAt(index)) |image| {
+                const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
+                placement.* = .{ .img_id = image.id, .options = .{ .size = fitted(image, ctx.cell_size) } };
+                surface.writeCell(column, top, .{ .image = placement, .style = widget_style.of(self.caps, .{}) });
+            } else {
+                _ = window.child(.{ .x_off = column, .y_off = top + 1, .height = 1, .width = label_len }).printSegment(.{ .text = all_image_labels[index * (label_len + 1) ..][0..label_len], .style = self.quiet }, .{ .wrap = .none });
+            }
+            const cross_column = column + widths[index];
+            column = cross_column + tile_gap;
+            if (self.on_remove == null) continue;
+            const remover = &self.removers[index];
+            remover.composer = self;
+            remover.index = @intCast(index);
+            remover.chip.userdata = remover;
+            remover.chip.label = if (self.ascii) "x" else "✕";
+            remover.chip.style = self.quiet;
+            remover.chip.hover = Hover.underlined(self.command_style);
+            remover.chip.method = self.method;
+            removers[removers_shown] = .{ .origin = .{ .row = top, .col = cross_column }, .surface = try remover.chip.widget().draw(ctx.withConstraints(.{}, .{ .width = 1, .height = 1 })), .z_index = 1 };
+            removers_shown += 1;
+        }
+        if (tiles < self.images) {
+            const more = try std.fmt.allocPrint(ctx.arena, "+{d}", .{self.images - tiles});
+            _ = window.child(.{ .x_off = column, .y_off = top + 1, .height = 1, .width = (side + inner) -| column }).printSegment(.{ .text = more, .style = self.quiet }, .{ .wrap = .none });
+        }
+    }
     if (self.draft == .shown and self.images == 0 and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
     if (self.caret and self.draft == .shown) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
-    var children: [2]vxfw.SubSurface = undefined;
-    var count: usize = 0;
+    var children: [2 + max_images]vxfw.SubSurface = undefined;
+    @memcpy(children[0..removers_shown], removers[0..removers_shown]);
+    var count: usize = removers_shown;
     if (panel) |drawn| {
         children[count] = .{ .origin = .{ .row = rule, .col = side }, .surface = drawn };
         count += 1;
@@ -215,16 +274,43 @@ fn imageLabels(buffer: *[image_labels_capacity]u8, count: u8, room: usize) Image
     }
 }
 
-/// Rows a thumbnail takes above the labels.
-const thumbnail_rows: u16 = 3;
+/// The thumbnail of the image at `index`, null when it has none yet.
+fn thumbnailAt(self: *const Self, index: usize) ?vaxis.Image {
+    return if (index < self.thumbnails.len) self.thumbnails[index] else null;
+}
 
-/// The cells an image takes inside its label_len by thumbnail_rows slot, keeping its shape.
+/// Rows a tile takes above the typing rows.
+const thumbnail_rows: u16 = 3;
+/// The most columns a tile's thumbnail may take.
+const tile_cols: u16 = 16;
+/// Columns after a tile's image: its ✕ and two cells of ground.
+const tile_gap: u16 = 3;
+
+/// The columns a tile's image takes: the fitted thumbnail, or its label when it has none.
+fn tileWidth(thumbnail: ?vaxis.Image, cell: vxfw.Size) u16 {
+    const image = thumbnail orelse return label_len;
+    return fitted(image, cell).?.cols.?;
+}
+
+/// How many whole tiles fit in `room` cells, leaving room for "+N" when some do not fit; at least one.
+fn tilesShown(widths: []const u16, room: usize) u8 {
+    var shown: u8 = @intCast(widths.len);
+    while (shown > 1) : (shown -= 1) {
+        var used: usize = 0;
+        for (widths[0..shown]) |cols| used += cols + tile_gap;
+        const needed = if (shown == widths.len) used - (tile_gap - 1) else used + std.fmt.count("+{d}", .{widths.len - shown});
+        if (needed <= room) break;
+    }
+    return shown;
+}
+
+/// The cells an image takes inside its tile_cols by thumbnail_rows slot, keeping its shape.
 fn fitted(image: vaxis.Image, cell: vxfw.Size) @FieldType(vaxis.Image.DrawOptions, "size") {
     const cell_width: f64 = @floatFromInt(cell.width);
     const cell_height: f64 = @floatFromInt(cell.height);
     const width: f64 = @floatFromInt(@max(1, image.width));
     const height: f64 = @floatFromInt(@max(1, image.height));
-    const slot_cols: f64 = @floatFromInt(label_len);
+    const slot_cols: f64 = @floatFromInt(tile_cols);
     const slot_rows: f64 = @floatFromInt(thumbnail_rows);
     const scale = @min(slot_cols * cell_width / width, slot_rows * cell_height / height);
     return .{
@@ -751,7 +837,7 @@ test "the composer is a closed line box on the page ground: rounded corners, the
     };
 }
 
-test "composer thumbnails sit above their labels, fitted to the slot, only with a cell size and room" {
+test "composer tiles replace the labels with a thumbnail or label and a ✕ each, only with a cell size and room" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -760,27 +846,41 @@ test "composer thumbnails sit above their labels, fitted to the slot, only with 
     const wide: vaxis.Image = .init(7, 1920, 1080);
     const tall: vaxis.Image = .init(9, 100, 400);
     const thumbnails = [_]?vaxis.Image{ wide, null, tall };
-    const Case = struct { width: u16, height: u16, cell: vxfw.Size, thumbnails: []const ?vaxis.Image, pictured: []const struct { col: u16, id: u32, cols: u16, rows: u16 } };
+    const Placed = struct { col: u16, id: u32, cols: u16, rows: u16 };
+    const Case = struct { width: u16, height: u16, cell: vxfw.Size, thumbnails: []const ?vaxis.Image, pictured: []const Placed, crosses: []const u16 = &.{}, middle: []const u8 = "" };
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const cases = [_]Case{
-        // Wide: 1920x1080 in a 90x60 px slot fills its 9 columns; 100x400 is height-bound at 3 rows and 2 columns.
-        .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{ .{ .col = 2, .id = 7, .cols = 9, .rows = 3 }, .{ .col = 22, .id = 9, .cols = 2, .rows = 3 } } },
-        // At 20 columns only "[Image 1] +2" fits, so only the first thumbnail shows.
-        .{ .width = 20, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{.{ .col = 2, .id = 7, .cols = 9, .rows = 3 }} },
-        // No pixel size, no thumbnail, or no room for the rows: labels only.
+        // In a 160x60 px slot, 1920x1080 is height-bound at 3 rows and 11 columns; the second has no thumbnail, so its
+        // label holds its tile; 100x400 takes 3 rows and 2 columns. Each ✕ sits right after its image's last column,
+        // and the next tile starts two cells after the ✕.
+        .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{ .{ .col = 2, .id = 7, .cols = 11, .rows = 3 }, .{ .col = 28, .id = 9, .cols = 2, .rows = 3 } }, .crosses = &.{ 13, 25, 30 }, .middle = "[Image 2]" },
+        // At 20 columns one tile and "+2" fit.
+        .{ .width = 20, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{.{ .col = 2, .id = 7, .cols = 11, .rows = 3 }}, .crosses = &.{13}, .middle = "+2" },
+        // No pixel size, no thumbnail, or no room for the tiles: labels only.
         .{ .width = 84, .height = 10, .cell = .{}, .thumbnails = &thumbnails, .pictured = &.{} },
         .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &.{ null, null, null }, .pictured = &.{} },
         .{ .width = 84, .height = 5, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{} },
     };
+    var ignored: u8 = 0;
+    const remove: Remove = .{ .userdata = &ignored, .removed = struct {
+        fn removed(_: *anyopaque, _: *vxfw.EventContext, _: u8) !void {}
+    }.removed };
     for (cases) |case| {
         var composer: Self = .{ .editor = &editor };
-        composer.present(.{ .caps = .{}, .editor = &editor, .images = 3, .thumbnails = case.thumbnails });
+        composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 3, .thumbnails = case.thumbnails, .on_remove = remove });
         const surface = try composer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = case.width, .height = case.height }, .cell_size = case.cell });
-        const thumbnail_height: u16 = if (case.pictured.len == 0) 0 else thumbnail_rows;
-        // A top rule, the thumbnails, the labels, one typing row and a bottom rule.
-        try std.testing.expectEqual(4 + thumbnail_height, surface.size.height);
         var row_storage: [1024]u8 = undefined;
-        try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 1 + thumbnail_height, 0, case.width, &row_storage), "[Image 1]") != null);
+        if (case.pictured.len == 0) {
+            // A top rule, the labels, one typing row and a bottom rule.
+            try std.testing.expectEqual(4, surface.size.height);
+            try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 1, 0, case.width, &row_storage), "[Image 1]") != null);
+            try std.testing.expectEqual(0, surface.children.len);
+            continue;
+        }
+        // A top rule, the tiles, one typing row and a bottom rule; no label row.
+        try std.testing.expectEqual(3 + thumbnail_rows, surface.size.height);
+        for (1..1 + thumbnail_rows) |row| try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, @intCast(row), 0, case.width, &row_storage), "[Image 1]") == null);
+        try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 2, 0, case.width, &row_storage), case.middle) != null);
         var placed: usize = 0;
         for (0..surface.size.height) |row| for (0..case.width) |col| {
             const image = surface.readCell(col, row).image orelse continue;
@@ -793,5 +893,39 @@ test "composer thumbnails sit above their labels, fitted to the slot, only with 
             try std.testing.expectEqual(@as(?u16, expected.rows), image.options.size.?.rows);
         };
         try std.testing.expectEqual(case.pictured.len, placed);
+        try std.testing.expectEqual(case.crosses.len, surface.children.len);
+        for (case.crosses, surface.children) |col, child| {
+            try std.testing.expectEqual(vxfw.RelativePoint{ .row = 1, .col = col }, child.origin);
+            try std.testing.expectEqualStrings("✕", child.surface.readCell(0, 0).char.grapheme);
+        }
     }
+}
+
+test "clicking a tile's ✕ removes that image, and without a remover the tiles show none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var bytes: [8]u8 = undefined;
+    var editor: Editor = .init(&bytes);
+    const Removed = struct {
+        index: ?u8 = null,
+        fn removed(raw: *anyopaque, _: *vxfw.EventContext, index: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.index = index;
+        }
+    };
+    var removed: Removed = .{};
+    const image: vaxis.Image = .init(7, 1920, 1080);
+    const thumbnails = [_]?vaxis.Image{ image, image };
+    const draw_ctx: vxfw.DrawContext = .{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 84, .height = 10 }, .cell_size = .{ .width = 10, .height = 20 } };
+    var composer: Self = .{ .editor = &editor };
+    composer.present(.{ .caps = .{}, .editor = &editor, .images = 2, .thumbnails = &thumbnails });
+    try std.testing.expectEqual(0, (try composer.widget().draw(draw_ctx)).children.len);
+    composer.present(.{ .caps = .{ .unicode = false }, .editor = &editor, .images = 2, .thumbnails = &thumbnails, .on_remove = .{ .userdata = &removed, .removed = Removed.removed } });
+    const surface = try composer.widget().draw(draw_ctx);
+    try std.testing.expectEqualStrings("x", surface.children[1].surface.readCell(0, 0).char.grapheme);
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = allocator, .cmds = .empty };
+    const second = surface.children[1].surface.widget;
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try second.handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .mods = .{}, .type = kind } });
+    try std.testing.expectEqual(@as(?u8, 1), removed.index);
 }
