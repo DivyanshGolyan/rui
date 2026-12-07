@@ -361,11 +361,7 @@ pub const Lender = struct {
     /// Takes the read host_link owes this chat, for the scan starting now to answer.
     take_chat_read: ?*const fn (*anyopaque) ?host_link.Ticket = null,
 
-    pub const Said = struct {
-        notice: ?Say = null,
-        stoppable: bool = false,
-        stopping: overview_view.ToolsStopping = .{},
-    };
+    pub const Said = overview_view.Said;
 };
 
 pub const Outcome = departure.Outcome;
@@ -6540,7 +6536,7 @@ const quiet_overview: Lender = .{ .context = undefined, .step = struct {
     }
 }.service, .line = struct {
     fn line(_: *anyopaque, _: bool) Lender.Said {
-        return .{};
+        return .{ .stoppable = false };
     }
 }.line, .observed = struct {
     fn observed(_: *anyopaque, _: session_list.Snapshot, _: bool) !void {}
@@ -7242,8 +7238,7 @@ const ArchiveOverview = struct {
 
     fn line(raw: *anyopaque, can_stop: bool) Lender.Said {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
-        const said = overview_view.conversation(&self.state, "k7m2qx".*, can_stop);
-        return .{ .notice = said.notice, .stoppable = said.stoppable, .stopping = said.stopping };
+        return overview_view.conversation(&self.state, "k7m2qx".*, can_stop);
     }
 
     fn upgrade(raw: *anyopaque) session_upgrade.Upgrade {
