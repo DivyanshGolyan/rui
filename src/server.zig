@@ -909,7 +909,9 @@ fn hostDescriptors(observation: descriptor_limit.Observation, calls: usize, line
 }
 
 fn reserveMcpDescriptors(requirement: *descriptor_capacity.Requirement, http_servers: usize, stdio_servers: usize) !void {
-    const http_fds = if (http_servers == 0) 0 else @import("server_mcp.zig").capacity + 2 * http_servers;
+    // One connection per open request (calls, a listing and a listen stream per server),
+    // plus the MCP client's waker.
+    const http_fds = if (http_servers == 0) 0 else @import("server_mcp.zig").capacity + 2 * http_servers + 2;
     const stdio_fds = if (stdio_servers == 0) 0 else server_mcp_settings.pollfds_per_child * stdio_servers + server_mcp_settings.spawn_transient_fds;
     const mcp_fds = http_fds + stdio_fds;
     requirement.execution = try std.math.add(usize, requirement.execution, mcp_fds);
@@ -943,7 +945,7 @@ pub noinline fn serve(
     const limits = tuning.limits;
     const served_value = providers.fromSettings(settings, connected);
     const served = &served_value;
-    var connections = try server_mcp_settings.Connections.init(allocator, settings, host_directory);
+    var connections = try server_mcp_settings.Connections.init(allocator, io, settings, host_directory);
     defer connections.deinit(allocator);
     const mcp_servers = connections.servers;
     const stdio_servers = connections.stdioCount();
@@ -3737,7 +3739,7 @@ test "MCP socket capacity is reserved beside model and Bash descriptors" {
     var requirement = try descriptor_capacity.calculate(3, 2, product_defaults.line_capacity, 10, 3, .requests, false, os.tag);
     const before = requirement;
     try reserveMcpDescriptors(&requirement, 2, 3);
-    const mcp_fds = @import("server_mcp.zig").capacity + 2 * 2 + 3 * 3 + 4;
+    const mcp_fds = @import("server_mcp.zig").capacity + 2 * 2 + 2 + 3 * 3 + 4;
     try std.testing.expectEqual(before.execution + mcp_fds, requirement.execution);
     try std.testing.expectEqual(before.total + mcp_fds, requirement.total);
     try std.testing.expectEqual(before.clients, requirement.clients);
@@ -4252,6 +4254,9 @@ test "SH-53 a dispatch fence records its reason in the Host diagnostics file" {
 }
 
 test "Host startup offers a clashing MCP tool under its prefix and leaves excess tools out" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const built_ins = tools.built_in_tool_set.records.len;
     for ([_]bool{ false, true }) |too_many| {
@@ -4281,6 +4286,7 @@ test "Host startup offers a clashing MCP tool under its prefix and leaves excess
         server.transport.http.token.len = 6;
         var url: [128]u8 = undefined;
         try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+        try server.attach(&mcp_client);
         var servers = [_]server_mcp_settings.Server{server};
         var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
@@ -4299,6 +4305,9 @@ test "Host startup offers a clashing MCP tool under its prefix and leaves excess
 }
 
 test "Host startup projects MCP offers after a changed listing and restart" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const testing = store_module.testing;
     var tmp = std.testing.tmpDir(.{});
@@ -4321,6 +4330,7 @@ test "Host startup projects MCP offers after a changed listing and restart" {
         server.transport.http.token.len = 6;
         var url: [128]u8 = undefined;
         try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+        try server.attach(&mcp_client);
         var servers = [_]server_mcp_settings.Server{server};
         var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
@@ -4345,6 +4355,9 @@ test "Host startup projects MCP offers after a changed listing and restart" {
 }
 
 test "startup publishes every first list in one merge, so a tool moving between servers does not collide with its saved copy" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4371,6 +4384,7 @@ test "startup publishes every first list in one merge, so a tool moving between 
             @memcpy(server.transport.http.token.bytes[0..6], "secret");
             server.transport.http.token.len = 6;
             try server.transport.http.url.set(try std.fmt.bufPrint(url, "http://127.0.0.1:{d}/mcp", .{port}));
+            try server.attach(&mcp_client);
         }
         var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
@@ -4381,6 +4395,9 @@ test "startup publishes every first list in one merge, so a tool moving between 
 }
 
 test "a server that was down at startup is listed by a backoff retry and the next Operation is offered its tools" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const testing = store_module.testing;
     var tmp = std.testing.tmpDir(.{});
@@ -4398,6 +4415,7 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     servers[0].transport.http.token.len = 6;
     var url: [128]u8 = undefined;
     try servers[0].transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{down.port}));
+    try servers[0].attach(&mcp_client);
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
@@ -4409,6 +4427,7 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     try up.start();
     defer up.stop();
     try servers[0].transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{up.port}));
+    try servers[0].attach(&mcp_client);
 
     const retry_at = owner.slots[0].retry_at_ms;
     var publish_failure: ?anyerror = null;

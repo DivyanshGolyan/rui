@@ -432,11 +432,11 @@ pub fn registerCorpusPublication(self: *Sqlite, session: []const u8, position: u
 }
 
 pub fn catchUpCorpus(self: *Sqlite, source: anytype, comptime visit: anytype) !bool {
-    return Corpus.catchUp(self.database, source, visit);
+    return Corpus.catchUp(self, source, visit);
 }
 
 pub fn searchCorpus(self: *Sqlite, source: anytype, comptime visit: anytype, request: *const api.Request, out: *api.Page) !void {
-    return Corpus.search(self.database, source, visit, request, out);
+    return Corpus.search(self, source, visit, request, out);
 }
 
 const Corpus = struct {
@@ -534,9 +534,9 @@ const Corpus = struct {
         progress: Progress,
     };
 
-    fn checkpoint(db: *c.sqlite3) !Checkpoint {
-        const stmt = try sqlite.prepare(db, "SELECT generation,indexed,initial,coalesce((SELECT max(key) FROM corpus_publication),0),field,byte_offset,chunk,skipping,(SELECT meta_value FROM store_meta WHERE meta_key='store_id') FROM corpus_checkpoint WHERE slot=1");
-        defer _ = c.sqlite3_finalize(stmt);
+    fn checkpoint(self: *Sqlite) !Checkpoint {
+        const stmt = try self.cachedStatic("SELECT generation,indexed,initial,coalesce((SELECT max(key) FROM corpus_publication),0),field,byte_offset,chunk,skipping,(SELECT meta_value FROM store_meta WHERE meta_key='store_id') FROM corpus_checkpoint WHERE slot=1");
+        defer sqlite.resetCached(stmt);
         if (!try row(stmt)) return error.CorruptStore;
         var result: Checkpoint = .{ .generation = .{}, .indexed = c.sqlite3_column_int64(stmt, 1), .initial = c.sqlite3_column_int64(stmt, 2), .latest = c.sqlite3_column_int64(stmt, 3), .progress = .{
             .field = std.math.cast(u32, c.sqlite3_column_int64(stmt, 4)) orelse return error.CorruptStore,
@@ -559,8 +559,9 @@ const Corpus = struct {
         return result;
     }
 
-    fn search(db: Database, source: anytype, comptime visit: anytype, request: *const api.Request, out: *api.Page) !void {
-        const current = try checkpoint(db);
+    fn search(self: *Sqlite, source: anytype, comptime visit: anytype, request: *const api.Request, out: *api.Page) !void {
+        const db = self.database;
+        const current = try checkpoint(self);
         var cursor: CursorState = undefined;
         switch (request.*) {
             .start => |*start| {
@@ -627,25 +628,26 @@ const Corpus = struct {
         }
     }
 
-    fn catchUp(db: Database, source: anytype, comptime visit: anytype) !bool {
-        var state = try checkpoint(db);
+    fn catchUp(self: *Sqlite, source: anytype, comptime visit: anytype) !bool {
+        var state = try checkpoint(self);
         if (state.indexed == state.latest) return false;
-        try advanceCorpus(db, source, visit, &state);
+        try advanceCorpus(self, source, visit, &state);
         return state.indexed < state.latest;
     }
 
-    fn advanceCorpus(db: Database, source: anytype, comptime visit: anytype, state: *Checkpoint) !void {
+    fn advanceCorpus(self: *Sqlite, source: anytype, comptime visit: anytype, state: *Checkpoint) !void {
+        const db = self.database;
         const mapping = try pages.Mapped(Indexer).map();
         defer mapping.unmap();
         const indexer = mapping.value;
         try sqlite.exec(db, "BEGIN IMMEDIATE");
         errdefer sqlite.rollback(db);
-        const insert = try sqlite.prepare(db, "INSERT INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
-        defer _ = c.sqlite3_finalize(insert);
+        const insert = try self.cachedStatic("INSERT INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
+        defer sqlite.resetCached(insert);
         indexer.budget = byte_budget;
         for (0..batch_limit) |_| {
             if (state.indexed == state.latest or indexer.budget == 0) break;
-            const item = try nextPublication(db, state.indexed);
+            const item = try nextPublication(self, state.indexed);
             indexer.insert = insert;
             indexer.base_row = item.key * stride;
             indexer.progress = state.progress;
@@ -660,8 +662,8 @@ const Corpus = struct {
             state.indexed = item.key;
             state.progress = .{};
         }
-        const advance = try sqlite.prepare(db, "UPDATE corpus_checkpoint SET indexed=?1,field=?2,byte_offset=?3,chunk=?4,skipping=?5 WHERE slot=1");
-        defer _ = c.sqlite3_finalize(advance);
+        const advance = try self.cachedStatic("UPDATE corpus_checkpoint SET indexed=?1,field=?2,byte_offset=?3,chunk=?4,skipping=?5 WHERE slot=1");
+        defer sqlite.resetCached(advance);
         try sqlite.bindI64(advance, 1, state.indexed);
         try sqlite.bindU64(advance, 2, state.progress.field);
         try sqlite.bindU64(advance, 3, state.progress.offset);
@@ -671,9 +673,9 @@ const Corpus = struct {
         try sqlite.exec(db, "COMMIT");
     }
 
-    fn nextPublication(db: *c.sqlite3, after: i64) !Publication {
-        const stmt = try sqlite.prepare(db, "SELECT key,session_ref,position,kind FROM corpus_publication WHERE key>?1 ORDER BY key LIMIT 1");
-        defer _ = c.sqlite3_finalize(stmt);
+    fn nextPublication(self: *Sqlite, after: i64) !Publication {
+        const stmt = try self.cachedStatic("SELECT key,session_ref,position,kind FROM corpus_publication WHERE key>?1 ORDER BY key LIMIT 1");
+        defer sqlite.resetCached(stmt);
         try sqlite.bindI64(stmt, 1, after);
         if (!try row(stmt)) return error.CorruptStore;
         var item: Publication = .{ .key = c.sqlite3_column_int64(stmt, 0), .session = .{}, .position = try positive(stmt, 2), .kind = try kindAt(stmt, 3) };

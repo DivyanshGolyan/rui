@@ -1,5 +1,6 @@
 const std = @import("std");
 const Exchange = @import("Exchange.zig");
+const Transport = @import("Transport.zig");
 const EventStream = @import("EventStream.zig");
 const post = @import("post.zig");
 const reply = @import("reply.zig");
@@ -22,14 +23,14 @@ event: std.Io.Writer,
 event_buffer: [event_bytes]u8,
 rest: []const u8,
 
-pub fn open(allocator: std.mem.Allocator, target: post.Server, client: post.Client, id: u64) ?*Subscription {
+pub fn open(allocator: std.mem.Allocator, target: Transport.Server, client: post.Client, id: u64) ?*Subscription {
     const self = allocator.create(Subscription) catch return null;
     var writer: std.Io.Writer = .fixed(&self.request);
-    post.writeListen(&writer, target, client, id) catch {
+    const request = post.writeListen(&writer, target.bearer_token, client, id) catch {
         allocator.destroy(self);
         return null;
     };
-    self.exchange.init(target.target, writer.buffered()) catch {
+    self.exchange.init(target, request) catch {
         allocator.destroy(self);
         return null;
     };
@@ -67,7 +68,7 @@ fn next(self: *Subscription) !?listen.Event {
             .waiting => return null,
             .head => |head| {
                 self.status = head.status;
-                const kind = head.field("Content-Type") orelse "";
+                const kind = head.content_type orelse "";
                 self.reading = if (head.status == 200 and std.mem.startsWith(u8, kind, "text/event-stream")) .events else .whole;
             },
             .body => |bytes| switch (self.reading) {

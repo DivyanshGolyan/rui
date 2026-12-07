@@ -247,7 +247,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     try protocol.writeShape(&turn.writer, .{protocol.Hole.decimal}, .{active.attempt.binding.turn_id});
     const call: post.Call = .{
         .name = @import("tools.zig").remoteNameOf(input.runner.mcp.name.slice(), input.runner.mcp.remote_name.slice()),
-        .input_schema = try readContent(active.store, arena, input.runner.mcp.input_schema),
+        .input_schema = if (input.runner.mcp.input_schema) |schema| try readContent(active.store, arena, schema) else @import("tool_record.zig").unavailable(.mcp, .input_schema),
         .arguments = arguments,
         .caller = .{
             .session_id = input.session.slice(),
@@ -320,6 +320,9 @@ test "MCP Host call bound refuses admission before touching the Store" {
 }
 
 test "MCP full output hints follow the frozen Bash offer despite later settings" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const store_testing = store.testing;
     const tools = @import("tools.zig");
     const wire_request = @import("wire_request.zig");
@@ -364,7 +367,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         defer script.stop();
         var url_buffer: [128]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
-        var configs = [_]Server{try Server.testingHttp("docs", url, "t", 10_000)};
+        var configs = [_]Server{try Server.testingHttp(&mcp_client, "docs", url, "t", 10_000)};
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
@@ -415,6 +418,9 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
 }
 
 test "MCP call of a prefixed tool sends the name its server listed" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const store_testing = store.testing;
     const tools = @import("tools.zig");
     const output_retention = @import("output_retention.zig");
@@ -447,7 +453,7 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     defer script.stop();
     var url_buffer: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
-    var configs = [_]Server{try Server.testingHttp("docs", url, "t", 10_000)};
+    var configs = [_]Server{try Server.testingHttp(&mcp_client, "docs", url, "t", 10_000)};
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
@@ -484,6 +490,9 @@ test "MCP call of a prefixed tool sends the name its server listed" {
 }
 
 test "MCP ordinary custody covers preparation failure init failure stop shutdown and settlement failure" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const store_testing = store.testing;
     const tools = @import("tools.zig");
     const output_retention = @import("output_retention.zig");
@@ -508,7 +517,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try store.settleCallsForTesting(&storage, &tmp, model, "calls", &.{.{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
         const selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
-        var configs = [_]Server{try Server.testingHttp("docs", "http://127.0.0.1:1/mcp", "invalid\nheader", 30_000)};
+        var configs = [_]Server{try Server.testingHttp(&mcp_client, "docs", "http://127.0.0.1:1/mcp", "invalid\nheader", 30_000)};
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
@@ -585,7 +594,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
             if (case != .preparation and case != .unavailable) {
                 const active = calls.entries[0].?;
                 try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
-                try std.testing.expectEqual(@as(std.posix.fd_t, -1), active.running.?.fd());
+                try std.testing.expect(!active.running.?.holdsRequest());
                 try std.testing.expectError(error.DispatchPermitConsumed, execution_state.custody.consumeLaunchAuthority(active.attempt.token, .{ .action = active.attempt.binding }, std.Io.Clock.Timestamp.now(host.io, .awake), null));
                 if (case == .shutdown) {
                     _ = host.lifecycle.advance(.stopping);
@@ -614,11 +623,9 @@ const adapter_test_text = @import("mcp/result_text.zig");
 const adapter_test_retention = @import("output_retention.zig");
 const adapter_test_script = @import("mcp/test_server.zig");
 
-fn adapterTestInput(port: u16) Running.Input {
-    var target = @import("http1").request.parseTarget("http://127.0.0.1:1/mcp") catch unreachable;
-    target.port = port;
+fn adapterTestInput(mcp_client: *@import("mcp/Transport.zig"), port: u16) Running.Input {
     return .{
-        .target = .{ .http = .{ .target = target, .bearer_token = "t" } },
+        .target = .{ .http = mcp_client.testingServer(port, "t") catch unreachable },
         .client = .{ .name = "rui", .version = "test" },
         .request = .{ .call = .{
             .name = "search",
@@ -648,6 +655,9 @@ fn adapterTestDrive(running: *Running) !adapter_test_text.Ended {
 }
 
 test "MCP Result renders and retains text across outcomes and frozen offers" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -699,7 +709,7 @@ test "MCP Result renders and retains text across outcomes and frozen offers" {
             var script: adapter_test_script = .{ .reply = wire };
             try script.start();
             defer script.stop();
-            try running.start(gpa, adapterTestInput(script.port), 0);
+            try running.start(gpa, adapterTestInput(&mcp_client, script.port), 0);
             defer running.deinit();
             const ended = try adapterTestDrive(running);
             const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &queue };
@@ -747,6 +757,9 @@ test "MCP Result renders and retains text across outcomes and frozen offers" {
 }
 
 test "MCP Result reports retention refusal without changing success" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const gpa = std.testing.allocator;
     const payload: [adapter_test_text.excerpt_bytes + 1]u8 = @splat('x');
     const wire = adapter_test_script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" ++ payload ++ "\"}]}}");
@@ -783,7 +796,7 @@ test "MCP Result reports retention refusal without changing success" {
         host_parts.attach(&host, undefined);
         var execution_state: execution_owner.Execution = undefined;
         execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
-        try running.start(gpa, adapterTestInput(script.port), 0);
+        try running.start(gpa, adapterTestInput(&mcp_client, script.port), 0);
         defer running.deinit();
         const ended = try adapterTestDrive(running);
         const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &queue };
@@ -802,6 +815,9 @@ test "MCP Result reports retention refusal without changing success" {
 }
 
 test "Running oversized JSON and SSE answers preserve borrowed evidence until release" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -842,7 +858,7 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
             var script: adapter_test_script = .{ .reply = wire.buffered() };
             try script.start();
             defer script.stop();
-            try running.start(gpa, adapterTestInput(script.port), 0);
+            try running.start(gpa, adapterTestInput(&mcp_client, script.port), 0);
             defer running.deinit();
             const ended = try adapterTestDrive(running);
             try std.testing.expectEqual(case.code, adapter_test_text.classify(ended.ended));
@@ -872,7 +888,7 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
             try std.testing.expectEqual(@as(u64, saved.len), used.load(.acquire));
             queue.cleanupAll();
             try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
-            try std.testing.expectEqual(@as(std.posix.fd_t, -1), running.fd());
+            try std.testing.expect(!running.holdsRequest());
             try std.testing.expectEqual(null, running.poll(1));
         }
     }
@@ -1058,12 +1074,15 @@ test "MCP retained response follows the actual delivery outcome" {
 }
 
 test "an MCP call takes its server's background threshold, never included, and an unknown server keeps the Host's" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     var custody = execution.CustodyPool.initialize(&.{});
     const host: action_attempt.Parts = .{ .store = undefined, .lifecycle = undefined, .probes = undefined, .custody = &custody, .background_after_ms = 30_000 };
     var servers = [_]Server{
-        try .testingHttp("default", "http://127.0.0.1:9/mcp", "a", 11),
-        try .testingHttp("never", "http://127.0.0.1:9/mcp", "b", 12),
-        try .testingHttp("slow", "http://127.0.0.1:9/mcp", "c", 13),
+        try .testingHttp(&mcp_client, "default", "http://127.0.0.1:9/mcp", "a", 11),
+        try .testingHttp(&mcp_client, "never", "http://127.0.0.1:9/mcp", "b", 12),
+        try .testingHttp(&mcp_client, "slow", "http://127.0.0.1:9/mcp", "c", 13),
     };
     servers[0].background_after_ms = 30_000;
     servers[1].background_after_ms = null;

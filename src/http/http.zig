@@ -29,7 +29,7 @@ pub const openssl_version = "3.6.5";
 pub const max_url_bytes = url_value.max_url_bytes;
 pub const max_host_bytes = url_value.max_host_bytes;
 pub const max_endpoints = 33;
-pub const max_fields = 16;
+pub const max_fields = 24;
 pub const owned_fields = [_][]const u8{ "content-length", "accept-encoding", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "host" };
 pub const max_field_block_bytes = 64 * 1024;
 pub const stream_window_bytes: u31 = 16 * 1024;
@@ -58,6 +58,10 @@ pub const Trust = tls_client.Trust;
 
 pub const ProtocolRequirement = enum { negotiated, h2_required };
 
+/// What a cleartext (`http://`) origin is spoken to in first: HTTP/2 with prior
+/// knowledge, falling back to HTTP/1.1 when the peer answers in it, or HTTP/1.1 only.
+pub const Cleartext = enum { h2_prior_knowledge, http1 };
+
 pub const Options = struct {
     stream_capacity: u32,
     inactivity_ns: u64,
@@ -66,6 +70,10 @@ pub const Options = struct {
     trust: Trust = .system,
     proxy: ?Proxy = null,
     protocol_requirement: ProtocolRequirement = .negotiated,
+    cleartext: Cleartext = .h2_prior_knowledge,
+    /// False sends each HTTP/1.1 request on its own connection, with `connection: close`:
+    /// a request on a kept-alive connection the peer has just closed may have run or not.
+    http1_reuse: bool = true,
 };
 
 pub const Proxy = struct {
@@ -195,8 +203,14 @@ pub const Stream = extern struct {
         return .{ .cause = rec.cause.?, .request_sent = rec.flags.request_sent };
     }
 
+    /// Bytes in the sink: for a buffer sink, those not yet dropped by `Client.take`.
     pub fn responseLength(self: *const Stream) u64 {
         return recordConst(self).sink_written;
+    }
+
+    /// Whether any request byte has left: from then on the peer may act on it.
+    pub fn requestSent(self: *const Stream) bool {
+        return recordConst(self).flags.request_sent;
     }
 
     pub fn openedConnection(self: *const Stream) bool {
@@ -258,6 +272,12 @@ pub const Client = extern struct {
 
     pub fn cancel(self: *Client, stream: *Stream) void {
         engine(self).cancel(record(stream));
+    }
+
+    /// Drops the first `bytes` of a buffer sink's held response bytes, so a
+    /// stream longer than its buffer can be read as it arrives.
+    pub fn take(self: *Client, stream: *Stream, bytes: usize) void {
+        engine(self).take(record(stream), bytes);
     }
 
     pub fn drive(self: *Client, receiver: anytype) DriveError!void {

@@ -1,12 +1,15 @@
 const std = @import("std");
 const Exchange = @import("Exchange.zig");
-const http1 = @import("http1").request;
+const Transport = @import("Transport.zig");
+const post = @import("post.zig");
 const EventStream = @import("EventStream.zig");
 const reply = @import("reply.zig");
 
 const Request = @This();
 
 pub const Error = Exchange.Error || reply.Invalid || @import("../codecs/json_document.zig").Error || error{
+    OutOfMemory,
+    InvalidRequest,
     AnswerTooLarge,
     NoAnswer,
 };
@@ -30,25 +33,21 @@ stream: EventStream,
 answer: std.Io.Writer,
 overflowed: bool,
 
-pub fn init(self: *Request, target: http1.Target, bytes: []const u8, id: u64, buffer: []u8) error{ LocalFailure, ConnectFailed }!void {
+pub fn init(self: *Request, server: Transport.Server, request: post.Request, id: u64, buffer: []u8) error{ OutOfMemory, InvalidRequest }!void {
     self.id = id;
     self.reading = .head;
     self.stream = .{};
     self.answer = .fixed(buffer);
     self.overflowed = false;
-    try self.exchange.init(target, bytes);
+    try self.exchange.init(server, request);
 }
 
 pub fn deinit(self: *Request) void {
     self.exchange.deinit();
 }
 
-pub fn fd(self: *const Request) std.posix.fd_t {
-    return self.exchange.fd;
-}
-
-pub fn events(self: *const Request) i16 {
-    return self.exchange.events();
+pub fn launched(self: *const Request) bool {
+    return self.exchange.launched();
 }
 
 pub fn requestSent(self: *const Request) bool {
@@ -81,7 +80,7 @@ fn advanceInner(self: *Request) Error!Outcome {
     while (true) {
         switch (try self.exchange.advance()) {
             .waiting => return .waiting,
-            .head => |head| self.reading = switch (reply.reading(head.status, head.field("Content-Type"))) {
+            .head => |head| self.reading = switch (reply.reading(head.status, head.content_type)) {
                 .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
                 .failed => |status| .{ .failed = status },
             },
@@ -145,26 +144,26 @@ fn ended(self: *Request) Error!Outcome {
 
 const Script = @import("test_server.zig");
 
-const post = @import("post.zig");
-
 fn run(script: *Script, buffer: []u8) !Outcome {
     try script.start();
     defer script.stop();
-    var url: [64]u8 = undefined;
-    const target = http1.parseTarget(std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}) catch unreachable) catch unreachable;
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    const server = try transport.testingServer(script.port, "t");
     var bytes: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&bytes);
-    post.writeList(&writer, .{ .target = target, .bearer_token = "t" }, .{ .name = "rui", .version = "test" }, 5, null) catch unreachable;
+    const request = post.writeList(&writer, server.bearer_token, .{ .name = "rui", .version = "test" }, 5, null) catch unreachable;
     const self = std.testing.allocator.create(Request) catch unreachable;
     defer std.testing.allocator.destroy(self);
-    try self.init(target, writer.buffered(), 5, buffer);
+    try self.init(server, request, 5, buffer);
     defer self.deinit();
-    while (true) {
+    for (0..1000) |_| {
         const outcome = try self.advance();
         if (outcome != .waiting) return outcome;
-        var poll_fd = [_]std.c.pollfd{.{ .fd = self.fd(), .events = self.events(), .revents = 0 }};
-        if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
+        transport.wait(10);
     }
+    return error.ConnectionLost;
 }
 
 const tools_result = "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"tools\":[]}}";
@@ -174,7 +173,7 @@ test "a JSON reply is read whole as the answer" {
     var buffer: [256]u8 = undefined;
     const outcome = try run(&script, &buffer);
     try std.testing.expectEqualStrings("{\"tools\":[]}", outcome.answered.result);
-    try std.testing.expect(std.mem.indexOf(u8, script.seen[0..script.seen_len], "\r\nMcp-Method: tools/list\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script.seen[0..script.seen_len], "\r\nmcp-method: tools/list\r\n") != null);
 }
 
 test "a JSON body of only a notification is not an answer" {

@@ -4,6 +4,7 @@ const Connection = @import("Connection.zig");
 const reply = @import("reply.zig");
 const Call = @import("Call.zig");
 const post = @import("post.zig");
+const Transport = @import("Transport.zig");
 const result_text = @import("result_text.zig");
 const output_retention = @import("../output_retention.zig");
 const pages = @import("../os/pages.zig");
@@ -13,7 +14,7 @@ const Running = @This();
 pub const max_answer_bytes = result_text.max_answer_bytes;
 const request_margin = 32 * 1024;
 
-pub const Target = union(enum) { http: post.Server, stdio: *Connection };
+pub const Target = union(enum) { http: Transport.Server, stdio: *Connection };
 
 /// A `tools/call`, or a `tasks/get` or `tasks/cancel` about a task the server holds.
 /// Only a call is a new effect: it is written under the Action dispatch handoff.
@@ -167,12 +168,9 @@ pub fn deinit(self: *Running) void {
     self.scratch = &.{};
 }
 
-pub fn fd(self: *const Running) std.posix.fd_t {
-    return if (self.state == .active and self.channel == .http) self.channel.http.fd() else -1;
-}
-
-pub fn events(self: *const Running) i16 {
-    return if (self.state == .active and self.channel == .http) self.channel.http.events() else 0;
+/// Whether an HTTP request is still held open for this call.
+pub fn holdsRequest(self: *const Running) bool {
+    return self.state == .active and self.channel == .http;
 }
 
 fn ready(descriptor: std.posix.pollfd) bool {
@@ -184,7 +182,7 @@ fn ready(descriptor: std.posix.pollfd) bool {
 pub fn mayWrite(self: *const Running) bool {
     if (self.state != .active or self.task != null) return false;
     return switch (self.channel) {
-        .http => |*http| !http.requestSent() and ready(.{ .fd = http.fd(), .events = http.events(), .revents = 0 }),
+        .http => |*http| !http.launched(),
         .stdio => |stream| stream.connection.mayAdvanceCall(stream.id) and ready(stream.connection.pollfds()[0]),
     };
 }
@@ -208,11 +206,10 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     const cause: Cause = if (trigger == .stop) .stop else if (now_ms >= self.deadline_ms) .timeout else .arrival;
     switch (self.channel) {
         .http => |*http| {
-            const sent = http.requestSent();
-            if (cause != .arrival) return self.deliveryLoss(cause, sent, error.ConnectionLost);
+            if (cause != .arrival) return self.deliveryLoss(cause, http.requestSent(), error.ConnectionLost);
             // A task request is no new effect, so it is written without the dispatch handoff.
             const may_send = trigger == .write or self.task != null;
-            if (!may_send and (!sent or !ready(.{ .fd = http.fd(), .events = http.events(), .revents = 0 }))) return .waiting;
+            if (!may_send and !http.launched()) return .waiting;
             const answer = http.advance() catch |err| return if (err == error.AnswerTooLarge)
                 self.finishReply(http.answerPrefix(), .oversized)
             else
@@ -277,13 +274,15 @@ fn finish(self: *Running, ending: Ended) Step {
 
 test "EXR-118 a call dropped while active is released: the peer sees it close and the stream is done" {
     const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
     var script: Script = .{ .reply = "", .hold_reply = true };
     try script.start();
     defer script.stop();
     {
-        try running.start(gpa, testInput(script.port), 0);
+        try running.start(gpa, testInput(transport, script.port), 0);
         defer running.deinit();
         const Sent = struct {
             running: *Running,
@@ -297,16 +296,17 @@ test "EXR-118 a call dropped while active is released: the peer sees it close an
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &sent, Sent.check);
     }
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &script.connection_closed, test_poll.isSet);
-    try std.testing.expectEqual(@as(std.posix.fd_t, -1), running.fd());
-    try std.testing.expectEqual(@as(i16, 0), running.events());
+    try std.testing.expect(!running.holdsRequest());
     try std.testing.expectEqual(null, running.poll(1));
 }
 
 test "EXR-118 a start that failed before sending is dropped unpolled without leaking its buffers" {
     const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
-    var input = testInput(1);
+    var input = testInput(transport, 1);
     const huge = try gpa.alloc(u8, request_margin * 2);
     defer gpa.free(huge);
     @memset(huge, 's');
@@ -318,14 +318,23 @@ test "EXR-118 a start that failed before sending is dropped unpolled without lea
 }
 
 const Script = @import("test_server.zig");
-const http1 = @import("http1").request;
 const test_poll = @import("test_poll");
 
-fn testInput(port: u16) Input {
-    var target = http1.parseTarget("http://127.0.0.1:1/mcp") catch unreachable;
-    target.port = port;
+fn testTransport() !*Transport {
+    const transport = try std.testing.allocator.create(Transport);
+    errdefer std.testing.allocator.destroy(transport);
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    return transport;
+}
+
+fn freeTransport(transport: *Transport) void {
+    transport.deinit();
+    std.testing.allocator.destroy(transport);
+}
+
+fn testInput(transport: *Transport, port: u16) Input {
     return .{
-        .target = .{ .http = .{ .target = target, .bearer_token = "t" } },
+        .target = .{ .http = transport.testingServer(port, "t") catch unreachable },
         .client = .{ .name = "rui", .version = "test" },
         .request = .{ .call = .{
             .name = "search",
@@ -371,26 +380,29 @@ test "Running resolves socket replies and a peer closing after the request" {
         .{ .reply = "", .code = .indeterminate },
     };
     const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
     for (cases) |case| {
         var script: Script = .{ .reply = case.reply };
         try script.start();
         defer script.stop();
-        try running.start(gpa, testInput(script.port), 0);
+        try running.start(gpa, testInput(transport, script.port), 0);
         defer running.deinit();
         const ended = try drive(running);
         try std.testing.expectEqual(case.code, result_text.classify(ended.ended));
         try std.testing.expectEqualStrings("test", ended.server_name);
         try std.testing.expectEqual(@as(usize, max_answer_bytes), running.answer.len);
         try std.testing.expectEqual(null, running.poll(1));
-        try std.testing.expectEqual(@as(std.posix.fd_t, -1), running.fd());
-        try std.testing.expectEqual(@as(i16, 0), running.events());
+        try std.testing.expect(!running.holdsRequest());
     }
 }
 
 test "Running asks an HTTP server about its task without the dispatch handoff and reads the answer as the task's state" {
     const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
     const Case = struct { method: @import("message.zig").Task.Method, reply: []const u8, code: result_text.Code };
@@ -403,7 +415,7 @@ test "Running asks an HTTP server about its task without the dispatch handoff an
         var script: Script = .{ .reply = case.reply };
         try script.start();
         defer script.stop();
-        var input = testInput(script.port);
+        var input = testInput(transport, script.port);
         input.request = .{ .task = .{ .method = case.method, .task_id = "t-1" } };
         try running.start(gpa, input, 0);
         defer running.deinit();
@@ -418,23 +430,27 @@ test "Running asks an HTTP server about its task without the dispatch handoff an
 
 test "Running reports nothing listening as not run and expired unsent calls as not run" {
     const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
     const port = try @import("../socket_fixture.zig").refusedPort();
-    try running.start(gpa, testInput(port), 0);
+    try running.start(gpa, testInput(transport, port), 0);
     defer running.deinit();
     try std.testing.expectEqual(result_text.Code.spawn_failed, result_text.classify((try drive(running)).ended));
     running.deinit();
-    try running.start(gpa, testInput(port), 10);
+    try running.start(gpa, testInput(transport, port), 10);
     try std.testing.expectEqual(@as(u64, 600_010), running.deadlineMs());
     try std.testing.expectEqual(result_text.Code.spawn_failed, result_text.classify(running.poll(running.deadlineMs()).?.ended));
 }
 
 test "Running records request preparation failures for the service path" {
     const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
-    var input = testInput(1);
+    var input = testInput(transport, 1);
     const huge = try gpa.alloc(u8, request_margin * 2);
     defer gpa.free(huge);
     @memset(huge, 's');
@@ -448,12 +464,14 @@ test "Running records request preparation failures for the service path" {
 
 test "Running deadline cancels a sent call and the holding peer observes close" {
     const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
     var script: Script = .{ .reply = "", .hold_reply = true };
     try script.start();
     defer script.stop();
-    try running.start(gpa, testInput(script.port), 0);
+    try running.start(gpa, testInput(transport, script.port), 0);
     defer running.deinit();
     const Sent = struct {
         running: *Running,
@@ -473,9 +491,11 @@ test "Running deadline cancels a sent call and the holding peer observes close" 
 }
 
 fn allocationFailureCase(gpa: Allocator) !void {
+    const transport = try testTransport();
+    defer freeTransport(transport);
     const running = try std.testing.allocator.create(Running);
     defer std.testing.allocator.destroy(running);
-    try running.start(gpa, testInput(1), 0);
+    try running.start(gpa, testInput(transport, 1), 0);
     defer running.deinit();
 }
 
@@ -485,6 +505,8 @@ test "Running start releases partial allocations on every OOM" {
 
 test "Running oversized JSON and SSE answers preserve borrowed evidence until release" {
     const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
     const response = try gpa.alloc(u8, max_answer_bytes + 1024);
@@ -511,7 +533,7 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
             var script: Script = .{ .reply = wire.buffered() };
             try script.start();
             defer script.stop();
-            try running.start(gpa, testInput(script.port), 0);
+            try running.start(gpa, testInput(transport, script.port), 0);
             defer running.deinit();
             const ended = try drive(running);
             try std.testing.expectEqual(case.code, result_text.classify(ended.ended));
@@ -522,7 +544,7 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
             try std.testing.expect(std.mem.indexOf(u8, answer.bytes, case.prefix) != null);
             try std.testing.expect(answer.bytes.len > result_text.excerpt_bytes);
             try std.testing.expectEqual(@as(usize, max_answer_bytes), running.answer.len);
-            try std.testing.expectEqual(@as(std.posix.fd_t, -1), running.fd());
+            try std.testing.expect(!running.holdsRequest());
             try std.testing.expectEqual(null, running.poll(1));
         }
     }
