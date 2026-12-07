@@ -511,7 +511,7 @@ def host_arguments(store, endpoint, *extra, accelerated_retries=True, call_ceili
         "--store",
         str(store),
     ]
-    if call_ceiling is not None:
+    if call_ceiling is not None and "--test-call-ceiling" not in explicit:
         args += ["--test-call-ceiling", str(call_ceiling)]
     if endpoint is None and "--settings" not in explicit:
         args += ["--set", "providers={}"]

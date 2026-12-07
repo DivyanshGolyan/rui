@@ -136,7 +136,7 @@ def start_host(store, endpoint=None, *extra, call_ceiling=2, observations=None, 
         "--store",
         str(store),
     ]
-    if call_ceiling is not None:
+    if call_ceiling is not None and "--test-call-ceiling" not in {str(argument) for argument in extra}:
         args += ["--test-call-ceiling", str(call_ceiling)]
     required = {"execution": "unavailable"}
     if endpoint is not None:
