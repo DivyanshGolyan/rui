@@ -1196,7 +1196,7 @@ test "a web search that names many targets serves the first eight, keeps up to s
     }.run);
 }
 
-test "a hosted search whose saved facts cannot have come from a settlement reads as a corrupt Store" {
+test "a hosted search whose saved facts cannot have come from a settlement reads as a damaged Session, and the Store stays open" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Corruption = struct { name: []const u8, sql: [:0]const u8, count: ?u64 = null };
@@ -1234,10 +1234,11 @@ test "a hosted search whose saved facts cannot have come from a settlement reads
                 if (mutation.count) |count| {
                     try store_testing.withoutForeignKeys(&storage, mutation.sql, .{count});
                 } else try store_testing.withoutForeignKeys(&storage, mutation.sql, .{});
-                std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward })) catch |err| {
+                std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward })) catch |err| {
                     std.debug.print("corruption not refused: {s}\n", .{mutation.name});
                     return err;
                 };
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);
