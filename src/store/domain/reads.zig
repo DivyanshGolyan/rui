@@ -2072,7 +2072,7 @@ pub const ActivityBody = union(enum) {
 pub fn openActivityBody(a: *ReadAccess, request: *const activity_read.ReadActivityContent) !ActivityBody {
     var guard: activity_sequence_guard.Result = undefined;
     a.read(activity_sequence_guard, .{ .session = request.session.slice() }, &guard);
-    a.run() catch |err| return if (err == error.StatementFailed) error.CorruptStore else err;
+    try a.run();
     if (guard != null) return error.CorruptStore;
     var item: activity_facts.Item = undefined;
     var projection: ItemProjection = undefined;
