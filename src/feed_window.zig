@@ -50,7 +50,7 @@ pub const byte_capacity = 65 * 1024;
 /// Open tool rows (one owner of the open-set type: tool_fold.Folds).
 pub const Opened = tool_fold.Folds(Key);
 
-pub const RetryOffer = struct { turn: u64, offer: u64 };
+pub const RetryOffer = @import("session_work.zig").RetryOffer;
 
 /// A click on a fold: a group's header toggles the group, a step row toggles that step's detail.
 pub const FoldHit = union(enum) { group: Key, step: Key };

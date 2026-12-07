@@ -159,7 +159,30 @@ pub const Work = struct {
     operation: ?u64 = null,
     first_action: ?u64 = null,
     actions: Actions = .{},
+
+    pub const idle: Work = .{ .state = .{ .idle = .{ .since = 0 } } };
+
+    /// The action this Session waits on before it goes on, if any.
+    pub fn awaited(self: *const Work) ?u64 {
+        return self.first_action;
+    }
+
+    /// The retry the Host offers, with the Turn it retries; none unless both are known.
+    pub fn retry(self: *const Work) ?RetryOffer {
+        return .{ .turn = self.turn orelse return null, .offer = self.actions.retry_offer orelse return null };
+    }
+
+    pub fn stoppable(self: *const Work) bool {
+        return self.actions.stop;
+    }
+
+    /// The state as a viewer sees it at now_ms: a retry whose time has come is pending.
+    pub fn shown(self: *const Work, now_ms: u64) WorkState {
+        return self.state.asOf(now_ms);
+    }
 };
+
+pub const RetryOffer = struct { turn: u64, offer: u64 };
 
 pub const Actions = struct {
     stop: bool = false,
@@ -799,4 +822,24 @@ test "actions cover proposal and stopping combinations" {
             try std.testing.expectEqual(decision, work.actions.decide);
         }
     }
+}
+
+test "a viewer is offered a retry only when the Host names both the offer and its Turn" {
+    const cases = [_]struct { turn: ?u64, offer: ?u64, retry: ?RetryOffer }{
+        .{ .turn = null, .offer = null, .retry = null },
+        .{ .turn = 7, .offer = null, .retry = null },
+        .{ .turn = null, .offer = 91, .retry = null },
+        .{ .turn = 7, .offer = 91, .retry = .{ .turn = 7, .offer = 91 } },
+    };
+    for (cases) |case| {
+        const work: Work = .{ .state = .{ .failed = .{ .since = 1, .code = .{}, .resets_at = null } }, .turn = case.turn, .actions = .{ .retry_offer = case.offer } };
+        try std.testing.expectEqual(case.retry, work.retry());
+    }
+}
+
+test "a viewer sees a retry whose time has come as pending, and every other state as it is" {
+    const retrying: Work = .{ .state = .{ .retrying = .{ .since = 1, .due_at_ms = 5_000, .cause = .{}, .attempt = 1 } } };
+    try std.testing.expectEqual(Kind.retrying, std.meta.activeTag(retrying.shown(4_999)));
+    try std.testing.expectEqual(Kind.pending, std.meta.activeTag(retrying.shown(5_000)));
+    try std.testing.expectEqual(Kind.idle, std.meta.activeTag(Work.idle.shown(5_000)));
 }
