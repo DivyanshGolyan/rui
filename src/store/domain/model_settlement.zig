@@ -1116,7 +1116,8 @@ pub const Batch = struct {
 fn recordImport(record: *const OutputMetadataRecord) ?content_domain.Import {
     const length: u64, const private = switch (record.tag) {
         .part => switch (record.part_kind) {
-            .summary_text, .reasoning_text => .{ record.decoded_length, true },
+            // Readable reasoning is public, like an answer (#1656); its encrypted form stays in the private extras.
+            .summary_text, .reasoning_text => .{ record.decoded_length, false },
             .opaque_block, .output_text, .refusal => return null,
         },
         .extras => .{ record.decoded_length, true },
