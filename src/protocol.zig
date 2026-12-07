@@ -2690,6 +2690,20 @@ pub const MessageInputJson = struct {
 };
 
 /// A Message's input a database team may have deleted (#2371): a MessageInput, or `{"type":"unavailable"}`.
+/// Text a database team may have deleted (#2371), such as a Message's answer: text, or `{"type":"unavailable"}`.
+pub const AvailableTextJson = struct {
+    value: ?content_value.Reference,
+
+    pub const openapi_name = "AvailableText";
+    pub const openapi_shapes = .{ ContentValueJson.text_shape, AvailableContentJson.unavailable_shape };
+    pub const max_json_bytes = maxShapeBytes(openapi_shapes);
+
+    pub fn writeJson(self: *const AvailableTextJson, out: *std.Io.Writer) !void {
+        if (self.value) |reference| return writeShape(out, ContentValueJson.text_shape, .{ reference.length, reference.digest });
+        try writeShape(out, AvailableContentJson.unavailable_shape, .{});
+    }
+};
+
 pub const AvailableMessageInputJson = struct {
     value: content_value.Available,
 
@@ -3014,7 +3028,7 @@ pub const command_observation_reply = struct {
     pub const state = .{ ",\"state\":\"", Hole{ .tag = MessageRequestState }, "\"" };
     pub const queue = .{ ",\"queue\":{\"admission\":\"", Hole.decimal, "\",\"admitted_at\":\"", Hole.decimal, "\"}" };
     pub const binding = .{ ",\"binding\":{\"turn\":\"", Hole.decimal, "\",\"operation\":\"", Hole.decimal, "\",\"attempt\":\"", Hole.decimal, "\"}" };
-    pub const completed = .{ ",\"result\":{\"status\":\"completed\",\"text\":", Hole{ .json = AvailableContentJson }, "}" };
+    pub const completed = .{ ",\"result\":{\"status\":\"completed\",\"text\":", Hole{ .json = AvailableTextJson }, "}" };
     pub const cancelled = .{ ",\"result\":{\"status\":\"cancelled\",\"code\":", Hole{ .string = max_code_bytes }, "}" };
     pub const failed = .{ ",\"result\":{\"status\":\"failed\",\"code\":", Hole{ .string = max_code_bytes }, "}" };
     pub const work_base = .{ ",\"work\":{\"state\":", Hole{ .json = WorkStateJson }, ",\"first_action\":", Hole.optional_id };

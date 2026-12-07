@@ -225,7 +225,7 @@ pub fn renderFullCommandObservation(
             };
             if (binding) |bound| try response.appendShape(shapes.binding, .{ bound.turn_id, bound.operation_id, bound.attempt_ordinal });
             switch (accepted.state) {
-                .completed => |value| try response.appendShape(shapes.completed, .{protocol.AvailableContentJson{ .value = if (value.answer) |answer| .{ .value = .{ .text = .{ .length = answer.length, .digest = answer.digest } } } else .unavailable }}),
+                .completed => |value| try response.appendShape(shapes.completed, .{protocol.AvailableTextJson{ .value = if (value.answer) |answer| .{ .length = answer.length, .digest = answer.digest } else null }}),
                 .cancelled => |value| try response.appendShape(shapes.cancelled, .{value.code.slice()}),
                 .excluded => |value| try response.appendShape(shapes.cancelled, .{value.code.slice()}),
                 .failed => |value| try response.appendShape(shapes.failed, .{value.code.slice()}),

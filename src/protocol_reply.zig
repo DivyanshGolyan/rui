@@ -1879,9 +1879,9 @@ pub const CommandObservation = struct {
             }
             if (result.text) |text| {
                 try writer.writeAll(",\"text\":");
-                try (protocol.AvailableContentJson{ .value = switch (text) {
-                    .text => |found| .{ .value = .{ .text = .{ .length = found.bytes, .digest = found.digest } } },
-                    .unavailable => .unavailable,
+                try (protocol.AvailableTextJson{ .value = switch (text) {
+                    .text => |found| .{ .length = found.bytes, .digest = found.digest },
+                    .unavailable => null,
                 } }).writeJson(writer);
             }
             try writer.writeByte('}');
@@ -1940,7 +1940,7 @@ pub const CommandObservation = struct {
         const universe = comptime shapes ++ .{ protocol.error_reply, protocol.session_pin_reply.accepted };
         const JsonTypes = struct {
             pub fn Type(comptime T: type) type {
-                if (T == protocol.AvailableContentJson or T == protocol.AvailableMessageInputJson) return JsonAvailableContent;
+                if (T == protocol.AvailableContentJson or T == protocol.AvailableMessageInputJson or T == protocol.AvailableTextJson) return JsonAvailableContent;
                 if (T == protocol.WorkStateJson) return JsonWorkState;
                 if (T == protocol.WorkActionsJson) return JsonWorkActions;
                 if (T == protocol.MessageRecoveryJson) return JsonMessageRecovery;

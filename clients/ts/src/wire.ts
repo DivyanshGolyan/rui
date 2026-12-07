@@ -1104,6 +1104,15 @@ export interface components {
             /** @constant */
             type: "unavailable";
         };
+        AvailableText: {
+            /** @constant */
+            type: "text";
+            bytes: components["schemas"]["Decimal"];
+            sha256: string;
+        } | {
+            /** @constant */
+            type: "unavailable";
+        };
         CallActivity: {
             total: components["schemas"]["Decimal"];
             entries: {
@@ -2389,7 +2398,7 @@ export interface components {
                 result: {
                     /** @constant */
                     status: "completed";
-                    text: components["schemas"]["AvailableContent"];
+                    text: components["schemas"]["AvailableText"];
                 };
             };
         } | {
@@ -2421,7 +2430,7 @@ export interface components {
                 result: {
                     /** @constant */
                     status: "completed";
-                    text: components["schemas"]["AvailableContent"];
+                    text: components["schemas"]["AvailableText"];
                 };
                 recovery: components["schemas"]["MessageRecoveryJson"];
             };

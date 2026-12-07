@@ -4372,6 +4372,43 @@
           }
         ]
       },
+      "AvailableText": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "text"
+              },
+              "bytes": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "type",
+              "bytes",
+              "sha256"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
       "CallActivity": {
         "type": "object",
         "properties": {
@@ -10326,7 +10363,7 @@
                             "const": "completed"
                           },
                           "text": {
-                            "$ref": "#/components/schemas/AvailableContent"
+                            "$ref": "#/components/schemas/AvailableText"
                           }
                         },
                         "required": [
@@ -10451,7 +10488,7 @@
                             "const": "completed"
                           },
                           "text": {
-                            "$ref": "#/components/schemas/AvailableContent"
+                            "$ref": "#/components/schemas/AvailableText"
                           }
                         },
                         "required": [
