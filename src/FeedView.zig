@@ -17,6 +17,7 @@ const PendingText = @import("TerminalText.zig");
 const Caps = @import("terminal.zig").Caps;
 const style = @import("widget_style.zig");
 const display_text = @import("display_text.zig");
+const image_tiles = @import("image_tiles.zig");
 const Reveal = @import("message_reveal.zig").Reveal(resident.Key);
 
 pub const Props = struct {
@@ -25,6 +26,7 @@ pub const Props = struct {
     message_note: ?resident.MessageNote = null,
     tail: ?vxfw.Widget = null,
     retry: ?resident.RetryOffer = null,
+    thumbnails: ?Thumbnails = null,
 };
 
 const Look = struct {
@@ -400,6 +402,81 @@ fn linkHit(self: *const Self, at: Cell) ?LinkClick.Hit {
     return null;
 }
 
+/// The terminal thumbnail of a shown image by its digest, null while it has none; the feed holds no upload state of its own.
+pub const Thumbnails = struct {
+    userdata: *anyopaque,
+    at: *const fn (*anyopaque, [32]u8) ?vaxis.Image,
+};
+
+/// The images a sent message's row shows, found by its first line's offset.
+fn imagesAt(self: *const Self, offset: usize) ?resident.Images {
+    for (self.window.entries[0..self.window.count]) |entry| {
+        if (entry.offset == offset) return entry.images;
+    }
+    return null;
+}
+
+/// Whether `band` holds a history band's rows whose positions are all on screen: row 1 of the message at `offset`, then rows 2 and on.
+fn bandOnScreen(band: []const ?viewport.Position, offset: usize) bool {
+    if (band.len < image_tiles.band_rows) return false;
+    for (band[0..image_tiles.band_rows], 0..) |slot, index| {
+        const at = slot orelse return false;
+        if (at.offset != offset or at.row != @as(u16, @intCast(index + 1))) return false;
+    }
+    return true;
+}
+
+/// Draws each sent message's image tiles over its history band, one sub-surface per tile, when the whole band is on screen.
+/// A band cut by the top or bottom edge stays blank; a tile whose thumbnail is not yet known leaves its columns blank.
+fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.mem.Allocator.Error!void {
+    const thumbnails = self.props.thumbnails orelse return;
+    const cell = ctx.cell_size;
+    if (cell.width == 0 or cell.height == 0 or self.size.width == 0 or self.size.height == 0) return;
+    const rows = try ctx.arena.alloc(?viewport.Position, self.size.height);
+    @memset(rows, null);
+    var iterator = self.laidRows();
+    for (rows) |*slot| slot.* = iterator.next() orelse break;
+    const text = viewport.box(self.layout().width, viewport.bubble_text_width).text;
+    var tiles: std.ArrayList(vxfw.SubSurface) = .empty;
+    for (rows, 0..) |first, r| {
+        const at = first orelse continue;
+        if (at.row != 1 or !self.window.document.tiled(at.offset) or !bandOnScreen(rows[r..], at.offset)) continue;
+        const images = self.imagesAt(at.offset) orelse continue;
+        const held = images.slice();
+        if (held.len == 0) continue;
+        var widths: [resident.max_row_images]u16 = undefined;
+        for (held, 0..) |image, index| widths[index] = image_tiles.tileSize(image.media.width, image.media.height, cell).width;
+        const shown = image_tiles.tilesShown(widths[0..held.len], images.total, text.width);
+        var column: u16 = text.x;
+        for (held[0..shown]) |image| {
+            const size = image_tiles.tileSize(image.media.width, image.media.height, cell);
+            defer column += size.width + image_tiles.tile_gap;
+            const thumbnail = thumbnails.at(thumbnails.userdata, image.digest) orelse continue;
+            const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
+            placement.* = .{ .img_id = thumbnail.id, .options = .{ .size = .{ .cols = size.width, .rows = size.height } } };
+            const tile = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
+            @memset(tile.buffer, .{ .style = self.look.style });
+            tile.writeCell(0, 0, .{ .image = placement, .style = self.look.style });
+            try tiles.append(ctx.arena, .{ .origin = .{ .row = @intCast(r), .col = column }, .surface = tile, .z_index = 1 });
+        }
+        if (shown < images.total) {
+            const more = try std.fmt.allocPrint(ctx.arena, "+{d}", .{images.total - shown});
+            for (more, 0..) |_, index| {
+                const x = column + index;
+                if (x >= @as(usize, surface.size.width)) break;
+                const cell_at = &surface.buffer[(r + 1) * surface.size.width + x];
+                cell_at.char = .{ .grapheme = more[index .. index + 1], .width = 1 };
+                cell_at.style.fg = self.look.quiet.fg;
+            }
+        }
+    }
+    if (tiles.items.len == 0) return;
+    const merged = try ctx.arena.alloc(vxfw.SubSurface, surface.children.len + tiles.items.len);
+    @memcpy(merged[0..surface.children.len], surface.children);
+    @memcpy(merged[surface.children.len..], tiles.items);
+    surface.children = merged;
+}
+
 fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void {
     const handler = self.handler orelse return;
     if (handler.on_external == null or surface.size.width == 0) return;
@@ -708,6 +785,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             }
         }
     }
+    try self.drawnTiles(ctx, &surface);
     try self.drawnLinks(ctx.arena, surface);
     try self.drawnRetry(ctx.arena, surface);
     try self.drawHover(ctx, surface);
@@ -2651,6 +2729,81 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
             }
         }
     };
+}
+
+/// One frame drawn at `cell` pixels per cell, so tiles are sized; testFrame passes an unknown cell.
+fn testFrameCell(self: *Self, arena: std.mem.Allocator, width: u16, height: u16, cell: vxfw.Size) !vxfw.Surface {
+    vxfw.DrawContext.init(.unicode);
+    return self.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = cell });
+}
+
+/// Every digest's thumbnail is the same image, id 7, so a tile is a child whose placement carries that id.
+const TestThumbnails = struct {
+    fn at(_: *anyopaque, _: [32]u8) ?vaxis.Image {
+        return vaxis.Image.init(7, 4, 3);
+    }
+};
+
+test "tiles draw only when the whole band is on screen" {
+    // The feed is bottom-anchored: a tiled "short" message is 8 rows (cap, 4 band rows, text, cap, blank), so its band's first row is at height - 7.
+    // A band whose first row is above the top edge is cut, and stays blank; the tile is 8x3 cells for a 4x3 pixel image at 10x20 cells.
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
+    try document.prepare();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var images: resident.Images = .{};
+    images.add(.{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    images.total = 1;
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document), .images = images }});
+    var anchor: Feed = .{};
+    var none: u8 = 0;
+    var view: Self = .{ .window = window, .anchor = &anchor };
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .none }, .thumbnails = .{ .userdata = &none, .at = TestThumbnails.at } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (1..12) |height| {
+        const frame = try testFrameCell(&view, arena.allocator(), 80, @intCast(height), .{ .width = 10, .height = 20 });
+        if (height < 7) {
+            try std.testing.expectEqual(@as(usize, 0), frame.children.len);
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 1), frame.children.len);
+        const tile = frame.children[0];
+        try std.testing.expectEqual(@as(u16, @intCast(height - 7)), tile.origin.row);
+        try std.testing.expectEqual(@as(u16, 22), tile.origin.col);
+        try std.testing.expectEqual(@as(u16, 8), tile.surface.size.width);
+        try std.testing.expectEqual(@as(u16, 3), tile.surface.size.height);
+        try std.testing.expectEqual(@as(u32, 7), tile.surface.buffer[0].image.?.img_id);
+    }
+}
+
+test "tiles past the room show whole tiles and a +N in the row beside them" {
+    // Six 8-cell tiles at 22, 33, 44 and 55 leave 56 cells for the bubble's text, so only four fit beside "+2" at column 66.
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
+    try document.prepare();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var images: resident.Images = .{};
+    for (0..6) |index| images.add(.{ .digest = @splat(@intCast(index + 1)), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    images.total = 6;
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document), .images = images }});
+    var anchor: Feed = .{};
+    var none: u8 = 0;
+    var view: Self = .{ .window = window, .anchor = &anchor };
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .none }, .thumbnails = .{ .userdata = &none, .at = TestThumbnails.at } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const frame = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
+    try std.testing.expectEqual(@as(usize, 4), frame.children.len);
+    for (frame.children, [_]u16{ 22, 33, 44, 55 }) |tile, col| {
+        try std.testing.expectEqual(@as(u16, 1), tile.origin.row);
+        try std.testing.expectEqual(col, tile.origin.col);
+    }
+    try std.testing.expectEqualStrings("+", testCell(frame, 2, 66));
+    try std.testing.expectEqualStrings("2", testCell(frame, 2, 67));
+    try std.testing.expectEqualStrings(" ", testCell(frame, 2, 65));
 }
 
 fn activityGap() !void {

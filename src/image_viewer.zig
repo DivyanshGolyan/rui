@@ -1,8 +1,6 @@
 //! The draft's image viewer: which held image it shows, and what each of its keys does. The draft owns the images; the
 //! viewer holds only the place of the one it shows, so a removal here and the draft's own count cannot disagree.
 const std = @import("std");
-const vaxis = @import("vaxis");
-const vxfw = vaxis.vxfw;
 
 pub const Key = enum { previous, next, remove, close };
 
@@ -25,22 +23,6 @@ pub fn step(at: usize, count: usize, key: Key) Outcome {
 pub fn shown(viewing: ?usize, count: usize) ?usize {
     const at = viewing orelse return null;
     return if (at < count) at else null;
-}
-
-/// The cells `image` takes inside `slot` cells, keeping its shape, given the terminal's `cell` size in pixels.
-pub fn fitted(image: vaxis.Image, cell: vxfw.Size, slot: vxfw.Size) vxfw.Size {
-    std.debug.assert(cell.width != 0 and cell.height != 0 and slot.width != 0 and slot.height != 0);
-    const cell_width: f64 = @floatFromInt(cell.width);
-    const cell_height: f64 = @floatFromInt(cell.height);
-    const width: f64 = @floatFromInt(@max(1, image.width));
-    const height: f64 = @floatFromInt(@max(1, image.height));
-    const slot_cols: f64 = @floatFromInt(slot.width);
-    const slot_rows: f64 = @floatFromInt(slot.height);
-    const scale = @min(slot_cols * cell_width / width, slot_rows * cell_height / height);
-    return .{
-        .width = @intFromFloat(std.math.clamp(@round(width * scale / cell_width), 1, slot_cols)),
-        .height = @intFromFloat(std.math.clamp(@round(height * scale / cell_height), 1, slot_rows)),
-    };
 }
 
 test "the viewer's keys move between held images, stop at the ends, remove in place and close on the last" {

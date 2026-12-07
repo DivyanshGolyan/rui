@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Caps = @import("terminal.zig").Caps;
 const Dialog = @import("Dialog.zig");
+const image_tiles = @import("image_tiles.zig");
 const image_viewer = @import("image_viewer.zig");
 const Self = @This();
 
@@ -40,7 +41,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (room.width != 0 and room.height != 0) {
         if (self.props.image != null and ctx.cell_size.width != 0 and ctx.cell_size.height != 0) {
             const image = self.props.image.?;
-            const fit = image_viewer.fitted(image, ctx.cell_size, room);
+            const fit = image_tiles.fitted(image.width, image.height, ctx.cell_size, room);
             const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
             placement.* = .{ .img_id = image.id, .options = .{ .size = .{ .cols = fit.width, .rows = fit.height } } };
             content.writeCell((room.width - fit.width) / 2, (room.height - fit.height) / 2, .{ .image = placement, .style = look.ground });

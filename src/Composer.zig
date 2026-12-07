@@ -319,11 +319,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         var widths: [max_tiles]u16 = undefined;
         const candidates = @min(self.images, max_tiles);
         for (widths[0..candidates], 0..) |*cols, index| cols.* = tileWidth(self.thumbnailAt(index), index + 1, ctx.cell_size);
-        const tiles = tilesShown(widths[0..candidates], self.images, inner);
+        const tiles = image_tiles.tilesShown(widths[0..candidates], self.images, inner);
         var column: u16 = side;
         for (0..tiles) |index| {
             if (self.thumbnailAt(index)) |image| {
-                const size = fitted(image, ctx.cell_size);
+                const size = image_tiles.tileSize(image.width, image.height, ctx.cell_size);
                 const opener = &self.openers[index];
                 opener.composer = self;
                 opener.index = index;
@@ -396,33 +396,13 @@ fn thumbnailAt(self: *const Self, index: usize) ?vaxis.Image {
 
 /// Rows a tile takes above the typing rows.
 const thumbnail_rows = image_tiles.thumbnail_rows;
-/// The most columns a tile's thumbnail may take.
-const tile_cols = image_tiles.tile_cols;
 /// Columns after a tile's image: its ✕ and two cells of ground.
 const tile_gap = image_tiles.tile_gap;
 
 /// The columns a tile's image takes: the fitted thumbnail, or the label of image `number` when it has none.
 fn tileWidth(thumbnail: ?vaxis.Image, number: usize, cell: vxfw.Size) u16 {
     const image = thumbnail orelse return @intCast(labelWidth(number));
-    return fitted(image, cell).width;
-}
-
-/// How many whole tiles fit in `room` cells, leaving room for "+N" when some of the `total` held images do not fit; at least one.
-/// `widths` are the first tiles in paste order, so it is no longer than `total`.
-fn tilesShown(widths: []const u16, total: usize, room: usize) usize {
-    var shown = widths.len;
-    while (shown > 1) : (shown -= 1) {
-        var used: usize = 0;
-        for (widths[0..shown]) |cols| used += cols + tile_gap;
-        const needed = if (shown == total) used - (tile_gap - 1) else used + std.fmt.count("+{d}", .{total - shown});
-        if (needed <= room) break;
-    }
-    return shown;
-}
-
-/// The cells an image takes inside its tile_cols by thumbnail_rows slot, keeping its shape.
-fn fitted(image: vaxis.Image, cell: vxfw.Size) vxfw.Size {
-    return @import("image_viewer.zig").fitted(image, cell, .{ .width = tile_cols, .height = thumbnail_rows });
+    return image_tiles.tileSize(image.width, image.height, cell).width;
 }
 
 /// The most images that get a tile or a ✕ (and a terminal thumbnail); the rest show as labels or in "+N".

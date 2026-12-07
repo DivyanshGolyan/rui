@@ -854,6 +854,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return if (stop > start) self.bytes[start..stop] else null;
         }
 
+        /// Whether the line at `offset` is a sent message whose images are drawn as tiles above its text.
+        pub fn tiled(self: *const Self, offset: usize) bool {
+            return self.lineHas(offset, tiles_bit);
+        }
+
         pub fn lineRows(self: *const Self, layout: Layout, offset: usize) u16 {
             return self.lineRowsWithSuffix(layout, offset, "");
         }
