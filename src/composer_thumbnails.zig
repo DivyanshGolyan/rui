@@ -5,7 +5,8 @@ const vaxis = @import("vaxis");
 const Input = @import("SessionInput.zig");
 const Self = @This();
 
-const Entry = struct { digest: [32]u8, image: vaxis.Image };
+/// A held image the terminal was sent; `image` is null when sending failed, so the image is not sent again while held.
+const Entry = struct { digest: [32]u8, image: ?vaxis.Image };
 
 /// Each held image's thumbnail, in paste order; null where the terminal shows none (no kitty graphics, not a PNG).
 pub const Shown = [Input.max_images]?vaxis.Image;
@@ -18,31 +19,36 @@ pub fn reconcile(self: *Self, gpa: std.mem.Allocator, held: []const Input.Image,
     std.debug.assert(held.len <= Input.max_images);
     for (&self.entries) |*slot| if (slot.*) |entry| {
         if (heldDigest(held, entry.digest)) continue;
-        terminal.forget(entry.image.id);
+        if (entry.image) |image| terminal.forget(image.id);
         slot.* = null;
     };
     var shown: Shown = @splat(null);
     for (held, shown[0..held.len]) |image, *thumbnail| {
-        thumbnail.* = self.uploaded(image.identity.digest) orelse upload: {
-            const media = image.identity.kind.image.media;
-            if (media.format != .png or media.width > std.math.maxInt(u16) or media.height > std.math.maxInt(u16)) break :upload null;
-            const sent = (terminal.upload(gpa, image.bytes, @intCast(media.width), @intCast(media.height)) catch |err| {
-                std.log.err("sending an image thumbnail to the terminal: {}", .{err});
-                break :upload null;
-            }) orelse break :upload null;
-            // Every entry not held was forgotten above, so a held image without one finds a free slot.
-            for (&self.entries) |*slot| if (slot.* == null) {
-                slot.* = .{ .digest = image.identity.digest, .image = sent };
-                break;
-            };
-            break :upload sent;
+        if (self.remembered(image.identity.digest)) |known| {
+            thumbnail.* = known.image;
+            continue;
+        }
+        const media = image.identity.kind.image.media;
+        if (media.format != .png or media.width > std.math.maxInt(u16) or media.height > std.math.maxInt(u16)) continue;
+        // A terminal without graphics answers null at no cost, so it is asked again; a failed send is remembered and not retried.
+        const sent: ?vaxis.Image = if (terminal.upload(gpa, image.bytes, @intCast(media.width), @intCast(media.height))) |answer|
+            answer orelse continue
+        else |err| failed: {
+            std.log.warn("sending an image thumbnail to the terminal: {}", .{err});
+            break :failed null;
         };
+        // Every entry not held was forgotten above, so a held image without one finds a free slot.
+        for (&self.entries) |*slot| if (slot.* == null) {
+            slot.* = .{ .digest = image.identity.digest, .image = sent };
+            break;
+        };
+        thumbnail.* = sent;
     }
     return shown;
 }
 
-fn uploaded(self: *const Self, digest: [32]u8) ?vaxis.Image {
-    for (self.entries) |slot| if (slot) |entry| if (std.mem.eql(u8, &entry.digest, &digest)) return entry.image;
+fn remembered(self: *const Self, digest: [32]u8) ?Entry {
+    for (self.entries) |slot| if (slot) |known| if (std.mem.eql(u8, &known.digest, &digest)) return known;
     return null;
 }
 
@@ -53,6 +59,7 @@ fn heldDigest(held: []const Input.Image, digest: [32]u8) bool {
 
 const FakeTerminal = struct {
     graphics: bool = true,
+    fail: bool = false,
     next: u32 = 1,
     uploads: u32 = 0,
     forgotten: std.ArrayList(u32) = .empty,
@@ -60,6 +67,7 @@ const FakeTerminal = struct {
     pub fn upload(self: *FakeTerminal, _: std.mem.Allocator, _: []const u8, width: u16, height: u16) !?vaxis.Image {
         if (!self.graphics) return null;
         self.uploads += 1;
+        if (self.fail) return error.WriteFailed;
         defer self.next += 1;
         return .init(self.next, width, height);
     }
@@ -110,4 +118,17 @@ test "composer thumbnails upload each held PNG once, skip JPEG and plain termina
     const held = [_]Input.Image{ a, b, a, b, a };
     try std.testing.expectEqual(@as(Shown, @splat(null)), none.reconcile(gpa, &held, &plain));
     try std.testing.expectEqual(0, plain.uploads);
+
+    // A failed send is tried once while the image stays held, and again only after it was dropped.
+    var broken: FakeTerminal = .{ .fail = true };
+    defer broken.forgotten.deinit(gpa);
+    var failing: Self = .{};
+    try std.testing.expectEqual(null, failing.reconcile(gpa, &.{a}, &broken)[0]);
+    try std.testing.expectEqual(null, failing.reconcile(gpa, &.{a}, &broken)[0]);
+    try std.testing.expectEqual(1, broken.uploads);
+    _ = failing.reconcile(gpa, &.{}, &broken);
+    try std.testing.expectEqual(0, broken.forgotten.items.len);
+    broken.fail = false;
+    try std.testing.expect(failing.reconcile(gpa, &.{a}, &broken)[0] != null);
+    try std.testing.expectEqual(2, broken.uploads);
 }
