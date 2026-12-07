@@ -10,7 +10,7 @@ const c = sqlite.c;
 const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 108;
+pub const schema_version: u32 = 109;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -81,6 +81,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 106, .digest = 0xedd90e77fb62441f },
     .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
+    .{ .schema_version = 109, .digest = 0x5f4f0399a629e0e0 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1618,6 +1619,15 @@ pub const migrations = [_]Migration{
         },
         .mysql = &.{
             "CREATE TABLE action_task(\n action_id BIGINT NOT NULL,\n server TEXT NOT NULL,\n task_id TEXT NOT NULL,\n ttl_ms BIGINT,\n poll_interval_ms BIGINT,\n handed_at BIGINT NOT NULL,\n PRIMARY KEY(action_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
+    .{
+        .from = 108,
+        .sqlite = &.{
+            "CREATE TABLE history_import(\n import_id INTEGER PRIMARY KEY NOT NULL,\n session_ref TEXT NOT NULL UNIQUE,\n source_system TEXT NOT NULL,\n source_version TEXT NOT NULL,\n source_id TEXT NOT NULL,\n transcript_version INTEGER NOT NULL,\n next_ordinal INTEGER NOT NULL,\n lost_calls INTEGER NOT NULL,\n dropped_reasoning INTEGER NOT NULL,\n begun_at INTEGER NOT NULL,\n sealed_at INTEGER,\n UNIQUE(source_system,source_id)\n) STRICT",
+        },
+        .mysql = &.{
+            "CREATE TABLE history_import(\n import_id BIGINT NOT NULL,\n session_ref VARCHAR(6) NOT NULL,\n source_system VARCHAR(64) NOT NULL,\n source_version TEXT NOT NULL,\n source_id VARCHAR(256) NOT NULL,\n transcript_version BIGINT NOT NULL,\n next_ordinal BIGINT NOT NULL,\n lost_calls BIGINT NOT NULL,\n dropped_reasoning BIGINT NOT NULL,\n begun_at BIGINT NOT NULL,\n sealed_at BIGINT,\n PRIMARY KEY(import_id),\n UNIQUE(session_ref),\n UNIQUE(source_system,source_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
 };
