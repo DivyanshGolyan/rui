@@ -19,11 +19,9 @@ with tempfile.TemporaryDirectory(prefix="rui-current-facts-") as temporary:
         missing = fixture.command("session", "inspect", "--store", store, "--session", unknown)
         assert missing["session"] is None and missing["execution"]["reason"] == "session_not_found", missing
         for change in ("extension", "binding", "profile", "missing-selection", "missing-peers", "invalid-tail"):
-            produced = []
             def rewrite(response):
                 head, body = response.split(b"\r\n\r\n", 1)
                 value = json.loads(body)
-                produced.append(json.loads(body))
                 assert value["session"] == original["session"], value
                 if change == "extension":
                     value["extension"] = {"large": "x" * 20000}
@@ -44,14 +42,11 @@ with tempfile.TemporaryDirectory(prefix="rui-current-facts-") as temporary:
             try:
                 result = canonical.invoke(state, "session", "inspect", "--store", store, "--session", session)
                 assert len(proxy.exchanges) == 1, proxy.exchanges
-                if change == "extension":
-                    assert result.returncode == 0 and json.loads(result.stdout) == produced[0], result
-                else:
-                    assert result.returncode == 1 and "[internal_unexpected]" in result.stderr and not result.stdout, (change, result)
+                assert result.returncode == 1 and "[internal_unexpected]" in result.stderr and not result.stdout, (change, result)
             finally:
                 proxy.close()
         full = fixture.command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
         assert full["profile"] == "full" and full["full"]["session_revisions"], full
     finally:
         fixture.stop_host(host)
-print("Current producer/consumer: exact metadata, explicit unconfigured, discarded extension, five pre-output refusals; Full unchanged")
+print("Current producer/consumer: exact metadata, explicit unconfigured, six pre-output refusals including an unknown member; Full unchanged")
