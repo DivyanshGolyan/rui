@@ -302,7 +302,7 @@ const before_identity_mark: u32 = blk: {
     @setEvalBranchQuota(100_000);
     const migrations = @import("migrations.zig");
     for (migrations.steps, 0..) |step, index| {
-        if (std.mem.startsWith(u8, step.sqlite[0], "CREATE TABLE identity_mark(")) break :blk migrations.baseline + index;
+        if (step.sqlite.len != 0 and std.mem.startsWith(u8, step.sqlite[0], "CREATE TABLE identity_mark(")) break :blk migrations.baseline + index;
     }
     @compileError("no step creates identity_mark");
 };
