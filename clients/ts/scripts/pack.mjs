@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -48,6 +49,8 @@ export function mainPackage(directory, version) {
 	const source = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 	execFileSync("npx", ["tsc", "-p", "tsconfig.build.json", "--outDir", join(directory, "dist")], { cwd: root, stdio: "inherit" });
 	copyFileSync(join(root, "README.md"), join(directory, "README.md"));
+	const contract = readFileSync(join(root, "..", "..", "openapi.json"));
+	writeJson(join(directory, "dist", "wire-version.json"), { wire_version: createHash("sha256").update(contract).digest("hex").slice(0, 8) });
 	writeJson(join(directory, "package.json"), {
 		name: source.name,
 		version,
