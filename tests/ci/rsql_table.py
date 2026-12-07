@@ -377,19 +377,13 @@ def formatted(zig, records):
 
 
 def staged(zig):
-    """Collects one target at a time, serving each later compile the entries the earlier ones rendered.
+    """Collects one target per build, so a hosted runner holds one target's compiles at a time.
 
-    When the checker key moves, no entry holds and every statement renders at comptime; one collect
-    build of all targets then ran a hosted runner out of memory (12-07, 16 GB). Staging restores the
-    table afterwards, so `check` still compares against what is checked in."""
-    original = TABLE.read_text()
+    A collect build serves no entry and renders every statement at comptime; one build of all
+    targets ran a 16 GB runner out of memory (12-07, run 47861635823)."""
     records = set()
-    try:
-        for target in STATEMENT_TABLE_TARGETS:
-            records |= collect(zig, targets=target)
-            TABLE.write_text(formatted(zig, records)[0])
-    finally:
-        TABLE.write_text(original)
+    for target in STATEMENT_TABLE_TARGETS:
+        records |= collect(zig, targets=target)
     return records
 
 

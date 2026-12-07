@@ -35,7 +35,7 @@ jobs:
       pull-requests: write
     env:
       TARGETS: '["test-native","test-store","session-list-integration"]'
-      # rsql_table.py collects one target at a time; one compile at a time keeps a full miss inside 16 GB.
+      # rsql_table.py builds one target at a time; one compile at a time keeps a collect build inside 16 GB.
       RSQL_ZIG_JOBS: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
