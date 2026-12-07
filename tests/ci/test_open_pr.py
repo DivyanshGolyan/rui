@@ -196,9 +196,12 @@ class OpenPrTest(unittest.TestCase):
         head, reviewed = "c" * 40, "d" * 40
         posted = []
         args = argparse.Namespace(head=reviewed, reviewer="Example", findings=None, fixed=False)
+        landed = []
         code, message = open_pr.post_review(lambda *call: posted.append(call), "example/rui",
-                                            {"number": 9, "head": {"sha": head}}, args, lambda: [])
-        self.assertEqual(code, 0)
+                                            {"number": 9, "head": {"sha": head}}, args, lambda: [],
+                                            land=lambda repo, pr: landed.append(pr["number"]) or "Armed.")
+        self.assertEqual((code, landed), (0, [9]))
+        self.assertTrue(message.endswith("Armed."))
         method, path, fields = posted[0]
         self.assertEqual((method, path), ("POST", "repos/example/rui/issues/9/comments"))
         self.assertIn(reviewed, fields[0][1])
@@ -215,9 +218,64 @@ class OpenPrTest(unittest.TestCase):
             with self.subTest(fields=fields):
                 posted = []
                 args = argparse.Namespace(**{"head": None, "reviewer": "Example", "findings": None, "fixed": False, **fields})
-                code, message = open_pr.post_review(lambda *call: posted.append(call), "example/rui", pr, args, lambda: last)
+                code, message = open_pr.post_review(lambda *call: posted.append(call), "example/rui", pr, args, lambda: last,
+                                                    land=self.fail)
                 self.assertEqual((code, posted), (1, []))
                 self.assertTrue(message)
+
+    def test_only_a_clean_verdict_readies_the_pr_and_arms_auto_merge(self):
+        head = "c" * 40
+        pr = {"number": 9, "head": {"sha": head}}
+        with tempfile.TemporaryDirectory() as folder:
+            findings = Path(folder, "findings.md")
+            findings.write_text("P2 a.py:3 drops the error")
+            last = [{"source": "interim", "clean": False, "when": "t", "head": head}]
+            for fields, lands in ((dict(head=head, findings=str(findings)), False), (dict(head=head), True),
+                                  (dict(fixed=True), True)):
+                with self.subTest(fields=fields):
+                    landed = []
+                    args = argparse.Namespace(**{"head": None, "reviewer": "Example", "findings": None, "fixed": False, **fields})
+                    code, _ = open_pr.post_review(lambda *call: None, "example/rui", pr, args, lambda: last,
+                                                  land=lambda repo, pr: landed.append(9) or "")
+                    self.assertEqual((code, bool(landed)), (0, lands))
+            failing = lambda repo, pr: (_ for _ in ()).throw(subprocess.CalledProcessError(1, "gh", stderr="not mergeable"))
+            args = argparse.Namespace(head=head, reviewer="Example", findings=None, fixed=False)
+            code, message = open_pr.post_review(lambda *call: None, "example/rui", pr, args, lambda: [], land=failing)
+            self.assertEqual(code, 1)
+            self.assertIn("Posted the review verdict", message)
+            self.assertIn("not mergeable", message)
+
+    def test_landing_readies_a_draft_and_arms_auto_merge_only_on_main(self):
+        for draft, base, calls in ((True, "main", [("pr", "ready", "9", "--repo", "o/r"),
+                                                   ("pr", "merge", "9", "--repo", "o/r", "--auto", "--squash")]),
+                                   (False, "main", [("pr", "merge", "9", "--repo", "o/r", "--auto", "--squash")]),
+                                   (True, "parent", [("pr", "ready", "9", "--repo", "o/r")])):
+            with self.subTest(draft=draft, base=base):
+                ran = []
+                message = open_pr.land_clean("o/r", {"number": 9, "draft": draft, "base": {"ref": base}},
+                                             run=lambda *args: ran.append(args) or "")
+                self.assertEqual(ran, calls)
+                self.assertIn("parent" if base != "main" else "auto-merge armed", message)
+
+    def test_pr_actions_take_the_proxys_rest_route_only_when_it_refuses_graphql(self):
+        def refusing(stderr):
+            ran = []
+            def run(*args):
+                ran.append(args)
+                if args[0] == "pr":
+                    raise subprocess.CalledProcessError(1, "gh", stderr=stderr)
+                return ""
+            return ran, run
+        ran, run = refusing("gh: GitHub GraphQL is not available from Claude Code sessions (HTTP 403)")
+        open_pr.arm_auto_merge("o/r", 9, run)
+        open_pr.mark_ready("o/r", 9, run)
+        self.assertEqual([args for args in ran if args[0] == "api"],
+                         [("api", "-X", "PUT", "repos/o/r/pulls/9/ccr/auto_merge", "-f", "merge_method=squash"),
+                          ("api", "-X", "POST", "repos/o/r/pulls/9/ccr/ready_for_review")])
+        ran, run = refusing("Pull request is in clean status")
+        with self.assertRaises(subprocess.CalledProcessError):
+            open_pr.arm_auto_merge("o/r", 9, run)
+        self.assertEqual(len(ran), 1)
 
     def test_ready_judges_the_body_against_the_prs_own_base(self):
         asked = []

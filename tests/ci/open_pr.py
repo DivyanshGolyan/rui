@@ -14,7 +14,8 @@ current-candidate admission and the Codex evidence in CODING_STANDARDS.md.
 `review` posts the pr-reviewer agent's verdict, labelled with the model that ran it, as the
 interim-review-state:v1 comment that
 merge_review.py and the merge hook read while Codex is out of allowance
-(docs/agents/landing.md#review-evidence).
+(docs/agents/landing.md#review-evidence). A clean verdict (or `--fixed`) also marks the PR ready and, when
+its base is main, arms squash auto-merge, so it lands once admission is green.
 """
 import argparse
 import json
@@ -71,7 +72,42 @@ def review_comment(head, reviewer, findings=None, fixed=False):
     return f"{heading}\n{text}\n<!-- interim-review-state:v1 {state} -->{REVIEW_FOOTER}"
 
 
-def post_review(api, repo, pr, args, last_verdict):
+PROXY_REFUSAL = "GraphQL is not available"
+
+
+def pr_action(repo, number, graphql_args, method, route, run=None):
+    """Run a GraphQL-only PR action with gh; where the session's proxy refuses GraphQL, use its REST route."""
+    run = run or gh
+    try:
+        return run(*graphql_args)
+    except subprocess.CalledProcessError as error:
+        if PROXY_REFUSAL not in (error.stderr or ""):
+            raise
+        extra = ["-f", "merge_method=squash"] if route == "auto_merge" else []
+        return run("api", "-X", method, f"repos/{repo}/pulls/{number}/ccr/{route}", *extra)
+
+
+def mark_ready(repo, number, run=None):
+    return pr_action(repo, number, ("pr", "ready", str(number), "--repo", repo), "POST", "ready_for_review", run)
+
+
+def arm_auto_merge(repo, number, run=None):
+    return pr_action(repo, number, ("pr", "merge", str(number), "--repo", repo, "--auto", "--squash"),
+                     "PUT", "auto_merge", run)
+
+
+def land_clean(repo, pr, run=None):
+    """After a clean verdict: ready the draft, and arm auto-merge, which only a PR based on main may carry."""
+    number, base = pr["number"], pr["base"]["ref"]
+    if pr["draft"]:
+        mark_ready(repo, number, run)
+    if base != "main":
+        return f"PR #{number} is ready; it is stacked on {base}, so arm auto-merge once GitHub retargets it to main."
+    arm_auto_merge(repo, number, run)
+    return f"PR #{number} is ready with auto-merge armed; it merges once admission is green."
+
+
+def post_review(api, repo, pr, args, last_verdict, land=land_clean):
     if args.fixed == bool(args.head) or (args.fixed and args.findings):
         return 1, "Pass --head SHA (with --findings FILE when it found some) for a verdict, or --fixed alone."
     if args.fixed:
@@ -84,7 +120,13 @@ def post_review(api, repo, pr, args, last_verdict):
         return 1, f"Cannot read findings: {error}"
     reviewed = args.head or pr["head"]["sha"]
     api("POST", f"repos/{repo}/issues/{pr['number']}/comments", [("body", review_comment(reviewed, args.reviewer, findings, args.fixed))])
-    return 0, f"Posted the review verdict on PR #{pr['number']} at {reviewed[:10]}."
+    posted = f"Posted the review verdict on PR #{pr['number']} at {reviewed[:10]}."
+    if findings and not args.fixed:
+        return 0, posted
+    try:
+        return 0, f"{posted} {land(repo, pr)}"
+    except subprocess.CalledProcessError as error:
+        return 1, f"{posted} Could not ready it or arm auto-merge: {(error.stderr or str(error)).strip()}"
 
 
 def git(*args):
@@ -174,8 +216,7 @@ def main():
         if refusal := body_refusal(pr, repo):
             print(refusal, file=sys.stderr)
             return 1
-        # GitHub's REST API has no ready-for-review endpoint, so this one step stays on GraphQL.
-        gh("pr", "ready", str(pr["number"]), "--repo", repo)
+        mark_ready(repo, pr["number"])
         print(f"PR #{pr['number']} is ready; its full selected suite now runs on {head[:10]}.")
         return 0
     except (subprocess.CalledProcessError, ValueError, KeyError) as error:
