@@ -32,7 +32,7 @@ def assert_managed_descriptor_rejection(rejected, limit):
     fixed_host = os_semantics.HOST_FIXED_DESCRIPTORS
     authentication = os_semantics.AUTHENTICATION_DESCRIPTORS
     required = inherited + fixed_host + DEFAULT_CLIENT_DESCRIPTORS + 10 + authentication + 2 + LINE_DESCRIPTORS
-    expected = dict(active_capacity=1, required=required, soft_limit=limit,
+    expected = dict(required=required, soft_limit=limit,
                     inherited=inherited, fixed_host=fixed_host, clients=DEFAULT_CLIENT_DESCRIPTORS,
                     execution=10, authentication=authentication, self_wake=2, lines=LINE_DESCRIPTORS)
     assert fields == expected, (fields, expected)
@@ -65,7 +65,7 @@ def run(*, observed=False):
     store = root / "store"
     try:
         default_required = 3 + os_semantics.HOST_FIXED_DESCRIPTORS + DEFAULT_CLIENT_DESCRIPTORS + 10 + os_semantics.AUTHENTICATION_DESCRIPTORS + 2 + LINE_DESCRIPTORS
-        serve = [fixture.RUI, "host", "serve", "--store", store, "--set", 'execution.activeCapacity=1',
+        serve = [fixture.RUI, "host", "serve", "--store", store, "--test-call-ceiling", "1",
                  "--set", f"providers.codex.endpoint=https://localhost:{endpoint.server_address[1]}/responses",
                  "--set", "network.caFile=" + str(root / "cert.pem"), "--test-phase-trace"]
         def limited(limit):
@@ -213,7 +213,7 @@ def openai_base_url_run(*, catalog_available=False):
     complete = False
     try:
         catalog_url = f"https://localhost:{endpoint.server_address[1]}/api.json" if catalog_available else "https://127.0.0.1:1/api.json"
-        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}', "--set", 'execution.activeCapacity=1',
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}', "--test-call-ceiling", "1",
             "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/custom/v1/responses", "--set", f"models.catalogUrl={catalog_url}"], env={
             **os.environ, "RUI_OPENAI_KEY_FILE": str(key_file), **os_semantics.system_trust(root / "cert.pem"),
                     })
@@ -292,7 +292,7 @@ def openai_base_url_run(*, catalog_available=False):
         fixture.stop_host(host)
         host = None
         endpoint.models = b'{"error":"model list unavailable"}'
-        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}', "--set", 'execution.activeCapacity=1', "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/custom/v1/responses"], env={
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}', "--test-call-ceiling", "1", "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/custom/v1/responses"], env={
             **os.environ, "RUI_OPENAI_KEY_FILE": str(key_file), **os_semantics.system_trust(root / "cert.pem"),
                     })
         fallback = fixture.wait_for(
@@ -358,7 +358,7 @@ def named_sign_in_connections_run():
     def start():
         return start_ready_process([
             fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file),
-            "--set", "execution.activeCapacity=1", "--set", "network.caFile=" + str(root / "cert.pem"),
+            "--test-call-ceiling", "1", "--set", "network.caFile=" + str(root / "cert.pem"),
             "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
             **os.environ, "RUI_WORK_CREDENTIAL_FILE": str(records["work"]),
             "RUI_PERSONAL_CREDENTIAL_FILE": str(records["personal"]),
@@ -450,7 +450,7 @@ def named_key_connections_run():
     host = None
     complete = False
     try:
-        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--set", "execution.activeCapacity=1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--test-call-ceiling", "1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
             **os.environ, "RUI_NAMED_BETA_KEY": beta_value, **os_semantics.system_trust(root / "cert.pem"),
                     })
 
@@ -539,7 +539,7 @@ def named_key_connections_run():
         alpha_changed["models"]["allow"] = ["listed-*"]
         beta_changed["models"]["allow"] = ["custom-*"]
         settings_file.write_text(json.dumps({"connections": [alpha_changed, beta_changed]}))
-        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--set", "execution.activeCapacity=1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--test-call-ceiling", "1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
             **os.environ, "RUI_NAMED_BETA_KEY": beta_value, **os_semantics.system_trust(root / "cert.pem"),
         })
         replayed_creation = h2_fixture.closed_host_request(ready["socket"], store, "message", **creation_fields)
@@ -557,7 +557,7 @@ def named_key_connections_run():
         fixture.stop_host(host)
         host = None
         settings_file.write_text(json.dumps({"connections": [alpha_changed], "presets": {"restricted": {"model": "custom-model"}}}))
-        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--set", "providers={}", "--set", "execution.activeCapacity=1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--set", "providers={}", "--test-call-ceiling", "1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
             **os.environ, **os_semantics.system_trust(root / "cert.pem"),
         })
         missing = h2_fixture.closed_host_request(
@@ -634,7 +634,7 @@ def saved_catalog_run():
            **os_semantics.system_trust(root / "cert.pem"),
            }
     arguments = [fixture.RUI, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}',
-                 "--set", 'execution.activeCapacity=1', "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--set",
+                 "--test-call-ceiling", "1", "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--set",
                  f"models.catalogUrl=https://localhost:{endpoint.server_address[1]}/api.json"]
 
     def listed():

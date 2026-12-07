@@ -58,6 +58,7 @@ const protocol = @import("protocol.zig");
 const signal_stack = @import("signal_stack.zig");
 const product_defaults = @import("product_defaults.zig");
 const test_poll = @import("test_poll");
+const fixture_reach = @import("fixture_reach.zig");
 
 pub const std_options = @import("runtime_options.zig").options;
 
@@ -70,8 +71,11 @@ test "detached launcher reports exec failure before claiming Host readiness" {
 }
 
 pub fn main(init: std.process.Init) !void {
+    fixture_reach.start();
+    defer fixture_reach.finish();
     run(init) catch |err| {
         settleFailure(.of(err));
+        fixture_reach.finish();
         std.process.exit(@backingInt(exit_status));
     };
 }
@@ -1071,7 +1075,7 @@ fn hostSettings(init: std.process.Init, command: cli_args.Command, parsed: *cons
         return err;
     };
     if (command != .host_settings) switch (client.hostStatus(init.io, selected)) {
-        .ready => |ready| diagnoseRetainedHost(selected, savedRetention(parsed.positional.?, ready.settings_digest != null)),
+        .ready => |ready| diagnoseRetainedHost(selected, savedRetention(ready.settings_digest != null)),
         else => {},
     };
 }
@@ -1373,13 +1377,13 @@ fn reportStartedHost(io: std.Io, ready: *const HostLaunchResult.Ready, quiet: bo
 
 const Retained = enum { assignments, saved, saved_kept };
 
-fn savedRetention(path: []const u8, restartable: bool) Retained {
-    return if (!restartable or host_start.restartKeeps(path)) .saved_kept else .saved;
+fn savedRetention(restartable: bool) Retained {
+    return if (!restartable) .saved_kept else .saved;
 }
 
 test "a saved edit restart would not apply gets the pause-then-start notice" {
-    try std.testing.expectEqual(.saved_kept, savedRetention("providers", false));
-    try std.testing.expectEqual(.saved, savedRetention("providers", true));
+    try std.testing.expectEqual(.saved_kept, savedRetention(false));
+    try std.testing.expectEqual(.saved, savedRetention(true));
     var notice: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer notice.deinit();
     try writeRetainedHostNotice(&notice.writer, "/s", .saved_kept);

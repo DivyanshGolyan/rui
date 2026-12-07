@@ -352,7 +352,7 @@ def main():
         host_env = {"PATH": os.environ["PATH"], "HOME": str(home), **SECRETS}
         host, _ = start_ready_process(
             [installed, "host", "serve", "--store", store,
-                "--set", 'execution.activeCapacity=2',
+                "--test-call-ceiling", "2",
                 "--set", "providers={}",
                 "--set", "providers.codex.endpoint=" + str(url),
                 "--set", "providers.codex.unauthenticated=true"],
@@ -763,7 +763,7 @@ def concurrent_peers():
         endpoint = CohortModel(workspace)
         threading.Thread(target=endpoint.serve_forever, daemon=True).start()
         host, _ = start_ready_process([installed, "host", "serve", "--store", store,
-            "--set", 'execution.activeCapacity=12',
+            "--test-call-ceiling", "12",
                 "--set", "providers={}",
                 "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_address[1]}/responses"),
                 "--set", "providers.codex.unauthenticated=true"],

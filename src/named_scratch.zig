@@ -5,7 +5,6 @@ const ScratchBudget = @import("ScratchBudget.zig");
 pub const NumericName = enum {
     request,
     @"provider-request",
-    @"request-replay",
     response,
     @"response-metadata",
     @"bash-stdout",
@@ -135,7 +134,6 @@ test "numeric scratch names preserve exact producer spelling" {
     inline for (.{
         .{ NumericName.request, "request-" },
         .{ NumericName.@"provider-request", "provider-request-" },
-        .{ NumericName.@"request-replay", "request-replay-" },
         .{ NumericName.response, "response-" },
         .{ NumericName.@"response-metadata", "response-metadata-" },
         .{ NumericName.@"bash-stdout", "bash-stdout-" },

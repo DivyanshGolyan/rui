@@ -42,11 +42,12 @@ class HostFixtureSettingsTest(unittest.TestCase):
 
     def test_model_endpoint_is_exact_and_credential_free(self):
         argv = model_fixture.host_arguments("/store", "http://127.0.0.1/responses",
-                                            "--set", "execution.activeCapacity=7", active_capacity=2)
+                                            "--set", "execution.paused=true", call_ceiling=2)
         assignments = [argv[index + 1] for index, arg in enumerate(argv) if arg == "--set"]
-        self.assertEqual(assignments, ["execution.activeCapacity=2", "providers={}",
+        self.assertEqual(argv[argv.index("--test-call-ceiling") + 1], "2")
+        self.assertEqual(assignments, ["providers={}",
                                       "providers.codex.endpoint=http://127.0.0.1/responses",
-                                      "providers.codex.unauthenticated=true", "execution.activeCapacity=7"])
+                                      "providers.codex.unauthenticated=true", "execution.paused=true"])
         self.assertIn("--test-retry-waits-ms", argv)
 
     def test_provider_free_model_launcher_works_without_readiness_wrapper(self):

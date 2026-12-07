@@ -331,7 +331,7 @@ def prove_bash_spawn_with_full_client_population(state, required):
                 "host", "serve",
                 "--store",
                 store,
-                "--set", 'execution.activeCapacity=2',
+                "--test-call-ceiling", "2",
                 "--set", "providers={}",
                     "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
                     "--set", "providers.codex.unauthenticated=true",
@@ -551,7 +551,7 @@ def prove_accept_pressure(state):
             pressure_limit = 1024
             host, ready = start_ready_process([sys.executable, "-c",
                 "import os, resource, sys; limit=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit)); os.execv(sys.argv[2], sys.argv[2:])",
-                str(pressure_limit), str(RUI), "host", "serve", "--store", str(store), "--set", 'execution.activeCapacity=2',
+                str(pressure_limit), str(RUI), "host", "serve", "--store", str(store), "--test-call-ceiling", "2",
                 "--set", "providers={}",
                     "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
                     "--set", "providers.codex.unauthenticated=true"], env=env)
@@ -675,7 +675,7 @@ os.execv('/bin/bash', ['/bin/bash', *sys.argv[1:]])
         env = {**os.environ, os_semantics.PRELOAD: str(library),
                "RUI_ACCEPT_LOG": str(root / "accept.log"), "RUI_ACCEPT_ARM": str(root / "unused"),
                "RUI_ACCEPT_HOLD": str(hold), "RUI_ACCEPT_READY": str(ready), "RUI_ACCEPT_RELEASE": str(release)}
-        host, fields = start_ready_process([str(RUI), "host", "serve", "--store", str(store), "--set", 'execution.activeCapacity=2',
+        host, fields = start_ready_process([str(RUI), "host", "serve", "--store", str(store), "--test-call-ceiling", "2",
             "--set", "providers={}",
                 "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
                 "--set", "providers.codex.unauthenticated=true",
@@ -736,7 +736,6 @@ def main():
                 "host", "serve",
                 "--store",
                 rejected_store,
-                "--set", 'execution.activeCapacity=2',
                 "--set", "providers={}",
                     "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
                     "--set", "providers.codex.unauthenticated=true",
@@ -748,12 +747,11 @@ def main():
         assert rejected.returncode != 0, rejected.stdout
         assert not rejected.stdout.startswith("ready "), rejected.stdout
         assert "descriptor capacity insufficient" in rejected.stderr, rejected.stderr
-        assert "active_capacity=2" in rejected.stderr, rejected.stderr
         fields = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", rejected.stderr)}
         assert fields["inherited"] in os_semantics.INHERITED_DESCRIPTORS, fields
         required = fixed + fields["inherited"]
         minimum = required - execution + one_call
-        expected = dict(active_capacity=2, required=minimum, soft_limit=minimum_required - 1,
+        expected = dict(required=minimum, soft_limit=minimum_required - 1,
             inherited=fields["inherited"], fixed_host=fixed_host, clients=clients, execution=one_call,
             authentication=0, self_wake=2, lines=LINE_DESCRIPTORS)
         assert fields == expected, (fields, expected)
@@ -761,7 +759,6 @@ def main():
         if fields["inherited"] != 3:
             rejected = subprocess.run(
                 limited_host(minimum - 1, "host", "serve", "--store", rejected_store,
-                    "--set", 'execution.activeCapacity=2',
                         "--set", "providers={}",
                         "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
                         "--set", "providers.codex.unauthenticated=true"),
@@ -779,7 +776,6 @@ def main():
                 "host", "serve",
                 "--store",
                 shrunk_store,
-                "--set", 'execution.activeCapacity=2',
                 "--set", "providers={}",
                     "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
                     "--set", "providers.codex.unauthenticated=true",
@@ -796,12 +792,12 @@ def main():
                 "host", "serve",
                 "--store",
                 store,
-                "--set", 'execution.activeCapacity=2',
                 "--set", "providers={}",
                     "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
                     "--set", "providers.codex.unauthenticated=true",
             ),
             required_fields={
+                "active_capacity": "2",
                 "descriptor_requirement": str(required),
                 "descriptor_limit": str(required),
             },
@@ -834,16 +830,18 @@ def main():
         assert host.poll() is None, diagnostics.tail()
 
         documented_store = state / "documented-store"
-        documented, _ = start_ready_process(
+        documented, documented_fields = start_ready_process(
             limited_host(
                 1024,
                 "host", "serve",
                 "--store",
                 documented_store,
-                "--set", 'execution.activeCapacity=8',
             ),
-            required_fields={"active_capacity": "8", "descriptor_limit": "1024"},
+            required_fields={"descriptor_limit": "1024"},
         )
+        requirement = int(documented_fields["descriptor_requirement"])
+        assert requirement <= 1024 < requirement + 5, documented_fields
+        assert int(documented_fields["active_capacity"]) >= 1, documented_fields
         stop_process(documented)
         documented = None
         prove_bash_spawn_with_full_client_population(state, required)
