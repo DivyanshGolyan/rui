@@ -590,28 +590,23 @@ fn servedConnections(self: *const Self) @import("connection_names.zig").NameSet 
     return if (self.app_hooks.connections) |served| served(self.app_hooks.context) else .{};
 }
 
-fn draftRouteServed(self: *const Self, connection: @import("connection.zig").Name) bool {
-    const served = self.app_hooks.connections orelse return true;
-    return served(self.app_hooks.context).contains(connection);
+/// The served connections, when the chat can tell.
+fn knownServed(self: *const Self) ?@import("connection_names.zig").NameSet {
+    const served = self.app_hooks.connections orelse return null;
+    return served(self.app_hooks.context);
 }
 
 fn firstReady(self: *const Self) bool {
     const draft = self.prospective orelse return true;
-    return draft.route.model.len != 0 and self.draftRouteServed(draft.route.connection);
+    const served = self.knownServed();
+    return draft.ready(if (served) |*names| names else null);
 }
 
 fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = .{
-            .connection = &draft.route.connection,
-            .model = draft.route.model.slice(),
-            .effort = draft.route.effort,
-            .saved_effort = draft.preferences.reasoning_effort,
-            .folder = draft.workspace.slice(),
-            .pending = self.firstPending(),
-            .ready = self.firstReady(),
-        } });
+        const known = self.knownServed();
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending()) });
     }
     return self.line.footer(.{ .home = self.home, .served = &served, .updating = info_save.currentUnknown(self.panel.saveEffect()) });
 }
@@ -693,27 +688,14 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             const frontend = owner(raw);
             if (frontend.firstPending() or frontend.upgradeHeld()) return error.Busy;
             const creation = if (frontend.prospective) |*value| value else return error.DraftClosed;
+            const known = frontend.knownServed();
+            const served = if (known) |*names| names else null;
             switch (edit) {
                 .connection => |connection| {
-                    if (!frontend.draftRouteServed(connection)) return error.ConnectionUnavailable;
-                    if (!creation.route.connection.eql(connection)) {
-                        creation.route = .{ .connection = connection, .model = .{} };
-                        frontend.requestFooterChoice(.model);
-                    }
+                    if (try creation.chooseConnection(connection, served) == .model_cleared) frontend.requestFooterChoice(.model);
                 },
-                .model => |model| {
-                    if (!frontend.draftRouteServed(creation.route.connection)) return error.ConnectionUnavailable;
-                    if (!@import("model_catalog.zig").validModelSyntax(model)) return error.InvalidModel;
-                    if (!creation.route.model.eql(model)) {
-                        try creation.route.model.set(model);
-                        creation.route.effort = null;
-                    }
-                },
-                .effort => |effort| {
-                    if (!frontend.firstReady()) return error.ModelRequired;
-                    creation.route.effort = effort;
-                    if (effort == null) creation.preferences.reasoning_effort = null;
-                },
+                .model => |model| try creation.chooseModel(model, served),
+                .effort => |effort| try creation.chooseEffort(effort, served),
             }
         }
         fn archive(raw: *anyopaque) !overview_view.IntentAdmission {
@@ -866,7 +848,10 @@ fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
         return;
     }
     if (refusal == .opening and !self.firstReady()) {
-        self.notice.update(.{ .post = Say.attention(if (self.draftRouteServed(self.prospective.?.route.connection)) "Choose a model first." else "Choose an available connection.") });
+        self.notice.update(.{ .post = Say.attention(missing: {
+            const known = self.knownServed();
+            break :missing self.prospective.?.missing(if (known) |*names| names else null);
+        }) });
         return;
     }
     if (refusal == .host) _ = self.hostFailure();
@@ -3777,7 +3762,7 @@ fn attachCreated(self: *Self, created: Created) !void {
     self.session = self.submission.sessionReference();
     self.prospective = null;
     self.reading.opening.on(.created);
-    self.line.update(.{ .created = .{ .provider = created.route.connection, .model = created.route.model, .effort = created.route.effort } });
+    self.line.update(.{ .created = created.route });
     if (self.app_hooks.created) |attach_session| try attach_session(self.app_hooks.context, created);
 }
 
