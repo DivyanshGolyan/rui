@@ -6438,7 +6438,7 @@ fn newChatMark(shown: anytype, height: u16) !struct { row: u16, col: u16 } {
     for (0..height) |row| {
         const line = try shown.line(@intCast(row));
         if (std.mem.indexOf(u8, line, "Chats  Archived") == null) continue;
-        const at = std.mem.lastIndexOfScalar(u8, line, '+') orelse return error.NewSessionNotDrawn;
+        const at = std.mem.lastIndexOf(u8, line, "✚") orelse std.mem.lastIndexOfScalar(u8, line, '+') orelse return error.NewSessionNotDrawn;
         return .{ .row = @intCast(row), .col = @intCast(try std.unicode.utf8CountCodepoints(line[0..at])) };
     }
     return error.NewSessionNotDrawn;
@@ -7969,7 +7969,7 @@ fn sidebarLateListing() !void {
         frontend.panel.open = mode == .info;
         if (mode == .notice) frontend.notice.update(.{ .show = .{ .say = @import("marks.zig").Say.quiet("Copied 3 lines"), .now_ms = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)) } });
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
-            frontend.submission.intent = .{ .decision = .{ .action = 19, .decision = .allow_once } };
+            frontend.submission.intent = .{ .decision = .{ .action = 19, .choice = .allow_once } };
             frontend.submission.progress.state = if (mode == .rejected) .rejected else .unconfirmed;
             frontend.submission.key = @splat('K');
         }
@@ -7994,7 +7994,7 @@ fn sidebarLateListing() !void {
     };
     frontend.panel.open = false;
     for ([_]bool{ false, true }) |decision| for (1..9) |h| {
-        frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .decision = .allow_once } } else null;
+        frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .choice = .allow_once } } else null;
         frontend.submission.progress.state = .unconfirmed;
         frontend.submission.key = @splat('K');
         const height: u16 = @intCast(h);

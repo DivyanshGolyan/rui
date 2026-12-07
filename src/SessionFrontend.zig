@@ -637,11 +637,7 @@ fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overv
 fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Completion) !void {
     if (self.panel.saveEffect() != .configure) return;
     _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = completion } });
-    self.toPanel(.{ .save = .{ .edit_done = switch (completion.outcome) {
-        .accepted => .saved,
-        .rejected, .not_sent => .failed,
-        .unconfirmed => .unconfirmed,
-    } } });
+    self.toPanel(.{ .save = .{ .edit_done = completion.settled() } });
 }
 
 fn configureJob(self: *const Self) bool {
@@ -1071,10 +1067,7 @@ fn appDecision(raw: *anyopaque, ctx: *vxfw.EventContext, decision: ConsentPolicy
     if (self.hostHeld()) return;
     self.screen.releaseAction();
     self.app_input.permission = null;
-    _ = try self.beginSubmission(.{ .decision = .{ .action = decision.action, .decision = switch (decision.choice) {
-        .allow_once => .allow_once,
-        .deny => .deny,
-    } } });
+    _ = try self.beginSubmission(.{ .decision = decision });
     ctx.redraw = true;
     try self.app_hooks.root.focusInput(ctx);
 }
@@ -1793,7 +1786,7 @@ test "App Session approval keeps typed abc through Esc and Allow once with its c
         try held.keys("\r");
         try std.testing.expect(self.app_input.permission == null);
         try std.testing.expect(!self.app_consent.asking());
-        try std.testing.expectEqual(Submission.Intent{ .decision = .{ .action = 0xa, .decision = .allow_once } }, self.submission.intent.?);
+        try std.testing.expectEqual(Submission.Intent{ .decision = .{ .action = 0xa, .choice = .allow_once } }, self.submission.intent.?);
         try std.testing.expectEqualStrings(expected, self.input.composition().bytes);
         try std.testing.expectEqual(caret, self.input.composition().cursor);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), expected) != null);
@@ -3161,7 +3154,7 @@ test "archive badges keep submission status and whole instructions beside oversi
 
 fn withdrawDecided(self: *Self) void {
     const pending = self.screen.consent orelse return;
-    if (self.live.work.awaited() == pending.action) return;
+    if (pending.awaited(self.live.work.awaited())) return;
     self.screen.withdrawAction();
 }
 
@@ -3593,7 +3586,7 @@ fn observeFeed(self: *Self) void {
 fn waitingAction(self: *const Self) ?session_notice.Action {
     const screen = self.screen;
     const pending = screen.consent orelse return null;
-    return .{ .preview = pending.presentation == .preview, .visible = screen.actionVisible(), .reason = screen.liveApproval(self.commandActive()) == .reason };
+    return .{ .preview = pending.previewed(), .visible = screen.actionVisible(), .reason = screen.liveApproval(self.commandActive()) == .reason };
 }
 
 fn heldOriginal(self: *const Self) ?session_notice.Held {
@@ -3668,7 +3661,7 @@ fn admit(self: *Self) !bool {
 fn followAdmission(self: *Self, end: AdmissionEnd) !void {
     try self.presentAdmission(end);
     if (end == .accepted) if (end.accepted.denies) |action| {
-        _ = try self.beginSubmission(.{ .decision = .{ .action = action, .decision = .deny } });
+        _ = try self.beginSubmission(.{ .decision = .{ .action = action, .choice = .deny } });
     };
 }
 
@@ -4364,7 +4357,7 @@ fn queuedProjection() !void {
 fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
     if (self.job.request.phase == .inspection and self.inspection.kind() == .command) {
-        if (size == 0 and self.job.result.configure.outcome == .accepted) {
+        if (size == 0 and self.job.result.configure.accepted()) {
             // An empty accepted Configure has no output to show over an Overview warning.
             const line = self.lender.line(self.lender.context, false);
             if (line.notice) |notice| if (notice.tone == .attention) {
@@ -5484,7 +5477,7 @@ test "App Session draft storage still guards pending originals Actions and comma
         try a.keys("kept");
         switch (pending) {
             .original => {
-                a.self.submission.intent = .{ .decision = .{ .action = 1, .decision = .deny } };
+                a.self.submission.intent = .{ .decision = .{ .action = 1, .choice = .deny } };
                 a.self.submission.progress.state = .submitting;
             },
             .action => a.self.live.work.first_action = 1,
@@ -5741,7 +5734,7 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", try barShows(held));
     try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
     self.input.clear();
-    self.submission.intent = .{ .decision = .{ .action = 1, .decision = .deny } };
+    self.submission.intent = .{ .decision = .{ .action = 1, .choice = .deny } };
     defer self.submission.intent = null;
     for ([_]struct { Submission.State, Submission.Publication, ?[]const u8 }{
         .{ .not_started, .not_sent, "Esc returns to the overview once Ctrl-R retries the original." },
@@ -6178,7 +6171,7 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
         const original = "01234567-89ab-4cde-8012-0123456789ab";
         const newer = "33333333-89ab-4cde-8012-0123456789ab";
         self.submission.intent = switch (case) {
-            0 => .{ .decision = .{ .action = 0xa, .decision = .allow_once } },
+            0 => .{ .decision = .{ .action = 0xa, .choice = .allow_once } },
             1 => .{ .message_then_deny = .{ .ticket = self.input.submitText("reason"), .action = 0xa } },
             else => .{ .message = self.input.submitText("in flight") },
         };
@@ -8545,7 +8538,7 @@ test "App Session retains Permission Decision state past a key and five seconds"
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .submitting } };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .choice = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .submitting } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending… ─╯") != null);
     self.submission.progress.state = .unconfirmed;
@@ -8626,7 +8619,7 @@ test "SessionFrontend submission presentation domain keeps Message notes separat
         self.submission.intent = if (original) |ticket|
             .{ .message = ticket }
         else
-            .{ .decision = .{ .action = 19, .decision = .allow_once } };
+            .{ .decision = .{ .action = 19, .choice = .allow_once } };
         self.submission.progress.state = case.state;
         self.submission.key = @splat('K');
         if (case.rejection) {
@@ -8736,7 +8729,7 @@ test "SessionFrontend actionable repair details remain drawn beside a folder at 
         self.submission.intent = if (original) |ticket|
             .{ .message = ticket }
         else
-            .{ .decision = .{ .action = 19, .decision = .allow_once } };
+            .{ .decision = .{ .action = 19, .choice = .allow_once } };
         self.submission.key = @splat('K');
         self.submission.progress.state = .not_started;
         try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
@@ -11069,7 +11062,7 @@ test "chat info Configure and Copy admission either owns work or refuses before 
                 self.panel.save = .configure;
             },
             .message => self.submission.intent = .{ .message = self.input.submitText("original") },
-            .decision => self.submission.intent = .{ .decision = .{ .action = 10, .decision = .allow_once } },
+            .decision => self.submission.intent = .{ .decision = .{ .action = 10, .choice = .allow_once } },
         }
         defer self.app_hooks.host = null;
         try held.keys("kept draft");
@@ -11458,7 +11451,7 @@ test "repair details own their page identity and one Escape returns without inhe
             try requests.writePositionalAll(std.testing.io, "Local recovery handles\n", 0);
             const message = self.input.submitText("exact original");
             self.submission.intent = if (original == .decision)
-                .{ .decision = .{ .action = 7, .decision = .deny } }
+                .{ .decision = .{ .action = 7, .choice = .deny } }
             else
                 .{ .message = message };
             self.submission.key = original_key.*;

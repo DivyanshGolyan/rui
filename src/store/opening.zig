@@ -30,6 +30,8 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
 /// Saves `offered` as the store's host tool set, in batches, and adopts the saved set id.
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
     if (!offered.valid()) return error.InvalidHostToolSet;
+    // Imported records belong to imported Operations' sets alone, so no set mixes them with others.
+    for (offered.records) |*record| if (record.owner == .imported) return error.InvalidHostToolSet;
     const built_ins = tool_record.built_in_tool_set;
     for (built_ins.records, built_ins.digests) |record, *digest| {
         const index = offered.find(record.name) orelse return error.InvalidHostToolSet;
