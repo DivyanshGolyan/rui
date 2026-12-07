@@ -81,7 +81,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 106, .digest = 0xedd90e77fb62441f },
     .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
-    .{ .schema_version = 109, .digest = 0x3bc2e3f102d82ab5 },
+    .{ .schema_version = 109, .digest = 0xf0fe1df48dbdc933 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1625,7 +1625,7 @@ pub const migrations = [_]Migration{
         .from = 108,
         .sqlite = &.{
             // Host-written compaction instructions (#1650) are a Session setting kept beside the revision it belongs to.
-            "CREATE TABLE session_compaction_instructions(\n session_ref TEXT NOT NULL,\n revision INTEGER NOT NULL,\n content_id INTEGER NOT NULL,\n PRIMARY KEY(session_ref,revision)\n) STRICT, WITHOUT ROWID",
+            "CREATE TABLE session_compaction_instructions(\n session_ref TEXT NOT NULL,\n revision INTEGER NOT NULL,\n content_id INTEGER,\n PRIMARY KEY(session_ref,revision)\n) STRICT, WITHOUT ROWID",
             // A strict Store's field CHECK is generated from revision_fields, so the new tag rebuilds session_change.
             "ALTER TABLE session_change RENAME TO session_change_before_109",
             "CREATE TABLE session_change(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n revision INTEGER NOT NULL CHECK(revision>1),\n field TEXT NOT NULL CHECK((field='provider' OR field='model' OR field='instructions' OR field='tools' OR field='loaded_tools' OR field='permission_mode' OR field='output_schema' OR field='compaction_trigger' OR field='output_reservation' OR field='reasoning_effort' OR field='label' OR field='reasoning_effort_refused' OR field='app_tools' OR field='compaction_instructions')),\n changed_at INTEGER NOT NULL CHECK(changed_at>0),\n provider_text TEXT CHECK(provider_text IS NULL OR length(CAST(provider_text AS BLOB))<=520),\n refused_operation_id INTEGER,\n PRIMARY KEY(session_ref,position,ordinal),\n UNIQUE(session_ref,revision,field),\n FOREIGN KEY(session_ref,revision) REFERENCES session_revision(session_ref,revision),\n FOREIGN KEY(refused_operation_id,session_ref,revision) REFERENCES model_operation(operation_id,session_ref,effort_source_revision),\n CHECK((field='reasoning_effort_refused')=(provider_text IS NOT NULL)),\n CHECK((field='reasoning_effort_refused')=(refused_operation_id IS NOT NULL))\n) STRICT, WITHOUT ROWID",
@@ -1634,7 +1634,7 @@ pub const migrations = [_]Migration{
             "CREATE INDEX session_change_refused_operation ON session_change(refused_operation_id,session_ref,revision)",
         },
         .mysql = &.{
-            "CREATE TABLE session_compaction_instructions(\n session_ref VARCHAR(6) NOT NULL,\n revision BIGINT NOT NULL,\n content_id BIGINT NOT NULL,\n PRIMARY KEY(session_ref,revision),\n KEY(content_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "CREATE TABLE session_compaction_instructions(\n session_ref VARCHAR(6) NOT NULL,\n revision BIGINT NOT NULL,\n content_id BIGINT,\n PRIMARY KEY(session_ref,revision),\n KEY(content_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
 };

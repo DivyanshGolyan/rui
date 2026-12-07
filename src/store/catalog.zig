@@ -588,12 +588,12 @@ pub const tables = blk: {
             .without_rowid = true,
         },
         .{
-            // Host-written compaction instructions (#1650): one row per revision whose Session compacts with them.
+            // Host-written compaction instructions (#1650): one row per revision that set or cleared them (NULL).
             .name = "session_compaction_instructions",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = null } },
                 .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "content_id", .type = .int },
+                .{ .name = "content_id", .type = .int, .nullable = true },
             },
             .primary_key = &.{ "session_ref", "revision" },
             .foreign_keys = &.{

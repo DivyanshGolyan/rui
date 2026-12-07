@@ -1912,8 +1912,9 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const head = "SELECT coalesce((SELECT c.byte_length FROM session s JOIN session_compaction_instructions i ON i.session_ref=s.session_ref AND i.revision=s.revision JOIN content c ON c.content_id=i.content_id WHERE s.session_ref=?1),0)";
-            const revision = "SELECT coalesce((SELECT c.byte_length FROM session_compaction_instructions i JOIN content c ON c.content_id=i.content_id WHERE i.session_ref=?1 AND i.revision=?2),0)";
+            // The value in effect at a revision is the latest change at or before it.
+            const at = "SELECT coalesce((SELECT c.byte_length FROM session_compaction_instructions i JOIN content c ON c.content_id=i.content_id WHERE i.session_ref=?1 AND i.revision=(SELECT max(l.revision) FROM session_compaction_instructions l WHERE l.session_ref=?1 AND l.revision<=?2)),0)";
+            const head = "SELECT coalesce((SELECT c.byte_length FROM session s JOIN session_compaction_instructions i ON i.session_ref=s.session_ref AND i.revision=(SELECT max(l.revision) FROM session_compaction_instructions l WHERE l.session_ref=s.session_ref AND l.revision<=s.revision) JOIN content c ON c.content_id=i.content_id WHERE s.session_ref=?1),0)";
             const changes = "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='compaction_instructions'";
 
             var create = try completeConfiguration("ledger-create", "", workspace, "model-a");
@@ -1922,7 +1923,7 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
             const created = try storage.configure(&create, .{});
             const session = created.accepted.session;
             try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, head, .{session.slice()}));
-            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, revision, .{ session.slice(), 1 }));
+            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, at, .{ session.slice(), 1 }));
 
             var kept: wire_request.ConfigureCommand = .{};
             try kept.key.set("ledger-kept");
@@ -1930,7 +1931,7 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
             kept.configuration.label.state = .value;
             try kept.configuration.label.value.set("Map");
             try std.testing.expectEqual(@as(u64, 2), (try storage.configure(&kept, .{})).accepted.revision);
-            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, revision, .{ session.slice(), 2 }));
+            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, at, .{ session.slice(), 2 }));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, changes, .{session.slice()}));
 
             var replaced: wire_request.ConfigureCommand = .{};
@@ -1940,7 +1941,7 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
             defer replaced.removeTemporaryContent(std.testing.io) catch unreachable;
             try std.testing.expectEqual(@as(u64, 3), (try storage.configure(&replaced, .{})).accepted.revision);
             try std.testing.expectEqual(@as(u64, 18), try store_testing.queryU64(&storage, head, .{session.slice()}));
-            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, revision, .{ session.slice(), 2 }));
+            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, at, .{ session.slice(), 2 }));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, changes, .{session.slice()}));
 
             var cleared: wire_request.ConfigureCommand = .{};
@@ -1949,9 +1950,11 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
             cleared.configuration.compaction_instructions.state = .explicit_null;
             try std.testing.expectEqual(@as(u64, 4), (try storage.configure(&cleared, .{})).accepted.revision);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, head, .{session.slice()}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, revision, .{ session.slice(), 4 }));
-            try std.testing.expectEqual(@as(u64, 18), try store_testing.queryU64(&storage, revision, .{ session.slice(), 3 }));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, at, .{ session.slice(), 4 }));
+            try std.testing.expectEqual(@as(u64, 18), try store_testing.queryU64(&storage, at, .{ session.slice(), 3 }));
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, changes, .{session.slice()}));
+            // Rows record only the changes: creation, replacement and clearing.
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_compaction_instructions WHERE session_ref=?1", .{session.slice()}));
 
             var plain = try completeConfiguration("ledger-none", "", workspace, "model-a");
             const other = (try storage.configure(&plain, .{})).accepted.session;

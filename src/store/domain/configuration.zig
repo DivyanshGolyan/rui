@@ -518,7 +518,7 @@ pub const ConfigurationReads = struct {
 const saved_session = rsql.Read(.{
     .sql = "SELECT workspace,provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=session.session_ref AND r.revision=session.revision) AS codec,model,instructions_content_id AS instructions_id,tool_set_id,loaded_tool_set_id,permission_mode," ++
         "output_schema_content_id AS output_schema_id,revision,next_position,compaction_trigger,output_reservation," ++
-        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane,(SELECT ci.content_id FROM session_compaction_instructions ci WHERE ci.session_ref=session.session_ref AND ci.revision=session.revision) AS compaction_instructions_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
+        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane,(SELECT ci.content_id FROM session_compaction_instructions ci WHERE ci.session_ref=session.session_ref AND ci.revision<=session.revision ORDER BY ci.revision DESC LIMIT 1) AS compaction_instructions_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = CurrentConfiguration,
     .cardinality = .optional,
@@ -620,15 +620,16 @@ fn writeCompactionChoice(a: anytype, head: rsql.SessionHead, before: ?bool, afte
     }
 }
 
-// Written after the head row, so the row lands at the revision the head now names.
+// A row records each change at the revision the head now names (NULL clears); the head value is the latest row at or
+// before the head's revision, so revisions other writers make (a find_tools load) need no copy.
 const insert_compaction_instructions = rsql.Write(.{
     .sql = "INSERT INTO session_compaction_instructions(session_ref,revision,content_id) SELECT session_ref,revision,?2 FROM session WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, content_id: u64 },
+    .Args = struct { session: rsql.SessionHead, content_id: ?u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 fn writeCompactionInstructions(a: anytype, head: rsql.SessionHead, next: *const CurrentConfiguration) void {
-    if (next.compaction_instructions_id) |id| a.write(insert_compaction_instructions, .{ .session = head, .content_id = @intCast(id) });
+    a.write(insert_compaction_instructions, .{ .session = head, .content_id = if (next.compaction_instructions_id) |id| @intCast(id) else null });
 }
 
 const update_session = rsql.Write(.{
@@ -1398,7 +1399,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .label = if (next.label) |*label| label.slice() else null,
         .app_tool_set_id = next.app_tool_set_id,
     });
-    writeCompactionInstructions(a, head, next);
+    if (content_actions.compaction_instructions != .preserve) writeCompactionInstructions(a, head, next);
     writeCompactionChoice(a, head, reads.compaction_choice_before, reads.compaction_choice_after);
     try accept(reads, head, session);
     return .{ .accepted = applied };
@@ -1420,7 +1421,7 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
     insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.attach_parent) creator else null, creator, lane);
-    writeCompactionInstructions(a, head, &reads.next);
+    if (reads.next.compaction_instructions_id != null) writeCompactionInstructions(a, head, &reads.next);
     writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
