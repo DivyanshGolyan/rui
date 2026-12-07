@@ -82,6 +82,30 @@ extern fn rui_bash_reap(pid: c_int, observation: *BashObservation) c_int;
 extern fn rui_bash_pipe_queued_bytes(fd: c_int, bytes: *u64) c_int;
 extern fn rui_bash_group_absent(pgid: c_int) c_int;
 extern fn rui_bash_group_holds_only(pgid: c_int, leader: c_int) c_int;
+extern fn rui_bash_groups_alone(pgids: [*]const c_int, leaders: [*]const c_int, count: usize, alone: [*]u8) c_int;
+
+/// Group checks one loop pass hands to a single `groupsAlone` call.
+pub const group_check_batch = 64;
+
+pub const GroupCheck = struct {
+    pgid: std.process.Child.Id,
+    leader: std.process.Child.Id,
+};
+
+/// Answers each check: `alone[i]` is true when check i's group holds no process but its leader.
+/// A failed scan answers every check as not alone, as the per-group probe did.
+pub fn groupsAlone(checks: []const GroupCheck, alone: []bool) void {
+    std.debug.assert(checks.len <= group_check_batch and alone.len >= checks.len);
+    var pgids: [group_check_batch]c_int = undefined;
+    var leaders: [group_check_batch]c_int = undefined;
+    var answers: [group_check_batch]u8 = undefined;
+    for (checks, 0..) |check, index| {
+        pgids[index] = check.pgid;
+        leaders[index] = check.leader;
+    }
+    const status = rui_bash_groups_alone(&pgids, &leaders, checks.len, &answers);
+    for (alone[0..checks.len], 0..) |*value, index| value.* = status == 0 and answers[index] == 1;
+}
 extern fn rui_bash_spawn(
     path: [*:0]const u8,
     argv: [*:null]const ?[*:0]const u8,
@@ -425,6 +449,9 @@ pub const Execution = struct {
     read_fault_used: bool = false,
     service_fault_used: bool = false,
     reported_cutoff: bool = false,
+    /// Set when observeLeader sees an exited leader whose group still needs a check. The next
+    /// pass answers it with `answerGroupCheck`, and reapLeader waits for that answer.
+    group_check_owed: bool = false,
     stdin_capture: ?OwnedFile = null,
     /// The Session the command runs for, whose AGENTS.md captures its places extend.
     session: protocol.Bounded(protocol.max_session_bytes) = .{},
@@ -748,14 +775,28 @@ pub const Execution = struct {
             },
         };
         self.sendSignal(self.lifecycle.apply(.{ .leader = .{ .term = term, .at = now } }).signal);
-        if (source == .live and self.lifecycle.view().awaits_group and rui_bash_group_holds_only(self.pgid, self.leader.?) == 1) {
-            self.sendSignal(self.lifecycle.apply(.group_only_leader).signal);
-        }
+        if (source == .live and self.lifecycle.view().awaits_group) self.group_check_owed = true;
+        return true;
+    }
+
+    /// The group check this Execution is waiting on, for the pass's shared batch.
+    pub fn owedGroupCheck(self: *const Execution) ?GroupCheck {
+        if (!self.group_check_owed) return null;
+        return .{ .pgid = self.pgid, .leader = self.leader.? };
+    }
+
+    /// Takes the batch's answer. An alone group ends the grace as `group_only_leader` does, unless
+    /// the lifecycle has moved on since the check was owed. Returns true when a signal was applied.
+    pub fn answerGroupCheck(self: *Execution, alone: bool) bool {
+        std.debug.assert(self.group_check_owed);
+        self.group_check_owed = false;
+        if (!alone or !self.lifecycle.view().awaits_group) return false;
+        self.sendSignal(self.lifecycle.apply(.group_only_leader).signal);
         return true;
     }
 
     fn reapLeader(self: *Execution, scratch: Scratch, now: std.Io.Clock.Timestamp) !bool {
-        if (self.lifecycle.view().phase != .reaping) return false;
+        if (self.lifecycle.view().phase != .reaping or self.group_check_owed) return false;
         if (self.lifecycleFaultActive(scratch, .reap)) return error.InjectedBashReapFailure;
         var observation: BashObservation = undefined;
         const result = if (self.lifecycleFaultActive(scratch, .reap_watchdog))
@@ -1181,6 +1222,68 @@ test "the group probe sees a lone exited leader and any member it left behind" {
         try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(leader, &probe.observation));
         reaped = true;
     }
+}
+
+test "one batch answers each group check as its own probe would" {
+    const Probe = struct {
+        extern "c" fn pause() c_int;
+
+        leader: c_int,
+        observation: BashObservation = undefined,
+
+        fn exited(self: *@This()) !bool {
+            const result = rui_bash_observe(self.leader, &self.observation);
+            try std.testing.expect(result >= 0);
+            return result == 1;
+        }
+
+        fn aloneNow(self: *@This()) !bool {
+            const check = [_]GroupCheck{.{ .pgid = self.leader, .leader = self.leader }};
+            var answer: [1]bool = undefined;
+            groupsAlone(&check, &answer);
+            return answer[0];
+        }
+    };
+    var probes: [2]Probe = undefined;
+    for (&probes, 0..) |*probe, index| {
+        const leader = std.c.fork();
+        if (leader < 0) return error.TestForkFailed;
+        if (leader == 0) {
+            _ = std.c.setpgid(0, 0);
+            if (index == 1 and std.c.fork() == 0) while (true) {
+                _ = Probe.pause();
+            };
+            std.c._exit(0);
+        }
+        _ = std.c.setpgid(leader, leader);
+        probe.* = .{ .leader = leader };
+    }
+    defer for (probes) |probe| {
+        _ = @import("os/process.zig").signalGroup(probe.leader, .KILL);
+        _ = std.c.waitpid(probe.leader, null, 0);
+    };
+    for (&probes) |*probe| try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromMilliseconds(1500)), probe, Probe.exited);
+
+    const checks = [_]GroupCheck{
+        .{ .pgid = probes[0].leader, .leader = probes[0].leader },
+        .{ .pgid = probes[1].leader, .leader = probes[1].leader },
+    };
+    var answers: [2]bool = undefined;
+    groupsAlone(&checks, &answers);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, &answers);
+    try std.testing.expectEqual(@as(c_int, 1), rui_bash_group_holds_only(probes[0].leader, probes[0].leader));
+    try std.testing.expectEqual(@as(c_int, 0), rui_bash_group_holds_only(probes[1].leader, probes[1].leader));
+
+    _ = @import("os/process.zig").signalGroup(probes[1].leader, .KILL);
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromMilliseconds(5000)), &probes[1], Probe.aloneNow);
+    groupsAlone(&checks, &answers);
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, &answers);
+    var single: [1]bool = undefined;
+    groupsAlone(checks[1..], &single);
+    try std.testing.expectEqual(@as(c_int, 1), rui_bash_group_holds_only(probes[1].leader, probes[1].leader));
+    try std.testing.expect(single[0]);
+    try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(probes[0].leader, &probes[0].observation));
+    try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(probes[1].leader, &probes[1].observation));
 }
 
 test "service acts on its service-time observation rather than an earlier one" {
