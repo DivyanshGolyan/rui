@@ -121,7 +121,7 @@ test "skills start_agent imports six distinct contents atomically and retries af
     }.run);
 }
 
-test "skills catalog provenance fences readSkills history and full reports, and a catalog or instruction a database team deleted reads as empty or unavailable" {
+test "skills catalog provenance fences readSkills, history and reload, answers SessionDamaged in the full report without fencing, and a catalog or instruction a database team deleted reads as empty or unavailable" {
     try store_testing.forEachEngine(struct {
         const skills = @import("../../skills.zig");
         const Corruption = enum { detached, private_metadata, private_instruction, deleted_metadata, deleted_instruction };
@@ -172,7 +172,12 @@ test "skills catalog provenance fences readSkills history and full reports, and 
                     switch (consumer) {
                         .skills => try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice())),
                         .history => try std.testing.expectError(error.CorruptStore, scan(&storage, binding)),
-                        .full_report => try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full)),
+                        .full_report => {
+                            try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                            // The report answers for its Session alone and leaves the Store open; the catalog read after it is what fences.
+                            try std.testing.expect(!storage.isFenced());
+                            try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice()));
+                        },
                         .reload => try std.testing.expect(try reload(&storage, &arena, session) != .accepted),
                     }
                     try std.testing.expect(storage.isFenced());

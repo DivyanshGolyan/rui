@@ -29,6 +29,8 @@ pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storag
         error.InvalidCursor => return fail(store, arena, input, if (arguments.full != null) "full names no public entry" else "before must name a public entry or position in this Session", faults),
         error.InvalidEntryText => return fail(store, arena, input, "full entry is not valid UTF-8 text", faults),
         error.InvalidOffset => return fail(store, arena, input, "offset must be within the entry and on a UTF-8 character boundary", faults),
+        // Another Session's damaged rows fail this call only, never the caller's Host (#3221).
+        error.SessionDamaged => return fail(store, arena, input, "the Session's saved rows are damaged", faults),
         else => return err,
     };
     _ = try tool_delivery.deliver(store, .{ .core = input.binding }, .succeeded, .{ .text = result }, faults);
@@ -540,6 +542,41 @@ test "read_transcript core runner reads other Session outlines before full windo
         }
     }
     try std.testing.expect(try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
+}
+
+test "read_transcript of a damaged Session fails that call only and leaves the Host running" {
+    const completeConfiguration = storage.testingCompleteConfiguration;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var database: storage.Store = undefined;
+    try storage.testing.testingSqliteStore(&database, &tmp, std.testing.io);
+    defer database.close() catch unreachable;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const workspace = try storage.testingCanonicalCwd(std.testing.io, &workspace_buffer);
+    var command = try completeConfiguration("damaged-caller", "", workspace, "model-a");
+    command.configuration.tools = try .of(&.{"read_transcript"});
+    command.configuration.permission_mode.state = .value;
+    try command.configuration.permission_mode.value.set("ask");
+    const caller = (try database.configure(&command, .{})).accepted.session;
+    try storage.testingSubmitMessage(&database, &tmp, "damaged-task", "damaged-task", caller.slice(), "read the other Session");
+    const model = (try database.admitNextModelAttempt(.{})).?.permit.binding;
+
+    const other = try storage.testing.configureTestSession(&database, "damaged-other");
+    try storage.testingSubmitMessage(&database, &tmp, "damaged-input", "damaged-input", other.slice(), "private words");
+    try storage.testing.sqlite_only.exec(&database, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM message_admission WHERE session_ref=?1)", .{other.slice()});
+
+    const arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{other.slice()});
+    const quoted = try std.json.Stringify.valueAlloc(arena, arguments, .{});
+    try storage.settleCallsForTesting(&database, &tmp, model, "damaged-read", &.{.{ .item_id = "read", .name = "read_transcript", .encoded_call_id = "read", .decoded_call_id = "read", .encoded_arguments = quoted[1 .. quoted.len - 1], .decoded_arguments = arguments }});
+    const work = (try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+    try std.testing.expect(work.tool == .read_transcript);
+    try run(&database, arena, &work, .{});
+    try std.testing.expectEqual(@as(u64, 1), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{work.binding.action_id}));
+    try std.testing.expect(!database.isFenced());
 }
 
 test "EXR-66 read_transcript renders parts entries" {
