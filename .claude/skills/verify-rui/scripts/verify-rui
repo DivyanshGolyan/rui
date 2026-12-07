@@ -21,6 +21,7 @@ import pathlib
 import re
 import select
 import shlex
+import struct
 import shutil
 import signal
 import site
@@ -31,6 +32,7 @@ import threading
 import time
 import tempfile
 import unicodedata
+import zlib
 from urllib.parse import quote
 
 CACHE = pathlib.Path(os.environ.get("VERIFY_RUI_CACHE", pathlib.Path.home() / ".cache/verify-rui"))
@@ -40,7 +42,7 @@ if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_scre
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     from terminal_screen import (DIVIDER_GLYPHS, DIVIDER_PATTERN, RULE_GLYPHS, RULE_PATTERN, box_rule, composer_box,
                                  composer_ready as composer_takes_typing, footer_text, overview_selected, split_pane_row,
-                                 PANE_COLUMN)
+                                 PANE_COLUMN, CELL_PIXELS)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
 FRAME_MODEL = "gpt-6.1-sol"
 
@@ -1219,13 +1221,41 @@ def accessibility():
         return {"error": repr(error)}
 
 
+def clipboard_screenshot(width=240, height=150):
+    """A deterministic PNG that reads as a window screenshot: a title bar, coloured lines of text and a button."""
+    rows = []
+    for y in range(height):
+        row = bytearray([0])
+        for x in range(width):
+            colour = (0x1e, 0x22, 0x2a)
+            if y < 18:
+                colour = (0x2c, 0x31, 0x3c)
+                for index, dot in enumerate(((0xff, 0x5f, 0x57), (0xfe, 0xbc, 0x2e), (0x28, 0xc8, 0x40))):
+                    if (x - 12 - 14 * index) ** 2 + (y - 9) ** 2 <= 16:
+                        colour = dot
+            else:
+                line, inside = divmod(y - 30, 14)
+                lengths = (180, 120, 200, 90, 160, 140)
+                if 0 <= line < len(lengths) and inside < 7 and 16 <= x < 16 + lengths[line]:
+                    colour = ((0x61, 0xaf, 0xef), (0xc6, 0x78, 0xdd), (0x98, 0xc3, 0x79))[line % 3]
+                if 120 <= y < 138 and 156 <= x < 224:
+                    colour = (0x5b, 0x5f, 0xe8)
+            row += bytes(colour)
+        rows.append(bytes(row))
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b"")
+
+
 def fake_clipboard_image(run, name):
-    """A Wayland clipboard that always holds the repo's one-pixel PNG, so Ctrl-V attaches an image without a desktop."""
+    """A Wayland clipboard that always holds a small screenshot-like PNG, so Ctrl-V attaches an image without a desktop."""
     directory = run.scratch / "clipboard" / name
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    pixel = HERE.parents[4] / "src/codecs/fixtures/image-input/pixel.png"
+    picture = directory / "screenshot.png"
+    picture.write_bytes(clipboard_screenshot())
     script = directory / "wl-paste"
-    script.write_text(f"#!/bin/sh\nexec cat {shlex.quote(str(pixel))}\n")
+    script.write_text(f"#!/bin/sh\nexec cat {shlex.quote(str(picture))}\n")
     script.chmod(0o700)
     return {"PATH": f"{directory}:{run.env()['PATH']}", "WAYLAND_DISPLAY": "verify-rui"}
 
@@ -2148,6 +2178,11 @@ def cells_render(frame):
 def cells_page(body, frame):
     cursor = (f'<i id=c style="left:{frame.cursor.x}ch;top:{frame.cursor.y * 1.35}em"></i>'
               if frame.visible else "")
+    # Kitty graphics placements, drawn over their cells the way the terminal scales them: c columns by r rows.
+    images = "".join(
+        f'<img alt="" src="data:image/png;base64,{html.escape(image.png)}" style="left:{image.x}ch;top:{image.y * 1.35:g}em'
+        + (f";width:{image.columns}ch" if image.columns else "") + (f";height:{image.rows * 1.35:g}em" if image.rows else "") + '">'
+        for image in getattr(frame, "images", ()))
     return f"""<!doctype html><meta charset=utf-8><style>
 body{{margin:0;background:#0000}}
 #t{{display:inline-block;padding:14px 16px;background:#{frame.background};border-radius:10px;position:relative}}
@@ -2156,7 +2191,8 @@ pre{{margin:0;font:14px/1.35 'JetBrains Mono','DejaVu Sans Mono',monospace;color
 .r>span{{display:inline-block;height:100%;vertical-align:top}}
 .g{{display:inline-block;width:2ch}}
 #c{{position:absolute;width:1ch;height:1.35em;background:#{frame.cursor_color};opacity:.55}}
-</style><div id=t><pre>{body}{cursor}</pre></div>"""
+pre>img{{position:absolute}}
+</style><div id=t><pre>{body}{images}{cursor}</pre></div>"""
 
 
 def screen_options(theme):
@@ -2793,7 +2829,7 @@ class FrameTerminal:
             with self.condition:
                 self.process, self.master = setup.enter_context(terminal_process(
                     argv, env=env, cwd=run.project, columns=cols, rows=rows,
-                    feed=self._feed, collected=self._collected, condition=self.condition))
+                    feed=self._feed, collected=self._collected, condition=self.condition, cell_pixels=CELL_PIXELS))
             self.scope = setup.pop_all()
 
     @property
@@ -2886,7 +2922,7 @@ class FrameTerminal:
         with self.condition:
             generation = self.capture.generation
             reset_generation = self.capture.reset_generation
-            fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * CELL_PIXELS[0], rows * CELL_PIXELS[1]))
             self.output_events.write(json.dumps({"t_ns": now_ns(), "resize": [cols, rows]}) + "\n")
             self.output_events.flush()
             self.capture.resize(cols, rows)
