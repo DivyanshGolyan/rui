@@ -134,30 +134,57 @@ test "an outside SQLite writer cannot take the open Store's lock" {
     try std.testing.expect((try reopened.inspectSessionForTesting(configured.accepted.session.slice())).found);
 }
 
-test "settle syncs the WAL once for every commit since the last sync" {
+test "settle syncs on the helper thread, once for every write since the last request" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const version = struct {
-        fn of(database: *c.sqlite3) !u32 {
-            var value: u32 = 0;
-            if (c.sqlite3_file_control(database, "main", c.SQLITE_FCNTL_DATA_VERSION, &value) != c.SQLITE_OK) return error.TestUnexpectedResult;
-            return value;
-        }
-    }.of;
-    var synced: u32 = 0;
-    try storage.engine.sqlite.settle(&synced);
-    try std.testing.expectEqual(try version(storage.sqliteDatabase()), synced);
-    const before = synced;
     try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE settle_probe(x)");
-    try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO settle_probe VALUES (1)");
-    try std.testing.expect(try version(storage.sqliteDatabase()) != before);
-    try storage.engine.sqlite.settle(&synced);
-    try std.testing.expectEqual(try version(storage.sqliteDatabase()), synced);
     try storage.settle();
+    const durability = storage.syncerForTesting();
+    try std.testing.expect(durability.thread != null);
+    const requested = durability.request(&storage.engine, storage.commitGeneration()).?;
+    try std.testing.expectEqual(requested, durability.request(&storage.engine, storage.commitGeneration()).?);
+    // A write that moves no commit generation is still synced.
+    try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO settle_probe VALUES (1)");
+    try storage.settle();
+    try std.testing.expectEqual(requested + 1, durability.request(&storage.engine, storage.commitGeneration()).?);
+    try std.testing.expect(durability.durable(requested + 1));
+    try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
     try std.testing.expect(!storage.isFenced());
+}
+
+test "a launch's ticket is durable once synced, pending until then, and lost once the Store is fenced" {
+    for ([_]enum { sync_failed, other_fence }{ .sync_failed, .other_fence }) |cause| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch {};
+        try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE ticket_probe(x)");
+        try storage.settle();
+        try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO ticket_probe VALUES (1)");
+        const landed = try storage.durableTicket();
+        try std.testing.expect(storage.syncerForTesting().wait(landed));
+        try std.testing.expectEqual(.durable, storage.ticketState(landed));
+        // Nothing has asked for this ticket yet, so no sync covers it.
+        try std.testing.expectEqual(.pending, storage.ticketState(landed + 1));
+        switch (cause) {
+            .sync_failed => {
+                var fault: store_testing.TestingWalSyncFault = undefined;
+                try fault.arm(&storage);
+                defer fault.disarm();
+                try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO ticket_probe VALUES (2)");
+                // Off the execution loop, taking a ticket also waits for it, so the failure shows here.
+                try std.testing.expectError(error.StoreFenced, storage.durableTicket());
+            },
+            .other_fence => store_core.fence(&storage, error.CanonicalStorageFull) catch {},
+        }
+        try std.testing.expectEqual(.lost, storage.ticketState(landed + 1));
+        try std.testing.expectEqual(.durable, storage.ticketState(landed));
+        try std.testing.expectError(error.StoreFenced, storage.durableTicket());
+    }
 }
 
 test "production Store applies finite durable SQLite settings" {

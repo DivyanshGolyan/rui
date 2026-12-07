@@ -1169,6 +1169,54 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
     }.run);
 }
 
+test "a host tool whose description and schema a database team deleted reads back with stand-ins, through readHostToolSet, the offer and the selection" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const gone: tool_record.Record = .{ .name = "gone_tool", .owner = .mcp, .server = "docs", .description = "Gone tool #2371.", .input_schema = "{\"type\":\"object\",\"title\":\"gone #2371\"}" };
+            const records = store_testing.hostToolRecordsWith(&.{gone});
+            var digests: [records.len][32]u8 = undefined;
+            for (&records, &digests) |*record, *digest| digest.* = tool_record.recordDigest(record);
+            const host: tool_record.HostToolSet = .{ .records = &records, .digests = &digests };
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
+            defer storage.close() catch unreachable;
+            inline for (.{ "description_content_id", "input_schema_content_id" }) |column| {
+                const content_id = try store_testing.queryU64(&storage, "SELECT " ++ column ++ " FROM tool_record WHERE name='gone_tool'", .{});
+                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+                try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+            }
+
+            var saved = (try storage.readHostToolSet(std.testing.allocator)).?;
+            defer saved.deinit(std.testing.allocator);
+            try std.testing.expect(!storage.isFenced());
+            const at = saved.toolSet().find("gone_tool").?;
+            const stand_in: tool_record.Record = .{ .name = "gone_tool", .owner = .mcp, .server = "docs", .description = "", .input_schema = "{\"type\":\"object\"}" };
+            try std.testing.expectEqualStrings(stand_in.description, saved.records[at].description);
+            try std.testing.expectEqualStrings(stand_in.input_schema, saved.records[at].input_schema);
+            try std.testing.expectEqual(store_core.SavedHostToolSet.Unavailable{ .description = true, .input_schema = true }, saved.unavailable[at]);
+            const kept = saved.toolSet().find("bash").?;
+            try std.testing.expectEqual(store_core.SavedHostToolSet.Unavailable{}, saved.unavailable[kept]);
+            try std.testing.expectEqualSlices(u8, &tool_record.recordDigest(&stand_in), &saved.digests[at]);
+
+            const set = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM host_tool_set WHERE slot=1", .{});
+            const names = try command_input.ToolsField.of(&.{"gone_tool"});
+            var offer: tool_offer_domain.Freeze = .{};
+            var selection: tool_set_domain.SavedSelection = .of(&names);
+            try storage.readToolDigestsForTesting(set, &offer, &selection);
+            var offered: ?[32]u8 = null;
+            for (offer.projection.members[0..offer.projection.count]) |member| {
+                if (std.mem.eql(u8, member.name.slice(), "gone_tool")) offered = member.digest;
+            }
+            try std.testing.expectEqualSlices(u8, &saved.digests[at], &(offered orelse return error.TestUnexpectedResult));
+            var expected: tool_record.SetDigest = .init();
+            expected.add(&saved.digests[at]);
+            try std.testing.expectEqualSlices(u8, &expected.final(), &(try selection.selection()).digest);
+        }
+    }.run);
+}
+
 fn declareAppTools(configuration: *wire_request.Configuration, bytes: []const u8) void {
     configuration.app_tools = .{ .state = .value, .borrowed = bytes.ptr, .length = bytes.len, .digest = protocol.contentDigest(bytes) };
 }
@@ -2380,6 +2428,95 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = NoLine.contains }));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, offered_again_text, .{stopped.action_id}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{stopped.action_id}));
+        }
+    }.run);
+}
+
+test "SH-196 an app call reads in its Session's activity with its tool's name as its line" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const call = try appCall(&storage, &tmp, "sh196", "bypass", two_app_tools, &buffer);
+            var request: protocol.ActivityPage = .{};
+            try request.session.set(call.root);
+            const page = try store_core.activityPageForTesting(&storage, request);
+            var calls: usize = 0;
+            for (page.items[0..page.count]) |item| if (item.value == .call) {
+                try std.testing.expectEqualStrings("ask", item.value.call.description.?.slice());
+                calls += 1;
+            };
+            try std.testing.expectEqual(@as(usize, 1), calls);
+        }
+    }.run);
+}
+
+test "SH-197 after a real Store reopen clears every claim, recovery still offers a held safe call again and ends a held unsafe one" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var opened = true;
+            defer if (opened) storage.close() catch unreachable;
+            var safe_buffer: [128]u8 = undefined;
+            var unsafe_buffer: [128]u8 = undefined;
+            const safe = try appCall(&storage, &tmp, "sh197-safe", "bypass", safe_ask_tool, &safe_buffer);
+            const unsafe = try appCall(&storage, &tmp, "sh197-unsafe", "bypass", two_app_tools, &unsafe_buffer);
+            const now = (try waitUntil(&storage, safe.action_id)).? - 1;
+            storage.instance[0..4].* = .{ 0, 0, 0, 7 };
+            const claimant: app_call_domain.Claimant = .{ .instance = hostId(7), .line = 1 };
+            _ = (try storage.claimAppCall(safe.root, &.{safeAskDigest()}, &claimant.handle(1), now, .{})).?;
+            _ = (try storage.claimAppCall(unsafe.root, &.{askDigest()}, &claimant.handle(2), now, .{})).?;
+            // The Host stops while the app holds both calls; the next open clears every claim handle.
+            try storage.close();
+            opened = false;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            opened = true;
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE sender_handle IS NOT NULL", .{}));
+            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{safe.action_id}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{unsafe.action_id}));
+        }
+    }.run);
+}
+
+test "SH-198 an app call's line is its tool's name, and arguments that are not one JSON object are refused, not a failed settlement" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("sh198-root", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            create.configuration.tools = .{};
+            try create.configuration.permission_mode.value.set("bypass");
+            declareAppTools(&create.configuration, two_app_tools);
+            const reply = try storage.configure(&create, .{});
+            try std.testing.expect(reply == .accepted);
+            const root = copyRef(&buffer, reply.accepted.session.slice());
+            const operation = try admitMessage(&storage, &tmp, "sh198-message", root);
+            var calls = [_]TestingCall{
+                .{ .item_id = "plain", .name = "ask", .encoded_call_id = "plain", .decoded_call_id = "plain", .encoded_arguments = "{\\\"q\\\":1}", .decoded_arguments = "{\"q\":1}" },
+                .{ .item_id = "cut", .name = "ask", .encoded_call_id = "cut", .decoded_call_id = "cut", .encoded_arguments = "{\\\"q\\\":", .decoded_arguments = "{\"q\":" },
+            };
+            try settleCallsForTesting(&storage, &tmp, operation, "sh198-calls", &calls);
+            const row = "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=?2 AND label=?3 AND ";
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, row ++ "rejection_code IS NULL", .{ operation.operation_id, @as(u64, 0), "ask" }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, row ++ "rejection_code='invalid_arguments'", .{ operation.operation_id, @as(u64, 1), "ask" }));
+            var request: protocol.ActivityPage = .{};
+            try request.session.set(root);
+            _ = try store_core.activityPageForTesting(&storage, request);
         }
     }.run);
 }
