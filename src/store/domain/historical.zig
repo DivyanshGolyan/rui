@@ -1002,7 +1002,7 @@ pub const SettingsRead = struct {
         const view = read.view;
         if (view.replay != null) {
             const row = read.standing orelse return error.StaleAttemptBinding;
-            if (row.turn_id != view.binding.turn_id) return error.StaleAttemptBinding;
+            if (row.turn_id != view.binding.turn_id or view.binding.attempt_ordinal > row.attempt_ordinal) return error.StaleAttemptBinding;
         } else _ = try model_settlement_domain.attemptKindOf(read.standing, view.binding);
         if (!try read.count.found()) return error.CorruptStore;
         if (read.first) {

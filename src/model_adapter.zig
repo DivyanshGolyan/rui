@@ -3217,9 +3217,23 @@ test "a replay rebuilds each resolved Operation's request byte for byte after th
         defer std.testing.allocator.free(replayed);
         try std.testing.expectEqualStrings(case.sent, replayed);
     }
+    // A seal from another anchor, as after a compaction, stays the live request's to check and replace.
+    var third_admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const third = try third_admitted.permit.consume();
+    var anchored = (try setup.storage.prefixSealForTesting(third)).?;
+    anchored.anchor = 1;
+    anchored.digest[31] ^= 1;
+    try setup.storage.setPrefixSealForTesting(third, &anchored);
+    const again = try replayForTesting(&setup, second, 3);
+    defer std.testing.allocator.free(again);
+    try std.testing.expectEqualStrings(second_sent.bytes, again);
+    try std.testing.expectEqual(anchored, (try setup.storage.prefixSealForTesting(third)).?);
     var foreign = second;
     foreign.turn_id += 1;
-    try std.testing.expectError(error.StaleAttemptBinding, replayForTesting(&setup, foreign, 3));
+    try std.testing.expectError(error.StaleAttemptBinding, replayForTesting(&setup, foreign, 4));
+    var unmade = second;
+    unmade.attempt_ordinal += 1;
+    try std.testing.expectError(error.StaleAttemptBinding, replayForTesting(&setup, unmade, 5));
 }
 
 fn replayForTesting(setup: *PreparationTestSetup, binding: store.AttemptBinding, reader: u64) ![]u8 {
