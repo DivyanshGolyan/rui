@@ -4126,7 +4126,7 @@ test "upgrade Host observation headers preserve strict framing and the current w
         defer std.testing.allocator.free(bad);
         try std.testing.expectError(error.InvalidResponse, parseResponseHead(bad));
     }
-    for ([_][]const u8{ "8", protocol.next_wire_version, "09", "unknown", "" }) |wire| {
+    for ([_][]const u8{ "8", protocol.other_wire_version, "09", "unknown", "" }) |wire| {
         const field = try std.fmt.allocPrint(std.testing.allocator, "X-Rui-Wire-Version: {s}", .{wire});
         defer std.testing.allocator.free(field);
         const bad = try std.mem.replaceOwned(u8, std.testing.allocator, good, wire_field, field);
@@ -6789,7 +6789,7 @@ test "saved request wire mismatch refuses recovery before returning a captured o
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     const handle = "01234567-89ab-4cde-8012-3456789abcde";
-    try tmp.dir.writeFile(io, .{ .sub_path = handle ++ ".json", .data = "{\"version\":\"" ++ protocol.previous_wire_version ++ "\",\"kind\":\"configure\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\",\"configuration\":{}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = handle ++ ".json", .data = "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"kind\":\"configure\",\"store\":\"unused\",\"key\":\"" ++ handle ++ "\",\"session\":\"k7m2qx\",\"configuration\":{}}" });
     try std.testing.expectError(error.SavedRequestWireVersionMismatch, openCaptured(io, .{ .generated = .{ .directory = root, .handle = handle } }));
 }
 
