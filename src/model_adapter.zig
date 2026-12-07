@@ -3397,8 +3397,12 @@ test "a Host summary replays after a model change in place of the outputs it cov
     revision.session = session;
     revision.configuration.model.state = .value;
     try revision.configuration.model.value.set("model-b");
+    // A trigger every request exceeds: nothing changed since the summary, so the Turn is not compacted again.
+    revision.configuration.compaction_trigger.state = .value;
+    try revision.configuration.compaction_trigger.value.set("1");
     try std.testing.expect(try setup.storage.configure(&revision, .{}) == .accepted);
     const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqual(store.ModelOperationKind.assistant_response, try setup.storage.modelOperationKind(binding));
     var entries: [1]history_memo.Table.Entry = @splat(.{});
     var memos = history_memo.Table.of(&entries, setup.root);
     defer memos.deinit(std.testing.io);

@@ -154,7 +154,7 @@ pub const AttemptAdmission = struct {
 };
 
 const latest_turn = rsql.Read(.{
-    .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ " " ++
+    .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.hostWrittenSql("current") ++ " AS host " ++
         "FROM turn latest @index(turn_session_latest) LEFT JOIN model_operation current ON current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "WHERE latest.session_ref=?1 ORDER BY latest.turn_id DESC LIMIT 1",
@@ -168,6 +168,7 @@ const latest_turn = rsql.Read(.{
         provider: connection.Name,
         codec: provider_name.Codec,
         model: Bounded(model_capability.max_model_bytes),
+        host: bool,
     },
     .cardinality = .optional,
 });
@@ -268,7 +269,7 @@ pub const CompactionRead = struct {
     fn weigh(read: *CompactionRead, next_first: ?u64) !@TypeOf(read.stage) {
         const latest = read.latest.?;
         const resolution: []const u8 = if (latest.resolution_code) |*code| code.slice() else "";
-        read.facts.previous = previousTurn(latest.purpose == 1, resolution, latest.active, latest.first_admission_id.get(), next_first, replaysCompaction(replay_wire.bindingOf(replay_wire.wireOf(latest.provider, latest.codec), latest.model.slice()), replay_wire.bindingOf(read.wire, read.model)));
+        read.facts.previous = previousTurn(latest.purpose == 1, resolution, latest.active, latest.first_admission_id.get(), next_first, replaysBase(latest.purpose == 1 and latest.host, replay_wire.bindingOf(replay_wire.wireOf(latest.provider, latest.codec), latest.model.slice()), replay_wire.bindingOf(read.wire, read.model)));
         if (turn_policy.forcedPurpose(read.facts.previous, read.facts.trigger, read.facts.compacts) != null) return .done;
         const context = if (read.context_found.get()) &read.context else return error.CorruptStore;
         read.bytes_args = try takeContext(&read.facts, context, replay_wire.bindingOf(read.wire, read.model), read.session) orelse return .done;
@@ -289,9 +290,9 @@ fn previousTurn(compaction: bool, resolution: []const u8, active: bool, latest_f
     };
 }
 
-/// Whether a compaction selected at the `producer` Binding replays into `request`.
-fn replaysCompaction(producer: replay_binding.Binding, request: replay_binding.Binding) bool {
-    return replay_binding.decide(.compaction, producer, request, .selected_base) != .omit;
+/// Whether the latest Operation, made at the `producer` Binding, still applies to `request`: a Host summary does on any binding.
+fn replaysBase(host_summary: bool, producer: replay_binding.Binding, request: replay_binding.Binding) bool {
+    return replay_recipe.Base.replays(if (host_summary) .host else .provider, producer, request);
 }
 
 fn currentRecipe(context: anytype, request: replay_binding.Binding) error{CorruptStore}!replay_recipe.Recipe {
@@ -494,6 +495,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         "s.tool_set_id,s.loaded_tool_set_id," ++ tool_offer.laneAppSetSql("s") ++ " AS app_tool_set_id," ++ tool_offer.stale_sql ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
+        replay_wire.hostWrittenSql("current") ++ " AS latest_host," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql(session) ++ " AS agents_md";
 }
@@ -578,6 +580,7 @@ const SelectedRow = struct {
     latest_provider: ?connection.Name,
     latest_codec: ?provider_name.Codec,
     latest_model: ?Bounded(model_capability.max_model_bytes),
+    latest_host: bool,
     instructions: u64,
     agents_md: u64,
     changed: bool,
@@ -1246,7 +1249,7 @@ pub const AdmitModel = struct {
             const resolution: []const u8 = if (facts.latest_resolution) |*code| code.slice() else "";
             const request = replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice());
             const latest_producer = try replay_wire.optionalBinding(facts.latest_provider, facts.latest_codec, if (facts.latest_model) |*model| model.slice() else null);
-            compaction.previous = previousTurn(facts.latest_compaction orelse return error.CorruptStore, resolution, facts.latest_active, latest_first.get(), first_admission, replaysCompaction(latest_producer, request));
+            compaction.previous = previousTurn(facts.latest_compaction orelse return error.CorruptStore, resolution, facts.latest_active, latest_first.get(), first_admission, replaysBase((facts.latest_compaction orelse false) and facts.latest_host, latest_producer, request));
         }
         var purpose = turn_policy.nextPurpose(compaction);
         var weighed: ?PressureGuard = null;
