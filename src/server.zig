@@ -417,6 +417,8 @@ const Intake = struct {
                         .tools_reload => protocol.max_tools_reload_request_bytes,
                         .session_search => protocol.max_session_search_request_bytes,
                         .action_publish => protocol.shapeBytes(protocol.action_publish_request),
+                        .app_call_claim => protocol.app_call_claim_request_bytes,
+                        .app_call_result => protocol.shapeBytes(protocol.app_call_result_request),
                         inline else => |route| if (comptime route.commandKind()) |kind|
                             if (command_spec.spec(kind).is_control) command_spec.spec(kind).Request.maxBytes(protocol).? else std.math.maxInt(u64)
                         else
@@ -1185,6 +1187,8 @@ fn serveOpened(
     defer model_lists.deinit();
     var usage: ConnectionUsage = .init(io);
     var usage_asks: @import("UsageAsks.zig") = .{};
+    var open_lines: line_intake.OpenLines = try .init(allocator, settings.interface.line_capacity.value);
+    defer open_lines.deinit(allocator);
     const replies_shared: server_replies.Shared = .{
         .io = io,
         .allocator = allocator,
@@ -1198,6 +1202,7 @@ fn serveOpened(
         .usage_asks = &usage_asks,
         .scratch_used = &scratch_used,
         .environments = environments,
+        .open_lines = &open_lines,
     };
     const replies_facts: server_replies.Facts = .{
         .instance = instance,
@@ -1214,7 +1219,7 @@ fn serveOpened(
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
     intake_wake_owned = false;
     defer intake.deinit();
-    intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value);
+    intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value, &open_lines);
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
     intake.lifetime = startup_lifetime;
@@ -1496,6 +1501,8 @@ const Route = enum {
     action_background,
     action_stop,
     action_publish,
+    app_call_claim,
+    app_call_result,
     observe,
     read_result,
     read_action,
@@ -1617,6 +1624,10 @@ const HeaderReader = struct {
             .host_pause
         else if (std.mem.eql(u8, path, "/v1/action-publish"))
             .action_publish
+        else if (std.mem.eql(u8, path, "/v1/app-call-claim"))
+            .app_call_claim
+        else if (std.mem.eql(u8, path, "/v1/app-call-result"))
+            .app_call_result
         else if (std.mem.eql(u8, path, "/v1/observe-command"))
             .observe
         else if (std.mem.eql(u8, path, "/v1/read-result"))
@@ -1888,7 +1899,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     defer for (intake.exchanges.items) |exchange| {
         std.debug.assert(exchange.destroy());
     };
-    intake.lines.attach(wake[1], product_defaults.line_capacity);
+    intake.lines.attach(wake[1], product_defaults.line_capacity, null);
     defer intake.lines.deinit();
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());

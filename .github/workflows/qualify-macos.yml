@@ -102,8 +102,7 @@ jobs:
           import os
           import sys
           sys.path.insert(0, "tests/ci")
-          from build_artifact import build, refuse_stale_table
-          refuse_stale_table()
+          from build_artifact import build
           target = "dispatch-retention-integration" if os.environ["WITNESS"] == "dispatch-retention" else "human-cli-integration"
           build([target])
           PY

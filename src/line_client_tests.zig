@@ -175,7 +175,7 @@ test "a line opened through open round trips with the pool: hello, one watched c
     try expectUpgradeHead(try readHead(accepted.socket.handle, &request), &instance, .interactive);
 
     var pool: intake.Pool = .{};
-    pool.attach(wake[1], 4);
+    pool.attach(wake[1], 4, null);
     defer pool.deinit();
     try pool.open(allocator, instance, accepted.socket.handle, "", .interactive, 0, ring.newest);
     owned = null;
