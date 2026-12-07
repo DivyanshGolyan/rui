@@ -86,7 +86,7 @@ def prove_fragmented_request():
 
 def start(store, capacity, *options):
     return start_ready_process(
-        [RUI, "host", "serve", "--store", store, "--set", "execution.activeCapacity=" + str(capacity), *options],
+        [RUI, "host", "serve", "--store", store, "--test-call-ceiling", str(capacity), *options],
         required_fields={"active_capacity": str(capacity)},
         observations="status" if "--test-phase-trace" in options else None,
     )
@@ -351,7 +351,6 @@ def mysql_host_info():
             child.stdin.write(frame_host.frame({
                 "store": {"mysql": {"url": {"value": url}}},
                 "interface": {"dir": str(runtime), "lifetime": "stdin"},
-                "execution": {"activeCapacity": 2},
                 "providers": {"openai": {"endpoint": "https://api.openai.com/v1/responses", "key": {"value": "sk-host-info-test"}}},
             }))
             child.stdin.flush()

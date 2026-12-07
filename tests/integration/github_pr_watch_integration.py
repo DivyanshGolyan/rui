@@ -331,7 +331,7 @@ def prove_watch(state, mode):
         api = github.start()
         provider_url = loopback_url(provider, "/responses")
         thread.start()
-        host = fixture.start_host(store, provider_url, "--test-github-api-origin", api, active_capacity=2)
+        host = fixture.start_host(store, provider_url, "--test-github-api-origin", api, call_ceiling=2)
         diagnostics = HostDiagnostics(host)
         session = fixture.command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
@@ -476,7 +476,7 @@ def prove_watch(state, mode):
             crash = fixture.crash_host(host, case, "host-crash", diagnostics)
             assert crash["returncode"] == -signal.SIGKILL, crash
             before = github.request_count()
-            recovered = fixture.start_host(store, provider_url, "--test-github-api-origin", api, active_capacity=2)
+            recovered = fixture.start_host(store, provider_url, "--test-github-api-origin", api, call_ceiling=2)
             wait(lambda: fixture.completed_observation(store, final_key), "Host loss wakes the model")
             final = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
             assert final["state"] == "resolved" and final["final"]["code"] == "indeterminate", final

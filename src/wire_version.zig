@@ -1,1 +1,1 @@
-pub const wire_version = "50";
+pub const wire_version = "51";

@@ -38,6 +38,7 @@ pub const Limits = struct {
     request_preparation_item_allowance: usize = model_adapter.preparation_item_allowance,
     bash_scratch_limit_bytes: u64 = scratch_limit_bytes,
     retention_entry_capacity: ?usize = null,
+    test_call_ceiling: ?usize = null,
     provider_inactivity_seconds: i64 = 5 * 60,
     retry_waits_ms: retry_policy.Waits = retry_policy.default_waits_ms,
     client_send_buffer_bytes: ?u32 = null,
@@ -164,6 +165,7 @@ pub const Tuning = struct {
         const hooks = &tuning.hooks;
         if (try parsed.number(u64, "test-bash-scratch-limit-bytes")) |limit| limits.bash_scratch_limit_bytes = limit;
         limits.retention_entry_capacity = try parsed.number(usize, "test-retention-entry-capacity");
+        limits.test_call_ceiling = try parsed.number(usize, "test-call-ceiling");
         if (parsed.has("test-retention-removal-failure")) hooks.retention_removal = true;
         for (parsed.all("fault")) |fault| try hooks.inject(fault);
         if (try parsed.number(i64, "test-provider-inactivity-seconds")) |seconds| limits.provider_inactivity_seconds = seconds;
@@ -239,6 +241,8 @@ test "the hidden serve options narrow a Host" {
 
     try std.testing.expectEqual(@as(?usize, 2), (try tuningFor(&.{ "--test-retention-entry-capacity", "2" })).limits.retention_entry_capacity);
     try std.testing.expectError(error.InvalidOptionValue, tuningFor(&.{ "--test-retention-entry-capacity", "1" }));
+    try std.testing.expectEqual(@as(?usize, 3), (try tuningFor(&.{ "--test-call-ceiling", "3" })).limits.test_call_ceiling);
+    try std.testing.expectEqual(@as(?usize, 0), (try tuningFor(&.{ "--test-call-ceiling", "0" })).limits.test_call_ceiling);
     try std.testing.expectError(error.InvalidOptionValue, tuningFor(&.{ "--test-before-launch-delay-ms", "10001" }));
     try std.testing.expectError(error.InvalidOptionValue, tuningFor(&.{ "--test-provider-inactivity-seconds", "0" }));
     try std.testing.expectError(error.InvalidOptionValue, tuningFor(&.{ "--test-request-preparation-byte-allowance", "0" }));

@@ -33,7 +33,7 @@ def stop_receipt_case(state, library):
     try:
         host, _ = start_ready_process(fixture.host_arguments(store,
             f"http://127.0.0.1:{endpoint.server_port}/responses", "--test-phase-trace",
-            active_capacity=2), observations="interrupt", env={**os.environ,
+            call_ceiling=2), observations="interrupt", env={**os.environ,
             os_semantics.PRELOAD: str(library),
             "RUI_TERMINAL_PROBE": str(log), "RUI_TERMINAL_FAULT": "diagnostic-contention",
             "RUI_DIAGNOSTIC_DROP_FIRST_INSPECTION": "1",

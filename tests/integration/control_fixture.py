@@ -129,14 +129,15 @@ def command(*args, expect=0, timeout=15, input=None):
     return json.loads(completed.stdout)
 
 
-def start_host(store, endpoint=None, *extra, active_capacity=2, observations=None, pause=None):
+def start_host(store, endpoint=None, *extra, call_ceiling=2, observations=None, pause=None):
     args = [
         str(RUI),
         "host", "serve",
         "--store",
         str(store),
-        "--set", "execution.activeCapacity=" + str(active_capacity),
     ]
+    if call_ceiling is not None and "--test-call-ceiling" not in {str(argument) for argument in extra}:
+        args += ["--test-call-ceiling", str(call_ceiling)]
     required = {"execution": "unavailable"}
     if endpoint is not None:
         args += ["--set", "providers={}", "--set", "providers.codex.endpoint=" + str(endpoint), "--set", "providers.codex.unauthenticated=true"]

@@ -126,7 +126,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
     host = None
     args = [str(binary), "host", "serve", "--store", str(directory), "--set", "providers={}",
             "--set", f"providers.codex.endpoint=http://127.0.0.1:{endpoint.server_port}/responses",
-            "--set", "providers.codex.unauthenticated=true", "--set", "execution.activeCapacity=2"]
+            "--set", "providers.codex.unauthenticated=true", "--test-call-ceiling", "2"]
     try:
         host, _ = host_process.start_ready_process(args, env=dict(clean, ATTACHED_MARK="host"),
                                                   required_fields={"execution": "enabled"})
