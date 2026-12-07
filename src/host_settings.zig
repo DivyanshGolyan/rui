@@ -2,6 +2,7 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const provider_name = @import("provider_name.zig");
 const connection = @import("connection.zig");
+const memory_budget = @import("memory_budget.zig");
 const secret_value = @import("secret_value.zig");
 const preset_value = @import("preset_value.zig");
 const start_report = @import("start_report.zig");
@@ -2009,8 +2010,9 @@ test "Host settings seal a single transport per MCP name after composition" {
     }
 }
 
-test "Host settings MCP server stays small because stdio is stored out of line" {
-    try std.testing.expect(@sizeOf(McpServer) < 16 * 1024);
+test "Host settings fit a sixty-fourth of the memory headline because a Host holds them for life" {
+    // Inline capacity is paid by every Host whether or not it is configured; keep optional parts out of line.
+    try std.testing.expect(@sizeOf(Settings) <= memory_budget.headline / 64);
 }
 
 test "Host settings named sets replace and removed credentials are wiped" {

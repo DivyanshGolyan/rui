@@ -20,6 +20,7 @@ const DispatchCapacity = @import("execution.zig").DispatchCapacity;
 const execution_turn = @import("execution_turn.zig");
 const failed_responses = @import("failed_responses.zig");
 const failure_report = @import("failure_report.zig");
+const memory_budget = @import("memory_budget.zig");
 const model_adapter = @import("model_adapter.zig");
 const models_dev = @import("models_dev.zig");
 const model_list = @import("model_list.zig");
@@ -1846,6 +1847,12 @@ fn cancelSupersededTransfers(run: *Run, workspace: *Workspace) void {
 test "an execution slot is sized for a model Attempt, not for Bash" {
     const model = @max(@sizeOf(ProviderSlot), @sizeOf(ModelAuthenticatingSlot), @sizeOf(ModelRefreshingSlot));
     try std.testing.expect(@sizeOf(ExecutionSlot) <= model + @alignOf(ExecutionSlot));
+}
+
+test "a waiting model call's records fit half the per-agent memory budget" {
+    // A waiting model call writes its slot, its history memo and one Turn entry; the other half is its heap.
+    const records = @sizeOf(SlotTable.Entry) + @sizeOf(model_adapter.HistoryMemos.Entry) + @sizeOf(turn_states_module.TurnStates.Entry);
+    try std.testing.expect(records <= memory_budget.per_agent / 2);
 }
 
 test "zeroed pages are free slots and empty Turn and history memo entries" {

@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import re
 from pathlib import Path
 import resource
 import socket
@@ -19,14 +20,20 @@ import host_process
 import settings_fixture
 import os_semantics
 
+
+def budget(name):
+    """A number from src/memory_budget.zig, the promise's one owner."""
+    match = re.search(rf"^pub const {name} = ([0-9_]+);$", (ROOT / "src/memory_budget.zig").read_text(), re.M)
+    return int(match[1].replace("_", ""))
+
 RUNS = 7
 RAMP_RUNS = 5
-RAMP_FROM, RAMP_TO = 100, 1_000
-SLOPE_AGENTS = RAMP_TO - RAMP_FROM
-PER_AGENT_BUDGET = 4_096
 # The README headline promises this many agents in this many bytes; test_host_memory keeps the two in step.
-HEADLINE_AGENTS = RAMP_TO
-HEADLINE_BUDGET = 8_000_000
+HEADLINE_AGENTS = budget("headline_agents")
+HEADLINE_BUDGET = budget("headline")
+PER_AGENT_BUDGET = budget("per_agent")
+RAMP_FROM, RAMP_TO = 100, HEADLINE_AGENTS
+SLOPE_AGENTS = RAMP_TO - RAMP_FROM
 MIN_RAMP_RUNS = 3
 PUBLISH_AGENTS = 100
 WORK_TURNS = 5
