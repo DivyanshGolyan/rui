@@ -198,6 +198,7 @@ const cores = .{
     .{ "mysql_limits.zig", @import("mysql_limits") },
     .{ "mysql_url_value.zig", @import("mysql_url_value.zig") },
     .{ "oauth/authorize.zig", @import("oauth/authorize.zig") },
+    .{ "oauth/discovery.zig", @import("oauth/discovery.zig") },
     .{ "oauth/grant.zig", @import("oauth/grant.zig") },
     .{ "oauth/registration.zig", @import("oauth/registration.zig") },
     .{ "outcome_code.zig", @import("outcome_code.zig") },

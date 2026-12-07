@@ -220,7 +220,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         const status = self.panel.statusRead();
         job.request.open_status = status.owed;
         job.request.watch_status = self.statusShown();
-        job.request.read_tools = self.tools.open;
+        job.request.read_tools = self.tools.shown();
         job.env.status_shown = status.shown;
         job.env.status_taken = status.taking;
         job.env.status_actions = self.files.actions[status.slot];
@@ -472,7 +472,7 @@ fn modalFocus(raw: *anyopaque) bool {
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     const pick = self.menu.drawnPick() orelse return false;
-    return self.app_hooks.root.input.field == .input and !self.app_consent.asking() and self.input.composition().bytes.len != 0 and self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
+    return !self.app_consent.asking() and self.input.composition().bytes.len != 0 and self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
 }
 
 fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input.zig").Target).len]Root.Candidate) Root.Projection {
@@ -519,7 +519,7 @@ fn toPanel(self: *Self, event: chat_panel.Panel.Event) void {
 }
 
 fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (self.panel.open or self.prospective != null) return;
+    if (self.panel.shown() or self.prospective != null) return;
     self.closePresentation();
     self.toPanel(.open);
     self.app_hooks.root.input.invalidateClipboardDestination();
@@ -537,17 +537,17 @@ fn footerClick(self: *Self, ctx: *vxfw.EventContext, field: ?session_chrome.Foot
 }
 
 fn footerKeyFacts(self: *const Self) session_keys.FooterFacts {
-    return .{ .has_effort = self.hasEffort(), .opens = !self.panel.open and self.app_info.pending == null and !self.firstPending() };
+    return .{ .has_effort = self.hasEffort(), .opens = !self.panel.shown() and self.app_info.pending == null and !self.firstPending() };
 }
 
 fn hasEffort(self: *const Self) bool {
-    return if (self.footerFacts()) |value| value.effort != null or value.show_default_effort else false;
+    return session_chrome.Footer.offersEffort(self.footerFacts());
 }
 
 fn prepareFooterChoice(self: *Self) void {
     self.app_info.closeStandaloneChoice();
     if (self.prospective != null) {
-        if (self.footer.pending == .model) if (self.lender.ask_models) |ask| ask(self.lender.context);
+        if (self.footer.waitsForModels()) if (self.lender.ask_models) |ask| ask(self.lender.context);
         return;
     }
     if (self.panel.statusPage() != null) self.app_info.refresh();
@@ -590,28 +590,23 @@ fn servedConnections(self: *const Self) @import("connection_names.zig").NameSet 
     return if (self.app_hooks.connections) |served| served(self.app_hooks.context) else .{};
 }
 
-fn draftRouteServed(self: *const Self, connection: @import("connection.zig").Name) bool {
-    const served = self.app_hooks.connections orelse return true;
-    return served(self.app_hooks.context).contains(connection);
+/// The served connections, when the chat can tell.
+fn knownServed(self: *const Self) ?@import("connection_names.zig").NameSet {
+    const served = self.app_hooks.connections orelse return null;
+    return served(self.app_hooks.context);
 }
 
 fn firstReady(self: *const Self) bool {
     const draft = self.prospective orelse return true;
-    return draft.route.model.len != 0 and self.draftRouteServed(draft.route.connection);
+    const served = self.knownServed();
+    return draft.ready(if (served) |*names| names else null);
 }
 
 fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = .{
-            .connection = &draft.route.connection,
-            .model = draft.route.model.slice(),
-            .effort = draft.route.effort,
-            .saved_effort = draft.preferences.reasoning_effort,
-            .folder = draft.workspace.slice(),
-            .pending = self.firstPending(),
-            .ready = self.firstReady(),
-        } });
+        const known = self.knownServed();
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending()) });
     }
     return self.line.footer(.{ .home = self.home, .served = &served, .updating = info_save.currentUnknown(self.panel.saveEffect()) });
 }
@@ -641,12 +636,8 @@ fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overv
 
 fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Completion) !void {
     if (self.panel.saveEffect() != .configure) return;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .outcome = completion.outcome, .default_effort = completion.default_effort } } });
-    self.toPanel(.{ .save = .{ .edit_done = switch (completion.outcome) {
-        .accepted => .saved,
-        .rejected, .not_sent => .failed,
-        .unconfirmed => .unconfirmed,
-    } } });
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = completion } });
+    self.toPanel(.{ .save = .{ .edit_done = completion.settled() } });
 }
 
 fn configureJob(self: *const Self) bool {
@@ -693,27 +684,14 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             const frontend = owner(raw);
             if (frontend.firstPending() or frontend.upgradeHeld()) return error.Busy;
             const creation = if (frontend.prospective) |*value| value else return error.DraftClosed;
+            const known = frontend.knownServed();
+            const served = if (known) |*names| names else null;
             switch (edit) {
                 .connection => |connection| {
-                    if (!frontend.draftRouteServed(connection)) return error.ConnectionUnavailable;
-                    if (!creation.route.connection.eql(connection)) {
-                        creation.route = .{ .connection = connection, .model = .{} };
-                        frontend.requestFooterChoice(.model);
-                    }
+                    if (try creation.chooseConnection(connection, served) == .model_cleared) frontend.requestFooterChoice(.model);
                 },
-                .model => |model| {
-                    if (!frontend.draftRouteServed(creation.route.connection)) return error.ConnectionUnavailable;
-                    if (!@import("model_catalog.zig").validModelSyntax(model)) return error.InvalidModel;
-                    if (!creation.route.model.eql(model)) {
-                        try creation.route.model.set(model);
-                        creation.route.effort = null;
-                    }
-                },
-                .effort => |effort| {
-                    if (!frontend.firstReady()) return error.ModelRequired;
-                    creation.route.effort = effort;
-                    if (effort == null) creation.preferences.reasoning_effort = null;
-                },
+                .model => |model| try creation.chooseModel(model, served),
+                .effort => |effort| try creation.chooseEffort(effort, served),
             }
         }
         fn archive(raw: *anyopaque) !overview_view.IntentAdmission {
@@ -866,7 +844,10 @@ fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
         return;
     }
     if (refusal == .opening and !self.firstReady()) {
-        self.notice.update(.{ .post = Say.attention(if (self.draftRouteServed(self.prospective.?.route.connection)) "Choose a model first." else "Choose an available connection.") });
+        self.notice.update(.{ .post = Say.attention(missing: {
+            const known = self.knownServed();
+            break :missing self.prospective.?.missing(if (known) |*names| names else null);
+        }) });
         return;
     }
     if (refusal == .host) _ = self.hostFailure();
@@ -1086,10 +1067,7 @@ fn appDecision(raw: *anyopaque, ctx: *vxfw.EventContext, decision: ConsentPolicy
     if (self.hostHeld()) return;
     self.screen.releaseAction();
     self.app_input.permission = null;
-    _ = try self.beginSubmission(.{ .decision = .{ .action = decision.action, .decision = switch (decision.choice) {
-        .allow_once => .allow_once,
-        .deny => .deny,
-    } } });
+    _ = try self.beginSubmission(.{ .decision = decision });
     ctx.redraw = true;
     try self.app_hooks.root.focusInput(ctx);
 }
@@ -1148,8 +1126,8 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
         .quote_held = quote_held,
-        .tools_open = self.tools.open,
-        .info_open = self.panel.open,
+        .tools_open = self.tools.shown(),
+        .info_open = self.panel.shown(),
         .info_choice = self.app_info.hasChoice(),
         .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
         .has_effort = self.hasEffort(),
@@ -1287,7 +1265,7 @@ fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
 fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipboard.Result) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     // The draft is hidden under the open background list and comes back as it was.
-    if (self.tools.open) return;
+    if (self.tools.shown()) return;
     self.notice.update(.dismiss);
     self.notice.update(.withdraw);
     _ = self.app_content.cancelQuote();
@@ -1490,7 +1468,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input.invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
-        if (!self.panel.covers(self.app_info.standaloneOpen()) and !self.app_hooks.root.input.layer.settingsOpen())
+        if (!self.panel.covers(self.app_info.standaloneOpen()) and !self.app_hooks.root.input.settingsOpen())
             try ctx.requestFocus(self.app_card.widget());
         ctx.redraw = true;
     };
@@ -1572,7 +1550,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
-    const keyboard = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.panel.covers(self.app_info.standaloneOpen()) and self.app_hooks.root.input.field == .input;
+    const keyboard = self.app_hooks.root.input.draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());
     self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
@@ -1615,7 +1593,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
         .caps = caps,
-        .footer_focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null,
+        .footer_focus = self.app_hooks.root.input.mainField(),
         .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
         .activity = .{
             .live = View.Live.init(self.live.calls),
@@ -1641,13 +1619,13 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .repair_details = original_presentation.repair_details,
         .facts = .{ .current = self.footerFacts(), .archive = self.line.archive() },
         .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice,
-        .info_footer = if (self.panel.open) self.app_info.footerWidget() else null,
+        .info_footer = if (self.panel.shown()) self.app_info.footerWidget() else null,
 
-        .overlay = if (self.panel.open)
+        .overlay = if (self.panel.shown())
             .{ .full = self.app_info.bodyWidget() }
         else if (self.app_info.standaloneOpen())
             .{ .full = self.app_info.standaloneWidget() }
-        else if (self.tools.open) blk: {
+        else if (self.tools.shown()) blk: {
             self.tools_stopping = said.stopping;
             break :blk .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, self.tools_stopping.slice()) };
         } else if (palette) |widget_|
@@ -1808,7 +1786,7 @@ test "App Session approval keeps typed abc through Esc and Allow once with its c
         try held.keys("\r");
         try std.testing.expect(self.app_input.permission == null);
         try std.testing.expect(!self.app_consent.asking());
-        try std.testing.expectEqual(Submission.Intent{ .decision = .{ .action = 0xa, .decision = .allow_once } }, self.submission.intent.?);
+        try std.testing.expectEqual(Submission.Intent{ .decision = .{ .action = 0xa, .choice = .allow_once } }, self.submission.intent.?);
         try std.testing.expectEqualStrings(expected, self.input.composition().bytes);
         try std.testing.expectEqual(caret, self.input.composition().cursor);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), expected) != null);
@@ -2157,12 +2135,9 @@ fn leaving(self: *const Self) departure.Leaving {
 }
 
 pub fn writeDeparture(self: *Self, result: Departure) void {
-    if (self.reading.diagnostic.owing()) |owed| {
-        var bytes: [1024]u8 = undefined;
-        var out = std.Io.Writer.fixed(&bytes);
-        writeReadDiagnostic(owed.failure, &out) catch unreachable;
-        stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
-    }
+    var bytes: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    if (self.reading.diagnostic.writeFailure(&out) catch unreachable) stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
     if (result.recovery_before_notice) self.recoveryGuide();
     if (self.inspection.running() and self.inspection.kind() == .command) self.commandOutputGuide();
     if (result.failure) |err| switch (err) {
@@ -3179,7 +3154,7 @@ test "archive badges keep submission status and whole instructions beside oversi
 
 fn withdrawDecided(self: *Self) void {
     const pending = self.screen.consent orelse return;
-    if (self.live.work.awaited() == pending.action) return;
+    if (pending.awaited(self.live.work.awaited())) return;
     self.screen.withdrawAction();
 }
 
@@ -3611,7 +3586,7 @@ fn observeFeed(self: *Self) void {
 fn waitingAction(self: *const Self) ?session_notice.Action {
     const screen = self.screen;
     const pending = screen.consent orelse return null;
-    return .{ .preview = pending.presentation == .preview, .visible = screen.actionVisible(), .reason = screen.liveApproval(self.commandActive()) == .reason };
+    return .{ .preview = pending.previewed(), .visible = screen.actionVisible(), .reason = screen.liveApproval(self.commandActive()) == .reason };
 }
 
 fn heldOriginal(self: *const Self) ?session_notice.Held {
@@ -3686,7 +3661,7 @@ fn admit(self: *Self) !bool {
 fn followAdmission(self: *Self, end: AdmissionEnd) !void {
     try self.presentAdmission(end);
     if (end == .accepted) if (end.accepted.denies) |action| {
-        _ = try self.beginSubmission(.{ .decision = .{ .action = action, .decision = .deny } });
+        _ = try self.beginSubmission(.{ .decision = .{ .action = action, .choice = .deny } });
     };
 }
 
@@ -3754,7 +3729,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
                 },
             }
             try writer.writeAll(rejection_suffix);
-            self.holdFailure(.{ .say = .attention(writer.buffered()), .key = .discard }, null);
+            self.holdFailure(.{ .refused = writer.buffered() });
         },
         .first_failure => self.sayFirstFailure(end.failed.err),
         .too_large => {
@@ -3762,7 +3737,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
             try writer.writeAll("! ");
             try self.submission.environment.describeTooLarge(&writer);
             try writer.writeAll(too_large_advice);
-            self.holdFailure(.{ .say = session_notice.too_large, .key = .status }, writer.buffered());
+            self.holdFailure(.{ .too_large = writer.buffered() });
         },
     }
 }
@@ -3777,7 +3752,7 @@ fn attachCreated(self: *Self, created: Created) !void {
     self.session = self.submission.sessionReference();
     self.prospective = null;
     self.reading.opening.on(.created);
-    self.line.update(.{ .created = .{ .provider = created.route.connection, .model = created.route.model, .effort = created.route.effort } });
+    self.line.update(.{ .created = created.route });
     if (self.app_hooks.created) |attach_session| try attach_session(self.app_hooks.context, created);
 }
 
@@ -3787,9 +3762,9 @@ fn sayFirstFailure(self: *Self, err: anyerror) void {
     self.notice.update(.{ .post = Say.attention(writer.buffered()) });
 }
 
-fn holdFailure(self: *Self, bar: session_notice.Failure, page: ?[]const u8) void {
+fn holdFailure(self: *Self, failure: @import("held_failure.zig").Failure) void {
     const held = self.submission.view() orelse return;
-    self.failures.hold(.{ .key = held.key, .state = held.state, .bar = bar, .page = page });
+    self.failures.hold(held.key, held.state, failure);
 }
 
 fn heldFailure(self: *const Self) ?@TypeOf(self.failures).Kept {
@@ -4153,46 +4128,14 @@ fn joinReader(self: *Self) ReadEnd {
             .failure = failure,
             .phase = self.job.request.phase,
             .recoverable = end.preparationFailure(),
-            .fenced = failure.status == 503 and failure.diagnostic.code.eql("dispatch_fenced"),
         } });
     }
     return end;
 }
 
-fn writeReadDiagnostic(failure: protocol_reply.ReadFailure, out: *std.Io.Writer) !void {
-    try out.print("HTTP {d}; type: ", .{failure.status});
-    var text: TerminalText = .{ .mode = .line };
-    try text.feed(out, failure.diagnostic.type.slice());
-    try text.finish(out);
-    try out.writeAll("; code: ");
-    try text.feed(out, failure.diagnostic.code.slice());
-    try text.finish(out);
-}
-
-test "read diagnostic shows the Host's type and code as escaped line text" {
-    var failure: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
-    try failure.diagnostic.type.set("busy");
-    var bytes: [1024]u8 = undefined;
-    for ([_][2][]const u8{
-        .{ "classification_capacity_exhausted", "HTTP 503; type: busy; code: classification_capacity_exhausted" },
-        .{ "other\x1b\n", "HTTP 503; type: busy; code: other\\x1b\\n" },
-    }) |case| {
-        try failure.diagnostic.code.set(case[0]);
-        var out = std.Io.Writer.fixed(&bytes);
-        try writeReadDiagnostic(failure, &out);
-        try std.testing.expectEqualStrings(case[1], out.buffered());
-    }
-}
-
 fn presentReadDiagnostic(self: *Self) !void {
-    const pending = self.reading.diagnostic.owing().?;
     var out = self.notice.compose();
-    try out.writeAll(switch (reader_policy.unavailable(pending.phase, self.readInspection())) {
-        .say => |said| said.words,
-        .copy => reader_policy.copy_unavailable.words,
-    });
-    try out.writeAll(" ");
-    try writeReadDiagnostic(pending.failure, &out);
+    try self.reading.diagnostic.writeNotice(self.readInspection(), &out);
     self.notice.update(.{ .post = Say.attention(out.buffered()) });
     self.reading.diagnostic.update(.presented);
 }
@@ -4276,7 +4219,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         const cursor = adopted.cursor;
         self.reading.opening.on(.{ .landed = read });
         self.after_upgrade.update(.read_landed);
-        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.open } });
+        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.shown() } });
     }
     if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
     if (result.hint) if (self.job.result.hint) |found| self.hint.update(.{ .found = found });
@@ -4290,7 +4233,7 @@ fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
     self.toPanel(.{ .save = .receipt_observed });
     for (resolved) |receipt| {
         _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = receipt } });
-        self.app_info.clearUnconfirmed(receipt.original);
+        self.app_info.clearUnconfirmed(receipt);
     }
 }
 
@@ -4414,7 +4357,7 @@ fn queuedProjection() !void {
 fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
     if (self.job.request.phase == .inspection and self.inspection.kind() == .command) {
-        if (size == 0 and self.job.result.configure.outcome == .accepted) {
+        if (size == 0 and self.job.result.configure.accepted()) {
             // An empty accepted Configure has no output to show over an Overview warning.
             const line = self.lender.line(self.lender.context, false);
             if (line.notice) |notice| if (notice.tone == .attention) {
@@ -4464,15 +4407,15 @@ fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.panel.statusPage() == null) return;
     if (self.job.result.status) self.toPanel(.stored);
     if (self.job.request.open_status) self.toPanel(.served);
-    self.app_info.capture(if (self.panel.open or self.footer.pending != null) .shown else .retained);
+    self.app_info.capture(if (self.panel.covers(self.footer.waiting())) .shown else .retained);
 }
 
 fn leaveFor(self: *Self, _: Inspection) !void {
-    if (!self.panel.open) try self.screen.latest();
+    if (!self.panel.shown()) try self.screen.latest();
 }
 
 fn statusShown(self: *const Self) bool {
-    return self.panel.watched(self.footer.pending != null);
+    return self.panel.watched(self.footer.waiting());
 }
 
 const TestHost = struct {
@@ -5534,7 +5477,7 @@ test "App Session draft storage still guards pending originals Actions and comma
         try a.keys("kept");
         switch (pending) {
             .original => {
-                a.self.submission.intent = .{ .decision = .{ .action = 1, .decision = .deny } };
+                a.self.submission.intent = .{ .decision = .{ .action = 1, .choice = .deny } };
                 a.self.submission.progress.state = .submitting;
             },
             .action => a.self.live.work.first_action = 1,
@@ -5791,7 +5734,7 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", try barShows(held));
     try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
     self.input.clear();
-    self.submission.intent = .{ .decision = .{ .action = 1, .decision = .deny } };
+    self.submission.intent = .{ .decision = .{ .action = 1, .choice = .deny } };
     defer self.submission.intent = null;
     for ([_]struct { Submission.State, Submission.Publication, ?[]const u8 }{
         .{ .not_started, .not_sent, "Esc returns to the overview once Ctrl-R retries the original." },
@@ -6228,7 +6171,7 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
         const original = "01234567-89ab-4cde-8012-0123456789ab";
         const newer = "33333333-89ab-4cde-8012-0123456789ab";
         self.submission.intent = switch (case) {
-            0 => .{ .decision = .{ .action = 0xa, .decision = .allow_once } },
+            0 => .{ .decision = .{ .action = 0xa, .choice = .allow_once } },
             1 => .{ .message_then_deny = .{ .ticket = self.input.submitText("reason"), .action = 0xa } },
             else => .{ .message = self.input.submitText("in flight") },
         };
@@ -8595,7 +8538,7 @@ test "App Session retains Permission Decision state past a key and five seconds"
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .submitting } };
+    self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .choice = .allow_once } }, .key = @splat('K'), .progress = .{ .state = .submitting } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending… ─╯") != null);
     self.submission.progress.state = .unconfirmed;
@@ -8676,7 +8619,7 @@ test "SessionFrontend submission presentation domain keeps Message notes separat
         self.submission.intent = if (original) |ticket|
             .{ .message = ticket }
         else
-            .{ .decision = .{ .action = 19, .decision = .allow_once } };
+            .{ .decision = .{ .action = 19, .choice = .allow_once } };
         self.submission.progress.state = case.state;
         self.submission.key = @splat('K');
         if (case.rejection) {
@@ -8786,7 +8729,7 @@ test "SessionFrontend actionable repair details remain drawn beside a folder at 
         self.submission.intent = if (original) |ticket|
             .{ .message = ticket }
         else
-            .{ .decision = .{ .action = 19, .decision = .allow_once } };
+            .{ .decision = .{ .action = 19, .choice = .allow_once } };
         self.submission.key = @splat('K');
         self.submission.progress.state = .not_started;
         try self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
@@ -8913,7 +8856,7 @@ test "App Session info opens while commands wait and refused originals keep thei
     try std.testing.expectEqual(Submission.State.rejected, self.submission.view().?.state);
     _ = self.input.takeCommand();
     self.submission.progress.state = .not_started;
-    self.holdFailure(.{ .say = session_notice.too_large, .key = .status }, null);
+    self.holdFailure(.{ .too_large = null });
     self.files.details = try fixture.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
     defer self.files.details.close(std.testing.io);
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
@@ -11119,7 +11062,7 @@ test "chat info Configure and Copy admission either owns work or refuses before 
                 self.panel.save = .configure;
             },
             .message => self.submission.intent = .{ .message = self.input.submitText("original") },
-            .decision => self.submission.intent = .{ .decision = .{ .action = 10, .decision = .allow_once } },
+            .decision => self.submission.intent = .{ .decision = .{ .action = 10, .choice = .allow_once } },
         }
         defer self.app_hooks.host = null;
         try held.keys("kept draft");
@@ -11461,7 +11404,7 @@ test "repair details rewrite from byte zero on first repeated and changed held f
             self.submission.key = @splat(case.key);
             self.submission.progress.state = case.state;
             self.submission.last_error = case.last_error;
-            if (case.replace_failure) self.holdFailure(.{ .say = .attention("Original needs repair · details"), .key = .status }, case.page);
+            if (case.replace_failure) self.holdFailure(.{ .too_large = case.page });
             const expected = try std.fmt.allocPrint(std.testing.allocator, "Original reserved request: {s}\n{s}\n{s}", .{ self.submission.key, case.body, case.error_line });
             defer std.testing.allocator.free(expected);
             const bytes = try std.testing.allocator.alloc(u8, expected.len);
@@ -11508,7 +11451,7 @@ test "repair details own their page identity and one Escape returns without inhe
             try requests.writePositionalAll(std.testing.io, "Local recovery handles\n", 0);
             const message = self.input.submitText("exact original");
             self.submission.intent = if (original == .decision)
-                .{ .decision = .{ .action = 7, .decision = .deny } }
+                .{ .decision = .{ .action = 7, .choice = .deny } }
             else
                 .{ .message = message };
             self.submission.key = original_key.*;

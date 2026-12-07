@@ -128,7 +128,7 @@ runs:
       if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && inputs.compiled == 'true' }}
       shell: bash
       env:
-        CPU: rui-runner-v3-${{ runner.os }}-${{ runner.arch }}-0.17.1-${{ steps.tools.outputs.identity }}-${{ steps.tools.outputs.cpu }}-
+        CPU: rui-runner-v4-${{ runner.os }}-${{ runner.arch }}-0.17.1-${{ steps.tools.outputs.identity }}-${{ steps.tools.outputs.cpu }}-
         BUILD: ${{ hashFiles('build.zig', 'build/**', 'build.zig.zon') }}
       run: |
         {

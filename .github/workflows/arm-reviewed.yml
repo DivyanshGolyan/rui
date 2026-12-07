@@ -1,0 +1,28 @@
+name: Arm reviewed PRs
+# After each merge, arm auto-merge on open PRs into main whose latest review is clean (tests/ci/arm_reviewed.py),
+# chiefly stacked PRs that GitHub just retargeted to main. It arms with STATEMENT_TABLE_TOKEN, the owner's
+# fine-grained token (Contents and Pull requests write): a merge armed with github.token would start no
+# push workflows on main.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: arm-reviewed
+  cancel-in-progress: true
+jobs:
+  arm:
+    if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tests/ci
+      - name: Arm each clean-reviewed PR into main
+        env:
+          GH_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
+        run: python3 -B tests/ci/arm_reviewed.py

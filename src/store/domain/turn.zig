@@ -39,10 +39,24 @@ pub const TurnOutcome = union(enum) {
 
     pub fn content(outcome: TurnOutcome) ?i64 {
         return switch (outcome) {
-            .completed => |answer| answer,
+            .completed => |id| id,
             .cancelled, .retry_exhausted, .resource_exceeded, .failed => null,
         };
     }
+
+    /// What a Turn's ending hands on, from its answer's content columns (`Field.join` on `outcome_content_id`):
+    /// the answer, or `.unavailable` when a completed Turn's answer was deleted by a database team (#2371).
+    pub fn answer(outcome: TurnOutcome, byte_length: ?u64, digest: ?[32]u8) error{CorruptStore}!Answer {
+        if (outcome != .completed) return .none;
+        const length = byte_length orelse return .unavailable;
+        return .{ .present = .{ .id = @intCast(outcome.completed), .length = length, .digest = digest orelse return error.CorruptStore } };
+    }
+
+    pub const Answer = union(enum) {
+        none,
+        unavailable,
+        present: struct { id: u64, length: u64, digest: [32]u8 },
+    };
 
     pub fn reports(outcome: TurnOutcome) bool {
         return switch (outcome) {
