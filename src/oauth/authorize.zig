@@ -32,7 +32,7 @@ pub const loopback_origin = "http://127.0.0.1:";
 pub const callback_path = "/auth/callback";
 pub const max_redirect_bytes = loopback_origin.len + 5 + callback_path.len;
 
-fn redirectUri(port: u16, buffer: *[max_redirect_bytes]u8) []const u8 {
+pub fn redirectUri(port: u16, buffer: *[max_redirect_bytes]u8) []const u8 {
     std.debug.assert(port != 0);
     return std.fmt.bufPrint(buffer, loopback_origin ++ "{d}" ++ callback_path, .{port}) catch unreachable;
 }
