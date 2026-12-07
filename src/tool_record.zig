@@ -95,7 +95,20 @@ pub const bash_max_command_bytes: usize = 120 * 1024;
 pub const bash_max_stdin_bytes: usize = bash_max_command_bytes;
 
 /// `imported`: a tool named by history Rui imported (#2081); its calls arrive already resolved and never run.
-pub const Owner = enum { rui, provider, mcp, app, imported };
+pub const Owner = enum {
+    rui,
+    provider,
+    mcp,
+    app,
+    /// A call an imported history made under its source's tool. Rui never offers, declares or runs it.
+    imported,
+
+    /// Whether a request may offer or declare a record of this owner. The one owner of that rule: `sql.offered`
+    /// reads it, so the Store's offer, declaration and settlement reads cannot disagree.
+    pub fn offered(self: Owner) bool {
+        return self != .imported;
+    }
+};
 
 /// How the Host may repeat an app call after a restart. Only `safe` may be repeated; `unsafe` is reported
 /// as "may have run" and never re-run (design U6, cut-off).
@@ -595,6 +608,19 @@ pub const sql = struct {
             var list: []const u8 = "";
             for (retired_names) |retired_name| list = list ++ (if (list.len == 0) "" else ",") ++ "'" ++ retired_name ++ "'";
             return "(" ++ owner ++ "='rui' AND " ++ name ++ " IN (" ++ list ++ "))";
+        }
+    }
+
+    /// True when `owner` is one a request may offer or declare ([Owner.offered]).
+    pub fn offered(comptime owner: []const u8) []const u8 {
+        comptime {
+            @setEvalBranchQuota(200_000);
+            var owners: []const u8 = "";
+            for (std.enums.values(Owner)) |value| {
+                if (value.offered()) continue;
+                owners = owners ++ (if (owners.len == 0) "" else ",") ++ "'" ++ @tagName(value) ++ "'";
+            }
+            return owner ++ " NOT IN (" ++ owners ++ ")";
         }
     }
 
