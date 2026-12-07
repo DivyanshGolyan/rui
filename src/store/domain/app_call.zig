@@ -17,6 +17,11 @@ pub const Range = struct { low: [handle_bytes]u8, high: [handle_bytes]u8 };
 /// Who holds a claimed call. Its handle is the attempt's `sender_handle`: 8 hex digits of the Host
 /// instance, 8 of the claimant line, then 16 of the claim. So the settle guard checks a claimant like
 /// any attempt's sender, and a line's or an instance's claims are one prefix range of the handle index.
+/// A Host instance's claimant number: the first four bytes of its instance id.
+pub fn instanceNumber(instance: [16]u8) u32 {
+    return std.mem.readInt(u32, instance[0..4], .big);
+}
+
 pub const Claimant = struct {
     instance: u32,
     line: u32,

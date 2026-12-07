@@ -72,7 +72,7 @@ pub const ActivityPage = struct {
         const TurnEnded = struct { session: JsonString(protocol.session_id_bytes), turn: JsonString(20), operation: JsonString(20), ending: JsonEnum(protocol.TurnEnding), code: JsonString(protocol.max_code_bytes), content: ?JsonAvailableContent, report: ?JsonFailureReport };
         const ApprovalRequested = struct { session: JsonString(protocol.session_id_bytes), action: JsonString(20), operation: JsonString(20), call_ordinal: JsonString(20), description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
         const SessionChanged = struct { revision: JsonString(20), field: protocol.SessionField, report: ?JsonFailureReport = null, provider: ?JsonString(@import("connection.zig").max_name_bytes) = null };
-        const Compacted = struct { operation: JsonString(20), dropped: JsonString(20) };
+        const Compacted = struct { operation: JsonString(20), dropped: JsonString(20), summary: ?JsonAvailableContent };
         const HostedAction = struct { kind: JsonEnum(hosted_action.HostedAction), targets: JsonArray(Ref, protocol.HostedActionJson.max_served), targets_total: JsonString(20), pattern: ?Ref };
         const Instruction = struct { turn: ?JsonString(20), revision: ?JsonString(20), content: JsonAvailableContent };
         const Skill = struct { admission: JsonString(20), turn: JsonString(20), ordinal: JsonString(20), name: JsonString(skill_reference.max_name_bytes), content: JsonAvailableContent };
@@ -158,7 +158,10 @@ pub const ActivityPage = struct {
                     if (!reasoning.content.isText()) return error.InvalidActivityPage;
                     fact.value = .{ .reasoning = .{ .operation = try id(reasoning.operation, false), .part = reasoning.part.value, .content = reasoning.content.value } };
                 },
-                .compacted => |compacted| fact.value = .{ .compacted = .{ .operation = try id(compacted.operation, false), .dropped = try id(compacted.dropped, true) } },
+                .compacted => |compacted| {
+                    if (compacted.summary) |summary| if (!summary.isText()) return error.InvalidActivityPage;
+                    fact.value = .{ .compacted = .{ .operation = try id(compacted.operation, false), .dropped = try id(compacted.dropped, true), .summary = if (compacted.summary) |summary| summary.value else null } };
+                },
                 .model_call => |call| {
                     if (call.model.slice().len == 0 or call.status.slice().len == 0 or (call.served_model != null and call.served_model.?.slice().len == 0)) return error.InvalidActivityPage;
                     fact.value = .{ .model_call = .{
@@ -2903,7 +2906,7 @@ test "an assistant row's answer travels as text or as unavailable, and a parts a
     }
 }
 
-test "a tool result, instruction, skill, AGENTS.md or reasoning row's content travels as its value or as unavailable, and only a tool result carries parts" {
+test "a tool result, instruction, skill, AGENTS.md, reasoning or compaction summary row's content travels as its value or as unavailable, and only a tool result carries parts" {
     const reference: content_value.Reference = .{ .length = 3, .digest = protocol.contentDigest("abc") };
     var skill: protocol.ActivityItem.Skill = .{ .admission = 4, .turn = 2, .ordinal = 1, .name = .{}, .content = undefined };
     try skill.name.set("release-notes");
@@ -2916,6 +2919,7 @@ test "a tool result, instruction, skill, AGENTS.md or reasoning row's content tr
             .{ .skill = skill },
             .{ .agents_md = .{ .turn = 2, .content = content } },
             .{ .reasoning = .{ .operation = 3, .part = .text, .content = content } },
+            .{ .compacted = .{ .operation = 8, .dropped = 1, .summary = content } },
         }) |value| {
             errdefer std.debug.print("{s} with {s} content\n", .{ @tagName(value), @tagName(content) });
             var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
@@ -2925,7 +2929,8 @@ test "a tool result, instruction, skill, AGENTS.md or reasoning row's content tr
             var buffer: [activity_reply.max_page_bytes]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
             try activity_reply.writePage(&writer, &facts);
-            try std.testing.expectEqual(content == .unavailable, std.mem.indexOf(u8, writer.buffered(), "\"content\":{\"type\":\"unavailable\"}") != null);
+            const key = if (value == .compacted) "\"summary\":" else "\"content\":";
+            try std.testing.expectEqual(content == .unavailable, std.mem.indexOf(u8, writer.buffered(), key ++ "{\"type\":\"unavailable\"}") != null);
             if (content == .value and content.value == .parts and value != .tool_result) {
                 try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(writer.buffered(), .{}));
                 continue;
