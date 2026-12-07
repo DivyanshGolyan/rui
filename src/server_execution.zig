@@ -1338,6 +1338,26 @@ const NativeTurn = struct {
         return .{ .core = found.core, .mcp = found.mcp, .bash = found.bash, .message = found.message, .tool_continuation = found.tool_continuation, .retry = found.retry, .retry_waiting = found.retry_waiting };
     }
 
+    pub fn appCallWaits(self: *const NativeTurn) u64 {
+        return self.run.shared.store.appCallWaits();
+    }
+
+    pub noinline fn nextAppCallDue(self: *NativeTurn) error{Fence}!?u64 {
+        return self.run.shared.store.nextAppCallDue() catch |err| {
+            self.run.shared.lifecycle.fenceDispatch("app call deadline read", err);
+            self.fenced = true;
+            return error.Fence;
+        };
+    }
+
+    pub noinline fn expireAppCall(self: *NativeTurn, now_ms: u64) error{Fence}!bool {
+        return self.run.shared.store.expireAppCall(now_ms, self.run.shared.probes.storeFaults(.action_result)) catch |err| {
+            self.run.shared.lifecycle.fenceDispatch("app call expiry", err);
+            self.fenced = true;
+            return error.Fence;
+        };
+    }
+
     pub fn scheduledRetry(self: *const NativeTurn) execution_turn.ScheduledRetry {
         const pause_end: u64 = @intCast(@max(0, self.run.shared.store.connectionPauses().nextEnd() orelse return self.scheduled_retry));
         return switch (self.scheduled_retry) {
