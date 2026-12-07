@@ -379,12 +379,9 @@ pub const List = struct {
     /// Which words the list offers, as one number: a list that offers the same words in the same
     /// order has the same identity, so a menu over it keeps its place.
     pub fn identity(self: *const List) u64 {
-        var words = std.hash.Wyhash.init(0);
-        for (self.shown()) |entry| {
-            words.update(entry.word);
-            words.update("\n");
-        }
-        return words.final();
+        var identity_hash: u64 = 0;
+        for (self.shown()) |entry| identity_hash = std.hash.Wyhash.hash(identity_hash, entry.word);
+        return identity_hash;
     }
 
     pub fn completion(self: *const List, highlight: usize) []const u8 {
