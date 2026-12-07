@@ -336,6 +336,7 @@ test {
     _ = @import("session_follow.zig");
     _ = @import("session_drafts.zig");
     _ = @import("SessionInput.zig");
+    _ = @import("composer_thumbnails.zig");
     _ = @import("TerminalEditor.zig");
     _ = @import("DraftEditor.zig");
     _ = @import("keypress.zig");

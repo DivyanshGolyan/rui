@@ -19,6 +19,8 @@ command_style: vaxis.Style = .{},
 known_word: ?commands.Span = null,
 placeholder: []const u8 = "",
 images: u8 = 0,
+/// Each held image's terminal thumbnail in paste order (null: none); empty when the terminal shows no images.
+thumbnails: []const ?vaxis.Image = &.{},
 ascii: bool = false,
 caret: bool = true,
 /// The chat name on the top edge (empty when it is not shown); the legend style draws it on the ground.
@@ -34,6 +36,7 @@ max_rows: u16 = std.math.maxInt(u16),
 pub const Props = struct {
     caps: Caps,
     images: u8 = 0,
+    thumbnails: []const ?vaxis.Image = &.{},
     caret: bool = true,
     placeholder: []const u8 = "",
     editor: *Editor,
@@ -46,6 +49,7 @@ pub fn present(self: *Self, props: Props) void {
     const caps = props.caps;
     self.editor = props.editor;
     self.images = props.images;
+    self.thumbnails = props.thumbnails;
     self.caret = props.caret;
     self.placeholder = props.placeholder;
     self.known_word = props.known_word;
@@ -98,7 +102,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const rule: u16 = @intFromBool(boxed);
     const side: u16 = if (boxed) box_side else 0;
     const inner: u16 = width - 2 * side;
-    const image_rows: u16 = @intFromBool(self.draft == .shown and self.images != 0 and height > 2 * rule + 1);
+    const labelled = self.draft == .shown and self.images != 0 and height > 2 * rule + 1;
+    const labels: ImageLabels = if (labelled) imageLabels(try ctx.cell_arena.create([image_labels_capacity]u8), self.images, inner) else .{ .text = "", .shown = 0 };
+    const pictured = labelled and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and height > 2 * rule + 1 + thumbnail_rows and
+        for (self.thumbnails[0..@min(labels.shown, self.thumbnails.len)]) |thumbnail| {
+            if (thumbnail != null) break true;
+        } else false;
+    const image_rows: u16 = @as(u16, @intFromBool(labelled)) + if (pictured) thumbnail_rows else 0;
     const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
     const text = if (self.draft == .hidden) try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = inner, .height = 0 }) else text_drawn.surface;
     const shown = if (self.draft == .hidden) @TypeOf(text_drawn.shown){} else text_drawn.shown;
@@ -166,7 +176,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = window.child(.{ .x_off = @intCast(right_end - title_cells), .height = 1 }).printSegment(.{ .text = title_text, .style = self.legend }, .{ .wrap = .none });
         }
     }
-    if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = imageLabels(try ctx.cell_arena.create([image_labels_capacity]u8), self.images, inner), .style = self.quiet }, .{ .wrap = .none });
+    if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = labels.text, .style = self.quiet }, .{ .wrap = .none });
+    // Each thumbnail sits in the slot above its label: label_len columns from the label's first column, thumbnail_rows high.
+    if (pictured) for (self.thumbnails[0..@min(labels.shown, self.thumbnails.len)], 0..) |thumbnail, index| {
+        const image = thumbnail orelse continue;
+        const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
+        placement.* = .{ .img_id = image.id, .options = .{ .size = fitted(image, ctx.cell_size) } };
+        surface.writeCell(@intCast(side + index * (label_len + 1)), text_row - 1 - thumbnail_rows, .{ .image = placement, .style = widget_style.of(self.caps, .{}) });
+    };
     if (self.draft == .shown and self.images == 0 and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
     if (self.caret and self.draft == .shown) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
     var children: [2]vxfw.SubSurface = undefined;
@@ -184,16 +201,36 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 }
 
 /// The chat name padded by a space each side; cut with an ellipsis when it cannot fit in `room` cells.
+const ImageLabels = struct { text: []const u8, shown: u8 };
+
 /// The composer's image row: one compact label per held image in paste order, as many whole labels as fit in `room` cells,
-/// then "+N" for the rest.
-fn imageLabels(buffer: *[image_labels_capacity]u8, count: u8, room: usize) []const u8 {
+/// then "+N" for the rest; `shown` counts the whole labels.
+fn imageLabels(buffer: *[image_labels_capacity]u8, count: u8, room: usize) ImageLabels {
     std.debug.assert(count != 0 and count <= max_images);
     var shown = count;
     while (true) : (shown -= 1) {
         const labels = all_image_labels[0 .. label_len * shown + shown - 1];
         const text = if (shown == count) labels else std.fmt.bufPrint(buffer, "{s} +{d}", .{ labels, count - shown }) catch unreachable;
-        if (text.len <= room or shown == 1) return text;
+        if (text.len <= room or shown == 1) return .{ .text = text, .shown = shown };
     }
+}
+
+/// Rows a thumbnail takes above the labels.
+const thumbnail_rows: u16 = 3;
+
+/// The cells an image takes inside its label_len by thumbnail_rows slot, keeping its shape.
+fn fitted(image: vaxis.Image, cell: vxfw.Size) @FieldType(vaxis.Image.DrawOptions, "size") {
+    const cell_width: f64 = @floatFromInt(cell.width);
+    const cell_height: f64 = @floatFromInt(cell.height);
+    const width: f64 = @floatFromInt(@max(1, image.width));
+    const height: f64 = @floatFromInt(@max(1, image.height));
+    const slot_cols: f64 = @floatFromInt(label_len);
+    const slot_rows: f64 = @floatFromInt(thumbnail_rows);
+    const scale = @min(slot_cols * cell_width / width, slot_rows * cell_height / height);
+    return .{
+        .cols = @intFromFloat(std.math.clamp(@round(width * scale / cell_width), 1, slot_cols)),
+        .rows = @intFromFloat(std.math.clamp(@round(height * scale / cell_height), 1, slot_rows)),
+    };
 }
 
 const max_images = @import("SessionInput.zig").max_images;
@@ -712,4 +749,49 @@ test "the composer is a closed line box on the page ground: rounded corners, the
             try std.testing.expectEqual(2 + last_line_cells, cursor.col);
         }
     };
+}
+
+test "composer thumbnails sit above their labels, fitted to the slot, only with a cell size and room" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var bytes: [8]u8 = undefined;
+    var editor: Editor = .init(&bytes);
+    const wide: vaxis.Image = .init(7, 1920, 1080);
+    const tall: vaxis.Image = .init(9, 100, 400);
+    const thumbnails = [_]?vaxis.Image{ wide, null, tall };
+    const Case = struct { width: u16, height: u16, cell: vxfw.Size, thumbnails: []const ?vaxis.Image, pictured: []const struct { col: u16, id: u32, cols: u16, rows: u16 } };
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const cases = [_]Case{
+        // Wide: 1920x1080 in a 90x60 px slot fills its 9 columns; 100x400 is height-bound at 3 rows and 2 columns.
+        .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{ .{ .col = 2, .id = 7, .cols = 9, .rows = 3 }, .{ .col = 22, .id = 9, .cols = 2, .rows = 3 } } },
+        // At 20 columns only "[Image 1] +2" fits, so only the first thumbnail shows.
+        .{ .width = 20, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{.{ .col = 2, .id = 7, .cols = 9, .rows = 3 }} },
+        // No pixel size, no thumbnail, or no room for the rows: labels only.
+        .{ .width = 84, .height = 10, .cell = .{}, .thumbnails = &thumbnails, .pictured = &.{} },
+        .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &.{ null, null, null }, .pictured = &.{} },
+        .{ .width = 84, .height = 5, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{} },
+    };
+    for (cases) |case| {
+        var composer: Self = .{ .editor = &editor };
+        composer.present(.{ .caps = .{}, .editor = &editor, .images = 3, .thumbnails = case.thumbnails });
+        const surface = try composer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = case.width, .height = case.height }, .cell_size = case.cell });
+        const thumbnail_height: u16 = if (case.pictured.len == 0) 0 else thumbnail_rows;
+        // A top rule, the thumbnails, the labels, one typing row and a bottom rule.
+        try std.testing.expectEqual(4 + thumbnail_height, surface.size.height);
+        var row_storage: [1024]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 1 + thumbnail_height, 0, case.width, &row_storage), "[Image 1]") != null);
+        var placed: usize = 0;
+        for (0..surface.size.height) |row| for (0..case.width) |col| {
+            const image = surface.readCell(col, row).image orelse continue;
+            const expected = case.pictured[placed];
+            placed += 1;
+            try std.testing.expectEqual(@as(usize, 1), row);
+            try std.testing.expectEqual(@as(usize, expected.col), col);
+            try std.testing.expectEqual(expected.id, image.img_id);
+            try std.testing.expectEqual(@as(?u16, expected.cols), image.options.size.?.cols);
+            try std.testing.expectEqual(@as(?u16, expected.rows), image.options.size.?.rows);
+        };
+        try std.testing.expectEqual(case.pictured.len, placed);
+    }
 }

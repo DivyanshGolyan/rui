@@ -73,6 +73,7 @@ const slash_commands = slash_commands_shared.conversation;
 const model_capability = @import("model_capability.zig");
 const work_line = @import("work_line.zig");
 const queued_line = @import("queued_line.zig");
+const composer_thumbnails = @import("composer_thumbnails.zig");
 const QueueHorizon = @import("queue_horizon.zig");
 const queue_lifecycle = @import("queue_lifecycle.zig");
 const status_page = @import("status_page.zig");
@@ -109,6 +110,8 @@ feed_origin: SurfaceOrigin = .{},
 app_document: DocumentView = .{},
 app_body: AppScreen.Content = undefined,
 app_input: InputArea = undefined,
+/// The draft images' thumbnails the composer draws this frame.
+thumbnails_shown: composer_thumbnails.Shown = @splat(null),
 app_screen: AppScreen.Session = undefined,
 app_preview: DocumentView = undefined,
 app_consent: ActionConsent = .{},
@@ -416,6 +419,8 @@ pub const AppHooks = struct {
     connections: ?*const fn (*anyopaque) @import("connection_names.zig").NameSet = null,
     keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, []const Input.Image) anyerror!void = null,
     parked_image_bytes: ?*const fn (*anyopaque) usize = null,
+    /// Brings the terminal's thumbnails in line with the draft's images and returns them in order.
+    thumbnails: ?*const fn (*anyopaque, []const Input.Image) composer_thumbnails.Shown = null,
     notice: ?Say = null,
 };
 
@@ -1522,9 +1527,11 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const keyboard = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.panel.open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
     self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
+    self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
     self.app_input.composer.present(.{
         .caps = caps,
         .images = @intCast(self.input.images().len),
+        .thumbnails = self.thumbnails_shown[0..self.input.images().len],
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or (self.line.read != null and self.line.folder != null)) "What shall we work on?" else "",
