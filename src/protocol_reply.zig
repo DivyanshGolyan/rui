@@ -282,7 +282,7 @@ pub const ActivityPage = struct {
         if (result > std.math.maxInt(i64)) return error.InvalidActivityPage;
         return result;
     }
-    fn hostedTextOf(value: JsonAvailableContent) !Fact.HostedAction.Text {
+    fn hostedTextOf(value: JsonAvailableContent) !protocol.ActivityItem.HostedAction.Text {
         return switch (value.value) {
             .value => |found| switch (found) {
                 .text => |text| .{ .text = text },
