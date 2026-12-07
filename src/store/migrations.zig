@@ -1550,8 +1550,21 @@ pub const steps = [_]Step{
         },
     },
     // A replay-safe app call keeps the restarts it has left, so a cut-off claim is offered again; null for an unsafe one.
+    // Both engines check a table's exact SQL against a fresh Store, so the column rebuilds app_call.
     .{
-        .sqlite = &.{"ALTER TABLE app_call ADD COLUMN restarts_left INTEGER"},
-        .mysql = &.{"ALTER TABLE app_call ADD COLUMN restarts_left BIGINT AFTER wait_until"},
+        .sqlite = &.{
+            "ALTER TABLE app_call RENAME TO app_call_before_restarts",
+            "CREATE TABLE app_call(\n action_id INTEGER PRIMARY KEY NOT NULL,\n wait_ms INTEGER NOT NULL,\n wait_until INTEGER,\n restarts_left INTEGER\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO app_call(action_id,wait_ms,wait_until) SELECT action_id,wait_ms,wait_until FROM app_call_before_restarts",
+            "DROP TABLE app_call_before_restarts",
+            "CREATE INDEX app_call_due ON app_call(wait_until,action_id)",
+        },
+        .mysql = &.{
+            "RENAME TABLE app_call TO app_call_before_restarts",
+            "CREATE TABLE app_call(\n action_id BIGINT NOT NULL,\n wait_ms BIGINT NOT NULL,\n wait_until BIGINT,\n restarts_left BIGINT,\n PRIMARY KEY(action_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "CREATE INDEX app_call_due ON app_call(wait_until,action_id)",
+            "INSERT INTO app_call(action_id,wait_ms,wait_until) SELECT action_id,wait_ms,wait_until FROM app_call_before_restarts",
+            "DROP TABLE app_call_before_restarts",
+        },
     },
 };
