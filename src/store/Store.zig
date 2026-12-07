@@ -1985,7 +1985,6 @@ pub const Store = struct {
         }
     }
 
-
     pub fn deliverAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !AgentDelivery {
         return self.deliverAgentMessageBound(binding, target, text, null, faults);
     }
