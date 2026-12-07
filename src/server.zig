@@ -1863,6 +1863,14 @@ const LineDispatchWait = struct {
         if (word != @as(*const u32, @ptrCast(lifecycle.childExitWake().event))) {
             return threaded.io().vtable.futexWait(userdata, word, expected, timeout);
         }
+        // The loop asked for its turn's sync without waiting; lines hear the commits once it lands or fails.
+        const store = self.intake.store;
+        var waited_ms: u32 = 0;
+        while (store.settledGeneration() != store.commitGeneration() and !store.isFenced() and waited_ms < 5_000) : (waited_ms += 1) {
+            threaded.io().sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        // A failed sync wakes the loop, whose next turn fences dispatch.
+        if (store.isFenced()) return;
         // Observe the wire before dispatch could block or run another turn.
         self.service_result = passLines(self.intake, 0);
         _ = lifecycle.advance(.ending);

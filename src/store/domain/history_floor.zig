@@ -118,22 +118,23 @@ pub fn firstMessageSkillSql(comptime e: []const u8, comptime first_message: []co
 
 pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length,0) + " ++
     "(SELECT coalesce(sum(coalesce(p.text_length,text.byte_length,0)+coalesce(bag.byte_length,0)),0) FROM model_output_part p " ++
-    "LEFT JOIN content text ON text.content_id=p.text_content_id LEFT JOIN content bag ON bag.content_id=p.extras_content_id " ++
+    content_domain.Field.join("text", "p.text_content_id") ++ content_domain.Field.join("bag", "p.extras_content_id") ++
     "WHERE p.operation_id=i.operation_id AND p.item_ordinal=i.item_ordinal) + " ++
     "coalesce((SELECT name.byte_length+call_id.byte_length+arguments.byte_length FROM model_tool_call tool_call " ++
-    "JOIN content name ON name.content_id=tool_call.name_content_id JOIN content call_id ON call_id.content_id=tool_call.call_id_content_id " ++
-    "JOIN content arguments ON arguments.content_id=tool_call.arguments_content_id " ++
+    content_domain.Field.join("name", "tool_call.name_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++
+    content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
     "WHERE tool_call.operation_id=i.operation_id AND tool_call.item_ordinal=i.item_ordinal AND tool_call.session_ref=i.session_ref),0)),0) " ++
-    "FROM model_output_item i LEFT JOIN content item_extras ON item_extras.content_id=i.extras_content_id";
+    "FROM model_output_item i " ++ content_domain.Field.join("item_extras", "i.extras_content_id");
 
 const units = rsql.Read(.{
-    .sql = "SELECT e.session_position AS start,content.content_id,content.form,content.digest,content.byte_length,content.byte_length+coalesce((SELECT sum(body.byte_length) FROM message_skill skill " ++
-        "JOIN content body ON body.content_id=skill.content_id WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_operation current " ++
+    // A message or skill body a database team deleted (#2371) weighs nothing, as its empty stand-in does.
+    .sql = "SELECT e.session_position AS start,input.content_id,input.form,input.digest,input.byte_length,coalesce(input.byte_length,0)+coalesce((SELECT sum(body.byte_length) FROM message_skill skill " ++
+        content_domain.Field.join("body", "skill.content_id") ++ "WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_operation current " ++
         "JOIN conversation_entry e @index(conversation_entry_history) ON e.session_ref=current.session_ref " ++
-        "JOIN content ON content.content_id=e.content_id " ++
+        content_domain.Field.join("input", "e.content_id") ++
         "WHERE current.operation_id=?1 AND e.session_position<?2 AND e.session_position>?3 AND e.entry_kind=1 AND e.session_position!=?4 UNION ALL " ++
-        "SELECT o.admission_position,NULL,(SELECT max(result.form) FROM action_operation a JOIN content result ON result.content_id=" ++ rules.render(tool_fulfillment.actionContent("a")) ++ " WHERE a.parent_operation_id=o.operation_id),NULL,NULL,(" ++ item_bytes_sql ++ " WHERE i.operation_id=o.operation_id)+" ++
-        "coalesce((SELECT sum(result.byte_length) FROM action_operation a JOIN content result ON result.content_id=" ++ rules.render(tool_fulfillment.actionContent("a")) ++ " " ++
+        "SELECT o.admission_position,NULL,(SELECT max(result.form) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++ "WHERE a.parent_operation_id=o.operation_id),NULL,NULL,(" ++ item_bytes_sql ++ " WHERE i.operation_id=o.operation_id)+" ++
+        "coalesce((SELECT sum(result.byte_length) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++
         "WHERE a.parent_operation_id=o.operation_id),0) FROM model_operation current " ++
         "JOIN model_operation o @index(model_operation_context_history) ON o.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND o.admission_position<?2 AND o.admission_position>?3 AND o.admission_position>?5 AND " ++
@@ -149,7 +150,7 @@ const result_parts = rsql.Read(.{
     .sql = "SELECT a.action_id,c.content_id,c.form,c.digest,c.byte_length FROM model_operation current " ++
         "JOIN model_operation parent ON parent.session_ref=current.session_ref AND parent.admission_position=?2 " ++
         "JOIN action_operation a ON a.parent_operation_id=parent.operation_id " ++
-        "JOIN content c ON c.content_id=" ++ rules.render(tool_fulfillment.actionContent("a")) ++ " " ++
+        content_domain.Field.join("c", rules.render(tool_fulfillment.actionContent("a"))) ++
         "WHERE current.operation_id=?1 AND a.action_id>?3 AND c.form<>0 ORDER BY a.action_id LIMIT 16",
     .Args = struct { operation: u64, position: u64, after: u64 },
     .Row = struct { action_id: u64, content_id: u64, form: u8, digest: [32]u8, byte_length: u64 },

@@ -10,89 +10,11 @@ const queue_lifecycle = @import("queue_lifecycle.zig");
 const ConfigureInput = @import("configure_input.zig").ConfigureInput;
 const Connection = @import("connection.zig").Name;
 const session_id = @import("session_id.zig");
-const session_line = @import("session_line.zig");
-const NameSet = @import("connection_names.zig").NameSet;
 const Self = @This();
 
 pub const Choice = @import("chat_choice.zig").Choice;
 
-pub const FirstCreation = struct {
-    route: Choice,
-    workspace: protocol.Bounded(protocol.max_workspace_bytes),
-    preferences: ConfigureInput.Preferences,
-    defaults_revision: ?u64 = null,
-
-    /// Whether the draft can be created: a model is chosen and its connection is served. `served`
-    /// is null when the chat cannot tell, which counts as served.
-    pub fn ready(self: *const FirstCreation, served: ?*const NameSet) bool {
-        return self.route.model.len != 0 and self.servedBy(served);
-    }
-
-    /// What the person must choose before the draft can be created.
-    pub fn missing(self: *const FirstCreation, served: ?*const NameSet) []const u8 {
-        return if (self.servedBy(served)) "Choose a model first." else "Choose an available connection.";
-    }
-
-    /// The footer's view of the draft: `pending` while its creation is under way.
-    pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool) session_line.Line.Draft {
-        return .{
-            .connection = &self.route.connection,
-            .model = self.route.model.slice(),
-            .effort = self.route.effort,
-            .saved_effort = self.preferences.reasoning_effort,
-            .folder = self.workspace.slice(),
-            .pending = pending,
-            .ready = self.ready(served),
-        };
-    }
-
-    /// Picks the draft's connection. A new connection clears the model, and the result says so,
-    /// so the person is asked for one next.
-    pub fn chooseConnection(self: *FirstCreation, connection: Connection, served: ?*const NameSet) error{ConnectionUnavailable}!enum { kept, model_cleared } {
-        if (!offered(served, connection)) return error.ConnectionUnavailable;
-        if (self.route.connection.eql(connection)) return .kept;
-        self.route = .{ .connection = connection, .model = .{} };
-        return .model_cleared;
-    }
-
-    /// Picks the draft's model on its connection. A new model clears the chosen effort.
-    pub fn chooseModel(self: *FirstCreation, model: []const u8, served: ?*const NameSet) !void {
-        if (!self.servedBy(served)) return error.ConnectionUnavailable;
-        if (!@import("model_catalog.zig").validModelSyntax(model)) return error.InvalidModel;
-        if (self.route.model.eql(model)) return;
-        try self.route.model.set(model);
-        self.route.effort = null;
-    }
-
-    /// Picks the draft's effort once it is ready; clearing it also drops the saved default.
-    pub fn chooseEffort(self: *FirstCreation, effort: ?@import("model_capability.zig").ReasoningEffort, served: ?*const NameSet) error{ModelRequired}!void {
-        if (!self.ready(served)) return error.ModelRequired;
-        self.route.effort = effort;
-        if (effort == null) self.preferences.reasoning_effort = null;
-    }
-
-    fn servedBy(self: *const FirstCreation, served: ?*const NameSet) bool {
-        return offered(served, self.route.connection);
-    }
-
-    /// The one rule for a draft's connection: served when the chat cannot tell.
-    fn offered(served: ?*const NameSet, connection: Connection) bool {
-        const names = served orelse return true;
-        return names.contains(connection);
-    }
-
-    fn configuration(self: *const FirstCreation, store: []const u8) ConfigureInput {
-        return .{
-            .store = store,
-            .session = .create,
-            .workspace = .{ .present = true, .value = self.workspace.slice() },
-            .provider = .{ .present = true, .value = self.route.connection.slice() },
-            .model = .{ .present = true, .value = self.route.model.slice() },
-            .reasoning_effort = if (self.route.effort) |effort| .{ .present = true, .value = @tagName(effort) } else .{},
-            .preferences = self.preferences,
-        };
-    }
-};
+pub const FirstCreation = @import("chat_creation.zig").FirstCreation;
 
 pub const Created = struct {
     reference: [session_id.bytes]u8,
@@ -1386,58 +1308,4 @@ test "leaving disposes accepted presentation custody without changing current or
     try std.testing.expect(input.submitted == null);
     try std.testing.expectEqual(Kind.decision, self.view().?.kind);
     try std.testing.expectEqual(@as([36]u8, @splat('B')), self.recovery().saved.original.key);
-}
-
-test "a draft is ready once a model is chosen and its connection is served, and says what is missing" {
-    const codex = Connection.parse("codex").?;
-    const claude = Connection.parse("claude").?;
-    const Case = struct { model: []const u8, served: ?[]const Connection, ready: bool, missing: []const u8 };
-    const cases = [_]Case{
-        .{ .model = "", .served = null, .ready = false, .missing = "Choose a model first." },
-        .{ .model = "gpt", .served = null, .ready = true, .missing = "Choose a model first." },
-        .{ .model = "gpt", .served = &.{codex}, .ready = true, .missing = "Choose a model first." },
-        .{ .model = "gpt", .served = &.{claude}, .ready = false, .missing = "Choose an available connection." },
-        .{ .model = "", .served = &.{claude}, .ready = false, .missing = "Choose an available connection." },
-        .{ .model = "gpt", .served = &.{}, .ready = false, .missing = "Choose an available connection." },
-    };
-    for (cases, 0..) |case, row| {
-        errdefer std.debug.print("row {d}\n", .{row});
-        var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
-        try draft.route.model.set(case.model);
-        const names: ?NameSet = if (case.served) |served| .of(served) else null;
-        const served: ?*const NameSet = if (names) |*set| set else null;
-        try std.testing.expectEqual(case.ready, draft.ready(served));
-        try std.testing.expectEqualStrings(case.missing, draft.missing(served));
-        const footer = draft.footer(served, true);
-        try std.testing.expectEqual(case.ready, footer.ready);
-        try std.testing.expect(footer.pending);
-        try std.testing.expectEqualStrings(case.model, footer.model);
-        try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), footer.saved_effort);
-    }
-}
-
-test "a draft's choices refuse an unserved connection, clear what a new pick outdates, and need a model before effort" {
-    const codex = Connection.parse("codex").?;
-    const claude = Connection.parse("claude").?;
-    const only_codex: NameSet = .of(&.{codex});
-    var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
-
-    try std.testing.expectError(error.ModelRequired, draft.chooseEffort(.high, &only_codex));
-    try std.testing.expectError(error.ConnectionUnavailable, draft.chooseConnection(claude, &only_codex));
-    try std.testing.expect(try draft.chooseConnection(codex, &only_codex) == .kept);
-    try std.testing.expectError(error.InvalidModel, draft.chooseModel("", &only_codex));
-    try draft.chooseModel("gpt", &only_codex);
-    try draft.chooseEffort(.high, &only_codex);
-    try draft.chooseModel("gpt", &only_codex);
-    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .high), draft.route.effort);
-    try draft.chooseModel("gpt-mini", &only_codex);
-    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, null), draft.route.effort);
-    try draft.chooseEffort(null, &only_codex);
-    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, null), draft.preferences.reasoning_effort);
-
-    // The chat cannot tell what is served: every connection counts as served.
-    try std.testing.expect(try draft.chooseConnection(claude, null) == .model_cleared);
-    try std.testing.expectEqualStrings("", draft.route.model.slice());
-    // The draft's own connection stops being served: its model can no longer be picked.
-    try std.testing.expectError(error.ConnectionUnavailable, draft.chooseModel("gpt", &only_codex));
 }
