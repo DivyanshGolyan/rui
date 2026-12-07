@@ -4237,7 +4237,7 @@ fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
     self.toPanel(.{ .save = .receipt_observed });
     for (resolved) |receipt| {
         _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = receipt } });
-        self.app_info.clearUnconfirmed(receipt.original);
+        self.app_info.clearUnconfirmed(receipt);
     }
 }
 
