@@ -8,7 +8,9 @@
 #include <fcntl.h>
 #ifdef __APPLE__
 #include <libproc.h>
+#include <sys/event.h>
 #else
+#include <sys/syscall.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +61,36 @@ int rui_bash_observe(pid_t pid, struct rui_bash_observation *observation) {
         break;
     }
     return 1;
+}
+
+/* A descriptor that turns readable once `pid` exits, so a running command's exit wakes only its
+ * own poll entry. Linux: a pidfd (close-on-exec by default). Darwin: a kqueue watching NOTE_EXIT;
+ * a leader already gone answers -ESRCH. Returns the descriptor or -errno. */
+int rui_bash_exit_watch(pid_t pid) {
+#ifdef __APPLE__
+    int watch = kqueue();
+    if (watch < 0) return -errno;
+    if (fcntl(watch, F_SETFD, FD_CLOEXEC) < 0) {
+        int error = errno;
+        close(watch);
+        return -error;
+    }
+    struct kevent change;
+    EV_SET(&change, (uintptr_t)pid, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
+    int result;
+    do {
+        result = kevent(watch, &change, 1, NULL, 0, NULL);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        int error = errno;
+        close(watch);
+        return -error;
+    }
+    return watch;
+#else
+    long watch = syscall(SYS_pidfd_open, pid, 0);
+    return watch < 0 ? -errno : (int)watch;
+#endif
 }
 
 int rui_bash_reap(pid_t pid, struct rui_bash_observation *observation) {
