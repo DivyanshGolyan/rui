@@ -3936,8 +3936,8 @@ fn showStaged(self: *Self) !?Attached {
                 target_count += 1;
             }
         }
-        var images: feed_window.Images = .{};
-        for (row.images.slice()) |image| images.add(image.reference.digest);
+        var images: feed_window.Images = .{ .total = row.images.total };
+        for (row.images.slice()) |image| images.add(.{ .digest = image.reference.digest, .media = image.media });
         const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = images };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;

@@ -1169,7 +1169,7 @@ fn sweepImages(self: *Self) void {
         for (self.openHeldImages()) |images| for (images) |image| live.append(gpa, image.digest()) catch break :collect;
         if (self.app_session) |left| if (left.frontend) |frontend| {
             var history = frontend.heldHistoryImages();
-            while (history.next()) |digest| live.append(gpa, digest) catch break :collect;
+            while (history.next()) |image| live.append(gpa, image.digest) catch break :collect;
         };
         var drafts = self.session_drafts.iterator();
         while (drafts.next()) |entry| for (entry.images) |image| live.append(gpa, image.digest()) catch break :collect;
