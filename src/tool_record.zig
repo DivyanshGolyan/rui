@@ -1193,6 +1193,20 @@ pub const app_tools = struct {
         try std.testing.expectEqual(Refusal.app_tools_too_large, parse(fixed.allocator(), too_long).refused);
         try std.testing.expectEqual(Refusal.app_tools_too_large, parse(small.allocator(), "[" ++ ok ++ "]").refused);
     }
+
+    // An app claims calls by these digests, computed on its side from its own declaration
+    // (clients/ts/src/app-tools.ts recordDigest). The TS test pins the same two hex values, so a change
+    // to the record identity or the declaration's stored form fails on both sides.
+    test "an app tool declaration's record digests are the ones an app computes" {
+        const arena_memory = try std.testing.allocator.alloc(u8, arena_bytes);
+        defer std.testing.allocator.free(arena_memory);
+        var fixed: std.heap.FixedBufferAllocator = .init(arena_memory);
+        const document = "[{\"name\":\"alpha\",\"description\":\"Alpha runs the first app tool.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]},\"replay\":\"safe\",\"restart_limit\":2,\"wait_ms\":5000}," ++
+            "{\"name\":\"beta\",\"description\":\"Beta has the default policy.\",\"input_schema\":{\"type\":\"object\"}}]";
+        const declared = parse(fixed.allocator(), document).declared;
+        try std.testing.expectEqualStrings("bff456b1588283b5bcb3927319c37287dbdd91f8067e7342efed86ba95ed0c9c", &std.fmt.bytesToHex(declared.digests[0], .lower));
+        try std.testing.expectEqualStrings("d6550c8e402c0f48a42b97754d157d9b67fac73cd30e9a0730d9612654d0b178", &std.fmt.bytesToHex(declared.digests[1], .lower));
+    }
 };
 
 test {
