@@ -692,23 +692,15 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
     }
     if (input == .key_press and delivery.under == .main) {
         const key = input.key_press;
-        const opens_search = switch (listKey(input, delivery)) {
-            .action => |action| action == .search,
-            else => false,
-        };
-        if (opens_search) {
-            self.openSearch();
-            try self.root.focusSearch(ctx);
-            ctx.consumeAndRedraw();
-            return;
-        }
         if (self.search.presentation() != null and (delivery.list_origin or self.root.session == null or keypress.named(key) == .escape or keypress.named(key) == .alt_up or keypress.named(key) == .alt_down)) {
             if (try self.searchKey(ctx, input, delivery.pasted)) {
                 ctx.consumeAndRedraw();
                 return;
             }
-            // Search replaces the roster, so its unhandled keys cannot act on a hidden selection.
-            if (delivery.pasted or keypress.named(key) != .ctrl_c) {
+            // Search replaces the roster, so its unhandled keys cannot act on a hidden selection;
+            // Ctrl-C and Ctrl-S still reach the list, which leaves or refocuses search.
+            const named = keypress.named(key);
+            if (delivery.pasted or (named != .ctrl_c and named != .ctrl_s)) {
                 ctx.consumeEvent();
                 return;
             }
@@ -949,6 +941,10 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
             ctx.quit = true;
         },
         .open_settings => try self.root.openSettings(ctx),
+        .open_search => {
+            self.openSearch();
+            try self.root.focusSearch(ctx);
+        },
         .choose_startup_model => |provider| {
             if (self.app_session) |attached| if (attached.frontend) |frontend| {
                 if (frontend.isDraft()) return self.root.focusChat(ctx);
@@ -2009,7 +2005,7 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
+const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, open_search, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
@@ -2038,6 +2034,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
         .open_settings => next = .open_settings,
+        .open_search => next = .open_search,
         .choose_startup_model => |provider| next = .{ .choose_startup_model = provider },
         .compose => |binding| next = .{ .compose = binding },
         .focus_chat => next = .focus_chat,
@@ -2463,7 +2460,7 @@ fn quiesceUpgrade(self: *Self) !bool {
             if (try self.complete()) |next| switch (next) {
                 .leave => return error.InteractiveInterrupted,
                 .open => |opening| self.started = opening.reference,
-                .open_settings, .choose_startup_model, .compose, .focus_chat, .new_session => unreachable,
+                .open_settings, .open_search, .choose_startup_model, .compose, .focus_chat, .new_session => unreachable,
             };
         }
     }

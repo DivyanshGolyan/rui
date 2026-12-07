@@ -1234,6 +1234,8 @@ pub const Effect = union(enum) {
     focus_chat,
     new_session,
     open_settings,
+    /// Open session search and give it the keyboard; it is already open when the chat had the keys.
+    open_search,
     choose_startup_model: Provider,
 
     stop: Reference,
@@ -3590,6 +3592,10 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
         return;
     }
     if (delivery.under) return;
+    if (input == .action and input.action == .search) {
+        effects.add(.open_search);
+        return;
+    }
     state.cancelParentClick();
     const before = state.cursor.selected;
     switch (input) {
@@ -3597,7 +3603,7 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
         .enter => try activateList(state, .enter, effects),
         .left => selectCursor(state, .tab_left),
         .action => |action| switch (action) {
-            // The shell gives these to the app and to search before the list sees them.
+            // Both were answered above, before the list's own selection could change.
             .exit, .search => unreachable,
             .open_session => {
                 switch (state.cursor.selected) {
@@ -4978,7 +4984,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
             // Tickets are host_link's to issue; an expectation says only whether host_link asked.
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
-            .list_models, .cancel_upgrade, .open_settings, .focus_chat, .new_session, .exit, .link => {},
+            .list_models, .cancel_upgrade, .open_settings, .open_search, .focus_chat, .new_session, .exit, .link => {},
             .compose => |binding| {
                 const actual_binding = got.compose;
                 try std.testing.expectEqual(binding == null, actual_binding == null);
@@ -9895,6 +9901,11 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
             try std.testing.expect(std.meta.eql(before_notice, state.notice));
             try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
             try std.testing.expectEqual(before_requests, state.request_count);
+        } else if (key == .action and key.action == .search) {
+            try expectEffects(&.{.open_search}, effects);
+            try std.testing.expect(std.meta.eql(before_notice, state.notice));
+            try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
+            try std.testing.expectEqual(before_requests, state.request_count);
         } else switch (key) {
             .ignored => unreachable,
             .left => {
@@ -9916,7 +9927,7 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
                 try expectEffects(&.{}, effects);
                 try std.testing.expectEqual(before_requests, state.request_count);
                 switch (action) {
-                    .exit => unreachable,
+                    .exit, .search => unreachable,
                     .open_session, .collapse_tree, .expand_tree => {
                         try std.testing.expect(std.meta.eql(before_notice, state.notice));
                         try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
