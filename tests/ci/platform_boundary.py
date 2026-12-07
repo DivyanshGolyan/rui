@@ -250,7 +250,7 @@ def self_executable_violations(root=ROOT):
 
 # The variables src/terminal.zig's Environment reads, plus the ones it reads through its `known` table.
 TERMINAL_OWNER = "src/terminal.zig"
-TERMINAL_VARIABLES = ("TERM", "LC_ALL", "LC_CTYPE", "LANG", "NO_COLOR", "COLORTERM", "WT_SESSION", "TERM_PROGRAM")
+TERMINAL_VARIABLES = ("TERM", "LC_ALL", "LC_CTYPE", "LANG", "NO_COLOR", "COLORTERM", "WT_SESSION", "TERM_PROGRAM", "TERM_PROGRAM_VERSION")
 
 
 def terminal_environment_violations(root=ROOT):
