@@ -312,4 +312,4 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         try std.testing.expectEqualSlices(u8, &want[0], &pick.?.session);
         try std.testing.expectEqual(want[1], pick.?.key);
     }
-} else void;
+} else struct {};
