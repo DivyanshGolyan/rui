@@ -1284,7 +1284,7 @@ fn finishServing(storage: *const store_module.Store, failure: *?start_report.Fai
 noinline fn recordCapacity(writer: *HostDiagnostics, call_ceiling: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
     var detail: [256]u8 = undefined;
     writer.record("capacity", try std.fmt.bufPrint(&detail, "call_ceiling={d} ordinary_intake={d} descriptor_requirement={d} descriptor_limit={s}", .{
-        call_ceiling,        product_defaults.intake_capacity,
+        call_ceiling,           product_defaults.intake_capacity,
         descriptor_requirement, descriptor_limit_text,
     }));
 }
