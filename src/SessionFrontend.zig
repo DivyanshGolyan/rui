@@ -158,7 +158,7 @@ live: struct {
     calls: protocol.CallActivity = .{},
     work: protocol.SessionWork = .{},
 } = .{},
-new_below: usize = 0,
+unseen: feed_reads.Unseen = .{},
 open_group: @import("activity_group.zig").OpenGroup = .{},
 asks: Asks = .{},
 presence: departure.Presence = .here,
@@ -1546,7 +1546,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const now_ms = self.nowMs();
     const said = self.lender.line(self.lender.context, self.live.work.actions.stop);
     const browsing = screen.view != .feed or !screen.anchor.following();
-    if (screen.anchor.following()) self.new_below = 0;
+    self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
     const chrome = &self.chrome;
     const local_waiting: ?queued_line.Waiting = if (presentation.local) preview: {
         const line = try ctx.arena.create(queued_line.Line);
@@ -1584,7 +1584,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .keyboard = keyboard,
         .choice = if (!self.app_info.standaloneOpen()) .closed else if (self.app_info.hasChoice()) .pick else if (self.app_info.standaloneUnconfirmed()) .edit else .retry,
         .browsing = browsing,
-        .new_entries = self.new_below,
+        .new_entries = self.unseen.rows(),
         .needs = send.needs,
         .needs_key = original_presentation.action_words,
         .progress = if (self.upgradePhase() == .reobserving) Say.quiet(session_upgrade.rereading) else send.progress,
@@ -3359,7 +3359,7 @@ fn scroll(self: *Self, down: bool, rows: usize) !void {
         const amount: i32 = @intCast(@min(rows, std.math.maxInt(i32)));
         self.app_content.scroll(if (down) amount else -amount);
         self.reading.fills = self.reading.fills.scrolled(self.feedState(), down);
-        if (screen.anchor.following()) self.new_below = 0;
+        self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
     } else for (0..rows) |_| screen.browse(down, false);
 }
 
@@ -3503,7 +3503,7 @@ fn jumpToEnd(self: *Self) !void {
         .follow => self.screen.anchor.follow(),
         .keep_frame => {},
     }
-    self.new_below = 0;
+    self.unseen.update(.jumped);
     self.reading.fills = .{};
 }
 
@@ -3806,7 +3806,7 @@ fn showStaged(self: *Self) !?Attached {
     const rows = result.shownRows();
     const landing = try FeedPolicy.land(read, page, self.job.request.reveal, .{ .low = window.low, .high = window.high, .provisional = window.firstProvisional() }, rows);
     if (landing == .stale) return null;
-    if (read == .scan and !self.screen.anchor.following()) self.new_below += result.new_rows;
+    if (read == .scan) self.unseen.update(.{ .scanned = .{ .rows = result.new_rows, .following = self.screen.anchor.following() } });
     const stage = switch (landing) {
         .stale, .count_only => return null,
         .stage => |stage| stage,
@@ -3825,7 +3825,7 @@ fn showStaged(self: *Self) !?Attached {
             self.queue.update(.opening);
             window.trim(window.count, 0);
             self.screen.anchor.follow();
-            self.new_below = 0;
+            self.unseen.update(.jumped);
         },
         .replace_from => |key| try window.replaceFrom(key, &.{}),
     }
@@ -9785,7 +9785,7 @@ fn heldScrollArrivals() !void {
     const feed_height = held.screen.height;
     try fixture.page(.scan, &.{ .{ .key = 116, .text = "new settled row\n" }, .{ .key = 117, .text = "another settled row\n" } }, false, true);
     try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
-    try std.testing.expectEqual(@as(usize, 2), held.self.new_below);
+    try std.testing.expectEqual(@as(usize, 2), held.self.unseen.rows());
     const after = try held.shown();
     try std.testing.expectEqual(feed_height, held.screen.height);
     try std.testing.expectEqualStrings(firstRows(before, feed_height), firstRows(after, feed_height));
@@ -9877,7 +9877,7 @@ fn backwardReplayHandoff() !void {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, held.screen.feed.document.text(), "older answer"));
         try std.testing.expectEqual(@as(usize, 4), held.screen.feed.count);
         try std.testing.expect(held.screen.feed.at_end);
-        try std.testing.expectEqual(@as(usize, 0), held.self.new_below);
+        try std.testing.expectEqual(@as(usize, 0), held.self.unseen.rows());
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "new assistant answer") != null);
     }
 }
@@ -10604,14 +10604,14 @@ fn paginatedReplayCount() !void {
                 try Host.page(self, &listener, .scan, first, last, frozen_end);
                 try std.testing.expectEqualDeep(@as(?feed_window.Key, .{ .position = watermark, .ordinal = std.math.maxInt(u64) }), self.job.request.feed_page.?.novelty_after);
                 expected_new += @intCast(last - @min(last, @max(first - 1, watermark)));
-                try std.testing.expectEqual(expected_new, self.new_below);
+                try std.testing.expectEqual(expected_new, self.unseen.rows());
                 if (last < frozen_end) {
                     try std.testing.expectEqual(frozen_end, self.pace.cycle.catchup.?.end);
                 } else try std.testing.expect(self.pace.cycle.catchup == null);
             }
             watermark = frozen_end;
         }
-        try std.testing.expectEqual(@as(usize, if (growing) 6 else 0), self.new_below);
+        try std.testing.expectEqual(@as(usize, if (growing) 6 else 0), self.unseen.rows());
     }
 }
 

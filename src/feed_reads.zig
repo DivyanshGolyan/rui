@@ -11,6 +11,32 @@ pub const Prefetch = enum { allow_margin, defer_margin };
 /// Who paces the open chat's scans: itself, host_link, or a read host_link owes it now.
 pub const Pacing = enum { own, linked, owed };
 
+/// New rows a scan added below the view while the reader was not following the end. The count
+/// shows beside the feed until the reader follows the end again or jumps there.
+pub const Unseen = struct {
+    count: usize = 0,
+
+    /// `scanned`: a scan added `rows` new rows. `viewed`: the view moved or drew. `jumped`: the
+    /// reader jumped to the end, or an opening read reset the feed.
+    pub const Event = union(enum) { scanned: struct { rows: usize, following: bool }, viewed: struct { following: bool }, jumped };
+
+    pub fn update(self: *Unseen, event: Event) void {
+        switch (event) {
+            .scanned => |scanned| if (!scanned.following) {
+                self.count += scanned.rows;
+            },
+            .viewed => |viewed| if (viewed.following) {
+                self.count = 0;
+            },
+            .jumped => self.count = 0,
+        }
+    }
+
+    pub fn rows(self: *const Unseen) usize {
+        return self.count;
+    }
+};
+
 pub const Read = enum {
     opening,
     scan,
@@ -775,5 +801,25 @@ test "feed_reads lands a page: stale or counted pages stay out, and staging name
             try std.testing.expectEqual(case[6][step], at.index);
             try std.testing.expectEqual(case[7][step], at.prepend);
         }
+    }
+}
+
+test "feed_reads counts new rows below only while the reader looks away, until it follows or jumps" {
+    const Case = struct { events: []const Unseen.Event, rows: usize };
+    const away: Unseen.Event = .{ .scanned = .{ .rows = 2, .following = false } };
+    const cases = [_]Case{
+        .{ .events = &.{}, .rows = 0 },
+        .{ .events = &.{away}, .rows = 2 },
+        .{ .events = &.{ away, away }, .rows = 4 },
+        .{ .events = &.{.{ .scanned = .{ .rows = 2, .following = true } }}, .rows = 0 },
+        .{ .events = &.{ away, .{ .viewed = .{ .following = false } } }, .rows = 2 },
+        .{ .events = &.{ away, .{ .viewed = .{ .following = true } } }, .rows = 0 },
+        .{ .events = &.{ away, .jumped }, .rows = 0 },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var unseen: Unseen = .{};
+        for (case.events) |event| unseen.update(event);
+        try std.testing.expectEqual(case.rows, unseen.rows());
     }
 }
