@@ -75,8 +75,19 @@ pub fn apply(self: *Self, event: Event) void {
     _ = self.route(.reset);
 }
 
-pub fn adopt(self: *Self, action: u64) void {
-    self.apply(.{ .adopt = action });
+/// What a read tells the card: `held` while an upgrade or the Host holds the chat, and the action
+/// the Session awaits.
+pub const Observed = struct { held: bool, awaited: ?u64 };
+
+/// A hold drops the prepared action. The card withdraws its request while the chat is held or once
+/// the Session no longer awaits that action; the answer says whether it withdrew, so the screen
+/// closes the card.
+pub fn observe(self: *Self, facts: Observed) bool {
+    if (facts.held) self.apply(.held);
+    const request = self.request orelse return false;
+    if (!facts.held and facts.awaited == request) return false;
+    self.apply(.withdraw);
+    return true;
 }
 
 /// Whether the card asks the person to approve an action.
@@ -134,11 +145,11 @@ pub fn handle(self: *Self, input: Input, pasting: bool) ?policy.Decision {
 
 test "Action consent decides only the request the card drew" {
     var consent: Self = .{};
-    consent.adopt(41);
+    consent.apply(.{ .adopt = 41 });
     try std.testing.expectEqual(null, consent.handle(.enter, false));
     try std.testing.expect(consent.draw());
     try std.testing.expect(!consent.draw());
-    consent.adopt(52);
+    consent.apply(.{ .adopt = 52 });
     try std.testing.expectEqual(null, consent.handle(.enter, false));
     try std.testing.expectEqual(null, consent.handle(.{ .press = .deny }, false));
     try std.testing.expectEqual(null, consent.handle(.{ .release = .deny }, false));
@@ -149,18 +160,18 @@ test "Action consent decides only the request the card drew" {
 
 test "Action consent ignores typing and defaults each request to Allow once" {
     var consent: Self = .{};
-    consent.adopt(17);
+    consent.apply(.{ .adopt = 17 });
     _ = consent.draw();
     try std.testing.expectEqual(null, consent.handle(.right, false));
-    consent.adopt(17);
+    consent.apply(.{ .adopt = 17 });
     try std.testing.expectEqual(null, consent.handle(.other, false));
     try std.testing.expectEqual(policy.Decision{ .action = 17, .choice = .deny }, consent.handle(.enter, false).?);
-    consent.adopt(29);
+    consent.apply(.{ .adopt = 29 });
     _ = consent.draw();
     _ = consent.handle(.right, false);
     _ = consent.handle(.left, false);
     try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?);
-    consent.adopt(31);
+    consent.apply(.{ .adopt = 31 });
     _ = consent.draw();
     try std.testing.expectEqual(policy.Choice.allow_once, consent.highlight);
     try std.testing.expectEqual(null, consent.handle(.{ .press = .deny }, false));
@@ -169,10 +180,10 @@ test "Action consent ignores typing and defaults each request to Allow once" {
 
 test "Action consent marked paste never chooses even across request replacement" {
     var consent: Self = .{};
-    consent.adopt(17);
+    consent.apply(.{ .adopt = 17 });
     _ = consent.draw();
     consent.apply(.withdraw);
-    consent.adopt(29);
+    consent.apply(.{ .adopt = 29 });
     _ = consent.draw();
     for ([_]Input{ .left, .right, .enter, .{ .press = .deny }, .{ .release = .deny }, .other }) |input|
         try std.testing.expectEqual(null, consent.handle(input, true));
@@ -196,7 +207,7 @@ test "SUI-202 the consent row moves by one table over every key, kept draft and 
         for ([_]policy.Row{ .selector, .draft }) |row| for (cases) |case| {
             errdefer std.debug.print("row={s}, key={s}, kept draft={s}\n", .{ @tagName(row), @tagName(case.key), draft });
             var consent: Self = .{};
-            consent.adopt(17);
+            consent.apply(.{ .adopt = 17 });
             consent.row = row;
             const expected = if (row == .selector) case.choice else case.draft;
             const step = rowStep(row, case.key);
@@ -204,7 +215,7 @@ test "SUI-202 the consent row moves by one table over every key, kept draft and 
             try std.testing.expectEqual(expected.route, step.route);
             try std.testing.expectEqual(expected.route, consent.route(case.key));
             try std.testing.expectEqual(expected.row, consent.row);
-            consent.adopt(29);
+            consent.apply(.{ .adopt = 29 });
             try std.testing.expectEqual(policy.Row.selector, consent.row);
         };
     }
@@ -217,7 +228,7 @@ test "SUI-202 adopt and withdraw reset the card through one table" {
         for ([_]Step{ .adopt_new, .adopt_same, .withdraw }) |step| {
             errdefer std.debug.print("start={s}, step={s}\n", .{ @tagName(start), @tagName(step) });
             var consent: Self = .{};
-            consent.adopt(17);
+            consent.apply(.{ .adopt = 17 });
             _ = consent.draw();
             switch (start) {
                 .plain => {},
@@ -226,8 +237,8 @@ test "SUI-202 adopt and withdraw reset the card through one table" {
                 .draft => _ = consent.route(.printable),
             }
             switch (step) {
-                .adopt_new => consent.adopt(29),
-                .adopt_same => consent.adopt(17),
+                .adopt_new => consent.apply(.{ .adopt = 29 }),
+                .adopt_same => consent.apply(.{ .adopt = 17 }),
                 .withdraw => consent.apply(.withdraw),
             }
             if (step == .adopt_same) {
@@ -270,7 +281,7 @@ test "a prepared action waits for the card, a hold drops it, and showing it leav
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
         var consent: Self = .{};
-        consent.adopt(17);
+        consent.apply(.{ .adopt = 17 });
         _ = consent.draw();
         _ = consent.handle(.right, false);
         for (case.steps) |step| consent.apply(switch (step) {
@@ -286,5 +297,26 @@ test "a prepared action waits for the card, a hold drops it, and showing it leav
         try std.testing.expectEqual(case.request != null, consent.asking());
         try std.testing.expectEqual(case.ready != null, consent.preparing());
         try std.testing.expectEqual(case.highlight, consent.highlight);
+    }
+}
+
+test "a read withdraws the card while the chat is held or once the Session no longer awaits its action" {
+    const Case = struct { request: ?u64, held: bool, awaited: ?u64, withdrew: bool, ready: ?u64 };
+    const cases = [_]Case{
+        .{ .request = null, .held = false, .awaited = null, .withdrew = false, .ready = 29 },
+        .{ .request = null, .held = true, .awaited = null, .withdrew = false, .ready = null },
+        .{ .request = 17, .held = false, .awaited = 17, .withdrew = false, .ready = 29 },
+        .{ .request = 17, .held = false, .awaited = 41, .withdrew = true, .ready = 29 },
+        .{ .request = 17, .held = false, .awaited = null, .withdrew = true, .ready = 29 },
+        .{ .request = 17, .held = true, .awaited = 17, .withdrew = true, .ready = null },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var consent: Self = .{};
+        if (case.request) |action| consent.apply(.{ .adopt = action });
+        consent.apply(.{ .prepared = 29 });
+        try std.testing.expectEqual(case.withdrew, consent.observe(.{ .held = case.held, .awaited = case.awaited }));
+        try std.testing.expectEqual(if (case.withdrew) null else case.request, consent.request);
+        try std.testing.expectEqual(case.ready, consent.ready());
     }
 }

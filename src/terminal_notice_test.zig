@@ -98,7 +98,7 @@ const ConsentProbe = struct {
         const self: *ConsentProbe = @ptrCast(@alignCast(raw));
         switch (input) {
             .init => {
-                self.consent.adopt(17);
+                self.consent.apply(.{ .adopt = 17 });
                 self.card = .{ .consent = &self.consent, .body = self.text.widget(), .userdata = self, .on_decision = decided };
             },
             .tick => try self.card.widget().handleEvent(ctx, input),
@@ -112,7 +112,7 @@ const ConsentProbe = struct {
             .key_press => |pressed| if (@import("keypress.zig").isEnter(pressed)) .enter else .other,
             else => return,
         };
-        if (self.replace_request) self.consent.adopt(29);
+        if (self.replace_request) self.consent.apply(.{ .adopt = 29 });
         try self.card.take(ctx, choice, delivery.pasted);
         ctx.quit = true;
     }

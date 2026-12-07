@@ -29,12 +29,14 @@ jobs:
   regenerate:
     if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: write
       pull-requests: write
     env:
       TARGETS: '["test-native","test-store","session-list-integration"]'
+      # rsql_table.py builds one target at a time; one compile at a time keeps a collect build inside 16 GB.
+      RSQL_ZIG_JOBS: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,6 +49,7 @@ jobs:
         id: check
         run: |
           set -euo pipefail
+          (while sleep 60; do echo "memory: $(free -m | awk '/Mem:/ {print $3 " MiB used of " $2}')"; done) &
           status=0
           python3 -B tests/ci/rsql_table.py check --zig "$(command -v zig)" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"

@@ -7,6 +7,7 @@ const store_testing = @import("../testing.zig");
 const fixtures = @import("../tests.zig");
 const wire_request = @import("../../wire_request.zig");
 const command_domain = @import("../domain/command.zig");
+const retry_policy = @import("../../retry_policy.zig");
 
 const pi_durable_release = "1.6.0";
 const source: history_import.Source = .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/conversation-1" };
@@ -132,4 +133,72 @@ fn childCommand(key: []const u8, parent: []const u8) !wire_request.ConfigureComm
 
 test "a Session refuses Messages while its import runs and takes them once it is sealed" {
     try store_testing.forEachEngine(sessionTakesMessagesOnlyOnceItsImportIsSealed);
+}
+
+/// Marks `session` as importing the way an unfinished Append leaves it: Begin refuses a
+/// Session that already holds input, so the test writes the record itself.
+fn markImporting(storage: *Store, import_id: u64, session: []const u8) !void {
+    try store_testing.exec(storage, "INSERT INTO history_import(import_id,session_ref,source_system,source_version,source_id,transcript_version,next_ordinal,lost_calls,dropped_reasoning,begun_at) VALUES(?1,?2,'pi-durable','1.6.0',?2,1,0,0,0,1)", .{ import_id, session });
+}
+
+fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+
+    // Queued input waits.
+    const queued = try configure(&storage, "import-queued");
+    try store_testing.submitTestMessage(&storage, &tmp, "import-queued-input", "import-queued-input", queued.slice(), "start");
+    try markImporting(&storage, 1, queued.slice());
+    try std.testing.expectEqual(null, try storage.admitModelAttempt(.message, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
+    const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+
+    // A Turn whose calls all ended waits too, though it would otherwise continue.
+    const calls = [_]fixtures.TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+    try fixtures.settleCallsForTesting(&storage, &tmp, first, "import-continuation-output", &calls);
+    try store_testing.exec(&storage, "UPDATE history_import SET sealed_at=NULL WHERE import_id=1", .{});
+    try std.testing.expectEqual(null, try storage.admitModelAttempt(.tool_continuation, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
+    try std.testing.expectEqual(first.turn_id, (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding.turn_id);
+
+    // Input waiting for an open Turn waits.
+    const open = try configure(&storage, "import-open");
+    try store_testing.submitTestMessage(&storage, &tmp, "import-open-first", "import-open-first", open.slice(), "first");
+    const opened = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+    try store_testing.submitTestMessage(&storage, &tmp, "import-open-second", "import-open-second", open.slice(), "second");
+    try fixtures.settleMessagesForTesting(&storage, &tmp, opened, 1, false, null);
+    try markImporting(&storage, 2, open.slice());
+    try std.testing.expectEqual(null, try storage.admitModelAttempt(.open_turn_message, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(2, 0, .{}));
+    try std.testing.expectEqual(opened.turn_id, (try storage.admitModelAttempt(.open_turn_message, .{})).?.permit.binding.turn_id);
+}
+
+test "no model call starts in a Session while its import runs" {
+    try store_testing.forEachEngine(noModelCallStartsWhileImporting);
+}
+
+fn noRetryStartsWhileImporting(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+
+    const retried = try configure(&storage, "import-retry");
+    try store_testing.submitTestMessage(&storage, &tmp, "import-retry-input", "import-retry-input", retried.slice(), "retry me");
+    const failed = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+    const policy: retry_policy.Input = .{ .waits_ms = .{ 1, 1, 1 }, .retry_after_ms = null, .retry_after_deadline_ms = std.math.maxInt(i64) };
+    try storage.settleModelAttemptFailure(failed, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = policy }, .{});
+    try store_testing.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE operation_id=?1", .{failed.operation_id});
+    try markImporting(&storage, 1, retried.slice());
+    try std.testing.expectEqual(null, try fixtures.admitRetryForTesting(&storage));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
+    try std.testing.expectEqual(failed.operation_id, (try fixtures.admitRetryForTesting(&storage)).?.permit.binding.operation_id);
+}
+
+test "no model call is retried in a Session while its import runs" {
+    try store_testing.forEachEngine(noRetryStartsWhileImporting);
 }

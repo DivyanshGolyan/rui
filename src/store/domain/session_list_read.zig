@@ -294,7 +294,7 @@ const archived_page_capacity = session_list.max_window_rows + 1;
 
 const archived_columns = "session.archive_seq,session.session_ref,ostop.stopped_at,session.label," ++
     report_domain.first_pick_columns ++ "," ++
-    "CASE WHEN first_content.private=0 AND first_content.form=0 THEN substr(@payload(first_content),1,512) END AS first_prefix";
+    content_domain.Field.publicTextHead("first_content", 512) ++ " AS first_prefix";
 
 const ArchivedWindowRow = struct {
     archive_seq: rsql.Positive,
