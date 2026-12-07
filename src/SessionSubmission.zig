@@ -10,6 +10,8 @@ const queue_lifecycle = @import("queue_lifecycle.zig");
 const ConfigureInput = @import("configure_input.zig").ConfigureInput;
 const Connection = @import("connection.zig").Name;
 const session_id = @import("session_id.zig");
+const session_line = @import("session_line.zig");
+const NameSet = @import("connection_names.zig").NameSet;
 const Self = @This();
 
 pub const Choice = @import("chat_choice.zig").Choice;
@@ -19,6 +21,35 @@ pub const FirstCreation = struct {
     workspace: protocol.Bounded(protocol.max_workspace_bytes),
     preferences: ConfigureInput.Preferences,
     defaults_revision: ?u64 = null,
+
+    /// Whether the draft can be created: a model is chosen and its connection is served. `served`
+    /// is null when the chat cannot tell, which counts as served.
+    pub fn ready(self: *const FirstCreation, served: ?*const NameSet) bool {
+        return self.route.model.len != 0 and self.servedBy(served);
+    }
+
+    /// What the person must choose before the draft can be created.
+    pub fn missing(self: *const FirstCreation, served: ?*const NameSet) []const u8 {
+        return if (self.servedBy(served)) "Choose a model first." else "Choose an available connection.";
+    }
+
+    /// The footer's view of the draft: `pending` while its creation is under way.
+    pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool) session_line.Line.Draft {
+        return .{
+            .connection = &self.route.connection,
+            .model = self.route.model.slice(),
+            .effort = self.route.effort,
+            .saved_effort = self.preferences.reasoning_effort,
+            .folder = self.workspace.slice(),
+            .pending = pending,
+            .ready = self.ready(served),
+        };
+    }
+
+    fn servedBy(self: *const FirstCreation, served: ?*const NameSet) bool {
+        const names = served orelse return true;
+        return names.contains(self.route.connection);
+    }
 
     fn configuration(self: *const FirstCreation, store: []const u8) ConfigureInput {
         return .{
@@ -1325,4 +1356,32 @@ test "leaving disposes accepted presentation custody without changing current or
     try std.testing.expect(input.submitted == null);
     try std.testing.expectEqual(Kind.decision, self.view().?.kind);
     try std.testing.expectEqual(@as([36]u8, @splat('B')), self.recovery().saved.original.key);
+}
+
+test "a draft is ready once a model is chosen and its connection is served, and says what is missing" {
+    const codex = Connection.parse("codex").?;
+    const claude = Connection.parse("claude").?;
+    const Case = struct { model: []const u8, served: ?[]const Connection, ready: bool, missing: []const u8 };
+    const cases = [_]Case{
+        .{ .model = "", .served = null, .ready = false, .missing = "Choose a model first." },
+        .{ .model = "gpt", .served = null, .ready = true, .missing = "Choose a model first." },
+        .{ .model = "gpt", .served = &.{codex}, .ready = true, .missing = "Choose a model first." },
+        .{ .model = "gpt", .served = &.{claude}, .ready = false, .missing = "Choose an available connection." },
+        .{ .model = "", .served = &.{claude}, .ready = false, .missing = "Choose an available connection." },
+        .{ .model = "gpt", .served = &.{}, .ready = false, .missing = "Choose an available connection." },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+        try draft.route.model.set(case.model);
+        const names: ?NameSet = if (case.served) |served| .of(served) else null;
+        const served: ?*const NameSet = if (names) |*set| set else null;
+        try std.testing.expectEqual(case.ready, draft.ready(served));
+        try std.testing.expectEqualStrings(case.missing, draft.missing(served));
+        const footer = draft.footer(served, true);
+        try std.testing.expectEqual(case.ready, footer.ready);
+        try std.testing.expect(footer.pending);
+        try std.testing.expectEqualStrings(case.model, footer.model);
+        try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), footer.saved_effort);
+    }
 }

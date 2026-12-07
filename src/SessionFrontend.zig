@@ -595,23 +595,23 @@ fn draftRouteServed(self: *const Self, connection: @import("connection.zig").Nam
     return served(self.app_hooks.context).contains(connection);
 }
 
+/// The served connections, when the chat can tell.
+fn knownServed(self: *const Self) ?@import("connection_names.zig").NameSet {
+    const served = self.app_hooks.connections orelse return null;
+    return served(self.app_hooks.context);
+}
+
 fn firstReady(self: *const Self) bool {
     const draft = self.prospective orelse return true;
-    return draft.route.model.len != 0 and self.draftRouteServed(draft.route.connection);
+    const served = self.knownServed();
+    return draft.ready(if (served) |*names| names else null);
 }
 
 fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = .{
-            .connection = &draft.route.connection,
-            .model = draft.route.model.slice(),
-            .effort = draft.route.effort,
-            .saved_effort = draft.preferences.reasoning_effort,
-            .folder = draft.workspace.slice(),
-            .pending = self.firstPending(),
-            .ready = self.firstReady(),
-        } });
+        const known = self.knownServed();
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending()) });
     }
     return self.line.footer(.{ .home = self.home, .served = &served, .updating = info_save.currentUnknown(self.panel.saveEffect()) });
 }
@@ -866,7 +866,10 @@ fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
         return;
     }
     if (refusal == .opening and !self.firstReady()) {
-        self.notice.update(.{ .post = Say.attention(if (self.draftRouteServed(self.prospective.?.route.connection)) "Choose a model first." else "Choose an available connection.") });
+        self.notice.update(.{ .post = Say.attention(missing: {
+            const known = self.knownServed();
+            break :missing self.prospective.?.missing(if (known) |*names| names else null);
+        }) });
         return;
     }
     if (refusal == .host) _ = self.hostFailure();
@@ -3777,7 +3780,7 @@ fn attachCreated(self: *Self, created: Created) !void {
     self.session = self.submission.sessionReference();
     self.prospective = null;
     self.reading.opening.on(.created);
-    self.line.update(.{ .created = .{ .provider = created.route.connection, .model = created.route.model, .effort = created.route.effort } });
+    self.line.update(.{ .created = created.route });
     if (self.app_hooks.created) |attach_session| try attach_session(self.app_hooks.context, created);
 }
 
