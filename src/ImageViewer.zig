@@ -1,0 +1,125 @@
+//! One held image shown big: the screen cleared to page ground and the image fitted by its shape in the middle of the
+//! lit dialog box, which says on its top edge which image this is and on its bottom edge the keys it takes. A terminal
+//! cannot draw over an image, so nothing else shares its cells.
+const std = @import("std");
+const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
+const Caps = @import("terminal.zig").Caps;
+const Dialog = @import("Dialog.zig");
+const image_viewer = @import("image_viewer.zig");
+const Self = @This();
+
+pub const Props = struct {
+    /// The shown image as the terminal holds it; null when the terminal has none for it, so its label stands in.
+    image: ?vaxis.Image,
+    at: u8,
+    count: u8,
+    caps: Caps,
+};
+
+props: Props = .{ .image = null, .at = 0, .count = 1, .caps = .{} },
+
+pub fn present(self: *Self, props: Props) void {
+    std.debug.assert(props.at < props.count);
+    self.props = props;
+}
+
+pub fn widget(self: *Self) vxfw.Widget {
+    return .{ .userdata = self, .drawFn = draw };
+}
+
+fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const size = ctx.max.size();
+    const look: Dialog.Look = .of(self.props.caps);
+    const frame: vxfw.Size = if (Dialog.framed(size)) .{ .width = 2 * Dialog.inset.width, .height = 2 * Dialog.inset.height } else .{};
+    const room: vxfw.Size = .{ .width = size.width -| frame.width, .height = size.height -| frame.height };
+    const content = try vxfw.Surface.init(ctx.cell_arena, self.widget(), room);
+    @memset(content.buffer, .{ .style = look.ground });
+    const label = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{self.props.at + 1});
+    if (room.width != 0 and room.height != 0) {
+        if (self.props.image != null and ctx.cell_size.width != 0 and ctx.cell_size.height != 0) {
+            const image = self.props.image.?;
+            const fit = image_viewer.fitted(image, ctx.cell_size, room);
+            const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
+            placement.* = .{ .img_id = image.id, .options = .{ .size = .{ .cols = fit.width, .rows = fit.height } } };
+            content.writeCell((room.width - fit.width) / 2, (room.height - fit.height) / 2, .{ .image = placement, .style = look.ground });
+        } else {
+            const cells: u16 = @intCast(@min(label.len, room.width));
+            _ = @import("Chip.zig").print(content, .unicode, (room.width - cells) / 2, room.height / 2, label, look.quiet, room.width);
+        }
+    }
+    const title = try std.fmt.allocPrint(ctx.arena, "Image {d} of {d}", .{ self.props.at + 1, self.props.count });
+    const arrows = if (self.props.caps.unicode) "← →" else "< >";
+    const remove = if (self.props.caps.unicode) "⌫ remove" else "backspace remove";
+    const dot = if (self.props.caps.unicode) " · " else " - ";
+    const leave = if (self.props.count > 1)
+        try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}{s}esc", .{ arrows, dot, remove, dot })
+    else
+        try std.fmt.allocPrint(ctx.arena, "{s}{s}esc", .{ remove, dot });
+    return Dialog.lay(ctx, self.widget(), look, content, size, .{ .title = title, .leave = leave });
+}
+
+test "the viewer clears the screen and fits the shown image by its shape in the middle of the lit box" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var viewer: Self = .{};
+    const Case = struct { size: vxfw.Size, image: vaxis.Image, at: vxfw.RelativePoint, fit: vxfw.Size };
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const cases = [_]Case{
+        // 140x40 framed: the content is 134x36 cells (1340x720 px) at row 2, column 3; 1920x1080 is height-bound at 36
+        // rows and 128 columns, centred 3 columns in.
+        .{ .size = .{ .width = 140, .height = 40 }, .image = .init(3, 1920, 1080), .at = .{ .row = 2, .col = 3 + 3 }, .fit = .{ .width = 128, .height = 36 } },
+        // A tall image is height-bound too, and narrow: 18 columns, centred 58 columns in.
+        .{ .size = .{ .width = 140, .height = 40 }, .image = .init(4, 100, 400), .at = .{ .row = 2, .col = 3 + 58 }, .fit = .{ .width = 18, .height = 36 } },
+        // Too small to frame: the image takes the whole screen's room.
+        .{ .size = .{ .width = 30, .height = 8 }, .image = .init(5, 300, 160), .at = .{ .row = 0, .col = 0 }, .fit = .{ .width = 30, .height = 8 } },
+    };
+    for (cases) |case| {
+        viewer.present(.{ .image = case.image, .at = 1, .count = 3, .caps = .{ .unicode = true } });
+        const layer = try viewer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = case.size.width, .height = case.size.height }, .cell_size = cell });
+        try std.testing.expectEqual(case.size, layer.size);
+        const content = layer.children[0];
+        var found: ?vxfw.RelativePoint = null;
+        for (0..content.surface.size.height) |row| for (0..content.surface.size.width) |col| {
+            const placed = content.surface.readCell(@intCast(col), @intCast(row)).image orelse continue;
+            try std.testing.expect(found == null);
+            found = .{ .row = content.origin.row + @as(i17, @intCast(row)), .col = content.origin.col + @as(i17, @intCast(col)) };
+            try std.testing.expectEqual(case.image.id, placed.img_id);
+            try std.testing.expectEqual(@as(?u16, case.fit.width), placed.options.size.?.cols);
+            try std.testing.expectEqual(@as(?u16, case.fit.height), placed.options.size.?.rows);
+        };
+        try std.testing.expectEqual(case.at, found.?);
+    }
+}
+
+test "the viewer's box names the image and its keys, and shows the label when the terminal has no image for it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var viewer: Self = .{};
+    const Case = struct { count: u8, image: ?vaxis.Image, title: []const u8, keys: []const u8 };
+    for ([_]Case{
+        .{ .count = 3, .image = .init(3, 1920, 1080), .title = "Image 2 of 3", .keys = "← → · ⌫ remove · esc" },
+        .{ .count = 2, .image = null, .title = "Image 2 of 2", .keys = "← → · ⌫ remove · esc" },
+    }) |case| {
+        viewer.present(.{ .image = case.image, .at = 1, .count = case.count, .caps = .{ .unicode = true } });
+        const layer = try viewer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 100, .height = 30 }, .cell_size = .{ .width = 10, .height = 20 } });
+        const box = layer.children[1].surface;
+        var rows: [2]std.ArrayList(u8) = .{ .empty, .empty };
+        for ([_]u16{ 0, box.size.height - 1 }, &rows) |row, *text| for (0..box.size.width) |col| try text.appendSlice(allocator, box.readCell(@intCast(col), row).char.grapheme);
+        try std.testing.expect(std.mem.indexOf(u8, rows[0].items, case.title) != null);
+        try std.testing.expect(std.mem.indexOf(u8, rows[1].items, case.keys) != null);
+        const content = layer.children[0].surface;
+        var middle: std.ArrayList(u8) = .empty;
+        for (0..content.size.width) |col| try middle.appendSlice(allocator, content.readCell(@intCast(col), content.size.height / 2).char.grapheme);
+        try std.testing.expectEqual(case.image == null, std.mem.indexOf(u8, middle.items, "[Image 2]") != null);
+    }
+    viewer.present(.{ .image = null, .at = 0, .count = 1, .caps = .{ .unicode = true } });
+    const single = try viewer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 100, .height = 30 }, .cell_size = .{} });
+    const bottom = single.children[1].surface;
+    var last: std.ArrayList(u8) = .empty;
+    for (0..bottom.size.width) |col| try last.appendSlice(allocator, bottom.readCell(@intCast(col), bottom.size.height - 1).char.grapheme);
+    try std.testing.expect(std.mem.indexOf(u8, last.items, "← →") == null and std.mem.indexOf(u8, last.items, "⌫ remove · esc") != null);
+}

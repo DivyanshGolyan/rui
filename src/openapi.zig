@@ -177,14 +177,14 @@ pub const routes = [_]Route{
         .path = "/v1/app-call-claim",
         .kind = .app_call_claim,
         .summary = "Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. A retry with the same line and claim answers the call that claim holds; read its arguments with /v1/read-action-arguments.",
-        .variants = &.{variant(protocol.app_call_claim_request_head ++ .{BoundedListOf(ServedDigest, protocol.max_app_call_served, false)} ++ .{"]}"}, .{})},
+        .variants = &.{variant(protocol.app_call_claim_request_head ++ .{ServedDigests} ++ .{"]}"}, .{.{ 1, "\"k7m2qx\"" }})},
         .reply = jsonReply(.{protocol.app_call_claim_reply}),
     },
     .{
         .path = "/v1/app-call-result",
         .kind = .app_call_result,
         .summary = "Answers a claimed call. `settled` is false when the handle no longer holds the call.",
-        .variants = &.{variant(protocol.app_call_result_request, .{})},
+        .variants = &.{variant(protocol.app_call_result_request, .{.{ 1, "\"0000000100000001000000000000000a\"" }})},
         .reply = jsonReply(.{protocol.app_call_result_reply}),
     },
     .{
@@ -192,7 +192,7 @@ pub const routes = [_]Route{
         .kind = .read_action,
         .summary = "Reads one Session-owned Action's status and one bounded final-result window without waiting or consuming it.",
         .variants = &.{variant(protocol.read_action_request.head ++ .{ Optional(protocol.read_action_request.offset), Optional(protocol.read_action_request.after) } ++ protocol.read_action_request.tail, .{})},
-        .reply = jsonReply(.{ protocol.action_read_reply.head ++ protocol.action_read_reply.pending ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.final ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.parts ++ actionValuesShape() }),
+        .reply = jsonReply(.{ protocol.action_read_reply.head ++ protocol.action_read_reply.pending ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.final ++ actionValuesShape(), protocol.action_read_reply.head ++ protocol.action_read_reply.without_window ++ actionValuesShape() }),
     },
     .{
         .path = "/v1/observe-command",
@@ -378,8 +378,17 @@ const SearchHit = struct {
     pub const openapi_shape = search_wire.hit_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"],\"witnesses\":["} ++ .{BoundedListOf(SearchWitness, @import("session_search.zig").max_terms, false)} ++ .{"]}"};
 };
 
-const ServedDigest = struct {
-    pub const openapi_shape = protocol.app_call_served_digest;
+/// The record digests a claim serves: at least one, since an app that serves nothing has nothing to claim.
+const ServedDigests = struct {
+    pub const is_list = true;
+    pub fn openapi_inline(d: *Document) !Value {
+        return d.object(.{ .type = Value{ .string = "array" }, .items = try d.shapeSchema(protocol.app_call_served_digest), .minItems = Value{ .integer = 1 }, .maxItems = Value{ .integer = protocol.max_app_call_served } });
+    }
+    pub fn openapi_example(out: *std.Io.Writer) !void {
+        try out.writeByte('"');
+        try writeHoleExample(out, protocol.app_call_served_digest[1], true);
+        try out.writeByte('"');
+    }
 };
 
 const PublicPart = struct {
@@ -1958,12 +1967,14 @@ test "action read replies conform to the published schema" {
     action.* = .{ .session = .{}, .action_id = 1, .status = .{ .pending = .queued } };
     try action.session.set("k7m2qx");
     for ([_]bool{ false, true }) |populated| {
-        action.values.count = if (populated) 1 else 0;
-        action.values.next = if (populated) 17 else 0;
+        action.values.count = if (populated) 2 else 0;
+        action.values.next = if (populated) 18 else 0;
         action.values.more = populated;
         if (populated) {
-            action.values.items[0] = .{ .ordinal = 17, .key = .{}, .published_at = 1_700_000_000, .start = 0, .length = 3 };
+            action.values.items[0] = .{ .ordinal = 17, .key = .{}, .published_at = 1_700_000_000, .content = .{ .value = .{ .text = .{ .length = 3, .digest = protocol.contentDigest("雪") } } }, .start = 0, .length = 3 };
             try action.values.items[0].key.set("key");
+            action.values.items[1] = .{ .ordinal = 18, .key = .{}, .published_at = 1_700_000_001, .content = .unavailable, .start = 3, .length = 0 };
+            try action.values.items[1].key.set("gone");
             @memcpy(action.values.bytes[0..3], "雪");
             action.values.length = 3;
         }
@@ -1975,7 +1986,7 @@ test "action read replies conform to the published schema" {
             out.clearRetainingCapacity();
         }
         action.status = .{ .resolved = .{
-            .resolution = .{ .position = 2, .code = .{}, .content = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } },
+            .resolution = .{ .position = 2, .code = .{}, .content = .{ .value = .{ .text = .{ .length = 0, .digest = protocol.contentDigest("") } } } },
             .window = .{ .offset = 0, .next = 0, .more = false, .text = .{} },
         } };
         try action.status.resolved.resolution.code.set("succeeded");
@@ -1984,12 +1995,14 @@ test "action read replies conform to the published schema" {
         try std.testing.expect(conforms(schemas, schema, json));
         out.clearRetainingCapacity();
         var resolution = action.status.resolved.resolution;
-        resolution.content = .{ .parts = .{ .identity = .{ .length = 0, .digest = protocol.contentDigest("") }, .owner = .{ .action = 1 } } };
-        action.status = .{ .resolved_parts = resolution };
-        try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
-        const parts_json = try std.json.parseFromSliceLeaky(Value, a, out.written(), .{});
-        try std.testing.expect(conforms(schemas, schema, parts_json));
-        out.clearRetainingCapacity();
+        for ([_]protocol.content_value.Available{ .{ .value = .{ .parts = .{ .identity = .{ .length = 0, .digest = protocol.contentDigest("") }, .owner = .{ .action = 1 } } } }, .unavailable }) |content| {
+            resolution.content = content;
+            action.status = .{ .resolved_without_window = resolution };
+            try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
+            const unwindowed_json = try std.json.parseFromSliceLeaky(Value, a, out.written(), .{});
+            try std.testing.expect(conforms(schemas, schema, unwindowed_json));
+            out.clearRetainingCapacity();
+        }
     }
 }
 
@@ -2040,18 +2053,24 @@ fn publishedReplyExamples() !void {
         out.clearRetainingCapacity();
     }
     const empty: protocol.content_value.Reference = .{ .length = 0, .digest = protocol.contentDigest("") };
-    var resolution: action_read.Resolution = .{ .position = 2, .code = .{}, .content = .{ .text = empty } };
+    var resolution: action_read.Resolution = .{ .position = 2, .code = .{}, .content = .{ .value = .{ .text = empty } } };
     try resolution.code.set("succeeded");
     action.status = .{ .resolved = .{ .resolution = resolution, .window = .{ .offset = 0, .next = 0, .more = false, .text = .{} } } };
     try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
     try Case.check(schemas, "ReadActionReply", out.written(), a);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"content\":{\"type\":\"text\",\"bytes\":\"0\",") != null);
     out.clearRetainingCapacity();
-    resolution.content = .{ .parts = .{ .identity = empty, .owner = .{ .action = 1 } } };
-    action.status = .{ .resolved_parts = resolution };
+    resolution.content = .{ .value = .{ .parts = .{ .identity = empty, .owner = .{ .action = 1 } } } };
+    action.status = .{ .resolved_without_window = resolution };
     try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
     try Case.check(schemas, "ReadActionReply", out.written(), a);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"owner\":{\"action\":\"1\"}") != null);
+    out.clearRetainingCapacity();
+    resolution.content = .unavailable;
+    action.status = .{ .resolved_without_window = resolution };
+    try host_reply.renderActionRead(.{ .writer = &out.writer }, action);
+    try Case.check(schemas, "ReadActionReply", out.written(), a);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"content\":{\"type\":\"unavailable\"},\"window\":null") != null);
     out.clearRetainingCapacity();
     var configured: reply.ConfigureReply = .{ .rejected = .{ .replayed = false, .code = .mcp_server_unavailable } };
     var host_tool_set = @import("tools.zig").built_in_tool_set;
