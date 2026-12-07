@@ -936,24 +936,28 @@ pub const SettleAttempt = struct {
 /// Every attempted call no runner holds, after a Host start. App calls this Host instance's lines
 /// claimed (handles in `live`) are still held by their apps.
 const uncertain_actions = rsql.Read(.{
-    .sql = "SELECT action.action_id FROM action_operation action @index(action_operation_unresolved_attempt) " ++
+    .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
         " AND NOT (action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
         " AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id) ORDER BY action.action_id",
     .Args = struct { live_low: []const u8, live_high: []const u8 },
-    .Row = struct { action_id: rsql.Positive },
+    .Row = HeldRow,
     .cardinality = .each,
 });
 
-/// The app calls a Host instance's claimant lines hold.
+/// One held call and its sender, so a sweep of closed lines can tell which line holds it.
+const HeldRow = struct { action_id: rsql.Positive, sender_handle: ?Bounded(app_call.handle_bytes) };
+
+/// The app calls a Host instance's claimant lines hold. A sweep rescans them from the start each
+/// pass: they number at most the open and just-closed lines' calls in flight.
 const line_claims = rsql.Read(.{
     .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
         " AND " ++ builtinCallSql(.app) ++ " ORDER BY action.action_id",
     .Args = struct { low: []const u8, high: []const u8 },
-    .Row = struct { action_id: rsql.Positive, sender_handle: Bounded(app_call.handle_bytes) },
+    .Row = HeldRow,
     .cardinality = .each,
 });
 
@@ -1022,12 +1026,13 @@ const UncertainChoice = struct {
     open: ?app_call.OpenLine = null,
     chosen: ?u64 = null,
 
-    pub fn visit(choice: *UncertainChoice, row: anytype) bool {
+    pub fn visit(choice: *UncertainChoice, row: *const HeldRow) bool {
         if (choice.active.contains(row.action_id.get())) return true;
-        if (choice.open) |open| if (comptime @hasField(@TypeOf(row.*), "sender_handle")) {
-            const line = app_call.lineOf(row.sender_handle.slice()) orelse return true;
+        if (choice.open) |open| {
+            const handle = row.sender_handle orelse return true;
+            const line = app_call.lineOf(handle.slice()) orelse return true;
             if (open.contains(open.context, line)) return true;
-        };
+        }
         choice.chosen = row.action_id.get();
         return false;
     }
