@@ -652,7 +652,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     const results: tool_result.Results = .{ .io = io, .allocator = host.allocator, .retention = &queue };
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
-    const parts: action_attempt.Parts = execution_state.attempts(&storage, host.probes);
+    const parts: action_attempt.Parts = execution_state.attempts(&storage, host.probes, 30_000);
     var calls: Calls = .{ .environment = &environment, .gh = gh_path, .origin = origin, .limits = case.limits };
     defer calls.shutdown(results);
     try std.testing.expectEqual(Admission.admitted, calls.admit(parts, results, selected));

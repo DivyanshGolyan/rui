@@ -928,7 +928,8 @@ pub const SettleAttempt = struct {
 const uncertain_actions = rsql.Read(.{
     .sql = "SELECT action.action_id FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++ " AND NOT " ++ builtinCallSql(.app) ++ " ORDER BY action.action_id",
+        "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++ " AND NOT " ++ builtinCallSql(.app) ++
+        " AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id) ORDER BY action.action_id",
     .Args = struct {},
     .Row = struct { action_id: rsql.Positive },
     .cardinality = .each,

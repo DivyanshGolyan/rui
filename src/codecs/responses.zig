@@ -36,7 +36,8 @@ pub const Version = enum {
     }
 };
 
-const compaction_request = ",\"tool_choice\":\"none\",\"context_management\":[{\"type\":\"compaction\",\"compact_threshold\":1000}]";
+const no_calls = ",\"tool_choice\":\"none\"";
+const compaction_request = no_calls ++ ",\"context_management\":[{\"type\":\"compaction\",\"compact_threshold\":1000}]";
 
 /// The input array: `unopened` before anything opens it, `first` once opened with no item yet,
 /// `comma` after an item (the next item needs its separator), `owed` once history wrote that separator.
@@ -108,6 +109,7 @@ pub const Encoder = struct {
     array: codec_abi.PartArray = .none,
     tools: ToolList = .empty,
     compact: bool = false,
+    summarize: bool = false,
 
     input_part_comma: bool = false,
 
@@ -276,6 +278,13 @@ pub const Encoder = struct {
                 },
                 .three => self.compact = true,
             },
+            .summary_request => {
+                try self.moveInput(out, .item);
+                out.literal("{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"");
+                out.content(0, .json_string_v1);
+                out.literal("\"}]}");
+                self.summarize = true;
+            },
             .tools_start => {
                 try self.moveInput(out, .tools);
                 self.moveTools(out, .open);
@@ -294,7 +303,7 @@ pub const Encoder = struct {
                 out.content(0, .verbatim);
                 out.literal("}}");
             } else out.literal("],\"text\":{\"verbosity\":\"low\"}"),
-            .request_end => out.literal(if (self.compact) compaction_request ++ "}" else "}"),
+            .request_end => out.literal(if (self.compact) compaction_request ++ "}" else if (self.summarize) no_calls ++ "}" else "}"),
         }
     }
 

@@ -13,6 +13,8 @@ pub const Parts = struct {
     lifecycle: *server_host.Lifecycle,
     probes: *server_host.Probes,
     custody: *execution.CustodyPool,
+    /// How long a call runs before it is backgrounded; null keeps it in the foreground.
+    background_after_ms: ?u64,
 };
 
 pub const Labels = struct {
@@ -70,7 +72,7 @@ pub fn admit(parts: Parts, call: store.ReadyAction, timeout_ms: u64, labels: Lab
         parts.lifecycle.fenceDispatch(labels.custody, err);
         return .unattached;
     };
-    return .{ .attempt = .{ .parts = parts, .token = token, .labels = labels, .binding = binding } };
+    return .{ .attempt = .{ .parts = parts, .token = token, .labels = labels, .binding = binding, .background_after_ms = parts.background_after_ms } };
 }
 
 pub const Attempt = struct {
@@ -78,6 +80,7 @@ pub const Attempt = struct {
     token: execution.CustodyToken,
     labels: Labels,
     binding: store.ActionAttemptBinding,
+    background_after_ms: ?u64,
     stage: Stage = .admitted,
 
     const Stage = enum { admitted, opened, launched };
@@ -91,7 +94,7 @@ pub const Attempt = struct {
     }
 
     pub fn launch(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, context: anytype, comptime begin: anytype) Launch {
-        self.parts.custody.consumeLaunchAuthority(self.token, .{ .action = self.binding }, now) catch |err| return .{ .authority = err };
+        self.parts.custody.consumeLaunchAuthority(self.token, .{ .action = self.binding }, now, self.background_after_ms) catch |err| return .{ .authority = err };
         self.parts.store.withActionLaunchHandoff(self.binding, .{ .attempt = self, .context = context }, struct {
             fn handoff(handoff_context: anytype, watch: store.MessageCutoff) !void {
                 const attempt = handoff_context.attempt;
@@ -241,7 +244,7 @@ const Fixture = struct {
     }
 
     fn parts(self: *Fixture) Parts {
-        return .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody };
+        return .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody, .background_after_ms = 30_000 };
     }
 
     fn close(self: *Fixture) void {
