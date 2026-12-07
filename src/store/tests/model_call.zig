@@ -84,6 +84,18 @@ test "model_call derives frozen model and usage from the resolved Operation" {
             try std.testing.expectEqual(@as(?u64, 5), call.first_event_ms);
             try std.testing.expectEqual(@as(u64, 1), call.attempts);
             try std.testing.expectEqualStrings("answer", call.status.slice());
+            // The row names the offered tool set; reading the row's body yields that set's definitions.
+            const tools = call.tools.?;
+            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT member_count FROM tool_set WHERE tool_set_id=(SELECT tool_set_id FROM model_operation WHERE operation_id=?1)", .{binding.operation_id}), tools.count);
+            var content: protocol.ReadActivityContent = .{ .session = session, .position = item.position, .ordinal = item.ordinal };
+            const body = try storage.openActivityBody(&content);
+            try std.testing.expectEqualSlices(u8, &tools.digest, &body.tool_set.digest);
+            try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&content));
+            var saved = try storage.readToolSet(std.testing.allocator, tools.digest);
+            defer saved.deinit(std.testing.allocator);
+            try std.testing.expectEqual(tools.count, saved.records.len);
+            content.ordinal = 1;
+            try std.testing.expectError(error.ContentNotFound, storage.openActivityBody(&content));
             request.end = unresolved.end;
             try std.testing.expectEqual(@as(usize, 1), (try store_core.activityPageForTesting(&storage, request)).count);
         }
