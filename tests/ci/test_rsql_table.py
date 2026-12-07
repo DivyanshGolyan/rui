@@ -1,12 +1,8 @@
 import re
-import tempfile
 import unittest
-from pathlib import Path
 
-from rsql_table import fingerprint_error, render, slot, table_error
+from rsql_table import render, slot, table_error, unsound_keys
 
-PRODUCT = 'pub const rsql_table_inputs = [_][]const u8{ "a.zig", "b.zig" };\n'
-CURRENT = "d1311121114a1397a0efc2efd738bfd9"
 
 
 class RsqlTableTest(unittest.TestCase):
@@ -77,7 +73,7 @@ class RsqlTableTest(unittest.TestCase):
         fixture_a = fixture_record(b"shared")
         fixture_z = fixture_record(b"z_fixture", b'a\x1e\\b')
         original = [read, write, fixture_a, fixture_z, *schema_records]
-        reference = render(original, "inputs")
+        reference = render(original)
         text, statement_count, fixture_count = reference
         self.assertEqual((statement_count, fixture_count), (2, 2))
         entries = text.split("pub const entries = struct {", 1)[1].split("\n};", 1)[0]
@@ -87,7 +83,7 @@ class RsqlTableTest(unittest.TestCase):
         self.assertIn('.key = .{ .checker = "checker", .tables = &.{ .{ .name = "turn", .digest = 7 } } }', entries)
         self.assertIn('.key = .{ .checker = "checker", .tables = &.{  } }', fixtures)
         self.assertIn('pub const key = "schema-key";', text)
-        self.assertIn('pub const inputs = "inputs";', text)
+        self.assertNotIn("pub const inputs", text)
         self.assertIn("sqlite ddl", text.split("pub const schema = struct {", 1)[1])
         self.assertIn("mysql ddl", text.split("pub const schema = struct {", 1)[1])
 
@@ -105,11 +101,11 @@ class RsqlTableTest(unittest.TestCase):
         )
         for name, records in accepted:
             with self.subTest(name):
-                self.assertEqual(render(records, "inputs"), reference)
+                self.assertEqual(render(records), reference)
 
         variants = original + [statement_record(b"read", b"z_statement", b"other", b"other sqlite")]
-        self.assertEqual(render(variants, "inputs")[1], statement_count)
-        self.assertEqual(render(variants + variants[-1:], "inputs"), render(variants, "inputs"))
+        self.assertEqual(render(variants)[1], statement_count)
+        self.assertEqual(render(variants + variants[-1:]), render(variants))
         rejected = [
             ("unknown schema value", original + [schema(b"unexpected", b"value")]),
             ("conflicting statement rendering", original + [statement_record(b"read", b"z_statement", parts=b"different")]),
@@ -142,39 +138,31 @@ class RsqlTableTest(unittest.TestCase):
         ))
         for name, records in rejected:
             with self.subTest(name), self.assertRaises(ValueError):
-                render(records, "inputs")
+                render(records)
 
-    def tree(self, table_inputs, a="one", b="two", unlisted="x"):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        root = Path(scratch.name)
-        (root / "build").mkdir()
-        (root / "src/store").mkdir(parents=True)
-        (root / "build/product.zig").write_text(PRODUCT)
-        (root / "a.zig").write_text(a)
-        (root / "b.zig").write_text(b)
-        (root / "c.zig").write_text(unlisted)
-        line = "" if table_inputs is None else f'pub const inputs = "{table_inputs}";\n'
-        (root / "src/store/rsql_table.zig").write_text('const rsql = @import("rsql.zig");\n\n' + line + "pub const entries = struct {};\n")
-        return root
+    def test_a_key_that_holds_over_a_changed_rendering_is_unsound_and_a_changed_key_is_stale(self):
+        def line(name, sqlite, key, kind="TableEntry"):
+            return f'    pub const @"{name}": rsql.{kind} = .{{ .sqlite = "{sqlite}", .key = .{{ .checker = "{key}", .tables = &.{{}} }} }};\n'
 
-    def test_fingerprint_names_every_input_and_policy_fails_a_stale_table(self):
+        def table(entries, fixtures="", schema_key="s", ddl="a"):
+            return ('const rsql = @import("rsql.zig");\n\npub const entries = struct {\n' + entries + '};\n\n'
+                    'pub const fixtures = struct {\n' + fixtures + '};\n\npub const schema = struct {\n'
+                    f'    pub const key = "{schema_key}";\n    pub const sqlite_ddl = "{ddl}";\n}};\n')
+
+        base = table(line("s1", "one", "k") + line("s2", "two", "k"), line("f1", "x", "k", "FixtureEntry"))
         cases = (
-            ("table generated from these inputs", dict(table_inputs=CURRENT), False),
-            ("a file outside the list changed", dict(table_inputs=CURRENT, unlisted="y"), False),
-            ("the first listed file changed", dict(table_inputs=CURRENT, a="one!"), True),
-            ("the last listed file changed", dict(table_inputs=CURRENT, b="two!"), True),
-            ("the empty table of a fresh tree", dict(table_inputs=""), True),
-            ("a table with no inputs line", dict(table_inputs=None), True),
+            ("identical", base, []),
+            ("stale: key and rendering both changed", table(line("s1", "uno", "k2") + line("s2", "two", "k"), line("f1", "x", "k", "FixtureEntry")), []),
+            ("stale: only the key changed", table(line("s1", "one", "k2") + line("s2", "two", "k"), line("f1", "x", "k", "FixtureEntry")), []),
+            ("new entry", table(line("s1", "one", "k") + line("s2", "two", "k") + line("s3", "three", "k"), line("f1", "x", "k", "FixtureEntry")), []),
+            ("unsound statement", table(line("s1", "uno", "k") + line("s2", "two", "k"), line("f1", "x", "k", "FixtureEntry")), ["entries \"s1\""]),
+            ("unsound fixture", table(line("s1", "one", "k") + line("s2", "two", "k"), line("f1", "y", "k", "FixtureEntry")), ["fixtures \"f1\""]),
+            ("unsound schema", table(line("s1", "one", "k") + line("s2", "two", "k"), line("f1", "x", "k", "FixtureEntry"), ddl="b"), ["schema "]),
+            ("stale schema", table(line("s1", "one", "k") + line("s2", "two", "k"), line("f1", "x", "k", "FixtureEntry"), schema_key="t", ddl="b"), []),
         )
-        for name, tree, stale in cases:
+        for name, rendered, expected in cases:
             with self.subTest(name):
-                error = fingerprint_error(self.tree(**tree))
-                if stale:
-                    self.assertIn("python3 tests/ci/rsql_table.py generate", error)
-                else:
-                    self.assertIsNone(error)
-
+                self.assertEqual(unsound_keys(base, rendered), expected)
 
 if __name__ == "__main__":
     unittest.main()

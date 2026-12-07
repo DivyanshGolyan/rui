@@ -435,7 +435,6 @@ class AdmissionTest(unittest.TestCase):
         calls = ['python3 -B tests/ci/caller_errors.py', 'python3 -B tests/ci/flake_sources.py',
                  'python3 -B tests/ci/client_locality.py', 'python3 -B tests/ci/deep_modules_allowance.py',
                  'python3 -B tests/ci/policy_suite.py --skips ["test_unchanged"]',
-                 'python3 -B tests/ci/rsql_table.py fingerprint',
                  'python3 -m ruff check --select F821 tests', 'python3 -B tests/ci/typescript_policy.py',
                  'actionlint -shellcheck= -ignore ^unexpected key "cache-mode" for "workflow" section\\. .github/workflows/check.yml']
         names = ['Check caller error coverage and shrink-only pending causes',
@@ -443,7 +442,6 @@ class AdmissionTest(unittest.TestCase):
                  'Check client locality and shrink-only exceptions',
                  'Check the deep-modules allowance does not grow past trusted main',
                  'Run tests/ci, less self-checks whose inputs are unchanged',
-                 'Check the Store statement table was generated from the current inputs',
                  'Reject undefined fixture names before native builds',
                  "Check the TypeScript client's generated wire types and type-check it",
                  'Validate workflows with pinned-linter compatibility exceptions']
