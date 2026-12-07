@@ -32,6 +32,7 @@ const command_input = @import("../../command_input.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const action_domain = @import("action.zig");
+const app_call_domain = @import("app_call.zig");
 const session_link = @import("session_link.zig");
 const rules = @import("../rules/rule.zig");
 const configuration_domain = @import("configuration.zig");
@@ -2408,7 +2409,10 @@ pub const DecidePermission = struct {
             const found = &t.action.?;
             const head = found.session;
             switch (command.decision) {
-                .allow_once => r.write(allow_action, .{ .action_id = command.action_id, .session = head }),
+                .allow_once => {
+                    r.write(allow_action, .{ .action_id = command.action_id, .session = head });
+                    app_call_domain.allowed(r, command.action_id);
+                },
                 .deny => {
                     if (r.faults().content_import) return error.InjectedContentImportFailure;
                     const positions = try r.positions(head);

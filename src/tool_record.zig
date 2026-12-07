@@ -558,15 +558,6 @@ pub const Runner = enum {
         };
     }
 
-    /// The result of an app call while no app serves its tool. Only `.app` has one; the Store resolves
-    /// the call with it at once.
-    pub fn unservedText(self: Runner) []const u8 {
-        return switch (self) {
-            .app => "No app is serving this tool yet.",
-            else => unreachable,
-        };
-    }
-
     pub fn of(tool: *const Record) Runner {
         if (ownerRunner(tool.owner)) |runner| return runner;
         return builtInRunner(tool.name);

@@ -85,8 +85,12 @@ A codec is pinned per Session behind one value contract with no Host callbacks, 
 MCP image results follow the [MCP result contract](model-io.md#operations-and-frozen-requests).
 The shell keeps every rule across items and events; the codec answers each event with one value and keeps a small stream state the shell stores.
 Transport and tools cannot resend or relaunch an Operation behind core's retry accounting.
-Planned for `app` tools (design U6, not built; today an app call settles at once as unserved): replay defaults to `unsafe`, never repeated; a `safe` call is offered again while claims are fewer than `restart_limit`.
-`wait_ms` will end an app call whether or not it was claimed: unclaimed means it never ran, claimed means indeterminate.
+An `app` call waits as an `app_call` row, holding no custody and no Active Capacity credit.
+Its frozen record's `wait_ms` runs from when the call is ready: written authorized, or allowed later in ask mode.
+An app claims the oldest ready call in its lane whose frozen record digest it serves; the first claim wins and writes the call's Attempt with the claimant's handle as its sender, so only that claimant's answer settles it.
+A handle is the Host instance, the claimant line and the claim, so a closed line's claims, or every claim a Host start finds from another instance, end `indeterminate` as one range.
+At its limit an unclaimed call settles `failed` and a claimed one `indeterminate`, each with text naming the stage and the limit; the Host rereads the next limit only after a transaction changes a wait.
+The claim and answer routes arrive with #2078's Host half. Planned: replay defaults to `unsafe`, never repeated; a `safe` call is offered again while claims are fewer than `restart_limit`.
 
 ### Validating and importing output
 
