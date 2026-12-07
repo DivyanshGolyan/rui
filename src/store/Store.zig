@@ -1636,7 +1636,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, app_call_domain.nextDue(&access));
+        return entry.finish(Ordinary.none, app_call_steps.nextDue(&access));
     }
 
     /// The unanswered call `handle` holds, so the app's answer finds its Attempt.

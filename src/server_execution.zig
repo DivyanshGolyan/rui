@@ -1357,7 +1357,7 @@ const NativeTurn = struct {
 
     pub fn appLineCloses(self: *const NativeTurn) u64 {
         const lines = self.run.shared.open_lines orelse return 0;
-        return lines.closes.load(.acquire);
+        return lines.closeCount();
     }
 
     pub noinline fn cutOffAppCall(self: *NativeTurn) error{Fence}!bool {

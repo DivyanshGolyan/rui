@@ -4,7 +4,8 @@
 //! allowed it. A call nobody answers by then settles `failed` with text naming the wait.
 //! Every other path (stop, deny, background) resolves the Action as for any runner; the row's
 //! deadline then passes harmlessly and the expiry in `app_call_steps.zig` clears it. This module
-//! only reads and writes the row, so the Action domain may call it without a cycle.
+//! holds what the Action domain calls (the row's writes, the claim handle's format), so it imports
+//! no Action module; the Host's steps over app calls are `app_call_steps.zig`.
 
 const std = @import("std");
 const rsql = @import("../rsql.zig");
@@ -99,24 +100,9 @@ pub fn record(a: anytype, action_id: u64, operation_id: u64, name: []const u8, r
 
 /// Tells the Host's deadline reader that this transaction changed a wait. A transaction that rolls
 /// back only costs the Host one more read.
-pub fn noteWaits(a: anytype) void {
+fn noteWaits(a: anytype) void {
     const T = @typeInfo(@TypeOf(a)).pointer.child;
     if (comptime @hasDecl(T, "noteAppCallWaits")) a.noteAppCallWaits() else a.store.noteAppCallWaits();
-}
-
-const next_due = rsql.Read(.{
-    .sql = "SELECT wait_until FROM app_call WHERE wait_until IS NOT NULL ORDER BY wait_until LIMIT 1",
-    .Args = struct {},
-    .Row = struct { wait_until: u64 },
-    .cardinality = .optional,
-});
-
-/// When the earliest wait ends, in Unix milliseconds; null when no call waits.
-pub fn nextDue(a: anytype) !?u64 {
-    var row: next_due.Result = null;
-    a.read(next_due, .{}, &row);
-    try a.run();
-    return if (row) |found| found.wait_until else null;
 }
 
 const start_wait = rsql.Write(.{
@@ -131,39 +117,14 @@ pub fn allowed(a: anytype, action_id: u64) void {
     noteWaits(a);
 }
 
-pub const max_expired_text_bytes = 96;
+const end_wait = rsql.Write(.{
+    .sql = "UPDATE app_call SET wait_until=NULL WHERE action_id=?1 AND wait_until IS NOT NULL",
+    .Args = struct { action_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
 
-/// Whether an app claimed the call before its wait ended.
-pub const Stage = enum { unclaimed, claimed };
-
-/// The result the model reads when no app answered in time. It names the stage and the limit.
-pub fn expiredText(stage: Stage, wait_ms: u64, buffer: *[max_expired_text_bytes]u8) []const u8 {
-    const lead = switch (stage) {
-        .unclaimed => "No app claimed this call within",
-        .claimed => "The app claimed this call but did not answer within",
-    };
-    const Unit = struct { ms: u64, name: []const u8 };
-    const units = [_]Unit{ .{ .ms = 3_600_000, .name = "hour" }, .{ .ms = 60_000, .name = "minute" }, .{ .ms = 1_000, .name = "second" } };
-    for (units) |unit| if (wait_ms % unit.ms == 0) {
-        const count = wait_ms / unit.ms;
-        return std.fmt.bufPrint(buffer, "{s} {d} {s}{s}.", .{ lead, count, unit.name, if (count == 1) "" else "s" }) catch unreachable;
-    };
-    return std.fmt.bufPrint(buffer, "{s} {d} ms.", .{ lead, wait_ms }) catch unreachable;
-}
-
-test "the expiry text names the stage and the wait in its largest whole unit" {
-    var buffer: [max_expired_text_bytes]u8 = undefined;
-    const cases = [_]struct { Stage, u64, []const u8 }{
-        .{ .unclaimed, 900_000, "No app claimed this call within 15 minutes." },
-        .{ .unclaimed, 60_000, "No app claimed this call within 1 minute." },
-        .{ .unclaimed, 3_600_000, "No app claimed this call within 1 hour." },
-        .{ .unclaimed, 7_200_000, "No app claimed this call within 2 hours." },
-        .{ .unclaimed, 90_000, "No app claimed this call within 90 seconds." },
-        .{ .unclaimed, 1_000, "No app claimed this call within 1 second." },
-        .{ .unclaimed, 1_500, "No app claimed this call within 1500 ms." },
-        .{ .unclaimed, std.math.maxInt(u64), "No app claimed this call within 18446744073709551615 ms." },
-        .{ .claimed, 600_000, "The app claimed this call but did not answer within 10 minutes." },
-        .{ .claimed, std.math.maxInt(u64), "The app claimed this call but did not answer within 18446744073709551615 ms." },
-    };
-    for (cases) |case| try std.testing.expectEqualStrings(case[2], expiredText(case[0], case[1], &buffer));
+/// The call's wait is over: it expired, or its Action resolved first.
+pub fn endWait(a: anytype, action_id: u64) void {
+    a.write(end_wait, .{ .action_id = action_id });
+    noteWaits(a);
 }

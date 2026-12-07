@@ -56,6 +56,22 @@ pub const OpenLines = struct {
         self.cells = &.{};
     }
 
+    /// Line `token` now holds slot `index`.
+    pub fn opened(self: *OpenLines, index: usize, token: u64) void {
+        self.cells[index].store(token, .release);
+    }
+
+    /// The line in slot `index` closed: its claims may no longer be answered, and sweepers see the count move.
+    pub fn closed(self: *OpenLines, index: usize) void {
+        self.cells[index].store(0, .release);
+        _ = self.closes.fetchAdd(1, .release);
+    }
+
+    /// How many lines have closed; a sweep that starts after reading it sees each of those lines closed.
+    pub fn closeCount(self: *const OpenLines) u64 {
+        return self.closes.load(.acquire);
+    }
+
     pub fn contains(self: *const OpenLines, token: u64) bool {
         if (token == 0) return false;
         for (self.cells) |*cell| if (cell.load(.acquire) == token) return true;
@@ -130,7 +146,7 @@ pub const Pool = struct {
             @memcpy(room[0..leftover.len], leftover);
             try created.received(leftover.len);
         }
-        if (self.open_lines) |lines| lines.cells[index].store(self.next_token, .release);
+        if (self.open_lines) |lines| lines.opened(index, self.next_token);
         self.next_token += 1;
         self.slots[index] = .{ .line = created, .fd = fd };
         self.count += 1;
@@ -149,7 +165,7 @@ pub const Pool = struct {
     /// True once after lines closed since the last call, so the owner wakes the sweep of their claims.
     pub fn takeCloses(self: *Pool) bool {
         const lines = self.open_lines orelse return false;
-        const closes = lines.closes.load(.acquire);
+        const closes = lines.closeCount();
         defer self.closes_seen = closes;
         return closes != self.closes_seen;
     }
@@ -244,8 +260,7 @@ pub const Pool = struct {
     fn close(self: *Pool, maybe: *?Slot) void {
         const slot = maybe.* orelse return;
         if (self.open_lines) |lines| {
-            lines.cells[(@intFromPtr(maybe) - @intFromPtr(self.slots.ptr)) / @sizeOf(?Slot)].store(0, .release);
-            _ = lines.closes.fetchAdd(1, .release);
+            lines.closed((@intFromPtr(maybe) - @intFromPtr(self.slots.ptr)) / @sizeOf(?Slot));
         }
         _ = std.c.close(slot.fd);
         self.allocator.?.destroy(slot.line);
