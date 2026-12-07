@@ -317,11 +317,22 @@ def process_state(pid, *, env=None):
     return observed.stdout.strip()
 
 
-def thread_waits_command(pid):
-    """A command that prints where each thread of a live process is waiting."""
+def thread_waits(pid):
+    """Where each thread of a live process is waiting, for a failure that saw it go silent."""
     if _module.DARWIN:
-        return ["sample", str(pid), "1"]
-    return ["sh", "-c", 'for t in /proc/$0/task/*; do echo "$t $(cut -d" " -f3 $t/stat) $(cat $t/wchan) $(cat $t/syscall 2>/dev/null)"; done', str(pid)]
+        command = ["sample", str(pid), "1"]
+    else:
+        command = ["sh", "-c", 'for t in /proc/$0/task/*; do echo "$t $(cut -d" " -f3 $t/stat) $(cat $t/wchan) $(cat $t/syscall 2>/dev/null)"; done', str(pid)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        return repr(error)
+    return sampled_waits(result.stdout, result.stderr)
+
+
+def sampled_waits(stdout, stderr):
+    """The stacks lead the report; macOS sample then lists every loaded image, which says nothing about the wait."""
+    return (stdout.partition("\nBinary Images:")[0] + stderr)[:20000]
 
 
 def describe_processes(pids):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record when this runner stops scheduling a sleeping process, with load and swap at that moment.
+"""Record when this runner stops scheduling a sleeping process, with load and memory at that moment.
 
 usage: stall_witness.py LOG
 
@@ -8,6 +8,7 @@ starved by the machine, not slowed by the Host.
 """
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -24,17 +25,27 @@ def stall(previous, now, interval=INTERVAL, threshold=STALL):
     return late if late >= threshold else None
 
 
-def swap():
+def memory():
+    """Free memory and the running page-in and compression counts; a stall that grows them was memory pressure."""
     try:
-        return subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True,
-                              timeout=5).stdout.strip() or "unknown"
+        return vm_pressure(subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout)
     except (OSError, subprocess.SubprocessError):
         return "unknown"
 
 
+def vm_pressure(report):
+    """vm_stat's page counts as free megabytes, page-ins and compressions (macOS runners have no swap)."""
+    size = re.search(r"page size of (\d+) bytes", report)
+    counts = dict(re.findall(r"^\"?([A-Za-z -]+?)\"?:\s+(\d+)\.", report, re.MULTILINE))
+    if not size or not {"Pages free", "Pageins", "Compressions"} <= counts.keys():
+        return "unknown"
+    free = int(counts["Pages free"]) * int(size.group(1)) // (1024 * 1024)
+    return f"free={free}M pageins={counts['Pageins']} compressions={counts['Compressions']}"
+
+
 def line(kind, extra=""):
     load = " ".join(f"{value:.2f}" for value in os.getloadavg())
-    return f"{time.strftime('%H:%M:%S', time.gmtime())}Z {kind}{extra} load={load} swap={swap()}\n"
+    return f"{time.strftime('%H:%M:%S', time.gmtime())}Z {kind}{extra} load={load} memory={memory()}\n"
 
 
 def run(path, clock=time.monotonic, sleep=time.sleep, running=lambda: True):

@@ -277,7 +277,12 @@ def raw_request(socket_path, route, body, declared_length=None):
             + b"X-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n\r\n"
             + body
         )
-        return read_http_response(connection)
+        try:
+            return read_http_response(connection)
+        except TimeoutError as error:
+            pid = os_semantics.socket_peer_pid(connection)
+            raise TimeoutError(f"Host {pid} gave no answer to {route}; where it waits:\n"
+                               f"{os_semantics.thread_waits(pid)}") from error
     finally:
         connection.close()
 
