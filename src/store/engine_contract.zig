@@ -1063,7 +1063,8 @@ fn sh106_a_success_settlement_sends_its_rows_twenty(case: *store_testing.Case) !
     try settleMessagesForTesting(&storage, &tmp, binding, 16, false, null);
     const shape = RoundMeter.QueryShape.snapshot(&storage).since(before);
     try std.testing.expectEqual(@as(u16, 2), storage.testing_content_work.rounds - rounds);
-    try std.testing.expectEqual(@as(u64, 7), shape.access_passes);
+    // The commit pass carries the IdentityMarks write, so it counts as a pass (same round trip).
+    try std.testing.expectEqual(@as(u64, 8), shape.access_passes);
     try std.testing.expectEqual(shape.expected(), shape.queries);
     try std.testing.expect(!storage.isFenced());
 }
