@@ -42,15 +42,24 @@ pub const Store = struct {
         return error.StoreBusy;
     }
 
-    /// Takes over an existing owner directory whose previous holder has closed it.
-    pub fn adopt(io: std.Io, home: []const u8, owner: []const u8) !Store {
+    /// Keeps the locked directory open across the relaunch's exec, so its lock never lapses: another TUI's sweep of
+    /// dead owners cannot take a directory whose lock is still held. Returns the descriptor the new process inherits.
+    pub fn handOver(self: Store) !std.posix.fd_t {
+        if (c.fcntl(self.dir.handle, c.F_SETFD, @as(c_int, 0)) != 0) return error.StoreHandOverFailed;
+        return self.dir.handle;
+    }
+
+    /// Takes over the store a relaunching TUI handed over: `handle` is the inherited, still locked directory, which
+    /// must still be `owner` under `home`'s store.
+    pub fn inherit(io: std.Io, home: []const u8, owner: []const u8, handle: std.posix.fd_t) !Store {
         if (!validOwner(owner)) return error.InvalidStoreOwner;
         const parent = try openParent(io, home, false);
         errdefer parent.close(io);
-        const dir = try parent.openDir(io, owner, .{ .follow_symlinks = false, .iterate = true });
-        errdefer dir.close(io);
+        const dir: std.Io.Dir = .{ .handle = handle };
         try validateDirectory(io, dir);
-        if (!try tryLock(dir)) return error.StoreBusy;
+        if (!namesDirectory(io, parent, owner, dir)) return error.StoreNotInherited;
+        if (!try tryLock(dir)) return error.StoreNotInherited;
+        if (c.fcntl(handle, c.F_SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) return error.StoreHandOverFailed;
         var name: [owner_hex_len]u8 = undefined;
         @memcpy(&name, owner);
         return .{ .parent = parent, .dir = dir, .owner = name };
@@ -228,7 +237,7 @@ test "draft store writes private files and sweeps only unnamed ones" {
     try std.testing.expectError(error.FileNotFound, parent.statFile(io, &owner, .{}));
 }
 
-test "draft store keeps live owners, adopts after release, and removes dead siblings" {
+test "draft store keeps live owners and handed-over stores, and removes dead siblings" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -247,15 +256,23 @@ test "draft store keeps live owners, adopts after release, and removes dead sibl
 
     const first = try Store.open(io, home);
     const owner = first.owner;
+    try first.put(io, @splat(7), "kept");
     const second = try Store.open(io, home);
     defer second.close(io);
-
     try std.testing.expectError(error.FileNotFound, parent.statFile(io, dead_name, .{}));
-    try std.testing.expectError(error.StoreBusy, Store.adopt(io, home, &owner));
 
-    first.close(io);
-    const adopted = try Store.adopt(io, home, &owner);
-    defer adopted.close(io);
-    try std.testing.expectEqualSlices(u8, &owner, &adopted.owner);
-    try std.testing.expectError(error.InvalidStoreOwner, Store.adopt(io, home, "../escape"));
+    // A relaunch hands the still locked directory over: a third TUI opening meanwhile keeps it, and the new process
+    // takes it over with its files.
+    const handle = try first.handOver();
+    first.parent.close(io);
+    const third = try Store.open(io, home);
+    defer third.close(io);
+    const inherited = try Store.inherit(io, home, &owner, handle);
+    defer inherited.close(io);
+    const kept = try inherited.read(std.testing.allocator, io, @splat(7));
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings("kept", kept);
+    // The second TUI's live directory is not this owner's to take.
+    try std.testing.expectError(error.StoreNotInherited, Store.inherit(io, home, &second.owner, handle));
+    try std.testing.expectError(error.InvalidStoreOwner, Store.inherit(io, home, "../escape", handle));
 }
