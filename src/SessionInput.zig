@@ -33,6 +33,39 @@ pub const Image = struct {
     }
 };
 
+pub const max_images = 5;
+/// The images a draft holds, in paste order; the draft owns each image's bytes.
+pub const Images = struct {
+    items: [max_images]Image = undefined,
+    len: u8 = 0,
+
+    pub fn slice(self: *const Images) []const Image {
+        return self.items[0..self.len];
+    }
+
+    pub fn of(source: []const Image) !Images {
+        var copied: Images = .{};
+        errdefer copied.deinit();
+        if (source.len > max_images) return error.TooManyImages;
+        for (source) |each| {
+            copied.items[copied.len] = try each.clone();
+            copied.len += 1;
+        }
+        return copied;
+    }
+
+    pub fn byteCount(self: *const Images) usize {
+        var total: usize = 0;
+        for (self.slice()) |each| total += each.bytes.len;
+        return total;
+    }
+
+    pub fn deinit(self: *Images) void {
+        for (self.slice()) |each| each.deinit();
+        self.len = 0;
+    }
+};
+
 pub const capacity = 65_536;
 pub const Ticket = struct { owner: *const Self, serial: u64 };
 pub fn Event(comptime A: type) type {
@@ -57,7 +90,7 @@ pub const Landing = union(enum) {
 
 banks: [2][capacity]u8 = undefined,
 editors: [2]Editor = undefined,
-images: [2]?Image = @splat(null),
+attachments: [2]Images = @splat(.{}),
 command_buffer: [capacity]u8 = undefined,
 command_length: ?usize = null,
 active: u1 = 0,
@@ -151,13 +184,14 @@ pub fn snapshot(self: *const Self) Snapshot {
 }
 
 pub fn restore(self: *Self, draft: Snapshot) void {
-    self.restoreWithImage(draft, null);
+    self.restoreWithImages(draft, .{});
 }
 
-pub fn restoreWithImage(self: *Self, draft: Snapshot, attachment: ?Image) void {
+/// Takes ownership of `attachments`.
+pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void {
     std.debug.assert(draft.bytes.len <= capacity and draft.cursor <= draft.bytes.len);
     self.clear();
-    self.images[self.active] = attachment;
+    self.attachments[self.active] = attachments;
     const current = &self.editors[self.active];
     current.restore(draft.bytes, draft.cursor, draft.rejected);
     _ = self.recall.update(.{ .shows = draft.anchor });
@@ -166,7 +200,7 @@ pub fn restoreWithImage(self: *Self, draft: Snapshot, attachment: ?Image) void {
 pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, selected: bool) Event(@TypeOf(keys).Action) {
     if (event == .paste_start) _ = self.recall.update(.paste_started);
     const outcome = self.tracked(keymap.Outcome(@TypeOf(keys).Action), Editor.appEvent, .{ keys, event, pasting });
-    if (outcome == .action and self.image() != null and event == .key_press and @import("keypress.zig").named(event.key_press) == .ctrl_d)
+    if (outcome == .action and self.images().len != 0 and event == .key_press and @import("keypress.zig").named(event.key_press) == .ctrl_d)
         return .{ .editor = .none };
     return self.accept(@TypeOf(keys).Action, outcome, selected);
 }
@@ -202,7 +236,7 @@ fn accept(self: *Self, comptime Action: type, outcome: keymap.Outcome(Action), s
     if (outcome != .submit) return .{ .editor = outcome };
     const bytes = self.composition().bytes;
     if (self.draftEmpty()) return .{ .editor = outcome };
-    if (self.image() == null) switch (slash_commands.draftOf(bytes)) {
+    if (self.images().len == 0) switch (slash_commands.draftOf(bytes)) {
         .command => return if (self.admitsCommand()) .command else .busy,
         .message, .word => {},
     };
@@ -247,33 +281,50 @@ fn seal(self: *Self, literal: bool, length: usize) Ticket {
 
 pub fn clear(self: *Self) void {
     self.editors[self.active] = self.empty(self.active);
-    self.setImage(null);
+    self.dropImages();
 }
 
-pub fn setImage(self: *Self, attachment: ?Image) void {
-    if (self.images[self.active]) |previous| previous.deinit();
-    self.images[self.active] = attachment;
+/// Takes ownership of `attachment`, or frees it when the draft already holds `max_images`.
+pub fn addImage(self: *Self, attachment: Image) error{TooManyImages}!void {
+    const held = &self.attachments[self.active];
+    if (held.len == max_images) {
+        attachment.deinit();
+        return error.TooManyImages;
+    }
+    held.items[held.len] = attachment;
+    held.len += 1;
     self.changed();
 }
 
-pub fn image(self: *const Self) ?Image {
-    return self.images[self.active];
+/// Removes the most recently added image, if any.
+pub fn dropLastImage(self: *Self) void {
+    const held = &self.attachments[self.active];
+    if (held.len == 0) return;
+    held.len -= 1;
+    held.items[held.len].deinit();
+    self.changed();
+}
+
+fn dropImages(self: *Self) void {
+    self.attachments[self.active].deinit();
+    self.changed();
+}
+
+pub fn images(self: *const Self) []const Image {
+    return self.attachments[self.active].slice();
 }
 
 pub fn draftEmpty(self: *const Self) bool {
-    return self.image() == null and self.composition().bytes.len == 0;
+    return self.images().len == 0 and self.composition().bytes.len == 0;
 }
 
 pub fn submittedImageBytes(self: *const Self) usize {
     const bank = self.submitted orelse return 0;
-    return if (self.images[bank.bank]) |attachment| attachment.bytes.len else 0;
+    return self.attachments[bank.bank].byteCount();
 }
 
 pub fn deinit(self: *Self) void {
-    for (&self.images) |*attachment| {
-        if (attachment.*) |owned| owned.deinit();
-        attachment.* = null;
-    }
+    for (&self.attachments) |*held| held.deinit();
 }
 
 fn changed(self: *Self) void {
@@ -330,18 +381,17 @@ pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
 pub fn message(self: *const Self, ticket: Ticket) ![]const u8 {
     const submitted = try self.checked(ticket);
     const bytes = self.banks[submitted.bank][0..submitted.length];
-    return if (!submitted.literal and self.images[submitted.bank] == null and std.mem.startsWith(u8, bytes, "//")) bytes[1..] else bytes;
+    return if (!submitted.literal and self.attachments[submitted.bank].len == 0 and std.mem.startsWith(u8, bytes, "//")) bytes[1..] else bytes;
 }
 
-pub fn messageImage(self: *const Self, ticket: Ticket) !?Image {
-    return self.images[(try self.checked(ticket)).bank];
+pub fn messageImages(self: *const Self, ticket: Ticket) ![]const Image {
+    return self.attachments[(try self.checked(ticket)).bank].slice();
 }
 
 pub fn release(self: *Self, ticket: Ticket) !void {
     const submitted = try self.checked(ticket);
     self.editors[submitted.bank] = self.empty(submitted.bank);
-    if (self.images[submitted.bank]) |attachment| attachment.deinit();
-    self.images[submitted.bank] = null;
+    self.attachments[submitted.bank].deinit();
     self.submitted = null;
 }
 

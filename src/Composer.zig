@@ -18,7 +18,7 @@ caps: Caps = .{},
 command_style: vaxis.Style = .{},
 known_word: ?commands.Span = null,
 placeholder: []const u8 = "",
-image_attached: bool = false,
+images: u8 = 0,
 ascii: bool = false,
 caret: bool = true,
 /// The chat name on the top edge (empty when it is not shown); the legend style draws it on the ground.
@@ -33,7 +33,7 @@ max_rows: u16 = std.math.maxInt(u16),
 /// What a frame presents: the caps derive the styles, and the rest are the frame's facts.
 pub const Props = struct {
     caps: Caps,
-    image_attached: bool = false,
+    images: u8 = 0,
     caret: bool = true,
     placeholder: []const u8 = "",
     editor: *Editor,
@@ -45,7 +45,7 @@ pub const Props = struct {
 pub fn present(self: *Self, props: Props) void {
     const caps = props.caps;
     self.editor = props.editor;
-    self.image_attached = props.image_attached;
+    self.images = props.images;
     self.caret = props.caret;
     self.placeholder = props.placeholder;
     self.known_word = props.known_word;
@@ -98,7 +98,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const rule: u16 = @intFromBool(boxed);
     const side: u16 = if (boxed) box_side else 0;
     const inner: u16 = width - 2 * side;
-    const image_rows: u16 = @intFromBool(self.draft == .shown and self.image_attached and height > 2 * rule + 1);
+    const image_rows: u16 = @intFromBool(self.draft == .shown and self.images != 0 and height > 2 * rule + 1);
     const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
     const text = if (self.draft == .hidden) try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = inner, .height = 0 }) else text_drawn.surface;
     const shown = if (self.draft == .hidden) @TypeOf(text_drawn.shown){} else text_drawn.shown;
@@ -166,8 +166,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = window.child(.{ .x_off = @intCast(right_end - title_cells), .height = 1 }).printSegment(.{ .text = title_text, .style = self.legend }, .{ .wrap = .none });
         }
     }
-    if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = @import("part_text.zig").first_image, .style = self.quiet }, .{ .wrap = .none });
-    if (self.draft == .shown and !self.image_attached and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
+    if (image_rows != 0) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = imageLabels(self.images), .style = self.quiet }, .{ .wrap = .none });
+    if (self.draft == .shown and self.images == 0 and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
     if (self.caret and self.draft == .shown) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
     var children: [2]vxfw.SubSurface = undefined;
     var count: usize = 0;
@@ -184,6 +184,17 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 }
 
 /// The chat name padded by a space each side; cut with an ellipsis when it cannot fit in `room` cells.
+/// The composer's image row: one compact label per held image, in paste order.
+fn imageLabels(count: u8) []const u8 {
+    const all = comptime blk: {
+        var text: []const u8 = "";
+        for (1..@import("SessionInput.zig").max_images + 1) |number| text = text ++ (if (number == 1) "" else " ") ++ std.fmt.comptimePrint("[Image {d}]", .{number});
+        break :blk text;
+    };
+    std.debug.assert(count != 0 and count <= @import("SessionInput.zig").max_images);
+    return all[0 .. "[Image 1]".len * count + count - 1];
+}
+
 fn titleText(arena: std.mem.Allocator, title: []const u8, room: usize, method: vaxis.gwidth.Method) std.mem.Allocator.Error![]const u8 {
     const padded = try std.fmt.allocPrint(arena, " {s} ", .{title});
     if (session_line.cells(padded, method) <= room) return padded;
@@ -595,22 +606,21 @@ test "the composer is a closed line box on the page ground: rounded corners, the
     const six_lines = "one\ntwo\nthree\nfour\nfive\nsix";
     const drafts = [_][]const u8{ "one", "two", "three", "four", "five", "six" };
     const long_title = "Refactor the composer box across every session pane";
-    const first_image = @import("part_text.zig").first_image;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ false, true }) |keyboard| for ([_]bool{ false, true }) |unicode| for ([_]u16{ 20, 40, 84, 160 }) |width| for ([_][]const u8{ "", "Session", long_title }) |title| for ([_][]const u8{ "", six_lines }) |draft| for ([_]bool{ false, true }) |image| {
+    for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ false, true }) |keyboard| for ([_]bool{ false, true }) |unicode| for ([_]u16{ 20, 40, 84, 160 }) |width| for ([_][]const u8{ "", "Session", long_title }) |title| for ([_][]const u8{ "", six_lines }) |draft| for ([_]u8{ 0, 1, 2, 5 }) |images| {
         const caps: Caps = .{ .depth = depth, .unicode = unicode };
         var bytes: [six_lines.len]u8 = undefined;
         var editor: Editor = .init(&bytes);
         std.debug.assert(editor.set(draft, draft.len) == null);
         var composer: Self = .{ .editor = &editor };
-        composer.present(.{ .caps = caps, .editor = &editor, .caret = keyboard, .title = title, .image_attached = image });
+        composer.present(.{ .caps = caps, .editor = &editor, .caret = keyboard, .title = title, .images = images });
         const surface = try composer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = width, .height = 10 }, .cell_size = .{} });
 
         // Hand-computed rows: a top rule, the image row when attached, the typing rows, and a bottom rule. Both sides are closed.
         const text_rows: u16 = if (draft.len == 0) 1 else 6;
-        const image_rows: u16 = @intFromBool(image);
+        const image_rows: u16 = @intFromBool(images != 0);
         const text_row: u16 = 1 + image_rows;
         const last: u16 = text_row + text_rows;
         try std.testing.expectEqual(text_rows + 2 + image_rows, surface.size.height);
@@ -666,8 +676,10 @@ test "the composer is a closed line box on the page ground: rounded corners, the
             try std.testing.expectEqual(lit.fg, surface.readCell(0, row).style.fg);
             try std.testing.expectEqual(lit.fg, surface.readCell(width - 1, row).style.fg);
         }
-        if (image) {
-            try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 1, 0, width, &row_storage), first_image) != null);
+        if (images != 0) {
+            // One label per image in paste order, cut at the right side's ground cell.
+            const labels = ([_][]const u8{ "", "[Image 1]", "[Image 1] [Image 2]", "", "", "[Image 1] [Image 2] [Image 3] [Image 4] [Image 5]" })[images];
+            try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 1, 0, width, &row_storage), labels[0..@min(labels.len, width - 4)]) != null);
             try std.testing.expectEqualStrings(vertical, surface.readCell(0, 1).char.grapheme);
             try std.testing.expectEqualStrings(vertical, surface.readCell(width - 1, 1).char.grapheme);
         }

@@ -4,19 +4,20 @@ const Input = @import("SessionInput.zig");
 
 pub const Draft = struct {
     snapshot: Input.Snapshot,
-    image: ?Input.Image = null,
+    images: Input.Images = .{},
 
-    pub fn copy(gpa: std.mem.Allocator, snapshot: Input.Snapshot, image: ?Input.Image) !Draft {
+    pub fn copy(gpa: std.mem.Allocator, snapshot: Input.Snapshot, images: []const Input.Image) !Draft {
         const bytes = try gpa.dupe(u8, snapshot.bytes);
         errdefer gpa.free(bytes);
-        var draft: Draft = .{ .snapshot = snapshot, .image = if (image) |value| try value.clone() else null };
+        var draft: Draft = .{ .snapshot = snapshot, .images = try .of(images) };
         draft.snapshot.bytes = bytes;
         return draft;
     }
 
     pub fn deinit(self: Draft, gpa: std.mem.Allocator) void {
         gpa.free(self.snapshot.bytes);
-        if (self.image) |image| image.deinit();
+        var images = self.images;
+        images.deinit();
     }
 };
 
@@ -29,14 +30,14 @@ pub const Drafts = struct {
         next: ?*Node,
     };
 
-    pub const Entry = struct { id: []const u8, snapshot: Input.Snapshot, image: ?Input.Image };
+    pub const Entry = struct { id: []const u8, snapshot: Input.Snapshot, images: []const Input.Image };
     pub const Iterator = struct {
         node: ?*const Node,
 
         pub fn next(self: *Iterator) ?Entry {
             const node = self.node orelse return null;
             self.node = node.next;
-            return .{ .id = &node.id, .snapshot = node.draft.snapshot, .image = node.draft.image };
+            return .{ .id = &node.id, .snapshot = node.draft.snapshot, .images = node.draft.images.slice() };
         }
     };
 
@@ -53,17 +54,17 @@ pub const Drafts = struct {
     }
 
     pub fn put(self: *Drafts, gpa: std.mem.Allocator, id: []const u8, snapshot: Input.Snapshot) !void {
-        return self.putDraft(gpa, id, snapshot, null);
+        return self.putDraft(gpa, id, snapshot, &.{});
     }
 
-    pub fn putDraft(self: *Drafts, gpa: std.mem.Allocator, id: []const u8, snapshot: Input.Snapshot, image: ?Input.Image) !void {
+    pub fn putDraft(self: *Drafts, gpa: std.mem.Allocator, id: []const u8, snapshot: Input.Snapshot, images: []const Input.Image) !void {
         std.debug.assert(session_id.valid(id));
         std.debug.assert(snapshot.cursor <= snapshot.bytes.len);
-        if (snapshot.bytes.len == 0 and snapshot.anchor == null and snapshot.rejected == null and image == null) {
+        if (snapshot.bytes.len == 0 and snapshot.anchor == null and snapshot.rejected == null and images.len == 0) {
             if (self.take(gpa, id)) |draft| draft.deinit(gpa);
             return;
         }
-        const draft = try Draft.copy(gpa, snapshot, image);
+        const draft = try Draft.copy(gpa, snapshot, images);
         errdefer draft.deinit(gpa);
         var next = &self.first;
         while (next.*) |node| : (next = &node.next) {
@@ -81,7 +82,7 @@ pub const Drafts = struct {
     pub fn imageBytes(self: *const Drafts) usize {
         var total: usize = 0;
         var entries = self.iterator();
-        while (entries.next()) |entry| if (entry.image) |image| {
+        while (entries.next()) |entry| for (entry.images) |image| {
             total += image.bytes.len;
         };
         return total;
@@ -193,18 +194,21 @@ test "session_drafts preserves the whole snapshot including empty rejected draft
     }
 }
 
-test "SUI-115 an image-only draft survives changing Sessions" {
+test "SUI-115 an image-only draft survives changing Sessions, every held image in paste order" {
     const allocator = std.testing.allocator;
     var drafts: Drafts = .{};
     defer drafts.deinit(allocator);
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     const image = try Input.Image.validate(png);
-    try drafts.putDraft(allocator, "aaaaaa", .{ .bytes = "", .cursor = 0 }, image);
+    const held = @as([Input.max_images]Input.Image, @splat(image));
+    try drafts.putDraft(allocator, "aaaaaa", .{ .bytes = "", .cursor = 0 }, &held);
     try drafts.put(allocator, "bbbbbb", .{ .bytes = "other chat", .cursor = 3 });
-    try std.testing.expectEqual(png.len, drafts.imageBytes());
+    try std.testing.expectEqual(Input.max_images * png.len, drafts.imageBytes());
+    try std.testing.expectError(error.TooManyImages, drafts.putDraft(allocator, "cccccc", .{ .bytes = "", .cursor = 0 }, &(held ++ [_]Input.Image{image})));
     const draft = drafts.take(allocator, "aaaaaa").?;
     defer draft.deinit(allocator);
-    try std.testing.expectEqualSlices(u8, png, draft.image.?.bytes);
+    try std.testing.expectEqual(Input.max_images, draft.images.len);
+    for (draft.images.slice()) |each| try std.testing.expectEqualSlices(u8, png, each.bytes);
     try std.testing.expectEqual(@as(usize, 0), drafts.imageBytes());
     const other = drafts.take(allocator, "bbbbbb").?;
     defer other.deinit(allocator);
