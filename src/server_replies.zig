@@ -182,7 +182,7 @@ pub const Replies = struct {
             .activity_search => |*command| try Replies.replyActivitySearch(self, reply, command),
             .public_parts => |*command| try Replies.replyPublicParts(self, reply, command, number),
             .public_part_content => |*command| try Replies.replyPublicPartContent(self, reply, command),
-            .activity_content => |*command| try Replies.replyActivityContent(self, reply, command),
+            .activity_content => |*command| try Replies.replyActivityContent(self, reply, command, number),
             .skill_suggestions => |*command| try Replies.replySkillSuggestions(self, reply, command),
             .model_list => |*model_request| try Replies.replyModelList(self, reply, model_request),
             .tools_reload => |*reload| try Replies.replyToolsReload(self, reply, reload),
@@ -596,12 +596,22 @@ pub const Replies = struct {
         try Replies.deliverPublicContent(self, fd, location, command.start, command.stream);
     }
 
-    noinline fn replyActivityContent(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "activity_content")) !void {
-        const location = self.store.openActivityContent(command) catch |err| switch (err) {
+    noinline fn replyActivityContent(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "activity_content"), request_number: u64) !void {
+        const body = self.store.openActivityBody(command) catch |err| switch (err) {
             error.ContentNotFound, error.ContentIsParts => return refuse(fd, 409, .activity_unavailable, @errorName(err)),
             else => return Replies.refuseRead(self, fd, "activity content", err),
         };
-        try Replies.deliverPublicContent(self, fd, location, 0, true);
+        const tools = switch (body) {
+            .content => |stored| return Replies.deliverPublicContent(self, fd, self.store.contentAt(stored), 0, true),
+            .tool_set => |tools| tools,
+        };
+        var storage: store_module.SessionReportCapture = undefined;
+        const report = (ReportScratch{ .replies = self }).capture(&storage, request_number, ToolSetExport{ .replies = self, .digest = tools.digest }) catch |err| switch (err) {
+            error.ContentNotFound => return refuse(fd, 409, .activity_unavailable, @errorName(err)),
+            error.ReportScratchCleanupFailed => return ReportScratch.cleanupFailed(self, fd, "tool set scratch cleanup", err),
+            else => return Replies.refuseRead(self, fd, "tool set", err),
+        };
+        _ = try fd.start(.{ .report = .{ .status = 200, .content_type = "application/octet-stream", .value = report } }, .{});
     }
 
     noinline fn replySkillSuggestions(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "skill_suggestions")) !void {
@@ -753,6 +763,59 @@ const SessionListExport = struct {
         try self.replies.store.readSessionList(self.request, reply, list_pages);
     }
 };
+
+/// A model call's offered tools as one JSON list, in offer order: `[{"name","server","description","input_schema"}]`, with
+/// `server` null for a tool no MCP server owns and `input_schema` the schema's own JSON, or null for a provider tool,
+/// which has none.
+const ToolSetExport = struct {
+    replies: *Replies,
+    digest: [32]u8,
+
+    fn produce(self: ToolSetExport, storage: *store_module.SessionReportCapture) !void {
+        var saved = try self.replies.store.readToolSet(self.replies.allocator, self.digest);
+        defer saved.deinit(self.replies.allocator);
+        var line: std.Io.Writer.Allocating = .init(self.replies.allocator);
+        defer line.deinit();
+        try storage.append("[");
+        for (saved.records, 0..) |*record, index| {
+            line.clearRetainingCapacity();
+            if (index != 0) try line.writer.writeByte(',');
+            try writeToolDefinition(&line.writer, record);
+            try storage.append(line.written());
+        }
+        try storage.append("]");
+    }
+};
+
+fn writeToolDefinition(out: *std.Io.Writer, record: *const @import("tool_record.zig").Record) !void {
+    try out.writeAll("{\"name\":");
+    try std.json.Stringify.value(record.name, .{}, out);
+    try out.writeAll(",\"server\":");
+    try std.json.Stringify.value(if (record.server.len == 0) null else record.server, .{}, out);
+    try out.writeAll(",\"description\":");
+    try std.json.Stringify.value(record.description, .{}, out);
+    try out.writeAll(",\"input_schema\":");
+    try out.writeAll(if (record.input_schema.len == 0) "null" else record.input_schema);
+    try out.writeByte('}');
+}
+
+test "a tool definition is JSON for a built-in, an MCP tool and a provider tool without a schema" {
+    const tool_record = @import("tool_record.zig");
+    const records = [_]tool_record.Record{
+        tool_record.web_search_record,
+        .{ .name = "docs_search", .description = "Search \"docs\"", .input_schema = "{\"type\":\"object\"}", .owner = .mcp, .server = "docs" },
+    };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for (&records) |*record| {
+        out.clearRetainingCapacity();
+        try writeToolDefinition(&out.writer, record);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(record.name, parsed.value.object.get("name").?.string);
+    }
+    try std.testing.expectEqualStrings("{\"name\":\"docs_search\",\"server\":\"docs\",\"description\":\"Search \\\"docs\\\"\",\"input_schema\":{\"type\":\"object\"}}", out.written());
+}
 
 const PublicPartsExport = struct {
     replies: *Replies,
@@ -1035,7 +1098,7 @@ fn deliverActivityContentForTesting(replies: *Replies, fd: std.posix.fd_t, reque
     var reply: Reply = undefined;
     reply.init(replies.io, replies.allocator, null);
     defer reply.deinit();
-    try Replies.replyActivityContent(replies, &reply, &command);
+    try Replies.replyActivityContent(replies, &reply, &command, 0);
     sendReply(replies.io, fd, &reply) catch |err| replies.fenceIfStoreFailed("public content", err);
 }
 

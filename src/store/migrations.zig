@@ -1510,4 +1510,18 @@ pub const steps = [_]Step{
             "CREATE INDEX app_call_due ON app_call(wait_until,action_id)",
         },
     },
+    // An imported call keeps the tool its source named under the imported owner. SQLite keeps exact table SQL, so a strict
+    // Store rebuilds tool_record to take the wider owner CHECK; a plain one copies it unchanged. MySQL Stores are plain.
+    .{
+        .sqlite = &.{
+            "ALTER TABLE tool_record RENAME TO tool_record_before_imported",
+            "CREATE TABLE tool_record(\n tool_record_id INTEGER PRIMARY KEY NOT NULL,\n name TEXT NOT NULL,\n remote_name TEXT NOT NULL,\n owner TEXT NOT NULL,\n server TEXT NOT NULL,\n replay TEXT NOT NULL,\n restart_limit INTEGER NOT NULL,\n wait_ms INTEGER NOT NULL,\n description_content_id INTEGER NOT NULL,\n input_schema_content_id INTEGER NOT NULL,\n UNIQUE(name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id)\n) STRICT",
+            "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) SELECT tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record_before_imported",
+            "DROP TABLE tool_record_before_imported",
+            "CREATE TABLE history_import_turn(\n turn_id INTEGER PRIMARY KEY NOT NULL,\n import_id INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
+        },
+        .mysql = &.{
+            "CREATE TABLE history_import_turn(\n turn_id BIGINT NOT NULL,\n import_id BIGINT NOT NULL,\n PRIMARY KEY(turn_id),\n KEY(import_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
 };

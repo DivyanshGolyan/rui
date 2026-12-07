@@ -782,7 +782,7 @@ pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype
     return switch (try tool.runner()) {
         .bash => request(io, scratch, sink, colour, unicode_script, workspace),
         .mcp, .read_image, .github_pr_watch, .timer, .app => toolRequest(io, scratch, sink, colour, unicode_script, tool),
-        .core, .provider => error.InvalidObservation,
+        .core, .provider, .imported => error.InvalidObservation,
     };
 }
 

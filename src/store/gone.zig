@@ -101,6 +101,8 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "agents_md_capture(content_id)->content", .content_unavailable },
     .{ "action_task(action_id)->action_operation", .undecided },
     .{ "history_import(session_ref)->session", .session_not_found },
+    .{ "history_import_turn(turn_id)->turn", .undecided },
+    .{ "history_import_turn(import_id)->history_import", .undecided },
     .{ "app_call(action_id)->action_operation", .undecided },
     .{ "session_compaction_choice(session_ref)->session", .session_not_found },
     .{ "session_compaction_instructions(session_ref)->session", .session_not_found },
