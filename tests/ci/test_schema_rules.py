@@ -1,7 +1,7 @@
 from pathlib import Path
 import unittest
 
-from release_numbers import SCHEMA, migration_steps
+from release_numbers import format_source, migration_steps
 from release_numbers import main_base
 from schema_rules import (SIDE_TABLE_ONLY, check, copy_forcing, new_steps, rebuilds, scoreboard, side_table_message,
                           side_table_violations, statements)
@@ -87,7 +87,7 @@ class SchemaRulesTest(unittest.TestCase):
                            "mysql_statements": 2, "mysql_copies": 1}])
 
     def test_every_current_step_reads_back_its_sqlite_statements(self):
-        steps = migration_steps((ROOT / SCHEMA).read_text())
+        steps = migration_steps(format_source(ROOT))
         self.assertTrue(steps)
         for start, text in steps.items():
             if ".sqlite=&.{}" in text:
