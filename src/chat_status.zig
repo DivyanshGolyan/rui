@@ -45,6 +45,15 @@ pub const Status = struct {
         return .none;
     }
 
+    /// What a read takes from the page: whether a read is owed, the page on show, and the slot it
+    /// may write.
+    pub const Read = struct { owed: bool, shown: ?*const status_page.Session, slot: u1, taking: *status_page.Session };
+
+    pub fn read(self: *Status) Read {
+        const taken = self.taking();
+        return .{ .owed = self.owed, .shown = self.page(), .slot = taken.index, .taking = taken.page };
+    }
+
     /// The page on show, if a read has stored one.
     pub fn page(self: *const Status) ?*const status_page.Session {
         const index = self.shown orelse return null;
@@ -96,5 +105,25 @@ test "a read writes the page not on show, and the page it stored then shows" {
         _ = status.update(.stored);
         try std.testing.expectEqual(taken.page, @constCast(status.page().?));
         try std.testing.expectEqualStrings(if (round % 2 == 0) "even" else "odd", status.page().?.label.slice());
+    }
+}
+
+test "a read writes the page not on show and reports whether it is owed" {
+    const Case = struct { steps: []const Status.Event, owed: bool, shown: ?u1, slot: u1 };
+    const cases = [_]Case{
+        .{ .steps = &.{}, .owed = false, .shown = null, .slot = 0 },
+        .{ .steps = &.{.ask}, .owed = true, .shown = null, .slot = 0 },
+        .{ .steps = &.{ .ask, .stored }, .owed = true, .shown = 0, .slot = 1 },
+        .{ .steps = &.{ .ask, .stored, .served, .stored }, .owed = false, .shown = 1, .slot = 0 },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var status: Status = .{};
+        for (case.steps) |step| _ = status.update(step);
+        const read = status.read();
+        try std.testing.expectEqual(case.owed, read.owed);
+        try std.testing.expectEqual(case.slot, read.slot);
+        try std.testing.expect(read.taking == &status.pages[case.slot]);
+        if (case.shown) |index| try std.testing.expect(read.shown.? == &status.pages[index]) else try std.testing.expect(read.shown == null);
     }
 }
