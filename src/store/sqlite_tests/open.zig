@@ -294,10 +294,14 @@ test "Store WAL lifecycle at the maximum path: sidecars, lock ownership, crash c
     try cwd.copyFile(wal, tmp.dir, "crash/rui.sqlite3-wal", io, .{});
     try cwd.copyFile(database, tmp.dir, "database-only/rui.sqlite3", io, .{});
 
-    try store_testing.sqlite_only.exec(&storage, "INSERT INTO content(digest,byte_length,private,payload) VALUES(randomblob(32),6291456,0,zeroblob(6291456))", .{});
+    // Write past one checkpoint interval, so a checkpoint copies the pages and the WAL restarts within its limit.
+    const Sqlite = @import("../engine/Sqlite.zig");
+    for (0..Sqlite.checkpoint_frames * 4096 / 6291456 + 1) |_| {
+        try store_testing.sqlite_only.exec(&storage, "INSERT INTO content(digest,byte_length,private,payload) VALUES(randomblob(32),6291456,0,zeroblob(6291456))", .{});
+    }
     try store_testing.sqlite_only.exec(&storage, "INSERT INTO content(digest,byte_length,private,payload) VALUES(randomblob(32),0,0,zeroblob(0))", .{});
     try std.testing.expect((try cwd.statFile(io, database, .{})).size > 6291456);
-    try std.testing.expect((try cwd.statFile(io, wal, .{})).size <= 4194304);
+    try std.testing.expect((try cwd.statFile(io, wal, .{})).size <= Sqlite.wal_size_limit);
     try storage.close();
     storage_open = false;
     try std.testing.expectError(error.FileNotFound, cwd.statFile(io, wal, .{}));

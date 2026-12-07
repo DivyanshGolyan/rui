@@ -127,8 +127,8 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     if (@import("os").full_fsync) try sqlite.exec(database.?, "PRAGMA fullfsync=ON");
     const journal_mode = sqlite.diagnosticTextPragma(database.?, "PRAGMA journal_mode=WAL") orelse return error.StoreJournalModeFailed;
     if (!std.mem.eql(u8, journal_mode.slice(), "wal")) return error.StoreJournalModeFailed;
-    try sqlite.exec(database.?, std.fmt.comptimePrint("PRAGMA wal_autocheckpoint={d}", .{checkpoint_frames}));
-    try sqlite.exec(database.?, std.fmt.comptimePrint("PRAGMA journal_size_limit={d}", .{wal_size_limit}));
+    try sqlite.exec(database.?, "PRAGMA wal_autocheckpoint=" ++ std.fmt.comptimePrint("{d}", .{checkpoint_frames}));
+    try sqlite.exec(database.?, "PRAGMA journal_size_limit=" ++ std.fmt.comptimePrint("{d}", .{wal_size_limit}));
     if (!existing) try store_schema.bootstrap(database.?, selector);
     const sender_sweep = "UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL";
     if (@import("builtin").is_test) @import("../mysql_dialect_check.zig").shadowPrepare(comptime rsql.render(.mysql, sender_sweep));
