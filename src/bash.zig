@@ -1307,15 +1307,8 @@ test "a ready set reports a watched command only once a pipe or its leader's exi
     try std.testing.expectEqual(@as(isize, 1), std.c.read(stderr_fds[0], &byte, 1));
     try std.testing.expectEqual(@as(usize, 0), set.take(&tokens).?.len);
     _ = std.c.kill(leader, std.posix.SIG.KILL);
-    var exit_seen = false;
-    for (0..500) |_| {
-        if (set.take(&tokens).?.len != 0) {
-            exit_seen = true;
-            break;
-        }
-        std.testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    }
-    try std.testing.expect(exit_seen);
+    var set_entry = [_]std.posix.pollfd{.{ .fd = set.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&set_entry, 5000));
     try std.testing.expectEqualSlices(u32, &.{41}, set.take(&tokens).?);
     var observation: BashObservation = undefined;
     try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(leader, &observation));
