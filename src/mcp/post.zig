@@ -121,7 +121,7 @@ test "a tools/call request names the tool and its caller, and mirrors its fields
     try writeCall(&writer, test_server, test_client, 9, call);
     const body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"_meta\":{" ++
         "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
-        "\"io.modelcontextprotocol/clientCapabilities\":{}," ++
+        "\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}," ++
         "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}," ++
         "\"dev.rui/sessionId\":\"ses_child\",\"dev.rui/parentSessionId\":\"ses_parent\"," ++
         "\"dev.rui/rootSessionId\":\"ses_root\",\"dev.rui/turnId\":\"turn_7\"}," ++
