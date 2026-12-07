@@ -2573,8 +2573,8 @@ pub const Entry = struct {
     /// and leaves the Store unfenced, so every other Session goes on. Writes still fence on CorruptStore.
     pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
-        const damage = comptime for (@typeInfo(@typeInfo(Result).error_union.error_set).error_set.?) |found| {
-            if (std.mem.eql(u8, found.name, "CorruptStore")) break true;
+        const damage = comptime for (@typeInfo(@typeInfo(Result).error_union.error_set).error_set.error_names orelse &.{}) |name| {
+            if (std.mem.eql(u8, name, "CorruptStore")) break true;
         } else false;
         if (result) |value| return value else |err| {
             if (damage and err == error.CorruptStore) return error.SessionDamaged;
