@@ -2388,9 +2388,6 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     const rows = try replies.keep(store_core.activityPageForTesting(storage, activity));
     try meter.stop(.activityPage);
     meter.start();
-    _ = try replies.keep(storage.openActivityContent(&.{ .session = session, .position = rows.items[0].position }));
-    try meter.stop(.openActivityContent);
-    meter.start();
     _ = try replies.keep(storage.openActivityBody(&.{ .session = session, .position = rows.items[0].position }));
     try meter.stop(.openActivityBody);
     meter.start();

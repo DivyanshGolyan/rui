@@ -337,7 +337,7 @@ pub const Store = struct {
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, tool_set_domain.savedToolSetByDigest(&access, digest));
+        return entry.finish(Ordinary.none, tool_set_domain.savedToolSetOf(&access, .{ .digest = digest }));
     }
 
     fn readHostToolSetChecked(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
@@ -411,7 +411,7 @@ pub const Store = struct {
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, tool_set_domain.savedHostToolSetOf(&access));
+        return entry.finish(Ordinary.none, tool_set_domain.savedToolSetOf(&access, .host));
     }
 
     fn readHostToolSetRecordsHeld(self: *Store, set: u64, ordinal: usize, rows: []tool_set_domain.host_tool_records.Row) !usize {
@@ -1178,17 +1178,16 @@ pub const Store = struct {
         return entry.finish(Ordinary.activity_content, reads_domain.openActivityBody(&access, request));
     }
 
+    /// A row's stored content; a model call's row has a tool set instead (`openActivityBody`) and none.
     pub fn openActivityContent(self: *Store, request: *const activity_read.ReadActivityContent) !ContentLocation {
-        return self.queue().run(openActivityContentHeld, .{ self, request });
+        return switch (try self.openActivityBody(request)) {
+            .content => |stored| self.contentAt(stored),
+            .tool_set => error.ContentNotFound,
+        };
     }
 
-    fn openActivityContentHeld(self: *Store, request: *const activity_read.ReadActivityContent) !ContentLocation {
-        if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
-        const entry = try enter(self, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.activity_content, reads_domain.openActivityContent(&access, request));
+    pub fn contentAt(self: *Store, stored: @FieldType(reads_domain.ActivityBody, "content")) ContentLocation {
+        return .{ .store = self, .content_id = stored.content_id, .reference = stored.reference };
     }
 
     pub fn activityTool(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityTool {
