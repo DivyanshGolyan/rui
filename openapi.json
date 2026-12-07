@@ -1429,6 +1429,53 @@
         }
       }
     },
+    "/v1/model-request": {
+      "post": {
+        "operationId": "modelRequest",
+        "summary": "The JSON body a resolved model Operation sent to its provider on its last attempt, rebuilt byte for byte. The operation is a model_call activity row's operation.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WireVersion"
+          },
+          {
+            "$ref": "#/components/parameters/HostInstance"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelRequestRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The content bytes, from the requested offset.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A refusal or failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/skill-suggestions": {
       "post": {
         "operationId": "skillSuggestions",
@@ -8625,6 +8672,38 @@
             "additionalProperties": false
           }
         ]
+      },
+      "ModelRequestRequest": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "const": "50"
+          },
+          "kind": {
+            "const": "model_request"
+          },
+          "store": {
+            "type": "string",
+            "maxLength": 492,
+            "x-rui-max-bytes": 492
+          },
+          "session": {
+            "type": "string",
+            "maxLength": 128,
+            "x-rui-max-bytes": 128
+          },
+          "operation": {
+            "$ref": "#/components/schemas/Decimal"
+          }
+        },
+        "required": [
+          "version",
+          "kind",
+          "store",
+          "session",
+          "operation"
+        ],
+        "additionalProperties": false
       },
       "NamedPeer": {
         "type": "object",

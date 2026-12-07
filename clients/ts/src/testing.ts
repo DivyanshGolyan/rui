@@ -29,6 +29,8 @@ export const SCRIPTED_MODEL = "scripted";
 export class ScriptedProvider {
 	/** Every request the Host sent to the Responses endpoint, in order. */
 	readonly requests: ScriptedRequest[] = [];
+	/** The same requests as the bytes received. */
+	readonly bodies: Buffer[] = [];
 	readonly #replies: ScriptedReply[] = [];
 	readonly #server: Http2Server;
 	readonly #connections = new Set<ServerHttp2Session>();
@@ -65,7 +67,9 @@ export class ScriptedProvider {
 					stream.end();
 					return;
 				}
-				provider.requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as ScriptedRequest);
+				const received = Buffer.concat(chunks);
+				provider.bodies.push(received);
+				provider.requests.push(JSON.parse(received.toString("utf8")) as ScriptedRequest);
 				const { status, type, body } = answer(provider.#replies.shift(), provider.requests.length);
 				stream.respond({ ":status": status, "content-type": type });
 				stream.end(body);

@@ -46,6 +46,14 @@ test("a scripted tool call then a final answer, read back from the second reques
 	const output = second.input.find((item) => (item as { type?: string }).type === "function_call_output") as { call_id: string; output: unknown } | undefined;
 	assert.equal(output?.call_id, "call-1");
 	assert.match(JSON.stringify(output?.output), /scripted-output/);
+	const calls = [];
+	for await (const entry of session.listActivity()) if (entry.kind === "model_call") calls.push(entry);
+	assert.equal(calls.length, 2);
+	for (const [index, entry] of calls.entries()) {
+		const rebuilt = await session.readModelRequest((entry as { operation: string }).operation);
+		assert.ok(rebuilt.equals(provider.bodies[index] as Buffer), `request ${index + 1} rebuilt differently`);
+	}
+	await assert.rejects(session.readModelRequest("999999"), /OperationNotFound/);
 });
 
 test("a scripted context overflow ends the Turn without an answer", { skip: binary ? false : "set RUI_BINARY to a built rui", timeout: 60_000 }, async (t) => {

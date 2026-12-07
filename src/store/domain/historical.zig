@@ -349,7 +349,7 @@ pub const RequestPage = struct {
         self.* = .{ .binding = binding };
     }
 
-    /// Opens the request `binding`'s Operation sent, whatever has happened to the Operation since.
+    /// Opens the request `binding`'s Operation sent, whatever has happened to the Operation since. `replayBinding` finds the binding.
     pub fn openReplay(self: *RequestPage, binding: AttemptBinding, reader: u64) void {
         self.* = .{ .binding = binding, .replay = reader };
     }
@@ -2545,4 +2545,20 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
 fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata.Row, private: bool) error{CorruptStore}!HistoricalContent {
     if (row.private != private) return error.CorruptStore;
     return .{ .view = view, .content_id = @intCast(content_id), .length = row.byte_length, .digest = row.digest };
+}
+
+const resolved_operation = rsql.Read(.{
+    .sql = "SELECT o.turn_id,o.attempt_ordinal FROM model_operation o WHERE o.operation_id=?1 AND o.session_ref=?2 AND o.resolution_code IS NOT NULL",
+    .Args = struct { operation: u64, session: []const u8 },
+    .Row = struct { turn_id: rsql.Positive, attempt_ordinal: rsql.Positive },
+    .cardinality = .optional,
+});
+
+/// The binding that replays the request Session `session_ref`'s resolved Operation `operation_id` sent last.
+pub fn replayBinding(a: anytype, session_ref: []const u8, operation_id: u64) !AttemptBinding {
+    var found: resolved_operation.Result = undefined;
+    a.read(resolved_operation, .{ .operation = operation_id, .session = session_ref }, &found);
+    try a.run();
+    const row = found orelse return error.ContentNotFound;
+    return .{ .turn_id = row.turn_id.get(), .operation_id = operation_id, .attempt_ordinal = row.attempt_ordinal.get() };
 }

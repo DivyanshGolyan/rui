@@ -463,6 +463,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/model-request": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The JSON body a resolved model Operation sent to its provider on its last attempt, rebuilt byte for byte. The operation is a model_call activity row's operation. */
+        post: operations["modelRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/skill-suggestions": {
         parameters: {
             query?: never;
@@ -2040,6 +2057,15 @@ export interface components {
             connection: string;
             instance: string;
             generation: components["schemas"]["Decimal"];
+        };
+        ModelRequestRequest: {
+            /** @constant */
+            version: "50";
+            /** @constant */
+            kind: "model_request";
+            store: string;
+            session: string;
+            operation: components["schemas"]["Decimal"];
         };
         NamedPeer: {
             session: string;
@@ -5160,6 +5186,44 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["ActivityContentRequest"];
+            };
+        };
+        responses: {
+            /** @description The content bytes, from the requested offset. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    modelRequest: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The wire version this document describes. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelRequestRequest"];
             };
         };
         responses: {

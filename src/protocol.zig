@@ -238,6 +238,7 @@ pub const Kind = enum {
     activity_page,
     activity_search,
     activity_content,
+    model_request,
     public_parts,
     public_part_content,
     skill_suggestions,
@@ -519,6 +520,12 @@ pub const SessionField = session_settings.SessionField;
 pub const ActivityItem = activity_facts.Item;
 
 pub const ReadActivityContent = activity_read.ReadActivityContent;
+/// Reads the request body a resolved model Operation (a `model_call` row's `operation`) sent last.
+pub const ReadModelRequest = struct {
+    store: Bounded(max_store_bytes) = .{},
+    session: Bounded(session_id.max_reference_bytes) = .{},
+    operation: u64 = 0,
+};
 pub const ReadSkillSuggestions = struct {
     store: Bounded(max_store_bytes) = .{},
     session: ?Bounded(max_session_bytes) = null,
@@ -840,6 +847,7 @@ fn RequestOf(comptime Custody: type) type {
         activity_page: ActivityPage,
         activity_search: ActivitySearch,
         activity_content: ReadActivityContent,
+        model_request: ReadModelRequest,
         public_parts: PublicParts,
         public_part_content: PublicPartContent,
         skill_suggestions: ReadSkillSuggestions,
@@ -858,7 +866,7 @@ fn RequestOf(comptime Custody: type) type {
                 .configure => |*command| try command.removeTemporaryContent(io),
                 .message => |*command| try command.removeTemporaryContent(io),
                 .action_publish => |*command| try command.text.removeTemporaryContent(io),
-                .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
+                .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .model_request, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
             }
         }
 
@@ -1040,6 +1048,10 @@ fn ParserOf(comptime Custody: type) type {
                 .activity_content => {
                     out.* = .{ .activity_content = .{ .store = store } };
                     try self.parseActivityContent(&out.activity_content, &members);
+                },
+                .model_request => {
+                    out.* = .{ .model_request = .{ .store = store } };
+                    try self.parseModelRequest(&out.model_request, &members);
                 },
                 .public_parts => {
                     out.* = .{ .public_parts = .{ .store = store } };
@@ -1910,6 +1922,17 @@ fn ParserOf(comptime Custody: type) type {
             if (out.position == 0 or out.position > std.math.maxInt(i64) or out.ordinal > std.math.maxInt(i64)) return error.InvalidCursor;
         }
 
+        fn parseModelRequest(self: *Parser, out: *ReadModelRequest, members: *Members) !void {
+            const Field = enum { session, operation };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .session => try self.readSmallString(&out.session),
+                .operation => out.operation = try self.readCanonicalU64(),
+            };
+            try require(Field, seen, &.{ .session, .operation });
+            if (out.operation == 0 or out.operation > std.math.maxInt(i64)) return error.InvalidCursor;
+        }
+
         const Envelope = enum { state, value };
 
         fn envelopeState(state: *const Bounded(16), seen: std.enums.EnumSet(Envelope), allow_null: bool) !FieldState {
@@ -2613,6 +2636,7 @@ pub const activity_content_request = struct {
     pub const tail = .{"}"};
     pub const all = head ++ field ++ tail;
 };
+pub const model_request_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_request\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"operation\":\"", Hole.decimal, "\"}" };
 pub const configure_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"configure\",\"store\":", store_hole, ",\"key\":", key_hole, ",\"session\":", session_hole, ",\"configuration\":" };
     pub const reload_skills = .{",\"reload_skills\":true"};
@@ -2662,6 +2686,7 @@ pub const max_read_action_arguments_request_bytes = shapeBytes(read_action_argum
 pub const max_read_action_call_id_request_bytes = shapeBytes(read_action_call_id_request);
 pub const max_activity_page_request_bytes = shapeBytes(activity_page_request.all);
 pub const max_activity_content_request_bytes = shapeBytes(activity_content_request.all);
+pub const max_model_request_request_bytes = shapeBytes(model_request_request);
 pub const max_session_search_request_bytes = maxShapeBytes(.{ session_search_request.all, session_search_request.head ++ session_search_request.continuation });
 pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, max_session_search_request_bytes, maxShapeBytes(.{
     observe_command_request.all,  host_info_request,                 host_stop_request,
@@ -2671,7 +2696,7 @@ pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, max
     activity_content_request.all, skill_suggestions_session_request, skill_suggestions_workspace_request,
     model_list_request,           model_refresh_request,             model_observe_request,
     public_parts_request,         public_part_content_request.all,   tools_reload_request.all,
-    tools_reload_request.named,   tools_status_request,
+    tools_reload_request.named,   tools_status_request,              model_request_request,
 }));
 
 pub fn jsonListBytes(comptime count: usize, comptime item_bytes: usize) usize {
@@ -3635,6 +3660,7 @@ test "WIR-1 wire_object_grammar" {
     const message = v ++ "\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"peer\",";
     const inspect = v ++ "\"kind\":\"inspect_session\",\"store\":\"s\",\"session\":\"peer\",";
     const content = v ++ "\"kind\":\"activity_content\",\"store\":\"s\",\"session\":\"peer\",";
+    const model_request = v ++ "\"kind\":\"model_request\",\"store\":\"s\",\"session\":\"peer\",";
     const configure = v ++ "\"kind\":\"configure\",\"store\":\"s\",\"key\":\"k\",\"session\":\"peer\",\"configuration\":{";
     const since = "\"since\":\"abababababababababababababababab.42.k7m2qx\"";
     const value = "{\"state\":\"value\",\"value\":\"\"}";
@@ -3670,6 +3696,10 @@ test "WIR-1 wire_object_grammar" {
         .{ .json = content ++ "\"position\":\"0\",\"ordinal\":\"0\"}", .failure = error.InvalidCursor },
         .{ .json = content ++ "\"position\":" ++ i64_past ++ ",\"ordinal\":\"0\"}", .failure = error.InvalidCursor },
         .{ .json = content ++ "\"position\":\"1\",\"ordinal\":" ++ i64_past ++ "}", .failure = error.InvalidCursor },
+        .{ .json = model_request ++ "\"operation\":\"7\"}", .route = .model_request },
+        .{ .json = model_request ++ "\"operation\":\"0\"}", .failure = error.InvalidCursor },
+        .{ .json = model_request ++ "\"operation\":" ++ i64_past ++ "}", .failure = error.InvalidCursor },
+        .{ .json = model_request ++ "\"position\":\"1\"}", .failure = error.UnexpectedField },
         .{ .json = configure ++ "\"model\":\"m\"}}" },
         .{ .json = configure ++ "\"model\":{\"state\":\"value\"}}}", .failure = error.InvalidJsonShape },
         .{ .json = configure ++ "\"model\":{\"state\":\"omitted\",\"value\":\"m\"}}}", .failure = error.InvalidJsonShape },

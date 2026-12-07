@@ -8,6 +8,7 @@ const host_reply = @import("host_reply.zig");
 const store_module = @import("store.zig");
 const server_host = @import("server_host.zig");
 const wire_request = @import("wire_request.zig");
+const ScratchBudget = @import("ScratchBudget.zig");
 const Hooks = server_host.Hooks;
 const Probes = server_host.Probes;
 const nowNs = server_host.nowNs;
@@ -17,6 +18,10 @@ pub const Answer = union(enum) {
     rendered: struct { status: u16, bytes: []u8 },
     report: struct { status: u16, content_type: []const u8, value: store_module.SessionReport },
     content: struct { location: store_module.ContentLocation, start: u64, stream: bool, public: bool },
+    /// A scratch file the reply sends whole, then closes and releases from `budget`.
+    scratch: Scratch,
+
+    pub const Scratch = struct { file: std.Io.File, length: u64, charged: u64, budget: ScratchBudget };
 
     pub const Sizing = enum { reserved, growing };
 
@@ -81,6 +86,7 @@ pub const Reply = struct {
         json: []u8,
         report: store_module.SessionReport,
         content: struct { reader: store_module.ContentReader = undefined },
+        scratch: Answer.Scratch,
     } = .none,
     absolute_deadline: ?i128 = null,
     inactivity_deadline: i128 = 0,
@@ -121,6 +127,7 @@ pub const Reply = struct {
         const count = switch (self.body) {
             .content => |*value| try value.reader.read(self.offset, self.window[0..wanted]),
             .report => |*value| try value.read(self.offset, self.window[0..wanted]),
+            .scratch => |*value| try value.file.readPositionalAll(self.io, self.window[0..wanted], self.offset),
             .none, .json => unreachable,
         };
         if (count != wanted) return error.ShortCanonicalRead;
@@ -131,7 +138,7 @@ pub const Reply = struct {
 
     pub fn holdsStoreRead(self: *const Reply) bool {
         return switch (self.body) {
-            .none, .json => false,
+            .none, .json, .scratch => false,
             .report, .content => true,
         };
     }
@@ -143,6 +150,10 @@ pub const Reply = struct {
             .json => |bytes| self.allocator.free(bytes),
             .report => |*report| report.deinit(),
             .content => |*content| content.reader.close(),
+            .scratch => |*scratch| {
+                scratch.file.close(self.io);
+                scratch.budget.release(scratch.charged);
+            },
         }
         self.* = .{ .io = self.io, .allocator = self.allocator, .absolute_deadline = self.absolute_deadline };
     }
@@ -169,6 +180,12 @@ pub const Reply = struct {
                 std.debug.assert(self.body == .none);
                 self.body = .{ .content = .{} };
                 try self.setContent(value.location, value.start, value.stream, value.public);
+            },
+            .scratch => |value| {
+                std.debug.assert(self.body == .none);
+                self.body = .{ .scratch = value };
+                self.end = value.length;
+                try self.prepareHeader(200, "application/octet-stream", value.length);
             },
         }
     }

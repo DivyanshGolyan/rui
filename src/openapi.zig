@@ -296,6 +296,13 @@ pub const routes = [_]Route{
         .reply = .bytes,
     },
     .{
+        .path = "/v1/model-request",
+        .kind = .model_request,
+        .summary = "The JSON body a resolved model Operation sent to its provider on its last attempt, rebuilt byte for byte. The operation is a model_call activity row's operation.",
+        .variants = &.{variant(protocol.model_request_request, .{})},
+        .reply = .bytes,
+    },
+    .{
         .path = "/v1/skill-suggestions",
         .kind = .skill_suggestions,
         .summary = "Bounded skill metadata from a Session catalog or prospective Workspace discovery.",
@@ -2260,6 +2267,7 @@ fn publishedResponseRoutes() !void {
         .{ .path = "/v1/read-action-call-id", .type = "text/plain" },
         .{ .path = "/v1/read-action-arguments", .type = "text/plain" },
         .{ .path = "/v1/activity-content", .type = "application/octet-stream" },
+        .{ .path = "/v1/model-request", .type = "application/octet-stream" },
         .{ .path = "/v1/inspect-session", .type = "application/json" },
         .{ .path = "/v1/inspect-session", .type = "application/octet-stream" },
     };

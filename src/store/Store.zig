@@ -1276,6 +1276,20 @@ pub const Store = struct {
         return self.actionContent(session_ref, action_id, .arguments);
     }
 
+    /// Names the request a resolved model Operation of `session_ref` sent last, for `RequestPage.openReplay`; another Session's or an unresolved Operation is not found.
+    pub fn replayBinding(self: *Store, session_ref: []const u8, operation_id: u64) !AttemptBinding {
+        return self.queue().run(replayBindingHeld, .{ self, session_ref, operation_id });
+    }
+
+    fn replayBindingHeld(self: *Store, session_ref: []const u8, operation_id: u64) !AttemptBinding {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        if (operation_id == 0 or operation_id > std.math.maxInt(i64)) return error.ContentNotFound;
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.content, historical_domain.replayBinding(&access, session_ref, operation_id));
+    }
+
     pub fn actionCallId(self: *Store, session_ref: []const u8, action_id: u64) !ContentReference {
         return self.actionContent(session_ref, action_id, .call_id);
     }

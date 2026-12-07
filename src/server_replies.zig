@@ -18,6 +18,8 @@ const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
 const UsageAsks = @import("UsageAsks.zig");
 const server_host = @import("server_host.zig");
+const model_adapter = @import("model_adapter.zig");
+const named_scratch = @import("named_scratch.zig");
 const execution_owner = @import("execution_owner.zig");
 const server_reply = @import("server_reply.zig");
 const server_mcp_settings = @import("server_mcp_settings.zig");
@@ -108,6 +110,8 @@ pub const Replies = struct {
     presets: []const core_tools.Preset,
     environments: ?*SessionEnvironments,
     bash_home: ?[]const u8,
+    /// Numbers each request replay, so two replays of one Operation take separate scratch files.
+    replays: u64 = 0,
 
     fn fenceIfStoreFailed(self: *Replies, phase: []const u8, err: anyerror) void {
         if (self.store.isFenced()) self.lifecycle.fenceDispatch(phase, err);
@@ -176,6 +180,7 @@ pub const Replies = struct {
             .public_parts => |*command| try Replies.replyPublicParts(self, reply, command, number),
             .public_part_content => |*command| try Replies.replyPublicPartContent(self, reply, command),
             .activity_content => |*command| try Replies.replyActivityContent(self, reply, command),
+            .model_request => |*command| try Replies.replyModelRequest(self, reply, command),
             .skill_suggestions => |*command| try Replies.replySkillSuggestions(self, reply, command),
             .model_list => |*model_request| try Replies.replyModelList(self, reply, model_request),
             .tools_reload => |*reload| try Replies.replyToolsReload(self, reply, reload),
@@ -553,6 +558,46 @@ pub const Replies = struct {
             else => return Replies.refuseRead(self, fd, "activity content", err),
         };
         try Replies.deliverPublicContent(self, fd, location, 0, true);
+    }
+
+    noinline fn replyModelRequest(self: *Replies, fd: *Reply, command: *const protocol.ReadModelRequest) !void {
+        const binding = self.store.replayBinding(command.session.slice(), command.operation) catch |err| switch (err) {
+            error.ContentNotFound => return refuse(fd, 409, .activity_unavailable, "OperationNotFound"),
+            else => return Replies.refuseRead(self, fd, "model request", err),
+        };
+        const preparation = try self.allocator.create(model_adapter.Preparation);
+        defer self.allocator.destroy(preparation);
+        self.replays += 1;
+        preparation.page.openReplay(binding, self.replays);
+        const budget = self.retention.sharedBudget().narrowed(server_host.scratch_limit_bytes);
+        var retained: ?named_scratch.Owner = null;
+        preparation.init(self.io, self.lease.paths.scratch.slice(), budget, self.served, null, .{}, &retained) catch |err| {
+            if (retained) |*owner| _ = owner.reclaim(self.lease.paths.scratch.slice()) catch {};
+            return Replies.refuseRead(self, fd, "model request", err);
+        };
+        // Each step reads one Store page, so live work keeps its turn on the Store between steps.
+        while (true) {
+            var progress = preparation.advance(1 << 20, 1024);
+            while (progress == .read) {
+                self.store.readRequestPage(&preparation.page) catch |err| {
+                    progress = .{ .failed = err };
+                    break;
+                };
+                progress = preparation.proceed();
+            }
+            switch (progress) {
+                .read => unreachable,
+                .pending => {},
+                .failed => |err| {
+                    preparation.cancel();
+                    return Replies.refuseRead(self, fd, "model request", err);
+                },
+                .prepared => |request| {
+                    _ = try fd.start(.{ .scratch = .{ .file = request.file, .length = request.length, .charged = request.charged, .budget = budget } }, .{});
+                    return;
+                },
+            }
+        }
     }
 
     noinline fn replySkillSuggestions(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "skill_suggestions")) !void {

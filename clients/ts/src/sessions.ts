@@ -281,6 +281,16 @@ export class Session {
 		return readContentBytes(this.#link, this.id, entry, options);
 	}
 
+	/**
+	 * The JSON body a finished model call sent to its provider on its last attempt, rebuilt byte for byte.
+	 * `operation` is a `model_call` entry's `operation`. Rejects with `OperationNotFound` for another Session's or an unfinished call.
+	 */
+	readModelRequest(operation: string): Promise<Buffer> {
+		return this.#link.exchange("/v1/model-request", (store) => JSON.stringify({
+			version: WIRE_VERSION, kind: "model_request", store, session: this.id, operation,
+		} satisfies Schemas["ModelRequestRequest"]), undefined, { max: 1024 * 1024 * 1024 });
+	}
+
 	/** The exact bytes of one part of a parts entry; rejects with `TypeError` for an entry whose content is not parts, unavailable included. */
 	async readPart(entry: { content: AvailableContent | null }, ordinal: number): Promise<Buffer> {
 		if (entry.content?.type !== "parts") throw new TypeError("entry content is not parts");

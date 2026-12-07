@@ -1516,6 +1516,7 @@ const Route = enum {
     activity_page,
     activity_search,
     activity_content,
+    model_request,
     public_parts,
     public_part_content,
     skill_suggestions,
@@ -1648,6 +1649,8 @@ const HeaderReader = struct {
             .activity_page
         else if (std.mem.eql(u8, path, "/v1/activity-content"))
             .activity_content
+        else if (std.mem.eql(u8, path, "/v1/model-request"))
+            .model_request
         else if (std.mem.eql(u8, path, "/v1/public-parts"))
             .public_parts
         else if (std.mem.eql(u8, path, "/v1/public-part-content"))
