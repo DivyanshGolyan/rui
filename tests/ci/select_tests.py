@@ -1182,7 +1182,9 @@ EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                    # host_process.py is imported by too many fixtures to select them; its own contract runs here.
                    "host-process-test": (I + "host_process.py",),
                    "measurement-check": tuple(f"{QUALIFICATION_ROOT}*{suffix}" for suffix in QUALIFICATION_GO)}
-STATEMENT_TABLE_TARGETS = ("test-native", "test-store", "session-list-integration")
+# session-list-integration is left out: its collect build of rui-pr-check crashes the 0.17.1 compiler (SEGV,
+# 12-07), and the product's statements outside these two (at most 53 of 1673 on 12-07) just render at comptime.
+STATEMENT_TABLE_TARGETS = ("test-native", "test-store")
 
 
 def own_patterns(target):

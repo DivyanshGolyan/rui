@@ -119,17 +119,17 @@ const MessageProjection = struct {
 };
 
 const message_replay = rsql.Read(.{
-    .sql = "SELECT m.admission_id,m.session_ref,m.content_id,content.byte_length,content.digest,content.private,content.form FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id " ++
-        "JOIN content ON content.content_id=m.content_id WHERE demand.command_key=?1",
+    .sql = "SELECT m.admission_id,m.session_ref," ++ content_domain.Field.columns("input", "m.content_id") ++ " FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id " ++
+        content_domain.Field.join("input", "m.content_id") ++ "WHERE demand.command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct {
         admission_id: rsql.Positive,
         session_ref: Bounded(session_id.max_reference_bytes),
-        content_id: rsql.Positive,
-        byte_length: u64,
-        digest: [32]u8,
-        private: bool,
-        form: u8,
+        input_ref: rsql.Positive,
+        input_length: ?u64,
+        input_digest: ?[32]u8,
+        input_private: ?bool,
+        input_form: ?u8,
     },
     .cardinality = .one,
 });
@@ -466,14 +466,20 @@ pub const SubmitMessage = struct {
         if (command.configuration != null and t.input.receipt != null and !t.receipt_found.get()) return error.CorruptStore;
         if (command.configuration != null and t.input.receipt != null) try replayedReceipt(&t.scratch.receipt, t.input.receipt orelse return error.CorruptStore);
         const row = &t.later.replay;
-        if (row.content_id.get() != existing.primary_content_id.? or !existing.target.eql(row.session_ref.slice())) return error.CorruptStore;
+        if (row.input_ref.get() != existing.primary_content_id.? or !existing.target.eql(row.session_ref.slice())) return error.CorruptStore;
         const admission_id = row.admission_id.get();
-        const metadata: content_domain.content_metadata.Row = .{ .byte_length = row.byte_length, .digest = row.digest, .private = row.private, .form = row.form };
-        const content = try content_parts.publicValue(&metadata, .{ .message = admission_id });
         const submitted = t.submittedInput();
-        const identity = submitted.identity();
-        if (row.form != @backingInt(std.meta.activeTag(submitted)) or row.byte_length != identity.length or
-            !std.mem.eql(u8, &row.digest, &identity.digest)) return error.CorruptStore;
+        // A replay of a Message whose input a database team deleted (#2371) answers with the input the
+        // command's own digest already matched: the saved command is the record that it was accepted.
+        const content = switch (try content_domain.Field.of(row, "input")) {
+            .unavailable => inputValue(submitted, admission_id),
+            .present => |found| content: {
+                const identity = submitted.identity();
+                if (found.metadata.form != @backingInt(std.meta.activeTag(submitted)) or found.metadata.byte_length != identity.length or
+                    !std.mem.eql(u8, &found.metadata.digest, &identity.digest)) return error.CorruptStore;
+                break :content try content_parts.publicValue(&found.metadata, .{ .message = admission_id });
+            },
+        };
         return t.done(.{ .accepted = .{
             .replayed = true,
             .admission_id = admission_id,
@@ -490,9 +496,13 @@ pub const SubmitMessage = struct {
     }
 
     fn acceptedInput(t: *const SubmitMessage) content_value.Value {
-        return switch (t.submittedInput()) {
+        return inputValue(t.submittedInput(), t.admission_id);
+    }
+
+    fn inputValue(submitted: input_parts.Reference, admission_id: u64) content_value.Value {
+        return switch (submitted) {
             .bytes => |identity| .{ .text = identity },
-            .parts => |identity| .{ .parts = .{ .identity = identity, .owner = .{ .message = t.admission_id } } },
+            .parts => |identity| .{ .parts = .{ .identity = identity, .owner = .{ .message = admission_id } } },
         };
     }
 
@@ -804,7 +814,7 @@ fn childEndingKey(buffer: *[idempotency_key.max_bytes]u8, turn_id: u64) []const 
 const owed_ending_facts = rsql.Read(.{
     .sql = "SELECT child.session_ref,child.workspace_key,child.next_position,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
         action_domain.ending_stop_sql ++ " FROM session_forward e JOIN turn t ON t.turn_id=e.source_id " ++
-        "JOIN session child ON child.session_ref=t.session_ref LEFT JOIN content c ON c.content_id=t.outcome_content_id WHERE e.source_id=?1 AND e.message_delivered=0 AND " ++ session_link.forwardPresent("e"),
+        "JOIN session child ON child.session_ref=t.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++ "WHERE e.source_id=?1 AND e.message_delivered=0 AND " ++ session_link.forwardPresent("e"),
     .Args = struct { turn_id: u64 },
     .Row = struct {
         child: rsql.SessionHead,
@@ -828,6 +838,8 @@ const settle_owed_ending = rsql.Write(.{
     .Args = struct { turn_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
+
+const unavailable_answer_text = "[Rui: this agent's answer is unavailable.]";
 
 fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8) []const u8 {
     return std.fmt.bufPrint(buffer, "[Rui: this agent's Turn ended without an answer: {s}.]{s}{s}", .{
@@ -858,6 +870,7 @@ pub const DeliverChildEnding = struct {
     key: []const u8 = &.{},
     outcome: TurnOutcome = undefined,
     text: []const u8 = &.{},
+    answer: turn_domain.TurnOutcome.Answer = .none,
     receiver: target_session.Result = null,
     message: content_domain.Import = undefined,
     skills: skills_domain.SavingBound = .{},
@@ -879,7 +892,13 @@ pub const DeliverChildEnding = struct {
                 var line: [outcome_code.max_report_bytes]u8 = undefined;
                 t.text = endingText(&t.input.ending.text_buffer, t.outcome.ending(found.stopped), if (report.isEmpty()) null else report.joined(&line));
                 readTarget(r, found.parent.slice(), &t.receiver);
-                t.message = if (t.outcome == .completed) .{ .length = found.byte_length orelse return error.CorruptStore, .digest = found.digest orelse return error.CorruptStore, .private = false } else .ofBytes(t.text, false);
+                t.answer = try t.outcome.answer(found.byte_length, found.digest);
+                // An answer a database team deleted (#2371) reaches the parent as a note that it is unavailable.
+                if (t.answer == .unavailable) t.text = unavailable_answer_text;
+                t.message = switch (t.answer) {
+                    .present => |answer| .{ .length = answer.length, .digest = answer.digest, .private = false },
+                    .none, .unavailable => .ofBytes(t.text, false),
+                };
                 content_domain.lookup(r, &t.message);
                 return .{ .round = .parent };
             },
@@ -888,9 +907,9 @@ pub const DeliverChildEnding = struct {
                 const parent = if (t.receiver) |*row| row else return error.CorruptStore;
                 if (parent.archive_state != .active) return finish(r);
                 const found = &t.input.ending.owed.?;
-                const content_id: u64, const content_digest: [32]u8 = switch (t.outcome) {
-                    .completed => |answer| .{ try content_parts.Saving.saveRetained(&t.message, @intCast(answer), r.faults()), found.digest orelse return error.CorruptStore },
-                    else => .{ try content_parts.Saving.saveBytes(r, &t.message, t.text, r.faults()), content_string.digest(t.text) },
+                const content_id: u64, const content_digest: [32]u8 = switch (t.answer) {
+                    .present => |answer| .{ try content_parts.Saving.saveRetained(&t.message, answer.id, r.faults()), answer.digest },
+                    .none, .unavailable => .{ try content_parts.Saving.saveBytes(r, &t.message, t.text, r.faults()), content_string.digest(t.text) },
                 };
                 const digest = sentDigest("rui/core/child_ending/v1", &content_digest);
                 const admission_id = try admitFromSession(r, &found.child, &parent.session, t.key, content_id, &digest, null, &.{ .accepted = true });

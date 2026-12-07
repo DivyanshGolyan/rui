@@ -35,8 +35,8 @@ RULE = ("read content through src/store/domain/content.zig (Field.columns, Field
 
 CONTENT_READERS = {
     "src/server_read_image.zig": 4,
-    "src/store/domain/action.zig": 10,
-    "src/store/domain/command.zig": 6,
+    "src/store/domain/action.zig": 9,
+    "src/store/domain/command.zig": 4,
     "src/store/domain/model_admission.zig": 8,
     "src/store/domain/reads.zig": 14,
 }
