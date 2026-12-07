@@ -315,7 +315,7 @@ pub const Job = struct {
         queue_cutoff: ?u64 = null,
         queued_line: ?queued_line.Shown = null,
         accepted: ?Submission.Verdict = null,
-        live: View.Live = .{},
+        calls: protocol.CallActivity = .{},
         cursor: protocol_reply.ActivityCursor = .{},
         rendering: bool = false,
         reveal_detail: bool = false,
@@ -649,7 +649,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             }
         }
         const aggregates = page.facts.aggregates orelse return error.InvalidActivityPage;
-        job.result.live = View.Live.init(aggregates.call_activity);
+        job.result.calls = aggregates.call_activity;
         job.result.queued = aggregates.queued;
         job.result.queue_cutoff = aggregates.as_of;
         const queued = aggregates.queued;

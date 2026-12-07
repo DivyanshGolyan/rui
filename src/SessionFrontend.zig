@@ -155,7 +155,7 @@ inspection: chat_core.Inspecting(Inspection) = .{ .inspected = .requests },
 panel: chat_panel.Panel = .{},
 queue: QueueHorizon = .{},
 live: struct {
-    view: View.Live = .{},
+    calls: protocol.CallActivity = .{},
     work: protocol.SessionWork = .{},
 } = .{},
 new_below: usize = 0,
@@ -1570,7 +1570,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .footer_focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null,
         .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
         .activity = .{
-            .live = self.live.view,
+            .live = View.Live.init(self.live.calls),
             .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
             .queued = self.queue.waiting(presentation.durable),
             .local_queued = local_waiting,
@@ -4177,7 +4177,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             self.tool_rows = rows.*;
             try self.toolsEvent(.rows);
         }
-        self.live.view = adopted.live;
+        self.live.calls = adopted.calls;
         const cursor = adopted.cursor;
         self.reading.opening.on(.{ .landed = read });
         self.after_upgrade.update(.read_landed);
@@ -8144,9 +8144,9 @@ test "App Session shows one tail row above the input: while the model thinks, ca
     defer fixture.deinit();
     const self = fixture.self;
     const running = [_]View.Live.Entry{ ChromeFixture.call(7, 1, "Read src/overview_view.zig"), ChromeFixture.call(7, 2, "Run zig build test"), ChromeFixture.call(7, 3, "Read docs/using-rui.md") };
-    for (running, 0..) |entry, index| self.live.view.entries[index] = entry;
-    self.live.view.count = running.len;
-    self.live.view.total = 5;
+    for (running, 0..) |entry, index| self.live.calls.entries[index] = entry;
+    self.live.calls.count = running.len;
+    self.live.calls.total = 5;
     self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 - 12 } };
     self.live.work.actions.stop = true;
     const shown = try fixture.rows();
@@ -8160,7 +8160,7 @@ test "App Session shows one tail row above the input: while the model thinks, ca
     var waiting: usize = 0;
     for (shown) |line| waiting += @intFromBool(std.mem.startsWith(u8, line, "◝ Thinking"));
     try std.testing.expectEqual(@as(usize, 1), waiting);
-    self.live.view = .{};
+    self.live.calls = .{};
     self.live.work.state = .{ .idle = .{ .since = 0 } };
     self.live.work.actions.stop = false;
     const idle = try fixture.rows();
@@ -8173,9 +8173,9 @@ test "App Session tail click opens its batch group and a click on the group clos
     defer fixture.deinit();
     const self = fixture.self;
     const calls = [_]View.Live.Entry{ ChromeFixture.call(9, 1, "Grep other"), ChromeFixture.call(7, 2, "Read a.zig"), ChromeFixture.call(7, 3, "Read b.zig") };
-    for (calls, 0..) |entry, index| self.live.view.entries[index] = entry;
-    self.live.view.count = calls.len;
-    self.live.view.total = calls.len;
+    for (calls, 0..) |entry, index| self.live.calls.entries[index] = entry;
+    self.live.calls.count = calls.len;
+    self.live.calls.total = calls.len;
     const Rows = struct {
         fn has(shown: *const [24][]const u8, text: []const u8) bool {
             for (shown) |line| if (std.mem.indexOf(u8, line, text) != null) return true;
