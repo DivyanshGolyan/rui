@@ -74,6 +74,7 @@ test "model_call derives frozen model and usage from the resolved Operation" {
             try std.testing.expectEqual(admission, item.position);
             try std.testing.expectEqual(@as(u64, 0), item.ordinal);
             const call = item.value.model_call;
+            try std.testing.expectEqual(binding.operation_id, call.operation);
             try std.testing.expectEqualStrings("model-a", call.model.slice());
             try std.testing.expectEqualStrings("served-model", call.served_model.?.slice());
             try std.testing.expectEqual(@as(?u64, 100), call.input_tokens);
