@@ -967,8 +967,8 @@ pub noinline fn serve(
         return err;
     };
     // Tests may hold every call (a ceiling of 0) to queue work; descriptors are still sized for one call.
-    const active_capacity = if (limits.test_call_ceiling) |ceiling| @min(ceiling, fitted_calls) else fitted_calls;
-    const descriptor_requirement = try hostDescriptors(descriptor_observation, @max(active_capacity, 1), line_capacity, served, http_servers, stdio_servers);
+    const call_ceiling = if (limits.test_call_ceiling) |ceiling| @min(ceiling, fitted_calls) else fitted_calls;
+    const descriptor_requirement = try hostDescriptors(descriptor_observation, @max(call_ceiling, 1), line_capacity, served, http_servers, stdio_servers);
     const intake_capacity = product_defaults.intake_capacity;
     var descriptor_limit_buffer: [32]u8 = undefined;
     const descriptor_limit_text = try std.fmt.bufPrint(&descriptor_limit_buffer, "{d}", .{descriptor_observation.soft_limit});
@@ -996,7 +996,7 @@ pub noinline fn serve(
     };
     defer if (diagnostics) |*writer| writer.close();
     if (diagnostics) |*writer| writer.record("begin", "lease_acquired");
-    if (diagnostics) |*writer| try recordCapacity(writer, active_capacity, descriptor_requirement.total, descriptor_limit_text);
+    if (diagnostics) |*writer| try recordCapacity(writer, call_ceiling, descriptor_requirement.total, descriptor_limit_text);
     var startup_failure: []const u8 = "startup_error";
     errdefer if (diagnostics) |*writer| writer.record("failed", startup_failure);
     const mcp_relist = try allocator.create(server_mcp_relist.Relist);
@@ -1019,7 +1019,7 @@ pub noinline fn serve(
         storage,
         lease,
         endpoint,
-        active_capacity,
+        call_ceiling,
         limits,
         tuning.hooks,
         served,
@@ -1094,7 +1094,7 @@ fn serveOpened(
     storage: *store_module.Store,
     lease: *platform.StoreLease,
     endpoint: *host_endpoint.Endpoint,
-    active_capacity: usize,
+    call_ceiling: usize,
     limits: Limits,
     hooks: Hooks,
     served: *const providers.Providers,
@@ -1160,7 +1160,7 @@ fn serveOpened(
     defer if (comptime test_pause.enabled) {
         if (pause_adapter) |adapter| adapter.stop();
     };
-    try execution_state.initGrowing(active_capacity, mcp_relist, &lifecycle, &scratch_used, storage);
+    try execution_state.initGrowing(call_ceiling, mcp_relist, &lifecycle, &scratch_used, storage);
     defer execution_state.deinit(storage);
     try probes.openObservation();
     defer probes.closeObservation();
@@ -1259,7 +1259,7 @@ fn serveOpened(
         execution_thread.join();
         if (comptime test_pause.enabled) pause_owner.close();
     }
-    try writeReadiness(&lease.paths, instance, active_capacity, intake_capacity, descriptor_requirement, descriptor_limit_text, retention_entries.len, served.any());
+    try writeReadiness(&lease.paths, instance, call_ceiling, intake_capacity, descriptor_requirement, descriptor_limit_text, retention_entries.len, served.any());
     stderr.release();
     readiness_owned.* = false;
     if (diagnostic_open_error) |err|
@@ -1281,10 +1281,10 @@ fn finishServing(storage: *const store_module.Store, failure: *?start_report.Fai
     return result;
 }
 
-noinline fn recordCapacity(writer: *HostDiagnostics, active_capacity: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
+noinline fn recordCapacity(writer: *HostDiagnostics, call_ceiling: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
     var detail: [256]u8 = undefined;
-    writer.record("capacity", try std.fmt.bufPrint(&detail, "active_capacity={d} ordinary_intake={d} descriptor_requirement={d} descriptor_limit={s}", .{
-        active_capacity,        product_defaults.intake_capacity,
+    writer.record("capacity", try std.fmt.bufPrint(&detail, "call_ceiling={d} ordinary_intake={d} descriptor_requirement={d} descriptor_limit={s}", .{
+        call_ceiling,        product_defaults.intake_capacity,
         descriptor_requirement, descriptor_limit_text,
     }));
 }
@@ -1448,7 +1448,7 @@ noinline fn reportWrongStoreVersion(store_path: []const u8, found_schema_version
 noinline fn writeReadiness(
     paths: *const platform.Paths,
     instance: protocol.InstanceId,
-    active_capacity: usize,
+    call_ceiling: usize,
     intake_capacity: usize,
     descriptor_requirement: usize,
     descriptor_limit_text: []const u8,
@@ -1457,11 +1457,11 @@ noinline fn writeReadiness(
 ) !void {
     var ready: protocol.DiagnosticBuffer = .{};
     const instance_hex = std.fmt.bytesToHex(instance, .lower);
-    try ready.appendFmt("ready instance={s} store={s} socket={s} active_capacity={d} intake_capacity={d} descriptor_requirement={d} descriptor_limit={s} custody_record_bytes={d} execution_slot_bytes={d} model_preparation_bytes={d} scratch_limit_bytes={d} retention_entry_bytes={d} retention_capacity={d} bash_execution=enabled execution={s}", .{
+    try ready.appendFmt("ready instance={s} store={s} socket={s} call_ceiling={d} intake_capacity={d} descriptor_requirement={d} descriptor_limit={s} custody_record_bytes={d} execution_slot_bytes={d} model_preparation_bytes={d} scratch_limit_bytes={d} retention_entry_bytes={d} retention_capacity={d} bash_execution=enabled execution={s}", .{
         &instance_hex,
         paths.store_identity.slice(),
         paths.socket.slice(),
-        active_capacity,
+        call_ceiling,
         intake_capacity,
         descriptor_requirement,
         descriptor_limit_text,
@@ -3705,7 +3705,7 @@ test "MySQL Host readiness reports doublewrite OFF while SQLite stays unchanged"
     const protocol_reply = @import("protocol_reply.zig");
     var response: protocol.ResponseBuffer = .{};
     const id = "0123456789abcdef0123456789abcdef";
-    var info: host_reply.HostInfo = .{ .store = id, .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1792918800, .custody_occupied = 0, .paused = false, .connections = &.{}, .doublewrite = "OFF", .settings_digest = null };
+    var info: host_reply.HostInfo = .{ .store = id, .instance = @splat(1), .call_ceiling = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1792918800, .custody_occupied = 0, .paused = false, .connections = &.{}, .doublewrite = "OFF", .settings_digest = null };
     try response.render(host_reply.renderHostInfo, .{info});
     const status = try protocol_reply.parseHostInfo(response.slice(), id);
     try std.testing.expectEqualStrings("OFF", status.ready.innodb_doublewrite.?.slice());

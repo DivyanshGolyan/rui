@@ -2142,7 +2142,7 @@ test "Host information has one schema with an omittable bounded diagnostic" {
             try response.render(host_reply.renderHostInfo, .{host_reply.HostInfo{
                 .store = selector,
                 .instance = @splat(1),
-                .active_capacity = 2,
+                .call_ceiling = 2,
                 .intake_capacity = 100,
                 .descriptor_soft_limit = 1024,
                 .started_at = 1792918800,
@@ -2165,7 +2165,7 @@ test "Host information has one schema with an omittable bounded diagnostic" {
     try digested.render(host_reply.renderHostInfo, .{host_reply.HostInfo{
         .store = "/sqlite",
         .instance = @splat(1),
-        .active_capacity = 2,
+        .call_ceiling = 2,
         .intake_capacity = 100,
         .descriptor_soft_limit = 1024,
         .started_at = 1792918800,

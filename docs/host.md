@@ -91,7 +91,7 @@ A Host holds 32 live lines open at once by default.
 `rui host start --set interface.lineCapacity=N` sets the count from 1 to 4096 and is kept the same way.
 A background line (`X-Rui-Line-Use: background`) is refused with `line_capacity_exhausted` (HTTP 503) once the free slots are down to a quarter of the count, so the last quarter stays open for interactive lines.
 
-`host status` reports the ceiling as `active_capacity`, the most executions the Host runs at once, the slots in use as `custody_occupied` (running work and cleanup that still holds a slot), and the Unix second the Host started as `started_at`.
+`host status` reports the ceiling as `call_ceiling`, the most executions the Host runs at once, the slots in use as `custody_occupied` (running work and cleanup that still holds a slot), and the Unix second the Host started as `started_at`.
 
 The Host raises its open-file soft limit as far as the hard limit allows.
 If that is still too low, the Host accepts fewer simultaneous client requests but keeps all 100 executions.

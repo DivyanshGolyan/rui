@@ -215,9 +215,9 @@ def status(store, env):
 def instance(output, capacity=None):
     assert output["status"] == "ready", output
     if capacity is None:
-        assert int(output["active_capacity"]) >= 1, output
+        assert int(output["call_ceiling"]) >= 1, output
     else:
-        assert output["active_capacity"] == str(capacity), output
+        assert output["call_ceiling"] == str(capacity), output
     assert re.fullmatch(r"[0-9a-f]{32}", output["instance"]), output
     return output["instance"]
 
@@ -329,7 +329,7 @@ def startup_limits(root, env):
             limit = int(reported["descriptor_limit"])
             assert limit >= minimum and (hard is None or limit == hard), reported
             calls = 1 + (limit - minimum) // 5
-            assert reported["active_capacity"] == str(calls), (calls, reported)
+            assert reported["call_ceiling"] == str(calls), (calls, reported)
             capacity = int(reported["intake_capacity"])
             assert capacity == INTAKE, reported
             records = list((store / "diagnostics").glob("*.jsonl"))
@@ -839,7 +839,7 @@ def frozen_settings_launches(root, env):
                 else:
                     assert not checkpoint.exists(), "a one-off settings source became the recovery checkpoint"
                 observed = status(directory, selected_env)
-                assert instance(observed, int(ready["active_capacity"])) == ready["instance"]
+                assert instance(observed, int(ready["call_ceiling"])) == ready["instance"]
                 assert host_process.capability_routes(observed["capabilities"]) == expected, observed
                 assert (directory / "rui.sqlite3").is_file()
                 checked += 1
@@ -884,7 +884,7 @@ def frozen_settings_launches(root, env):
             assert checkpoint.read_bytes() == record
             source.write_bytes(admitted)
             observed = status(directory, selected_env)
-            assert instance(observed, int(ready["active_capacity"])) == ready["instance"] and observed["store"] == str(data_a.resolve()), observed
+            assert instance(observed, int(ready["call_ceiling"])) == ready["instance"] and observed["store"] == str(data_a.resolve()), observed
             assert not data_b.exists(), "unadmitted B created a Store"
             checked += 1
         finally:
@@ -1323,7 +1323,7 @@ def contended_starters(root, env):
             if outcome != "absent":
                 winner, ready = start_ready_process(
                     [RUI, "host", "serve", "--store", store, "--set", "providers={}"],
-                    env=env, required_fields={"active_capacity": None})
+                    env=env, required_fields={"call_ceiling": None})
                 winning_instance = instance(status(store, env))
                 if outcome == "dies":
                     stop_process(winner)
@@ -1463,7 +1463,7 @@ def main():
         held_store = root / "held-store"
         held, _ = start_ready_process(
             [RUI, "host", "serve", "--store", held_store, "--set", "execution.paused=true"],
-            required_fields={"active_capacity": None},
+            required_fields={"call_ceiling": None},
         )
         try:
             first = status(held_store, env)
@@ -1522,7 +1522,7 @@ def main():
         try:
             sized = run_start(sized_store, env)
             assert sized.returncode == 0, sized.stderr
-            assert int(json.loads(sized.stdout)["active_capacity"]) >= 1, sized.stdout
+            assert int(json.loads(sized.stdout)["call_ceiling"]) >= 1, sized.stdout
             assert instance(json.loads(sized.stdout)) == instance(status(sized_store, env))
             assert len(wait_for_processes(sized_store, 1)) == 1
         finally:
@@ -1645,7 +1645,7 @@ def main():
         default_store = root / "default-capacity-serve"
         served, _ = start_ready_process(
             ["sh", "-c", 'ulimit -Sn 256; exec "$@"', "rui-soft-256", RUI, "host", "serve", "--store", default_store],
-            env=clean_env, required_fields={"active_capacity": None, "intake_capacity": str(INTAKE)},
+            env=clean_env, required_fields={"call_ceiling": None, "intake_capacity": str(INTAKE)},
         )
         stop_process(served)
 

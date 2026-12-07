@@ -275,7 +275,7 @@ pub const HostStatus = union(enum) {
     ready: struct {
         store: protocol.Bounded(protocol.max_store_bytes),
         instance: protocol.InstanceId,
-        active_capacity: usize,
+        call_ceiling: usize,
         intake_capacity: usize = 100,
         descriptor_limit: ?usize = null,
         started_at: u64,
@@ -439,13 +439,13 @@ fn parseHostInfoFacts(body: []const u8, store: []const u8) !HostInfoFacts {
         !std.mem.eql(u8, info.store, store))
         return error.InvalidHostInfo;
     const finite_limit: ?[]const u8 = if (std.mem.eql(u8, info.descriptor_limit, "unlimited")) null else info.descriptor_limit;
-    for ([_]?[]const u8{ info.active_capacity, info.intake_capacity, finite_limit, info.started_at, info.custody_occupied }) |field| {
+    for ([_]?[]const u8{ info.call_ceiling, info.intake_capacity, finite_limit, info.started_at, info.custody_occupied }) |field| {
         const text = field orelse continue;
         if (text.len == 0 or text.len > 20 or (text.len > 1 and text[0] == '0')) return error.InvalidHostInfo;
         for (text) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidHostInfo;
     }
     const instance = protocol.parseInstanceId(info.instance) catch return error.InvalidHostInfo;
-    const capacity = std.fmt.parseInt(usize, info.active_capacity, 10) catch return error.InvalidHostInfo;
+    const capacity = std.fmt.parseInt(usize, info.call_ceiling, 10) catch return error.InvalidHostInfo;
     const intake_capacity = std.fmt.parseInt(usize, info.intake_capacity, 10) catch return error.InvalidHostInfo;
     if (intake_capacity < 10 or intake_capacity > 100) return error.InvalidHostInfo;
     const descriptor_limit = if (finite_limit) |text| std.fmt.parseInt(usize, text, 10) catch return error.InvalidHostInfo else null;
@@ -471,7 +471,7 @@ fn parseHostInfoFacts(body: []const u8, store: []const u8) !HostInfoFacts {
     return .{
         .store = identity,
         .instance = instance,
-        .active_capacity = capacity,
+        .call_ceiling = capacity,
         .intake_capacity = intake_capacity,
         .descriptor_limit = descriptor_limit,
         .started_at = started_at,
@@ -492,7 +492,7 @@ test "Host information parses omitted and bounded string diagnostics with one se
         var info: host_reply.HostInfo = .{
             .store = selector,
             .instance = @splat(1),
-            .active_capacity = 2,
+            .call_ceiling = 2,
             .intake_capacity = 100,
             .descriptor_soft_limit = 1024,
             .started_at = 1792918800,
@@ -530,7 +530,7 @@ test "Host information parses the settings digest only as 64 lowercase hex chara
     var info: host_reply.HostInfo = .{
         .store = "/sqlite",
         .instance = @splat(1),
-        .active_capacity = 2,
+        .call_ceiling = 2,
         .intake_capacity = 100,
         .descriptor_soft_limit = 1024,
         .started_at = 1792918800,
@@ -557,10 +557,10 @@ test "Host information parses the settings digest only as 64 lowercase hex chara
 }
 
 test "Host information is bounded and rejects ambiguous identities and capacity" {
-    const golden = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"started_at\":\"1792918800\",\"custody_occupied\":\"17\",\"paused\":true,\"capabilities\":{\"bash\":true,\"connections\":[]}}";
+    const golden = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"call_ceiling\":\"17\",\"started_at\":\"1792918800\",\"custody_occupied\":\"17\",\"paused\":true,\"capabilities\":{\"bash\":true,\"connections\":[]}}";
     const result = try parseHostInfo(golden, "/one");
     try std.testing.expect(result.ready.store.eql("/one"));
-    try std.testing.expectEqual(@as(usize, 17), result.ready.active_capacity);
+    try std.testing.expectEqual(@as(usize, 17), result.ready.call_ceiling);
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &result.ready.instance);
     try std.testing.expect(result.ready.capabilities.bash);
     try std.testing.expectEqual(protocol.Route.unserved, result.ready.capabilities.connections.route("codex"));
@@ -587,15 +587,15 @@ test "Host information is bounded and rejects ambiguous identities and capacity"
     }
     try std.testing.expectError(error.InvalidHostInfo, parseHostInfo(golden, "/other"));
     try std.testing.expectError(error.InvalidHostInfo, parseHostInfo(
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0F\",\"active_capacity\":\"17\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"bash\":true,\"connections\":[]}}",
+        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0F\",\"call_ceiling\":\"17\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"bash\":true,\"connections\":[]}}",
         "/one",
     ));
     try std.testing.expectError(error.InvalidHostInfo, parseHostInfo(
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"bash\":true,\"connections\":[]}}",
+        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"call_ceiling\":\"\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"bash\":true,\"connections\":[]}}",
         "/one",
     ));
     try std.testing.expectError(error.InvalidHostInfo, parseHostInfo(
-        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"01\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"bash\":true,\"connections\":[]}}",
+        "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"call_ceiling\":\"01\",\"started_at\":\"1792918800\",\"custody_occupied\":\"0\",\"paused\":false,\"capabilities\":{\"bash\":true,\"connections\":[]}}",
         "/one",
     ));
     for ([_][]const u8{ "intake_capacity", "descriptor_limit" }) |field| {
@@ -624,7 +624,7 @@ test "Host information is bounded and rejects ambiguous identities and capacity"
     }
 }
 
-const host_info_fields_after_version = ",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":\"256\",\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"capabilities\":{\"bash\":true,\"connections\":[{\"name\":\"codex\",\"label\":\"ChatGPT (device code)\",\"route\":\"endpoint\"}]}}";
+const host_info_fields_after_version = ",\"type\":\"host_info\",\"store\":\"/one\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"call_ceiling\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":\"256\",\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"capabilities\":{\"bash\":true,\"connections\":[{\"name\":\"codex\",\"label\":\"ChatGPT (device code)\",\"route\":\"endpoint\"}]}}";
 const current_host_info = "{\"version\":\"" ++ protocol.wire_version ++ "\"" ++ host_info_fields_after_version;
 
 test "Host information requires complete current-wire facts" {
@@ -632,7 +632,7 @@ test "Host information requires complete current-wire facts" {
     try std.testing.expectEqual(protocol.Route.endpoint, facts.capabilities.connections.route("codex"));
     try std.testing.expectEqual(@as(usize, 1), facts.capabilities.connections.len);
     try std.testing.expect(facts.store.eql("/one"));
-    try std.testing.expectEqual(@as(usize, 17), facts.active_capacity);
+    try std.testing.expectEqual(@as(usize, 17), facts.call_ceiling);
     try std.testing.expectEqual(@as(usize, 10), facts.intake_capacity);
     try std.testing.expectEqual(@as(?usize, 256), facts.descriptor_limit);
     try std.testing.expectEqual(@as(usize, 3), facts.custody_occupied);
@@ -667,7 +667,7 @@ test "Host information requires complete current-wire facts" {
         .{ .from = "\"paused\":true,", .to = "", .failure = error.MissingField },
         .{ .from = "\"paused\":true", .to = "\"paused\":true,\"unknown\":false", .failure = error.UnknownField },
         .{ .from = "000102030405060708090a0b0c0d0e0f", .to = "000102030405060708090a0b0c0d0e0F", .failure = error.InvalidHostInfo },
-        .{ .from = "\"active_capacity\":\"17\"", .to = "\"active_capacity\":\"017\"", .failure = error.InvalidHostInfo },
+        .{ .from = "\"call_ceiling\":\"17\"", .to = "\"call_ceiling\":\"017\"", .failure = error.InvalidHostInfo },
         .{ .from = "\"intake_capacity\":\"10\"", .to = "\"intake_capacity\":\"9\"", .failure = error.InvalidHostInfo },
         .{ .from = "\"descriptor_limit\":\"256\"", .to = "\"descriptor_limit\":\"+256\"", .failure = error.InvalidHostInfo },
         .{ .from = "\"started_at\":\"1792918800\"", .to = "\"started_at\":\"0\"", .failure = error.InvalidHostInfo },
@@ -5412,7 +5412,7 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
     entries[1] = .{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true };
     const week: protocol.UsageWindow = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 };
     const readings = [_]protocol.UsageFact{ .{ .reading = .{ .observed_at = 1795745356, .primary = week, .secondary = .{ .used_percent = 100, .minutes = 300, .reset_at = null } } }, .{} };
-    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .call_ceiling = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
     var response: protocol.ResponseBuffer = .{};
     try response.render(host_reply.renderHostInfo, .{info});
     const facts = (try parseHostInfo(response.slice(), "/sqlite")).ready;
@@ -5439,7 +5439,7 @@ test "ACC-2 host info carries each connection's account email to the client's fa
     const longest = &(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*);
     var accounts = [_]protocol.UsageFact{ .{}, .{} };
     try accounts[0].account.set(longest);
-    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &accounts, .doublewrite = null, .settings_digest = null };
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .call_ceiling = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &accounts, .doublewrite = null, .settings_digest = null };
     var response: protocol.ResponseBuffer = .{};
     try response.render(host_reply.renderHostInfo, .{info});
     const good = response.slice();
@@ -5462,7 +5462,7 @@ test "CM-68 a host info reply whose usage numbers are not in the Host's own form
     var entries: [1]provider_route.Entry = undefined;
     entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
     const readings = [_]protocol.UsageFact{.{ .reading = .{ .observed_at = 1795745356, .primary = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 }, .secondary = null } }};
-    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
+    const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .call_ceiling = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
     var response: protocol.ResponseBuffer = .{};
     try response.render(host_reply.renderHostInfo, .{info});
     const good = response.slice();
@@ -5508,7 +5508,7 @@ test "CM-68 every used percent a Host admits is shown in a form its own client r
     };
     for (cases) |case| {
         const readings = [_]protocol.UsageFact{.{ .reading = .{ .observed_at = 1, .primary = .{ .used_percent = case.used, .minutes = 60, .reset_at = null }, .secondary = null } }};
-        const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
+        const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .call_ceiling = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
         var response: protocol.ResponseBuffer = .{};
         try response.render(host_reply.renderHostInfo, .{info});
         const facts = (try parseHostInfo(response.slice(), "/sqlite")).ready;

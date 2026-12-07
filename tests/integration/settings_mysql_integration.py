@@ -73,7 +73,7 @@ def main():
             raise AssertionError(f"the Host exited {child.returncode} before it answered Host info: stdout={out!r} stderr={err!r}")
         info = frame_host.host_info(sock, "")
         assert re.fullmatch("[0-9a-f]{32}", info["store"]), "readiness did not report a Store id"
-        assert int(info["active_capacity"]) >= 1, info
+        assert int(info["call_ceiling"]) >= 1, info
         assert info["innodb_doublewrite"] == sql("SELECT @@global.innodb_doublewrite")
         assert not (runtime / "host.lock").exists(), "MySQL must not use a filesystem Store lock"
         return info["store"]

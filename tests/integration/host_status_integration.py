@@ -87,7 +87,7 @@ def prove_fragmented_request():
 def start(store, capacity, *options):
     return start_ready_process(
         [RUI, "host", "serve", "--store", store, "--test-call-ceiling", str(capacity), *options],
-        required_fields={"active_capacity": str(capacity)},
+        required_fields={"call_ceiling": str(capacity)},
         observations="status" if "--test-phase-trace" in options else None,
     )
 
@@ -369,7 +369,7 @@ def mysql_host_info():
             diagnostic = info["innodb_doublewrite"]
             assert isinstance(diagnostic, str) and len(diagnostic.encode()) <= 32, info
             assert diagnostic == sql("SELECT @@global.innodb_doublewrite"), info
-            assert set(info) == {"version", "type", "store", "instance", "active_capacity", "intake_capacity",
+            assert set(info) == {"version", "type", "store", "instance", "call_ceiling", "intake_capacity",
                                  "descriptor_limit", "started_at", "custody_occupied", "paused", "capabilities", "innodb_doublewrite"}, info
             assert info["type"] == "host_info" and info["version"] == host_process.WIRE_VERSION, info
             print(f"MySQL host-info passed: opaque selector, bounded non-null diagnostic={diagnostic}")
@@ -560,10 +560,10 @@ def main():
                         stale.chmod(0o600)
             noncanonical = json.dumps({
                 "version": host_process.WIRE_VERSION, "type": "host_info", "store": str(store.resolve()),
-                "instance": "0" * 32, "active_capacity": "01", "started_at": "1792918800", "custody_occupied": "1",
+                "instance": "0" * 32, "call_ceiling": "01", "started_at": "1792918800", "custody_occupied": "1",
                 "paused": False, "capabilities": {"bash": True, "connections": []},
             }).encode()
-            valid_body = noncanonical.replace(b'"active_capacity": "01"', b'"active_capacity": "1"')
+            valid_body = noncanonical.replace(b'"call_ceiling": "01"', b'"call_ceiling": "1"')
             ambiguous_bodies = (
                 valid_body.replace(b'"store": ', b'"store": "/wrong", "store": ', 1),
                 valid_body.replace(b'"bash": true', b'"bash": false, "bash": true'),
@@ -684,7 +684,7 @@ def main():
             selected = exchange("host_info", lambda: cli_status(home))
             assert selected == {
                 "version": host_process.WIRE_VERSION, "type": "host_status", "status": "ready", "store": str(store.resolve()),
-                "instance": match.group(1), "active_capacity": "3", "intake_capacity": "100",
+                "instance": match.group(1), "call_ceiling": "3", "intake_capacity": "100",
                 "descriptor_limit": fields["descriptor_limit"], "started_at": started_at, "custody_occupied": "0",
                 "paused": False, "capabilities": {"bash": True, "connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device"}]},
                 "diagnostics": f"{store.resolve()}/diagnostics",
@@ -702,7 +702,7 @@ def main():
             assert "innodb_doublewrite" not in json.loads(body), body
             assert json.loads(body) == {
                 "version": host_process.WIRE_VERSION, "type": "host_info", "store": str(store.resolve()),
-                "instance": match.group(1), "active_capacity": "3",
+                "instance": match.group(1), "call_ceiling": "3",
                 "intake_capacity": "100", "descriptor_limit": fields["descriptor_limit"],
                 "started_at": started_at, "custody_occupied": "0", "paused": False,
                 "capabilities": {"bash": True, "connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device", "account": None, "usage": None}]},
@@ -749,7 +749,7 @@ def main():
             assert int(match_second.group(2)) >= int(started_at), (first_status, second_status)
             selected = exchange("host_info", lambda: cli_status(home))
             assert selected["status"] == "ready" and selected["store"] == str(store.resolve()), selected
-            assert selected["active_capacity"] == "7", selected
+            assert selected["call_ceiling"] == "7", selected
             assert selected["capabilities"] == {"bash": True, "connections": []}, selected
             assert selected["instance"] == match_second.group(1), selected
             assert match_second.group(1) != match.group(1), "replacement reused instance identity"

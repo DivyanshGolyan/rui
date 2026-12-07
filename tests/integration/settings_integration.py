@@ -141,7 +141,7 @@ def source_modes(root, good):
         path = runtime / "rui.sock"
         wait_for_host(path, target, process)
         info = host_info(path, target)
-        assert (info["active_capacity"] == "3") if source == "file" else (int(info["active_capacity"]) >= 1), info
+        assert (info["call_ceiling"] == "3") if source == "file" else (int(info["call_ceiling"]) >= 1), info
         if source == "file":
             host_process.close_stdin(process)
         else:
@@ -399,7 +399,7 @@ def main(network, ci):
     sock = runtime / "rui.sock"
     wait_for_host(sock, store, host)
     info = host_info(sock, str(store))
-    assert int(info["active_capacity"]) >= 1, info
+    assert int(info["call_ceiling"]) >= 1, info
     assert host_process.capability_routes(info["capabilities"])["openai"] == "key_file", info
     for name, data in (os_semantics.launch_records(host.pid) or {}).items():
         assert b"sk-launch-test" not in data, name

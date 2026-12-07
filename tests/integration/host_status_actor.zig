@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
     const line = switch (status) {
         .ready => |ready| try std.fmt.bufPrint(&buffer, "ready {s} {d} {s} {s} {d} {d}\n", .{
             std.fmt.bytesToHex(ready.instance, .lower),
-            ready.active_capacity,
+            ready.call_ceiling,
             if (ready.capabilities.bash) "true" else "false",
             @tagName(ready.capabilities.connections.route("codex")),
             ready.started_at,

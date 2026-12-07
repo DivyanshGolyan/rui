@@ -780,7 +780,7 @@ def main():
                     "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
                     "--set", "providers.codex.unauthenticated=true",
             ),
-            required_fields={"active_capacity": "1", "intake_capacity": str(DEFAULTS.intake_capacity),
+            required_fields={"call_ceiling": "1", "intake_capacity": str(DEFAULTS.intake_capacity),
                              "descriptor_requirement": str(minimum)},
         )
         stop_process(shrunk)
@@ -797,7 +797,7 @@ def main():
                     "--set", "providers.codex.unauthenticated=true",
             ),
             required_fields={
-                "active_capacity": "2",
+                "call_ceiling": "2",
                 "descriptor_requirement": str(required),
                 "descriptor_limit": str(required),
             },
@@ -841,7 +841,7 @@ def main():
         )
         requirement = int(documented_fields["descriptor_requirement"])
         assert requirement <= 1024 < requirement + 5, documented_fields
-        assert int(documented_fields["active_capacity"]) >= 1, documented_fields
+        assert int(documented_fields["call_ceiling"]) >= 1, documented_fields
         stop_process(documented)
         documented = None
         prove_bash_spawn_with_full_client_population(state, required)

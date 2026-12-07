@@ -67,7 +67,7 @@ fn read(session: Session, parsed: Parsed, host: HostInfo) void {
     const settings = &session.settings;
     _ = settings.tools;
     _ = settings.provider;
-    _ = host.active_capacity;
+    _ = host.call_ceiling;
     _ = host.paused;
     _ = host.capabilities.providers;
     _ = arguments.timeout_ms;

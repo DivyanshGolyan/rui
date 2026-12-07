@@ -39,13 +39,13 @@ def catalog_unusable_proxy_run():
                     *fixture.host_arguments(store, None, call_ceiling=1),
                     *(["--set", "execution.paused=true"] if paused else []),
                     "--set", "models.catalogUrl=https://127.0.0.1:1/api.json",
-                ], env=env, required_fields={"execution": "unavailable", "active_capacity": "1"})
+                ], env=env, required_fields={"execution": "unavailable", "call_ceiling": "1"})
                 diagnostic = b"rui: models.dev catalog unavailable (HttpsProxySchemeUnsupported); the saved catalog stands\n"
                 for _ in range(3):
                     listed = h2_fixture.closed_host_request(ready["socket"], store, "model_list")
                     assert listed["connections"] == [], listed
                     info = h2_fixture.closed_host_request(ready["socket"], store, "host_info")
-                    assert info["active_capacity"] == "1", info
+                    assert info["call_ceiling"] == "1", info
                 assert host.poll() is None, host.returncode
             finally:
                 if host is not None:

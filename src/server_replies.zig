@@ -343,7 +343,7 @@ pub const Replies = struct {
         try replyJson(fd, 200, protocol.max_host_info_response_bytes, host_reply.renderHostInfo, .{host_reply.HostInfo{
             .store = self.lease.paths.store_identity.slice(),
             .instance = self.instance,
-            .active_capacity = self.execution.capacity(),
+            .call_ceiling = self.execution.capacity(),
             .intake_capacity = self.intake_capacity,
             .descriptor_soft_limit = self.descriptor_soft_limit,
             .started_at = self.started_at,

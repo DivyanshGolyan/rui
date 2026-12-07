@@ -1280,7 +1280,7 @@ export interface components {
             type: "host_info";
             store: string;
             instance: string;
-            active_capacity: components["schemas"]["Decimal"];
+            call_ceiling: components["schemas"]["Decimal"];
             intake_capacity: components["schemas"]["Decimal"];
             descriptor_limit: string;
             started_at: components["schemas"]["Decimal"];

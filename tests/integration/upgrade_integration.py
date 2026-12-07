@@ -240,7 +240,7 @@ def proof_ready(c, previous, old_host):
     assert status["status"] == "ready", status
     assert status["instance"] != previous["instance"], "old Host was not replaced"
     assert status["store"] == previous["store"]
-    assert status["active_capacity"] == previous["active_capacity"]
+    assert status["call_ceiling"] == previous["call_ceiling"]
     pid = peer_pid(c.ready["socket"])
     assert pid != old_host.pid
     assert os_semantics.process_executable(pid) == c.link.resolve(), "ready process is not selected pinned build"
@@ -402,7 +402,7 @@ def frozen_upgrade_cases(root, binary, releases):
             previous = c.status()
             old_pid = peer_pid(c.ready["socket"])
             assert started["instance"] == previous["instance"] and previous["paused"] is False, previous
-            assert int(previous["active_capacity"]) >= 1 and host_process.capability_routes(previous["capabilities"]) == none, previous
+            assert int(previous["call_ceiling"]) >= 1 and host_process.capability_routes(previous["capabilities"]) == none, previous
             assert os_semantics.process_executable(old_pid) == retained / "bin/rui"
 
             admitted_b = json.loads(json.dumps(admitted_a))
@@ -448,7 +448,7 @@ def frozen_upgrade_cases(root, binary, releases):
             current = c.status()
             for facts in (direct, current):
                 assert facts["instance"] != previous["instance"] and facts["paused"] is True, (source_kind, facts)
-                assert facts["active_capacity"] == previous["active_capacity"], "observed active capacity is projected last"
+                assert facts["call_ceiling"] == previous["call_ceiling"], "observed call ceiling is projected last"
                 assert host_process.capability_routes(facts["capabilities"]) == expected_providers, facts
                 assert facts["store"] == previous["store"], facts
             assert direct["instance"] == current["instance"]
@@ -466,7 +466,7 @@ def frozen_upgrade_cases(root, binary, releases):
                 assert "1 restarted" in next_output, next_output
                 next_status = c.status()
                 assert next_status["instance"] != current["instance"] and next_status["paused"] is False, next_status
-                assert next_status["active_capacity"] == previous["active_capacity"] and host_process.capability_routes(next_status["capabilities"]) == none, next_status
+                assert next_status["call_ceiling"] == previous["call_ceiling"] and host_process.capability_routes(next_status["capabilities"]) == none, next_status
             print(f"upgrade native: frozen {source_kind} A -> new checked B -> {mutation} C consumed B; full verification passed", flush=True)
 
 
@@ -980,7 +980,7 @@ def mysql_restart_cases(root, binary, releases):
                     current = c.status()
                     assert current["instance"] == ready["instance"] != previous["instance"], (previous, ready, current)
                     assert current["store"] == previous["store"] != str(c.store) and current["paused"] is False, current
-                    assert current["active_capacity"] == previous["active_capacity"], current
+                    assert current["call_ceiling"] == previous["call_ceiling"], current
                     assert json.loads(saved.read_text()) == changed, "B must remain installed through A readiness"
                     print("MySQL detached freeze passed: admitted source A, changed saved source B at same private interface, consumed A", flush=True)
                     continue
@@ -1038,7 +1038,7 @@ def adopted_replacement_case(root, binary, releases):
             assert old.poll() is not None and c.status()["status"] == "unavailable"
             child, ready = start_ready_process(
                 [alternate / "bin/rui", "host", "serve", "--store", c.store,
-                 "--set", "providers={}", "--test-call-ceiling", previous["active_capacity"]],
+                 "--set", "providers={}", "--test-call-ceiling", previous["call_ceiling"]],
                 env=c.env, isolate_settings=False)
             c.hosts.append(child)
             assert c.status()["instance"] == ready["instance"] != previous["instance"]
@@ -1147,7 +1147,7 @@ def restart_all_cases(root, binary, releases):
             output = c.run("host", "restart", "--all", timeout=60)
             assert "1 restarted" in output, output
             current = proof_ready(c, previous, old)
-            for field in ("active_capacity", "paused", "capabilities"):
+            for field in ("call_ceiling", "paused", "capabilities"):
                 assert current[field] == previous[field], (source, field, previous, current)
 
     with case(root, binary, releases, "restart-all-crashed") as c:

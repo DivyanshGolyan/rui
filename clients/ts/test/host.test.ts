@@ -53,7 +53,7 @@ test("connect starts a ready Host and close stops it", { skip }, async () => {
 	const before = runtimeDirs();
 	const rui = await connect(store);
 	const info = await hostInfo(rui);
-	assert.ok(Number(info.active_capacity) >= 1, info.active_capacity);
+	assert.ok(Number(info.call_ceiling) >= 1, info.call_ceiling);
 	assert.equal(info.capabilities.connections.find((entry: { name: string }) => entry.name === "openai")?.route, "key_file");
 	assert.equal(info.store, realpathSync(store));
 	assert.equal(rui.hostInfo?.innodb_doublewrite, undefined);
@@ -492,7 +492,7 @@ process.stdin.on("data", chunk => {
       if (Buffer.byteLength(input.slice(end + 4)) < length) return;
       const request = JSON.parse(input.slice(end + 4));
       if (request.store !== "" && request.store !== id) process.exit(3);
-      const body = JSON.stringify({version:${JSON.stringify(WIRE_VERSION)},type:"host_info",store:id,instance:String(attempt).padStart(32, "0"),active_capacity:"2",intake_capacity:"100",descriptor_limit:"1024",started_at:"1792918800",custody_occupied:"0",paused:false,innodb_doublewrite:"OFF",capabilities:{bash:true,providers:{codex:"unserved",openai:"key_file"}}});
+      const body = JSON.stringify({version:${JSON.stringify(WIRE_VERSION)},type:"host_info",store:id,instance:String(attempt).padStart(32, "0"),call_ceiling:"2",intake_capacity:"100",descriptor_limit:"1024",started_at:"1792918800",custody_occupied:"0",paused:false,innodb_doublewrite:"OFF",capabilities:{bash:true,providers:{codex:"unserved",openai:"key_file"}}});
       socket.end("HTTP/1.1 200 OK\r\nContent-Length: " + Buffer.byteLength(body) + "\r\n\r\n" + body);
     });
   }).listen(require("node:path").join(frame.interface.dir, "rui.sock"), () => {

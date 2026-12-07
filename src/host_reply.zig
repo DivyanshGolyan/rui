@@ -260,7 +260,7 @@ pub fn renderFullCommandObservation(
 pub const HostInfo = struct {
     store: []const u8,
     instance: protocol.InstanceId,
-    active_capacity: u64,
+    call_ceiling: u64,
     intake_capacity: u64,
     descriptor_soft_limit: ?u64,
     started_at: u64,
@@ -277,7 +277,7 @@ pub fn renderHostInfo(response: protocol.JsonOut, info: HostInfo) !void {
     var digits: [protocol.Hole.maxBytes(.decimal)]u8 = undefined;
     const limit_text = if (info.descriptor_soft_limit) |limit| std.fmt.bufPrint(&digits, "{d}", .{limit}) catch unreachable else "unlimited";
     const shape = protocol.host_info_reply;
-    try response.appendShape(shape.head, .{ info.store, info.instance, info.active_capacity, info.intake_capacity, limit_text, info.started_at, info.custody_occupied, info.paused });
+    try response.appendShape(shape.head, .{ info.store, info.instance, info.call_ceiling, info.intake_capacity, limit_text, info.started_at, info.custody_occupied, info.paused });
     if (info.doublewrite) |value| try response.appendShape(shape.doublewrite, .{value});
     if (info.settings_digest) |digest| try response.appendShape(shape.settings_digest, .{digest});
     try response.append(shape.connections_head);
@@ -499,7 +499,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
         entry.* = .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(&@as([connection.max_label_bytes]u8, @splat('L'))).?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
     }
     var host_info: protocol.ResponseBuffer = .{};
-    const worst_info: HostInfo = .{ .store = &escaped_store, .instance = @splat(0xff), .active_capacity = max, .intake_capacity = max, .descriptor_soft_limit = max, .started_at = max, .custody_occupied = max, .paused = false, .connections = &.{}, .doublewrite = null, .settings_digest = null };
+    const worst_info: HostInfo = .{ .store = &escaped_store, .instance = @splat(0xff), .call_ceiling = max, .intake_capacity = max, .descriptor_soft_limit = max, .started_at = max, .custody_occupied = max, .paused = false, .connections = &.{}, .doublewrite = null, .settings_digest = null };
     try host_info.render(renderHostInfo, .{worst_info});
     host_info.len = 0;
     var with_diagnostic = worst_info;

@@ -255,7 +255,7 @@ class RunningUpgradeTest(unittest.TestCase):
                     "capabilities": {"bash": True, "providers": {"codex": "endpoint", "openai": "unserved"}}}
         dialect = Mock()
         dialect.host_status.return_value = status, json.dumps({
-            "store": store, "instance": instance, "active_capacity": capacity, "paused": paused,
+            "store": store, "instance": instance, "call_ceiling": capacity, "paused": paused,
             "capabilities": {"bash": bash, "connections": [
                 {"name": name, "route": route} for name, route in (providers if providers is not None else
                 {"codex": "endpoint", "openai": "unserved", "chatgpt": "unserved"}).items() if route != "unserved"]},

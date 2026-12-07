@@ -146,7 +146,7 @@ def assert_running_upgrade(dialect, binary, store, seed, ready, previous, versio
     current = json.loads(shown)
     assert current["store"] == previous["store"] == str(store), shown
     assert current["instance"] != previous["instance"], "installer left the old Host running"
-    assert int(current["active_capacity"]) >= 1, (previous, current)
+    assert int(current["call_ceiling"]) >= 1, (previous, current)
     assert current["paused"] == previous["paused"], (previous, current)
     assert current["capabilities"]["bash"] == previous["capabilities"]["bash"], (previous, current)
     served = {entry["name"]: entry["route"] for entry in current["capabilities"]["connections"]}
@@ -525,7 +525,7 @@ def main():
                     assert restarted.returncode == 0, "supported upgrade must start without a fresh Store"
                     state, shown = dialect.host_status(binary, store, 5)
                     assert state == "ready", shown
-                    assert int(json.loads(shown)["active_capacity"]) >= 1, shown
+                    assert int(json.loads(shown)["call_ceiling"]) >= 1, shown
                     print(shown, flush=True)
                     if previous_format != candidate_format:
                         backup = store / "rui.backup"

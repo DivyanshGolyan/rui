@@ -959,7 +959,7 @@ pub const HostControlObservation = struct {
 pub const StatusFacts = struct {
     instance: protocol.InstanceId,
     store: protocol.Bounded(protocol.max_store_bytes) = .{},
-    active_capacity: usize,
+    call_ceiling: usize,
     settings_digest: ?@import("host_settings_handoff.zig").Digest = null,
 };
 
@@ -1000,7 +1000,7 @@ pub const ForeignHostReader = struct {
 };
 
 fn statusOf(info: protocol_reply.HostInfoFacts) StatusFacts {
-    return .{ .instance = info.instance, .store = info.store, .active_capacity = info.active_capacity, .settings_digest = info.settings_digest };
+    return .{ .instance = info.instance, .store = info.store, .call_ceiling = info.call_ceiling, .settings_digest = info.settings_digest };
 }
 
 fn readForeignHost(allocator: std.mem.Allocator, io: std.Io, pid: c_int, directory: []const u8, until: i128, reader: ForeignHostReader) !StatusFacts {
@@ -1091,7 +1091,7 @@ pub fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?Sta
         status: []const u8,
         instance: ?[]const u8 = null,
         store: ?[]const u8 = null,
-        active_capacity: ?[]const u8 = null,
+        call_ceiling: ?[]const u8 = null,
         settings_digest: ?[]const u8 = null,
     };
     const parsed = std.json.parseFromSlice(Envelope, allocator, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -1103,7 +1103,7 @@ pub fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?Sta
     if (!std.mem.eql(u8, value.type, "host_status") or !std.mem.eql(u8, value.status, "ready")) return null;
     var facts: StatusFacts = .{
         .instance = protocol.parseInstanceId(value.instance orelse return null) catch return null,
-        .active_capacity = std.fmt.parseInt(usize, value.active_capacity orelse return null, 10) catch return null,
+        .call_ceiling = std.fmt.parseInt(usize, value.call_ceiling orelse return null, 10) catch return null,
     };
     facts.store.set(value.store orelse return null) catch return null;
     if (value.settings_digest) |text| {
@@ -1363,7 +1363,7 @@ test "upgrade lifecycle control equates a Host by process, instance and store, n
     var original: HostControlObservation = .{
         .foreign = false,
         .pid = 123,
-        .facts = .{ .store = .{ .len = 0 }, .instance = @splat(1), .active_capacity = 2 },
+        .facts = .{ .store = .{ .len = 0 }, .instance = @splat(1), .call_ceiling = 2 },
     };
     try original.facts.store.set("/fixture/store");
     try std.testing.expect(original.isSameHost(original));
@@ -1507,7 +1507,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
             const response_wire = responseWire(self.mode);
             const body_wire = if (self.mode == .body_mismatch or self.mode == .activation_body_version) protocol.wire_version else response_wire;
             var body_buffer: [1024]u8 = undefined;
-            const host_body = try std.fmt.bufPrint(&body_buffer, "{{\"version\":\"{s}\",\"type\":\"host_info\",\"store\":\"{s}\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":\"256\",\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"capabilities\":{{\"bash\":true,\"connections\":[{{\"name\":\"codex\",\"label\":\"ChatGPT (device code)\",\"route\":\"endpoint\"}}]}}}}", .{ body_wire, if (self.mode == .activation_wrong_store) "/wrong-store" else self.store });
+            const host_body = try std.fmt.bufPrint(&body_buffer, "{{\"version\":\"{s}\",\"type\":\"host_info\",\"store\":\"{s}\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"call_ceiling\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":\"256\",\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"capabilities\":{{\"bash\":true,\"connections\":[{{\"name\":\"codex\",\"label\":\"ChatGPT (device code)\",\"route\":\"endpoint\"}}]}}}}", .{ body_wire, if (self.mode == .activation_wrong_store) "/wrong-store" else self.store });
             var error_buffer: [256]u8 = undefined;
             const body: []const u8 = switch (self.mode) {
                 .activation_400, .activation_bad_rejection, .activation_500, .activation_503, .strict_503 => try std.fmt.bufPrint(&error_buffer, "{{\"version\":\"{s}\",\"type\":\"invocation_error\",\"code\":\"{s}\"}}", .{ response_wire, if (self.mode == .activation_bad_rejection) "SomeOtherFailure" else "WrongWireVersion" }),
@@ -1547,7 +1547,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
             directory_len = directory.len;
             if (mode == .wrong_wire_refused) return error.ForeignHostStatusFailed;
             var facts = std.mem.zeroes(StatusFacts);
-            facts.active_capacity = 17;
+            facts.call_ceiling = 17;
             facts.instance[15] = 15;
             return facts;
         }
@@ -1590,7 +1590,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
                 .activation_wrong_store,
                 .activation_oversize,
                 => return switch (try observeHostProcessForUpgrade(io, root, null)) {
-                    .ready => |observed| .{ .current = .{ .foreign = false, .facts = .{ .instance = observed.ready.instance, .store = observed.ready.store, .active_capacity = observed.ready.active_capacity, .settings_digest = observed.ready.settings_digest }, .pid = observed.pid } },
+                    .ready => |observed| .{ .current = .{ .foreign = false, .facts = .{ .instance = observed.ready.instance, .store = observed.ready.store, .call_ceiling = observed.ready.call_ceiling, .settings_digest = observed.ready.settings_digest }, .pid = observed.pid } },
                     .incompatible => |pid| .{ .incompatible = pid },
                 },
                 .strict, .strict_503 => if (observeHostProcess(io, root, null)) |_| return error.TestUnexpectedResult else |err| return err,
@@ -1673,7 +1673,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
                         try std.testing.expectEqual(std.c.getpid(), reading.current.pid);
                         try std.testing.expectEqual(@as(usize, 1), ForeignFake.calls);
                         try std.testing.expectEqualStrings(root, ForeignFake.directory_buffer[0..ForeignFake.directory_len]);
-                        try std.testing.expectEqual(@as(usize, 17), reading.current.facts.active_capacity);
+                        try std.testing.expectEqual(@as(usize, 17), reading.current.facts.call_ceiling);
                         try std.testing.expectEqual(@as(u8, 15), reading.current.facts.instance[15]);
                         try std.testing.expectEqual(ForeignFake.budget, ForeignFake.until_seen);
                         try std.testing.expect(ForeignFake.until_seen <= ForeignFake.cap);
@@ -1693,7 +1693,7 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
                         try std.testing.expect(!observed.foreign);
                         try std.testing.expectEqual(std.c.getpid(), observed.pid);
                         try std.testing.expect(observed.facts.store.eql(paths.store_identity.slice()));
-                        try std.testing.expectEqual(@as(usize, 17), observed.facts.active_capacity);
+                        try std.testing.expectEqual(@as(usize, 17), observed.facts.call_ceiling);
                         try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &observed.facts.instance);
                     },
                 }
@@ -4146,10 +4146,10 @@ test "upgrade Host observation headers preserve strict framing and the current w
 test "WIR-5 foreign Host status decodes through its own executable" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const released = "{\"version\":\"" ++ "22" ++ "\",\"type\":\"host_status\",\"status\":\"ready\",\"store\":\"/host\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":null,\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"settings_digest\":\"" ++ "abababababababababababababababababababababababababababababababab" ++ "\",\"capabilities\":{\"bash\":true},\"diagnostics\":\"/host/diagnostics\",\"future\":[1,2]}";
+    const released = "{\"version\":\"" ++ "22" ++ "\",\"type\":\"host_status\",\"status\":\"ready\",\"store\":\"/host\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"call_ceiling\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":null,\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"settings_digest\":\"" ++ "abababababababababababababababababababababababababababababababab" ++ "\",\"capabilities\":{\"bash\":true},\"diagnostics\":\"/host/diagnostics\",\"future\":[1,2]}";
     const facts = (try parseUpgradeStatus(allocator, released)).?;
     try std.testing.expectEqualStrings("/host", facts.store.slice());
-    try std.testing.expectEqual(@as(usize, 17), facts.active_capacity);
+    try std.testing.expectEqual(@as(usize, 17), facts.call_ceiling);
     try std.testing.expectEqual(@as(u8, 15), facts.instance[15]);
     try std.testing.expectEqual(@as(u8, 0xab), facts.settings_digest.?[31]);
     const unpublished = try std.mem.replaceOwned(u8, allocator, released, ",\"settings_digest\":\"" ++ "abababababababababababababababababababababababababababababababab" ++ "\"", "");
@@ -4158,13 +4158,13 @@ test "WIR-5 foreign Host status decodes through its own executable" {
     for ([_][]const u8{
         "{}",
         "{\"type\":\"host_status\",\"status\":\"incompatible\"}",
-        "{\"type\":\"host_info\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"active_capacity\":\"3\"}",
-        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"invalid\",\"store\":\"/host\",\"active_capacity\":\"3\"}",
-        "{\"type\":\"host_status\",\"status\":\"ready\",\"store\":\"/host\",\"active_capacity\":\"3\"}",
-        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"3\"}",
-        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"active_capacity\":\"overflow\"}",
-        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"active_capacity\":\"3\",\"settings_digest\":\"AB\"}",
-        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"active_capacity\":\"3\",\"settings_digest\":\"" ++ "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB" ++ "\"}",
+        "{\"type\":\"host_info\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"call_ceiling\":\"3\"}",
+        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"invalid\",\"store\":\"/host\",\"call_ceiling\":\"3\"}",
+        "{\"type\":\"host_status\",\"status\":\"ready\",\"store\":\"/host\",\"call_ceiling\":\"3\"}",
+        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"call_ceiling\":\"3\"}",
+        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"call_ceiling\":\"overflow\"}",
+        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"call_ceiling\":\"3\",\"settings_digest\":\"AB\"}",
+        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"call_ceiling\":\"3\",\"settings_digest\":\"" ++ "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB" ++ "\"}",
         "{\"type\":\"host_status\"",
     }) |invalid| try std.testing.expect(try parseUpgradeStatus(allocator, invalid) == null);
 
@@ -4186,7 +4186,7 @@ test "WIR-5 foreign Host status decodes through its own executable" {
     const ready = try std.fmt.allocPrint(allocator, "{s}/ready", .{root});
     defer allocator.free(ready);
     const read = try readForeignHostStatus(allocator, io, ready, "/host", until);
-    try std.testing.expectEqual(@as(usize, 17), read.active_capacity);
+    try std.testing.expectEqual(@as(usize, 17), read.call_ceiling);
     try std.testing.expectEqualStrings("/host", read.store.slice());
     const refused = try std.fmt.allocPrint(allocator, "{s}/refused", .{root});
     defer allocator.free(refused);
@@ -6940,16 +6940,16 @@ test "pin captures preserve pin and unpin intent through generated and explicit 
 
 test "upgrade public status decodes readiness without assuming the target wire" {
     const allocator = std.testing.allocator;
-    const bytes = "{\"version\":\"future\",\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"active_capacity\":\"3\",\"future_field\":true}";
+    const bytes = "{\"version\":\"future\",\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"call_ceiling\":\"3\",\"future_field\":true}";
     const facts = (try parseUpgradeStatus(allocator, bytes)).?;
-    try std.testing.expectEqual(@as(usize, 3), facts.active_capacity);
+    try std.testing.expectEqual(@as(usize, 3), facts.call_ceiling);
     try std.testing.expectEqualStrings("/host", facts.store.slice());
     try std.testing.expectEqual(@as(u8, 15), facts.instance[15]);
     for ([_][]const u8{
         "{}",
         "{\"type\":\"host_status\",\"status\":\"incompatible\"}",
-        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"invalid\",\"store\":\"/host\",\"active_capacity\":\"3\"}",
-        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"active_capacity\":\"overflow\"}",
+        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"invalid\",\"store\":\"/host\",\"call_ceiling\":\"3\"}",
+        "{\"type\":\"host_status\",\"status\":\"ready\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"store\":\"/host\",\"call_ceiling\":\"overflow\"}",
     }) |invalid| try std.testing.expect(try parseUpgradeStatus(allocator, invalid) == null);
 }
 
@@ -7044,7 +7044,7 @@ test "capture routing round trips six placements without conflating selector and
                 }
                 try std.testing.expectEqualStrings(expected, request[0..body_used]);
                 var body: protocol.ResponseBuffer = .{};
-                const info: @import("host_reply.zig").HostInfo = .{ .store = if (index == 3) "fedcba9876543210fedcba9876543210" else expected_store, .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &.{}, .doublewrite = null, .settings_digest = null };
+                const info: @import("host_reply.zig").HostInfo = .{ .store = if (index == 3) "fedcba9876543210fedcba9876543210" else expected_store, .instance = @splat(1), .call_ceiling = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &.{}, .doublewrite = null, .settings_digest = null };
                 try body.render(@import("host_reply.zig").renderHostInfo, .{info});
                 var head_buffer: [512]u8 = undefined;
                 const head = try std.fmt.bufPrint(&head_buffer, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\nConnection: close\r\n\r\n", .{body.len});
