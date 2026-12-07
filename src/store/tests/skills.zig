@@ -1026,3 +1026,40 @@ test "SH-59 compound skills submission commits and rolls back with its callback"
         }
     }.run);
 }
+
+test "compaction instructions survive the revision a find_tools load makes" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var path: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("load-keeps", "", try canonicalCwd(std.testing.io, &path), "model-a");
+            create.configuration.tools = try .of(&.{ "bash", "find_tools" });
+            create.configuration.loaded_tools = try .of(&.{"find_tools"});
+            create.configuration.compaction_instructions = try testingBytesContent(&tmp, "load-keeps-text", "keep the ledger");
+            defer create.removeTemporaryContent(std.testing.io) catch unreachable;
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            const before = (try store_core.readSessionForTesting(&storage, session.slice())).?;
+            try std.testing.expect(before.compaction_instructions_id != null);
+            try submitTestMessage(&storage, &tmp, "load-keeps-input", "load-keeps-key", session.slice(), "find bash");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const calls = [_]TestingCall{
+                .{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{\\\"words\\\":\\\"bash\\\"}", .decoded_arguments = "{\"words\":\"bash\"}" },
+            };
+            try settleCallsForTesting(&storage, &tmp, model, "load-keeps", &calls);
+            const find = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            try std.testing.expect(find.tool == .find_tools);
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            var words: @import("../../find_tools_words.zig").FindTools = .{ .count = 1 };
+            words.words[0] = "bash";
+            _ = try storage.findTools(find.binding, arena.allocator(), &words, null, .{});
+            const after = (try store_core.readSessionForTesting(&storage, session.slice())).?;
+            try std.testing.expectEqual(before.revision + 1, after.revision);
+            try std.testing.expectEqual(before.compaction_instructions_id, after.compaction_instructions_id);
+        }
+    }.run);
+}

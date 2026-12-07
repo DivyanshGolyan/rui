@@ -120,6 +120,59 @@ pub fn fit(bytes: []const u8, limit: usize, method: Method) struct { len: usize,
     return .{ .len = end, .cells = used };
 }
 
+/// The first message's line, which names a chat that has no Label. It is read once; a read that
+/// finds no line, or cannot start, leaves the chat named by its Label or reference.
+pub const Hint = struct {
+    state: union(enum) { unread, absent, line: Bounded(max_line_bytes) } = .unread,
+
+    /// What a read of the first message found.
+    pub const Found = union(enum) { absent, line: Bounded(max_line_bytes) };
+    /// `found`: a read answered. `unavailable`: the read could not start, so none will.
+    pub const Event = union(enum) { found: Found, unavailable };
+
+    pub fn update(self: *Hint, event: Event) void {
+        self.state = switch (event) {
+            .found => |found| switch (found) {
+                .absent => .absent,
+                .line => |text| .{ .line = text },
+            },
+            .unavailable => .absent,
+        };
+    }
+
+    /// Whether the line is still to read.
+    pub fn owed(self: *const Hint) bool {
+        return self.state == .unread;
+    }
+
+    pub fn line(self: *const Hint) ?[]const u8 {
+        return switch (self.state) {
+            .line => |*text| text.slice(),
+            .unread, .absent => null,
+        };
+    }
+};
+
+test "a chat's title hint is owed until a read finds a line or none, or cannot start" {
+    const Case = struct { events: []const Hint.Event, owed: bool, line: ?[]const u8 };
+    var text: Bounded(max_line_bytes) = .{};
+    try text.set("Summarize CI");
+    const cases = [_]Case{
+        .{ .events = &.{}, .owed = true, .line = null },
+        .{ .events = &.{.{ .found = .{ .line = text } }}, .owed = false, .line = "Summarize CI" },
+        .{ .events = &.{.{ .found = .absent }}, .owed = false, .line = null },
+        .{ .events = &.{.unavailable}, .owed = false, .line = null },
+        .{ .events = &.{ .{ .found = .{ .line = text } }, .{ .found = .absent } }, .owed = false, .line = null },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var hint: Hint = .{};
+        for (case.events) |event| hint.update(event);
+        try std.testing.expectEqual(case.owed, hint.owed());
+        if (case.line) |want| try std.testing.expectEqualStrings(want, hint.line().?) else try std.testing.expect(hint.line() == null);
+    }
+}
+
 test "the name is the Label, else a first line that is not blank, else the reference" {
     for ([_]?[]const u8{ "Fix it", null }) |label| for ([_]?[]const u8{ "first", "", null }) |line| {
         const named = name(label, line, "a1b2c3");
