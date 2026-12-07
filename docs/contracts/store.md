@@ -44,6 +44,7 @@ Migration choices a reader of the step text cannot recover:
 - For this release Message inserts also fill the old required key and time columns; the old binding and queue indexes can be removed after a release carries the replacement.
 - Step 107 assigns historical SQLite search entries a Store-wide order from saved publication times, breaking ties by Session reference and Activity position. Format 106 did not record a Store-wide publication order.
 - [Session provenance](sessions.md#session-provenance) owns the creator rules of steps 80 and 88.
+- The step that creates `identity_mark` leaves it empty, and each engine's open writes its row from each table's highest row, because a MySQL Store a database team creates from the DDL has no bootstrap of its own. A deleted `identity_mark` row restarts there at the next open, so it no longer guards identities whose rows were deleted too (Divyansh chose the persisted high-water mark, 2026-12-07).
 
 The schema writes each closed value set as fixed literals, so the Store format never silently follows a code enum, and changing a set is a format change.
 Provider labels and codec names are open by design (Divyansh, 2026-10-31 provider-plugin design).

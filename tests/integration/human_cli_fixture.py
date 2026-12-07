@@ -185,12 +185,7 @@ def terminal_stall_evidence(master):
         return f"terminal stall: no foreground process ({error})"
     if pid <= 0:
         return "terminal stall: no foreground process"
-    try:
-        result = subprocess.run(os_semantics.thread_waits_command(pid), capture_output=True, text=True, timeout=30)
-        report = result.stdout + result.stderr
-    except (OSError, subprocess.SubprocessError) as error:
-        report = repr(error)
-    return f"terminal stall: foreground process {pid}\n{report[-20000:]}"
+    return f"terminal stall: foreground process {pid}\n{os_semantics.thread_waits(pid)}"
 
 
 def keyed_frame(master, keys, accept, timeout=15, *, chat=None):

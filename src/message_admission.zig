@@ -1,5 +1,6 @@
 pub const Rejection = enum {
     session_archiving,
+    session_importing,
     invalid_session_reference,
     unknown_session,
     unsupported_permission_mode,

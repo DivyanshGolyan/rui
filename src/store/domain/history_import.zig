@@ -28,7 +28,7 @@ pub const Source = struct {
 
 pub const Refusal = enum {
     session_not_found,
-    /// The Session has taken input, so imported history could not come first.
+    /// The Session has taken input or started an agent, so imported history could not come first.
     session_not_fresh,
     /// This source is already imported into another Session.
     source_in_other_session,
@@ -52,7 +52,7 @@ pub const BeginAnswer = union(enum) {
 
 const session_facts = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position," ++
-        "EXISTS(SELECT 1 FROM message_admission a WHERE a.session_ref=s.session_ref) AS has_input," ++
+        "(EXISTS(SELECT 1 FROM message_admission a WHERE a.session_ref=s.session_ref) OR EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)) AS has_input," ++
         "(SELECT COALESCE(MAX(import_id),0)+1 FROM history_import) AS next_import_id " ++
         "FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },

@@ -94,7 +94,21 @@ pub const skill_schema = "{\"type\":\"object\",\"properties\":{\"operation\":{\"
 pub const bash_max_command_bytes: usize = 120 * 1024;
 pub const bash_max_stdin_bytes: usize = bash_max_command_bytes;
 
-pub const Owner = enum { rui, provider, mcp, app };
+/// `imported`: a tool named by history Rui imported (#2081); its calls arrive already resolved and never run.
+pub const Owner = enum {
+    rui,
+    provider,
+    mcp,
+    app,
+    /// A call an imported history made under its source's tool. Rui never offers, declares or runs it.
+    imported,
+
+    /// Whether a request may offer or declare a record of this owner. The one owner of that rule: `sql.offered`
+    /// reads it, so the Store's offer, declaration and settlement reads cannot disagree.
+    pub fn offered(self: Owner) bool {
+        return self != .imported;
+    }
+};
 
 /// How the Host may repeat an app call after a restart. Only `safe` may be repeated; `unsafe` is reported
 /// as "may have run" and never re-run (design U6, cut-off).
@@ -489,6 +503,7 @@ pub const Runner = enum {
     provider,
     app,
     timer,
+    imported,
 
     /// The offer comes from the frozen tool set of the model operation.
     pub fn resultProfile(self: Runner, bash_offered: bool) Profile {
@@ -500,6 +515,8 @@ pub const Runner = enum {
             .core => .{ .excerpt_bytes = 0, .retain = false }, // Core pagers own their already-shaped windows.
             // An app result is model-facing text from the app, shaped like an MCP result.
             .app => .{ .excerpt_bytes = 10_000, .retain = bash_offered },
+            // An imported result is the source's own text, saved whole when it was imported.
+            .imported => .{ .excerpt_bytes = 10_000, .retain = true },
             .provider => unreachable,
         };
     }
@@ -511,7 +528,7 @@ pub const Runner = enum {
             .mcp => @import("mcp_action_text.zig").stopped_before_admission,
             .app => @import("action_text.zig").stopped_before_admission,
             .core => @import("action_text.zig").stopped_before_admission,
-            .provider => unreachable,
+            .provider, .imported => unreachable,
         };
     }
 
@@ -523,7 +540,7 @@ pub const Runner = enum {
             .timer => "Stopped the recurring timer.",
             .mcp => result,
             .app => "Stopped before the app returned a result.",
-            .core, .provider => unreachable,
+            .core, .provider, .imported => unreachable,
         };
     }
 
@@ -535,6 +552,8 @@ pub const Runner = enum {
             .timer => "The Host stopped while this timer was running. The timer was not automatically restarted.",
             .mcp => @import("mcp_action_text.zig").indeterminate,
             .app => "The Host stopped while this app call was running. The app may have run it; it was not automatically repeated.",
+            // An imported call's result says what the source recorded, including a call it lost.
+            .imported => "The source of this imported history stopped before this call returned. Rui did not run it.",
             .core, .provider => unreachable,
         };
     }
@@ -552,6 +571,7 @@ pub const owner_runners = [_]struct { owner: Owner, runner: Runner }{
     .{ .owner = .mcp, .runner = .mcp },
     .{ .owner = .provider, .runner = .provider },
     .{ .owner = .app, .runner = .app },
+    .{ .owner = .imported, .runner = .imported },
 };
 
 pub fn ownerRunner(owner: Owner) ?Runner {
@@ -582,10 +602,23 @@ pub const sql = struct {
         }
     }
 
+    /// True when `owner` is one a request may offer or declare ([Owner.offered]).
+    pub fn offered(comptime owner: []const u8) []const u8 {
+        comptime {
+            @setEvalBranchQuota(200_000);
+            var owners: []const u8 = "";
+            for (std.enums.values(Owner)) |value| {
+                if (value.offered()) continue;
+                owners = owners ++ (if (owners.len == 0) "" else ",") ++ "'" ++ @tagName(value) ++ "'";
+            }
+            return owner ++ " NOT IN (" ++ owners ++ ")";
+        }
+    }
+
     /// `owner` names an owner with no owner rule, so the row's built-in name decides its runner.
     fn nameRuledOwner(comptime owner: []const u8) []const u8 {
         comptime {
-            @setEvalBranchQuota(100_000);
+            @setEvalBranchQuota(200_000);
             var owners: []const u8 = "";
             for (std.enums.values(Owner)) |value| {
                 if (ownerRunner(value) != null) continue;
@@ -597,7 +630,7 @@ pub const sql = struct {
 
     fn ownerTest(comptime owner: []const u8, comptime runner: Runner) []const u8 {
         comptime {
-            @setEvalBranchQuota(100_000);
+            @setEvalBranchQuota(200_000);
             var owners: []const u8 = "";
             for (owner_runners) |rule| {
                 if (rule.runner != runner) continue;
@@ -610,7 +643,7 @@ pub const sql = struct {
     /// True when the row's owner has no owner rule and its name is a built-in whose row derives `runner`.
     pub fn builtInTest(comptime owner: []const u8, comptime name: []const u8, comptime runner: Runner) []const u8 {
         comptime {
-            @setEvalBranchQuota(100_000);
+            @setEvalBranchQuota(200_000);
             var names: []const u8 = "";
             for (built_in_rows.values) |row| {
                 if (row.runner != runner) continue;
@@ -625,7 +658,7 @@ pub const sql = struct {
     /// built-in, is the complement of every other runner.
     pub fn runnerTest(comptime owner: []const u8, comptime name: []const u8, comptime runner: Runner) []const u8 {
         comptime {
-            @setEvalBranchQuota(100_000);
+            @setEvalBranchQuota(200_000);
             if (runner == default_runner) return "NOT " ++ notDefaultTest(owner, name);
             const by_owner = ownerTest(owner, runner);
             const by_name = builtInTest(owner, name, runner);
@@ -639,7 +672,7 @@ pub const sql = struct {
     /// True exactly when `Runner.of` returns any runner other than Bash.
     pub fn notDefaultTest(comptime owner: []const u8, comptime name: []const u8) []const u8 {
         comptime {
-            @setEvalBranchQuota(100_000);
+            @setEvalBranchQuota(200_000);
             var out: []const u8 = "";
             for (std.enums.values(Runner)) |runner| {
                 if (runner == default_runner) continue;
@@ -652,7 +685,7 @@ pub const sql = struct {
     /// The runner of the row, exactly as `Runner.of`: a CASE with one arm per runner and Bash for the rest.
     pub fn runnerOf(comptime owner: []const u8, comptime name: []const u8) []const u8 {
         comptime {
-            @setEvalBranchQuota(100_000);
+            @setEvalBranchQuota(200_000);
             var out: []const u8 = "CASE";
             for (std.enums.values(Runner)) |runner| {
                 if (runner == default_runner) continue;
@@ -972,7 +1005,7 @@ test "all result profiles fit the shared excerpt maximum" {
     inline for (std.meta.tags(Runner)) |runner| {
         switch (runner) {
             .provider => {}, // Provider calls do not use the Result route.
-            .bash, .mcp, .app, .read_image, .github_pr_watch, .timer, .core => {
+            .bash, .mcp, .app, .imported, .read_image, .github_pr_watch, .timer, .core => {
                 for ([_]bool{ false, true }) |offer| {
                     try std.testing.expect(runner.resultProfile(offer).excerpt_bytes <= max_result_excerpt_bytes);
                 }
@@ -1192,6 +1225,20 @@ pub const app_tools = struct {
         var small: std.heap.FixedBufferAllocator = .init(&small_memory);
         try std.testing.expectEqual(Refusal.app_tools_too_large, parse(fixed.allocator(), too_long).refused);
         try std.testing.expectEqual(Refusal.app_tools_too_large, parse(small.allocator(), "[" ++ ok ++ "]").refused);
+    }
+
+    // An app claims calls by these digests, computed on its side from its own declaration
+    // (clients/ts/src/app-tools.ts recordDigest). The TS test pins the same two hex values, so a change
+    // to the record identity or the declaration's stored form fails on both sides.
+    test "an app tool declaration's record digests are the ones an app computes" {
+        const arena_memory = try std.testing.allocator.alloc(u8, arena_bytes);
+        defer std.testing.allocator.free(arena_memory);
+        var fixed: std.heap.FixedBufferAllocator = .init(arena_memory);
+        const document = "[{\"name\":\"alpha\",\"description\":\"Alpha runs the first app tool.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]},\"replay\":\"safe\",\"restart_limit\":2,\"wait_ms\":5000}," ++
+            "{\"name\":\"beta\",\"description\":\"Beta has the default policy.\",\"input_schema\":{\"type\":\"object\"}}]";
+        const declared = parse(fixed.allocator(), document).declared;
+        try std.testing.expectEqualStrings("bff456b1588283b5bcb3927319c37287dbdd91f8067e7342efed86ba95ed0c9c", &std.fmt.bytesToHex(declared.digests[0], .lower));
+        try std.testing.expectEqualStrings("d6550c8e402c0f48a42b97754d157d9b67fac73cd30e9a0730d9612654d0b178", &std.fmt.bytesToHex(declared.digests[1], .lower));
     }
 };
 

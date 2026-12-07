@@ -254,6 +254,8 @@ pub const Shared = struct {
     environments: ?*SessionEnvironments,
     allowance_diagnostic: *server_host.AllowanceDiagnostic,
     github_environment: ?*const std.process.Environ.Map = null,
+    /// The Host's open claimant lines; their closes drive the cut-off of the claims they held.
+    open_lines: ?*const @import("line_intake.zig").OpenLines = null,
 };
 
 pub const Settings = struct {
@@ -1353,6 +1355,20 @@ const NativeTurn = struct {
         };
     }
 
+    pub fn appLineCloses(self: *const NativeTurn) u64 {
+        const lines = self.run.shared.open_lines orelse return 0;
+        return lines.closeCount();
+    }
+
+    pub noinline fn cutOffAppCall(self: *NativeTurn) error{Fence}!bool {
+        const lines = self.run.shared.open_lines orelse return false;
+        return self.run.shared.store.cutOffAppCall(lines.openLine()) catch |err| {
+            self.run.shared.lifecycle.fenceDispatch("app call cut-off", err);
+            self.fenced = true;
+            return error.Fence;
+        };
+    }
+
     pub noinline fn expireAppCall(self: *NativeTurn, now_ms: u64) error{Fence}!bool {
         return self.run.shared.store.expireAppCall(now_ms, self.run.shared.probes.storeFaults(.action_result)) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("app call expiry", err);
@@ -2094,6 +2110,7 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
         .ending => |*owed| runOwedEnding(run, owed),
         .forward => |id| runSessionForward(run, id),
         .auto_deny => |decision| runMessageDecline(run, decision.action_id, decision.session.slice()),
+        .unavailable_arguments => |call| runUnavailableArguments(run, call),
         .action => |*input| switch (input.tool) {
             .find_tools => runFindTools(run, input),
             .message_agent => runMessageAgent(run, input),
@@ -2104,6 +2121,16 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
             .skill => runSkill(run, input),
         },
     };
+}
+
+/// A call whose arguments a database team deleted (#2371) never runs: the Action fails, not run, so the model
+/// reads why instead of a result of arguments it did not write.
+noinline fn runUnavailableArguments(run: *Run, call: store_module.ReadyAction) execution_turn.Admission {
+    run.shared.store.resolveAction(call, .spawn_failed, store_module.unavailable_arguments_text, run.shared.probes.storeFaults(.action_result)) catch |err| {
+        run.shared.lifecycle.fenceDispatch("unavailable call arguments", err);
+        return .retry_later;
+    };
+    return .admitted;
 }
 
 noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) execution_turn.Admission {

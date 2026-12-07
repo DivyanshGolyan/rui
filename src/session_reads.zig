@@ -554,7 +554,8 @@ fn readTools(io: std.Io, current: *const protocol_reply.Current, scratch: std.Io
                 else => return,
             };
             const presentation = row.presentation.value.line;
-            const words = if (presentation) |*line| line.words.slice() else row.tool.slice();
+            // A running tool whose name a database team deleted (#2371) has no words to list.
+            const words = if (presentation) |*line| line.words.slice() else row.tool.name() orelse return;
             sink.rows.add(.{
                 .action = row.action.value,
                 .words = first_line.cut(protocol.max_tool_description_bytes, words),

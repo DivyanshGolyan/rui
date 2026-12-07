@@ -17,7 +17,7 @@ const projected = rsql.Read(.{
         "(SELECT hm.tool_record_id FROM tool_set_member hm JOIN tool_record ht ON ht.tool_record_id=hm.tool_record_id WHERE hm.tool_set_id=host.tool_set_id AND ht.name=intended.name) " ++
         "ELSE intended.tool_record_id END " ++
         "JOIN content description ON description.content_id=tool.description_content_id JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id " ++
-        "WHERE member.tool_set_id=?1 AND intended.owner<>'app' AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
+        "WHERE member.tool_set_id=?1 AND intended.owner<>'app' AND " ++ tools.sql.offered("intended.owner") ++ " AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
         "UNION ALL SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.digest AS description,input_schema.digest AS input_schema," ++
         "description.content_id,description.byte_length,member.tool_set_id AS source,1 AS loaded " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++

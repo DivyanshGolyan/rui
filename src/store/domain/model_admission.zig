@@ -1013,6 +1013,102 @@ const insert_operation = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+/// One Operation's opening: the Turn it opens or continues, the queued input it binds and projects, and the Operation row.
+pub const Opening = struct {
+    session: rsql.SessionHead,
+    /// The open Turn this Operation continues; null opens a new Turn.
+    turn: ?u64,
+    first_admission: u64,
+    cutoff: u64,
+    /// Queued admissions up to `cutoff` that the Turn takes; 0 binds none.
+    bound: u64,
+    /// Whether the bound admissions and their skills become conversation entries (a retry's already are).
+    project: bool,
+    skills: u64,
+    agents_md: u64,
+    instructions: u64,
+    operation: OperationValues,
+};
+
+/// The Operation row's own values, beside the identities `queueOpen` takes.
+pub const OperationValues = struct {
+    revision: u64,
+    compaction: bool,
+    compaction_trigger: ?u64,
+    output_reservation: u64,
+    reasoning_effort: ?model_capability.ReasoningEffort,
+    history_floor: ?u64,
+    history_level: ?u8,
+    history_dropped: ?u64,
+    model: []const u8,
+    shipped_context_window: u64,
+    tool_set_id: u64,
+    shipped_output_limit: u32,
+};
+
+pub const Opened = struct { binding: AttemptBinding, position: u64 };
+
+/// Queue the writes that open one Operation, in the order its Session's positions are taken: AGENTS.md captures,
+/// the bound Messages and their skills, pending instructions, then the Operation itself at its first attempt.
+pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
+    const session = opening.session;
+    const turn_id = opening.turn orelse try r.identity(.turn_id);
+    const operation_id = try r.identity(.operation_id);
+    if (opening.turn == null) {
+        r.write(insert_turn, .{ .turn_id = turn_id, .session = session, .first_admission = opening.first_admission, .cutoff = opening.cutoff, .operation_id = operation_id });
+    } else {
+        r.write(continue_turn, .{ .turn_id = turn_id, .cutoff = opening.cutoff, .operation_id = operation_id, .session = session });
+    }
+    const positions = try r.positions(session);
+    if (opening.agents_md != 0) r.writeCount(project_agents_md, .{
+        .session = session,
+        .turn_id = turn_id,
+        .position_base = try positions.take(opening.agents_md),
+    }, opening.agents_md);
+    if (opening.bound != 0) r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = session, .cutoff = opening.cutoff }, opening.bound);
+    if (opening.bound != 0 and opening.project) {
+        r.writeCount(project_messages, .{
+            .session = session,
+            .turn_id = turn_id,
+            .position_base = try positions.take(opening.bound + opening.skills),
+            .first_admission = opening.first_admission,
+        }, opening.bound);
+        if (opening.skills != 0) r.writeCount(project_skills, .{ .session = session, .turn_id = turn_id, .first_admission = opening.first_admission }, opening.skills);
+    }
+    if (opening.instructions != 0) {
+        r.writeCount(project_instructions, .{
+            .session = session,
+            .turn_id = turn_id,
+            .position_base = try positions.take(opening.instructions),
+            .revision = opening.operation.revision,
+        }, opening.instructions);
+    }
+    const position = try positions.take(1);
+    const values = &opening.operation;
+    r.write(insert_operation, .{
+        .operation_id = operation_id,
+        .turn_id = turn_id,
+        .session = session,
+        .revision = values.revision,
+        .cutoff = opening.cutoff,
+        .position = position,
+        .compaction = values.compaction,
+        .compaction_trigger = values.compaction_trigger,
+        .output_reservation = values.output_reservation,
+        .reasoning_effort = values.reasoning_effort,
+        .history_floor = values.history_floor,
+        .history_level = values.history_level,
+        .history_dropped = values.history_dropped,
+        .model = values.model,
+        .shipped_context_window = values.shipped_context_window,
+        .unlisted_context_window = @import("../../product_defaults.zig").unlisted_context_window,
+        .tool_set_id = values.tool_set_id,
+        .shipped_output_limit = values.shipped_output_limit,
+        .unlisted_output_limit = @import("../../product_defaults.zig").unlisted_output_limit,
+    });
+    return .{ .binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
+}
+
 fn queueSelection(reader: anytype, kind: ModelAdmissionKind, found: *runnable_selection.Result) void {
     switch (kind) {
         .message => reader.read(runnable_selection, .{}, found),
@@ -1348,63 +1444,34 @@ pub const AdmitModel = struct {
             .plain => |args| r.write(within_pressure, args),
             .parts => |args| r.write(within_compound_pressure, args),
         };
-        const turn_id = if (selection.turn_id) |existing| existing.get() else try r.identity(.turn_id);
-        const operation_id = try r.identity(.operation_id);
-        const cutoff = selection.cutoff.get();
-        if (selection.turn_id == null) {
-            r.write(insert_turn, .{ .turn_id = turn_id, .session = admitting.session, .first_admission = first_admission, .cutoff = cutoff, .operation_id = operation_id });
-        } else {
-            r.write(continue_turn, .{ .turn_id = turn_id, .cutoff = cutoff, .operation_id = operation_id, .session = admitting.session });
-        }
-        const positions = try r.positions(admitting.session);
-        if (admitting.agents_md != 0) r.writeCount(project_agents_md, .{
+        const opened = try queueOpen(r, &.{
             .session = admitting.session,
-            .turn_id = turn_id,
-            .position_base = try positions.take(admitting.agents_md),
-        }, admitting.agents_md);
-        if (selected != 0) r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = admitting.session, .cutoff = cutoff }, selected);
-        if (selected != 0 and !selection.session_retry) {
-            const inputs = selected + selection.skills;
-            r.writeCount(project_messages, .{
-                .session = admitting.session,
-                .turn_id = turn_id,
-                .position_base = try positions.take(inputs),
-                .first_admission = first_admission,
-            }, selected);
-            if (selection.skills != 0) r.writeCount(project_skills, .{ .session = admitting.session, .turn_id = turn_id, .first_admission = first_admission }, selection.skills);
-        }
-        if (admitting.instructions != 0) {
-            r.writeCount(project_instructions, .{
-                .session = admitting.session,
-                .turn_id = turn_id,
-                .position_base = try positions.take(admitting.instructions),
+            .turn = if (selection.turn_id) |existing| existing.get() else null,
+            .first_admission = first_admission,
+            .cutoff = selection.cutoff.get(),
+            .bound = selected,
+            .project = !selection.session_retry,
+            .skills = selection.skills,
+            .agents_md = admitting.agents_md,
+            .instructions = admitting.instructions,
+            .operation = .{
                 .revision = admitting.revision,
-            }, admitting.instructions);
-        }
-        const position = try positions.take(1);
-        r.write(insert_operation, .{
-            .operation_id = operation_id,
-            .turn_id = turn_id,
-            .session = admitting.session,
-            .revision = admitting.revision,
-            .cutoff = cutoff,
-            .position = position,
-            .compaction = admitting.compaction,
-            .compaction_trigger = admitting.policy.compaction_trigger,
-            .output_reservation = admitting.policy.output_reservation,
-            .reasoning_effort = admitting.reasoning_effort,
-            .history_floor = t.floor,
-            .history_level = if (t.room) |choice| choice.level else null,
-            .history_dropped = if (t.room != null) t.dropped.dropped() else null,
-            .model = t.input.scratch.model.slice(),
-            .shipped_context_window = admitting.shipped_context_window,
-            .unlisted_context_window = @import("../../product_defaults.zig").unlisted_context_window,
-            .tool_set_id = t.offer,
-            .shipped_output_limit = admitting.shipped_output_limit,
-            .unlisted_output_limit = @import("../../product_defaults.zig").unlisted_output_limit,
+                .compaction = admitting.compaction,
+                .compaction_trigger = admitting.policy.compaction_trigger,
+                .output_reservation = admitting.policy.output_reservation,
+                .reasoning_effort = admitting.reasoning_effort,
+                .history_floor = t.floor,
+                .history_level = if (t.room) |choice| choice.level else null,
+                .history_dropped = if (t.room != null) t.dropped.dropped() else null,
+                .model = t.input.scratch.model.slice(),
+                .shipped_context_window = admitting.shipped_context_window,
+                .tool_set_id = t.offer,
+                .shipped_output_limit = admitting.shipped_output_limit,
+            },
         });
+        const position = opened.position;
         if (t.input.faults.attempt_before_commit) return error.InjectedAttemptCommitFailure;
-        t.binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 };
+        t.binding = opened.binding;
         if (t.input.start) |starting| if (starting.start.open(t.binding)) {
             t.opened = true;
             const request = &t.input.scratch.request;

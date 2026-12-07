@@ -5,10 +5,16 @@ import type { HostSettings } from "./client.ts";
 
 /** One model call the test scripts: what the next request the Host sends gets back. */
 export type ScriptedReply =
-	| { text: string }
-	| { toolCalls: { name: string; arguments: unknown; callId?: string }[] }
+	| { text: string; reasoning?: ScriptedReasoning }
+	| { toolCalls: { name: string; arguments: unknown; callId?: string }[]; reasoning?: ScriptedReasoning }
 	| { failure: { status: number; body?: string } }
 	| { contextOverflow: true };
+
+/** Readable reasoning the model shows before its output: summary texts and reasoning texts, in order. */
+export interface ScriptedReasoning {
+	summary?: string[];
+	text?: string[];
+}
 
 /** A request body the Host sent, as the provider received it. */
 export interface ScriptedRequest {
@@ -94,13 +100,21 @@ function answer(reply: ScriptedReply | undefined, index: number): { status: numb
 	if (reply === undefined) return { status: 500, type: "application/json", body: JSON.stringify({ error: { code: "scripted_reply_missing", message: `no reply queued for request ${index}` } }) };
 	if ("failure" in reply) return { status: reply.failure.status, type: "application/json", body: reply.failure.body ?? JSON.stringify({ error: { code: "scripted_failure" } }) };
 	if ("contextOverflow" in reply) return { status: 400, type: "application/json", body: JSON.stringify({ error: { code: "context_length_exceeded" } }) };
-	const items = "text" in reply
+	const reasoning = reply.reasoning === undefined ? [] : [{
+		type: "reasoning", id: `rs-${index}`,
+		summary: (reply.reasoning.summary ?? []).map((text) => ({ type: "summary_text", text })),
+		content: (reply.reasoning.text ?? []).map((text) => ({ type: "reasoning_text", text })),
+		// The Host continues a Turn only from reasoning it can hand back; a real provider seals it the same way.
+		encrypted_content: `sealed-${index}`,
+	}];
+	const output = "text" in reply
 		? [{ type: "message", id: `msg-${index}`, status: "completed", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: reply.text, annotations: [] }] }]
 		: reply.toolCalls.map((call, position) => ({
 			type: "function_call", id: `fc-${index}-${position}`, status: "completed", name: call.name,
 			call_id: call.callId ?? `call-${index}-${position}`,
 			arguments: typeof call.arguments === "string" ? call.arguments : JSON.stringify(call.arguments),
 		}));
+	const items: { type: string; id: string }[] = [...reasoning, ...output];
 	const events = [
 		...items.flatMap((item, position) => [
 			{ type: "response.output_item.added", output_index: position, item: { type: item.type, id: item.id } },

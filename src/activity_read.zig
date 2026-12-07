@@ -94,11 +94,28 @@ pub const FieldCertificate = struct {
         entry[8..].* = field.digest;
     }
 
+    /// SQL for field `index`'s certified digest in the certificate column `column`, as `read` finds it.
+    pub fn digestSql(comptime column: []const u8, comptime index: usize) []const u8 {
+        return std.fmt.comptimePrint("substr({s},{d},32)", .{ column, index * entry_bytes + 8 + 1 });
+    }
+
     pub fn read(certificate: *const Bytes, index: usize) ProposalFieldReference {
         const entry = certificate[index * entry_bytes ..][0..entry_bytes];
         return .{ .length = std.mem.readInt(u64, entry[0..8], .little), .digest = entry[8..].* };
     }
 };
+
+test "a field certificate's digest SQL selects the bytes read finds" {
+    var certificate: FieldCertificate.Bytes = undefined;
+    for (0..3) |index| FieldCertificate.write(&certificate, index, .{ .length = 7, .digest = @splat(@intCast(index + 1)) });
+    inline for (0..3) |index| {
+        const sql = FieldCertificate.digestSql("c", index);
+        const start = try std.fmt.parseInt(usize, sql["substr(c,".len..std.mem.lastIndexOfScalar(u8, sql, ',').?], 10) - 1;
+        try std.testing.expectEqualStrings("substr(c,", sql[0.."substr(c,".len]);
+        try std.testing.expect(std.mem.endsWith(u8, sql, ",32)"));
+        try std.testing.expectEqual(FieldCertificate.read(&certificate, index).digest, certificate[start..][0..32].*);
+    }
+}
 
 test "a field certificate reads back what was written, in its saved layout" {
     var certificate: FieldCertificate.Bytes = undefined;

@@ -423,7 +423,7 @@ pub const Replies = struct {
             return Replies.refuseRead(self, fd, "app call claim", err);
         const call = claimed orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)});
         if (!lines.contains(command.line)) {
-            while (self.store.cutOffAppCall(claimant.lineRange()) catch |err| return Replies.refuseRead(self, fd, "app call cut-off", err)) {}
+            while (self.store.cutOffAppCall(lines.openLine()) catch |err| return Replies.refuseRead(self, fd, "app call cut-off", err)) {}
             self.lifecycle.wakeDispatch();
             return refuse(fd, 409, .invocation_error, "line_closed");
         }
@@ -687,8 +687,10 @@ pub const Replies = struct {
             self.store.actionCallId(command.session.slice(), command.action_id)
         else
             self.store.actionArguments(command.session.slice(), command.action_id);
+        // A call id or arguments row a database team deleted (#2371) is unavailable, as on the activity page.
         const resolved = reference catch |err| switch (err) {
             error.ActionNotFound => return refuse(fd, 404, .action_unavailable, "action_not_found"),
+            error.ContentNotFound => return refuse(fd, 409, .action_unavailable, @errorName(err)),
             else => return Replies.refuseRead(self, fd, phase, err),
         };
         const location = self.store.openContent(resolved) catch |err| return Replies.refuseRead(self, fd, phase, err);
@@ -1990,7 +1992,7 @@ test "an app claims a call only on its open line, a retried claim answers the sa
     execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var open_lines: line_intake.OpenLines = try .init(std.testing.allocator, 2);
     defer open_lines.deinit(std.testing.allocator);
-    open_lines.cells[1].store(5, .release);
+    open_lines.opened(1, 5);
     var shared = testing_parts.sharedOf(&host);
     shared.open_lines = &open_lines;
     var replies = Replies.init(shared, testing_parts.factsOf(&host), &execution_state);
