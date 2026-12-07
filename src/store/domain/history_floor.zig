@@ -1,6 +1,7 @@
 const connection = @import("../../connection.zig");
 const std = @import("std");
 const replay_binding = @import("../../replay_binding.zig");
+const replay_recipe = @import("../../replay_recipe.zig");
 const provider_name = @import("../../provider_name.zig");
 const model_capability = @import("../../model_capability.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
@@ -77,7 +78,7 @@ const floor_facts = rsql.Read(.{
     .sql = "SELECT current.session_ref,current.admission_position,current.history_floor,current.history_level,base.history_floor AS base_floor,coalesce(base.admission_position,0) AS frontier," ++
         "coalesce((SELECT min(first.session_position) FROM conversation_entry first @index(conversation_entry_history) " ++
         "WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) AS first_message," ++
-        "current.output_reservation,current.context_window," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ " FROM model_operation current " ++
+        "current.output_reservation,current.context_window," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ replay_wire.hostWrittenSql("base") ++ " AS base_host FROM model_operation current " ++
         "JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "LEFT JOIN model_operation base ON base.operation_id=(SELECT selected.operation_id " ++
         "FROM model_operation selected @index(model_operation_compaction_bases) WHERE selected.session_ref=current.session_ref AND selected.purpose=1 " ++
@@ -102,6 +103,7 @@ const floor_facts = rsql.Read(.{
         base_provider: ?connection.Name,
         base_codec: ?provider_name.Codec,
         base_model: ?Bounded(model_capability.max_model_bytes),
+        base_host: bool,
     },
     .cardinality = .one,
 });
@@ -154,12 +156,12 @@ const result_parts = rsql.Read(.{
 });
 
 const base_floor_read = rsql.Read(.{
-    .sql = "SELECT base.history_floor," ++ replay_wire.operationBindingSql("r") ++ " FROM model_operation base @index(model_operation_compaction_bases) " ++
+    .sql = "SELECT base.history_floor," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.hostWrittenSql("base") ++ " AS host FROM model_operation base @index(model_operation_compaction_bases) " ++
         "JOIN session_revision r ON r.session_ref=base.session_ref AND r.revision=base.settings_revision " ++
         "WHERE base.session_ref=?1 AND base.purpose=1 AND " ++
         store_schema.resolutionIs("base.resolution_code", .compacted) ++ " AND base.admission_position<?2 ORDER BY base.admission_position DESC LIMIT 1",
     .Args = struct { session: []const u8, boundary: u64 },
-    .Row = struct { history_floor: ?rsql.Positive, provider: connection.Name, codec: provider_name.Codec, model: Bounded(model_capability.max_model_bytes) },
+    .Row = struct { history_floor: ?rsql.Positive, provider: connection.Name, codec: provider_name.Codec, model: Bounded(model_capability.max_model_bytes), host: bool },
     .cardinality = .optional,
 });
 
@@ -173,7 +175,7 @@ pub const InheritedFloor = struct {
     pub fn floor(read: *const InheritedFloor, request: replay_binding.Binding) ?u64 {
         const row = read.found orelse return null;
         const producer = replay_wire.bindingOf(replay_wire.wireOf(row.provider, row.codec), row.model.slice());
-        if (replay_binding.decide(.compaction, producer, request, .selected_base) == .omit) return null;
+        if (!replay_recipe.Base.replays(if (row.host) .host else .provider, producer, request)) return null;
         return if (row.history_floor) |found| found.get() else null;
     }
 };
@@ -218,7 +220,7 @@ pub const FloorSearch = struct {
             const from: u8 = facts.history_level orelse 0;
             if (from >= levels) return false;
             const request = replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice());
-            const compatible = if (facts.base_model) |*model| replay_binding.decide(.compaction, try replay_wire.optionalBinding(facts.base_provider, facts.base_codec, model.slice()), request, .selected_base) != .omit else true;
+            const compatible = if (facts.base_model) |*model| replay_recipe.Base.replays(if (facts.base_host) .host else .provider, try replay_wire.optionalBinding(facts.base_provider, facts.base_codec, model.slice()), request) else true;
             search.from = from;
             search.base_floor = if (compatible) (if (facts.base_floor) |floor| floor.get() else 0) else 0;
             search.previous = if (facts.history_floor) |floor| floor.get() else search.base_floor;

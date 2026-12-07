@@ -299,7 +299,7 @@ fn currentRecipe(context: anytype, request: replay_binding.Binding) error{Corrup
         .position = position.get(),
         .floor = if (context.base_floor) |floor| floor.get() else 0,
         .binding = try replay_wire.optionalBinding(context.base_provider, context.base_codec, if (context.base_model) |*model| model.slice() else null),
-        .writer = .provider,
+        .writer = if (context.base_host) .host else .provider,
     } else null, 0);
 }
 
@@ -313,7 +313,7 @@ fn takeContext(compaction: *turn_policy.CompactionFacts, context: anytype, reque
             .position = position.get(),
             .floor = if (context.usage_base_floor) |floor| floor.get() else 0,
             .binding = try replay_wire.optionalBinding(context.usage_base_provider, context.usage_base_codec, if (context.usage_base_model) |*model| model.slice() else null),
-            .writer = .provider,
+            .writer = if (context.usage_base_host) .host else .provider,
         } else null, if (context.usage_floor) |floor| floor.get() else 0);
         const counts: output_format.Usage = .{
             .uncached = uncached,
@@ -354,8 +354,8 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
         entries orelse historyBytesSql(session, usage_position, aggregate),
         "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
             "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
-            "FROM model_operation b @index(model_operation_compaction_bases) JOIN model_output_item anchor ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
-            "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=4),0)))",
+            "FROM model_operation b @index(model_operation_compaction_bases) CROSS JOIN model_output_item anchor ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
+            "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ replay_wire.baseItemKindSql("b") ++ "),0)))",
         "(SELECT coalesce(sum(c.byte_length),0) FROM model_operation o @index(model_operation_context_history) " ++
             "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref " ++
             "JOIN content c ON c.content_id=tool_call.rejection_content_id WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
@@ -394,7 +394,7 @@ fn changedSinceBaseSql(comptime session: []const u8, comptime boundary: []const 
 }
 
 const base_columns_sql = "base.admission_position AS base_position," ++
-    "base.history_floor AS base_floor," ++ replay_wire.operationBindingAsSql("base_revision", "base");
+    "base.history_floor AS base_floor," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ replay_wire.hostWrittenSql("base") ++ " AS base_host";
 const base_revision_join_sql = " LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision ";
 
 pub const context_changed = rsql.Read(.{
@@ -412,6 +412,7 @@ pub const context_changed = rsql.Read(.{
         base_provider: ?connection.Name,
         base_codec: ?provider_name.Codec,
         base_model: ?Bounded(model_capability.max_model_bytes),
+        base_host: bool,
         provider: connection.Name,
         codec: provider_name.Codec,
         model: Bounded(model_capability.max_model_bytes),
@@ -511,16 +512,16 @@ fn contextCtesSql(comptime scope: []const u8) []const u8 {
         "measured AS (SELECT since.changed," ++ base_columns_sql ++
         ",saved.uncached,saved.cache_read,saved.cache_write,saved.output,saved.usage_position,saved.result_admission,saved.usage_floor," ++
         "usage_base.admission_position AS usage_base_position," ++
-        "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ " " ++
+        "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ "," ++ replay_wire.hostWrittenSql("usage_base") ++ " AS usage_base_host " ++
         "FROM context_session context CROSS JOIN since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
         "LEFT JOIN latest_usage saved ON 1 LEFT JOIN model_operation usage_base ON usage_base.operation_id=" ++
         historical_domain.newestBaseSql(session, "saved.result_admission") ++
         " LEFT JOIN session_revision usage_revision ON usage_revision.session_ref=usage_base.session_ref AND usage_revision.revision=usage_base.settings_revision)";
 }
 
-const context_columns_sql = "measured.changed,measured.base_position,measured.base_floor,measured.base_provider,measured.base_codec,measured.base_model," ++
+const context_columns_sql = "measured.changed,measured.base_position,measured.base_floor,measured.base_provider,measured.base_codec,measured.base_model,measured.base_host," ++
     "measured.uncached,measured.cache_read,measured.cache_write,measured.output,measured.usage_position,measured.result_admission," ++
-    "measured.usage_floor,measured.usage_base_position,measured.usage_base_floor,measured.usage_base_provider,measured.usage_base_codec,measured.usage_base_model";
+    "measured.usage_floor,measured.usage_base_position,measured.usage_base_floor,measured.usage_base_provider,measured.usage_base_codec,measured.usage_base_model,measured.usage_base_host";
 
 const ContextRow = struct {
     model: ?Bounded(model_capability.max_model_bytes),
@@ -530,6 +531,7 @@ const ContextRow = struct {
     base_provider: ?connection.Name,
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
+    base_host: bool,
     uncached: ?u64,
     cache_read: ?u64,
     cache_write: ?u64,
@@ -542,6 +544,7 @@ const ContextRow = struct {
     usage_base_provider: ?connection.Name,
     usage_base_codec: ?provider_name.Codec,
     usage_base_model: ?Bounded(model_capability.max_model_bytes),
+    usage_base_host: bool,
 };
 
 const admission_context = rsql.Read(.{
@@ -583,6 +586,7 @@ const SelectedRow = struct {
     base_provider: ?connection.Name,
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
+    base_host: bool,
     uncached: ?u64,
     cache_read: ?u64,
     cache_write: ?u64,
@@ -595,6 +599,7 @@ const SelectedRow = struct {
     usage_base_provider: ?connection.Name,
     usage_base_codec: ?provider_name.Codec,
     usage_base_model: ?Bounded(model_capability.max_model_bytes),
+    usage_base_host: bool,
 };
 
 fn SelectedContext(comptime candidate_sql: []const u8) type {
