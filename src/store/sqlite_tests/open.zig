@@ -53,6 +53,19 @@ test "Store target owns SQLite identity routes and neutral diagnostics" {
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT rui_served('openai')"));
 }
 
+test "a paused served name stays served but is not admitted until resumed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    storage.connectionPauses().pause("openai", std.math.maxInt(i64));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT rui_served('openai')"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT rui_admits('openai')"));
+    storage.connectionPauses().lift("openai");
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT rui_admits('openai')"));
+}
+
 test "Store target SQLite tail failure closes statements and releases the heap limit" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -166,7 +179,7 @@ test "production Store applies finite durable SQLite settings" {
     try std.testing.expectEqual(@as(i64, sqlite_heap_bytes), c.sqlite3_hard_heap_limit64(-1));
     try std.testing.expectEqual(@as(c_int, 16 * 1024), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_SQL_LENGTH, -1));
     try std.testing.expectEqual(@as(c_int, 65), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_VARIABLE_NUMBER, -1));
-    try std.testing.expectEqual(@as(c_int, 51), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_COLUMN, -1));
+    try std.testing.expectEqual(@as(c_int, 52), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_COLUMN, -1));
     try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_ATTACHED, -1));
     try std.testing.expectEqual(@as(c_int, 0), c.sqlite3_limit(storage.sqliteDatabase(), c.SQLITE_LIMIT_WORKER_THREADS, -1));
 

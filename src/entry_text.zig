@@ -25,7 +25,7 @@ fn leaf(comptime Owner: type, comptime name: []const u8, comptime T: type) Leaf 
         .int => .integer,
         .bool => .flag,
         .@"enum" => .tag,
-        .array => |array| if (array.child == activity_read.ProposalFieldReference) .body else bad(Owner, name, T),
+        .array => |array| if (array.child == ?activity_read.ProposalFieldReference) .body else bad(Owner, name, T),
         .@"struct" => if (bounded.isBounded(Base) or Base == connection.Name)
             .quoted
         else if (Base == tool_presentation.ToolPresentation)

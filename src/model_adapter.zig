@@ -32,7 +32,7 @@ pub fn remembered(memos: *HistoryMemos) store.HistoricalStart.Remembered {
 }
 
 fn rememberedOf(context: *anyopaque, session: []const u8) ?store.HistoricalResume {
-    const memos: *const HistoryMemos = @ptrCast(@alignCast(context));
+    const memos: *HistoryMemos = @ptrCast(@alignCast(context));
     const memo = memos.held(session) orelse return null;
     return .{
         .after_position = memo.history_position,
@@ -3295,7 +3295,7 @@ test "model switch golden rebuilds visible history without old reasoning or comp
             old_binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         }
         var entries: [1]history_memo.Table.Entry = @splat(.{});
-        var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+        var memos = history_memo.Table.of(&entries, setup.root);
         defer memos.deinit(std.testing.io);
         const old_request = try prepareMemoForTesting(&setup, old_binding, &memos, .{});
         defer std.testing.allocator.free(old_request.bytes);
@@ -3357,7 +3357,7 @@ test "model switch uses normal compaction pressure without the old base floor or
     try std.testing.expect(try setup.storage.configure(&revision, .{}) == .accepted);
     const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     var entries: [1]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&entries, setup.root);
     defer memos.deinit(std.testing.io);
     const request = try prepareMemoForTesting(&setup, binding, &memos, .{});
     defer std.testing.allocator.free(request.bytes);
@@ -3387,7 +3387,7 @@ test "model switch rebuilds effort only from the requested model binding" {
     try setup.submit("switch-effort-two", "switch-effort-two", session.slice(), "visible second");
     const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     var entries: [1]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&entries, setup.root);
     defer memos.deinit(std.testing.io);
     const request = try prepareMemoForTesting(&setup, binding, &memos, .{});
     defer std.testing.allocator.free(request.bytes);
@@ -3422,7 +3422,7 @@ test "an Operation effort from another connection is no boundary for the same mo
     try setup.submit("connection-effort-two", "connection-effort-two", session.slice(), "visible second");
     const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     var entries: [1]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&entries, setup.root);
     defer memos.deinit(std.testing.io);
     const request = try prepareMemoForTesting(&setup, binding, &memos, .{});
     defer std.testing.allocator.free(request.bytes);
@@ -3454,7 +3454,7 @@ test "switching back never replays an older unselected compaction" {
         binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     }
     var entries: [1]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&entries, setup.root);
     defer memos.deinit(std.testing.io);
     const request = try prepareMemoForTesting(&setup, binding, &memos, .{});
     defer std.testing.allocator.free(request.bytes);
@@ -3701,7 +3701,7 @@ test "compaction preparation appends request only trigger and replays asymmetric
     var compact = (try setup.storage.admitNextModelAttempt(.{})).?;
     const binding = try compact.permit.consume();
     var memo_entries: [1]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     {
         var used: std.atomic.Value(u64) = .init(0);
@@ -3834,7 +3834,7 @@ test "a compaction's floor drops whole exchanges and every request on its base r
     var fourth = (try setup.storage.admitNextModelAttempt(.{})).?;
     const fourth_binding = try fourth.permit.consume();
     var memo_entries: [1]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     const full = try prepareMemoForTesting(&setup, fourth_binding, &memos, .{});
     defer std.testing.allocator.free(full.bytes);
@@ -4119,7 +4119,7 @@ const MemoFileDamage = enum { poisoned, flipped, deleted, truncated, extended, d
 fn damageMemoFileForTesting(setup: *PreparationTestSetup, memos: *history_memo.Table, session: []const u8, damage: MemoFileDamage) !void {
     const memo = memos.held(session).?;
     var name_buffer: [64]u8 = undefined;
-    const name = try named_scratch.NumericName.@"history-memo".format(&name_buffer, history_memo.sessionSlot(memos.entries, session).? + 1, 1);
+    const name = try named_scratch.NumericName.@"history-memo".format(&name_buffer, memos.sessionSlot(session).? + 1, 1);
     const io = std.testing.io;
     switch (damage) {
         .poisoned => {
@@ -4159,7 +4159,7 @@ test "a history memo hit writes exactly the bytes of a full rebuild" {
     const session = try configureMemoSessionForTesting(&setup);
     try setup.submit("memo-first", "memo-first", session.slice(), "start \"work\"\n");
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
@@ -4190,7 +4190,7 @@ test "request N+1 begins with request N's history span" {
     while (round <= 6) : (round += 1) {
         if (round != 0) binding = try advanceMemoHistoryForTesting(&setup, session, binding, round);
         var entries: [2]history_memo.Table.Entry = @splat(.{});
-        var table: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+        var table = history_memo.Table.of(&entries, setup.root);
         defer table.deinit(std.testing.io);
         const request = try prepareMemoForTesting(&setup, binding, &table, .{});
         defer std.testing.allocator.free(request.bytes);
@@ -4305,7 +4305,7 @@ test "Operation effort emission and refused restoration agree after a compaction
         try setup.submit("base-effort-first", "base-effort-first", session.slice(), "start low");
         const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-        var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+        var memos = history_memo.Table.of(&memo_entries, setup.root);
         defer memos.deinit(std.testing.io);
         _ = try expectMemoRebuildEqual(&setup, first, &memos, .{});
         try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, first, &.{"{\"type\":\"message\",\"id\":\"base-low-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}"}, "ok");
@@ -4418,7 +4418,7 @@ test "a refused effort change retries without the update and later Operations ke
         try setup.submit("refusal-message", "refusal-message", session.slice(), "continue after a refused change");
         const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         var memo_entries: [1]history_memo.Table.Entry = @splat(.{});
-        var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+        var memos = history_memo.Table.of(&memo_entries, setup.root);
         defer memos.deinit(std.testing.io);
         _ = try expectMemoRebuildEqual(&setup, first, &memos, .{});
         try change.key.set("refusal-high");
@@ -4518,7 +4518,7 @@ test "an effort change keeps each request's input a prefix of the next" {
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     const efforts = [_]?[]const u8{ null, "high", null, "xhigh", "xhigh", "medium" };
     var previous: ?[]u8 = null;
@@ -4564,7 +4564,7 @@ test "a tool change keeps each request's input a prefix of the next" {
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     const rounds = [_]?[]const []const u8{ null, &.{}, null, &.{"bash"}, &.{ "bash", "web_search" } };
     var offered = true;
@@ -4624,7 +4624,7 @@ test "a loaded tools revision adds exactly the newly loaded tool without a cache
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     const first = try prepareMemoForTesting(&setup, binding, &memos, .{});
     defer std.testing.allocator.free(first.bytes);
@@ -4674,7 +4674,7 @@ test "find_tools declares a found tool on the next request without losing the me
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     const first = try prepareMemoForTesting(&setup, binding, &memos, .{});
     defer std.testing.allocator.free(first.bytes);
@@ -4998,7 +4998,7 @@ test "CM-46 a full rebuild replaces a prefix seal its span no longer begins with
     const Rebuild = struct {
         fn span(test_setup: *PreparationTestSetup, attempt: store.AttemptBinding, name: []const u8) !u64 {
             var entries: [2]history_memo.Table.Entry = @splat(.{});
-            var table: history_memo.Table = .{ .entries = &entries, .scratch_path = test_setup.root };
+            var table = history_memo.Table.of(&entries, test_setup.root);
             defer table.deinit(std.testing.io);
             const rebuilt = try prepareMemoForTesting(test_setup, attempt, &table, .{});
             std.testing.allocator.free(rebuilt.bytes);
@@ -5056,7 +5056,7 @@ test "CM-46 a full rebuild replaces a prefix seal its span no longer begins with
         }
     }
     var entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&entries, setup.root);
     defer memos.deinit(std.testing.io);
     try setup.storage.setPrefixSealForTesting(binding, &flipped);
     _ = try expectMemoRebuildEqual(&setup, binding, &memos, .{});
@@ -5102,7 +5102,7 @@ test "a history memo that does not match the frozen request is rebuilt in full" 
     const session = try configureMemoSessionForTesting(&setup);
     try setup.submit("memo-first", "memo-first", session.slice(), "start");
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
@@ -5111,18 +5111,19 @@ test "a history memo that does not match the frozen request is rebuilt in full" 
     const Mismatch = enum { anchor, model, older_view, session };
     for (std.enums.values(Mismatch)) |mismatch| {
         try damageMemoFileForTesting(&setup, &memos, session.slice(), .poisoned);
-        const memo = &memo_entries[history_memo.sessionSlot(&memo_entries, session.slice()).?].memo.?;
+        const memo = &memo_entries[memos.sessionSlot(session.slice()).?].memo.?;
         switch (mismatch) {
             .anchor => memo.key.anchor = 1,
             .model => try memo.key.model.set("model-b"),
             .older_view => memo.admission_position = std.math.maxInt(u64),
-            .session => try memo.key.session.set("zzzzzz"),
+            // The index is keyed by Session, so a memo cannot be re-keyed in place;
+            // a Session with no held memo is the reachable form of this mismatch.
+            .session => memos.forget(std.testing.io, memo),
         }
         try std.testing.expectEqual(@as(usize, 0), try expectMemoRebuildEqual(&setup, binding, &memos, .{}));
-        if (mismatch == .session) memos.forget(std.testing.io, &memos.held("zzzzzz").?);
     }
     var restarted_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var restarted: history_memo.Table = .{ .entries = &restarted_entries, .scratch_path = setup.root };
+    var restarted = history_memo.Table.of(&restarted_entries, setup.root);
     defer restarted.deinit(std.testing.io);
     try std.testing.expectEqual(@as(usize, 0), try expectMemoRebuildEqual(&setup, binding, &restarted, .{}));
     try std.testing.expect(heldMemoLength(&restarted, session.slice()) != 0);
@@ -5135,7 +5136,7 @@ test "a failed history memo copy rewinds its partial span and rebuilds in full" 
     const session = try configureMemoSessionForTesting(&setup);
     try setup.submit("memo-first", "memo-first", session.slice(), "start");
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
@@ -5157,7 +5158,7 @@ test "a history memo file that changed on disk is dropped and rebuilt in full" {
     const session = try configureMemoSessionForTesting(&setup);
     try setup.submit("memo-first", "memo-first", session.slice(), "start");
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
@@ -5199,7 +5200,7 @@ test "a cold history memo build yields under the preparation allowance" {
     @memset(text, 'x');
     try setup.submit("memo-large", "memo-large", session.slice(), text);
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     const binding = try admitted.permit.consume();
@@ -5290,7 +5291,7 @@ test "a preparation cancelled while keeping its memo keeps nothing of it" {
     const session = try configureMemoSessionForTesting(&setup);
     try setup.submit("memo-first", "memo-first", session.slice(), "start \"work\"\n");
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
@@ -5422,7 +5423,7 @@ test "skills native conversation is append-only across invoke reload replay and 
     var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     var binding = try admitted.permit.consume();
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &memo_entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     _ = try expectSkillsMemoRebuildEqualForTesting(&setup, binding, &memos);
     const first = try prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 1024);
@@ -5712,7 +5713,7 @@ test "MCP projected offers preserve request prefixes and memo rebuilds" {
     update.configuration.tools = try .of(&.{"fetch_page"});
     try std.testing.expect(try setup.storage.configure(&update, .{}) == .accepted);
     var entries: [2]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&entries, setup.root);
     defer memos.deinit(std.testing.io);
     var previous: ?[]u8 = null;
     defer if (previous) |bytes| std.testing.allocator.free(bytes);
@@ -6328,7 +6329,7 @@ test "canonical ordered Message lowers original PNG JPEG and Text parts on every
             const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             try setup.submit("ordered-later", "ordered-later", session.slice(), "outside frozen cutoff");
             var entries: [1]history_memo.Table.Entry = @splat(.{});
-            var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+            var memos = history_memo.Table.of(&entries, setup.root);
             defer memos.deinit(std.testing.io);
             const result = try prepareMemoForTesting(&setup, binding, &memos, .{});
             defer std.testing.allocator.free(result.bytes);
@@ -6451,7 +6452,7 @@ test "canonical ordered Message bypasses an existing Text memo but retains prefi
     try setup.submit("ordered-memo-first", "ordered-memo-first", session.slice(), "single Text prefix");
     const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     var entries: [1]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&entries, setup.root);
     defer memos.deinit(std.testing.io);
     phase = "initial preparation";
     const initial = try prepareMemoForTesting(&setup, first, &memos, .{});
@@ -6623,7 +6624,7 @@ test "canonical ordered Message rejects invalid forms behind warm and cold Text 
         try setup.submit("invalid-memo-second", "invalid-memo-second", session.slice(), "plain suffix");
         const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         var entries: [1]history_memo.Table.Entry = @splat(.{});
-        var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+        var memos = history_memo.Table.of(&entries, setup.root);
         defer memos.deinit(std.testing.io);
         const initial = try prepareMemoForTesting(&setup, binding, &memos, .{});
         defer std.testing.allocator.free(initial.bytes);
@@ -6707,7 +6708,7 @@ test "canonical ordered Action Resolution bypasses Text memos and caps the compl
     try setup.submit("ordered-action-prefix", "ordered-action-prefix", session.slice(), "memo prefix");
     const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     var entries: [1]history_memo.Table.Entry = @splat(.{});
-    var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
+    var memos = history_memo.Table.of(&entries, setup.root);
     defer memos.deinit(std.testing.io);
     const initial = try prepareMemoForTesting(&setup, first, &memos, .{});
     defer std.testing.allocator.free(initial.bytes);

@@ -1,5 +1,4 @@
 const std = @import("std");
-const pages = @import("pages.zig");
 
 /// Address space for up to `capacity` items, of which only the first `committed`
 /// are usable. Reserving costs no memory and no commit charge, so the reservation can be
@@ -44,7 +43,7 @@ pub fn Reserved(comptime T: type) type {
         }
 
         pub fn release(self: *Self) void {
-            pages.unmapZeroed(self.items);
+            if (self.items.len != 0) std.posix.munmap(@alignCast(std.mem.sliceAsBytes(self.items)));
             self.* = .{ .items = &.{} };
         }
     };

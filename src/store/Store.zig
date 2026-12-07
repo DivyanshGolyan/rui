@@ -11,6 +11,7 @@ const tool_proposal = @import("../tool_proposal.zig");
 const workspace_path = @import("../workspace_path.zig");
 const store_path = @import("../store_path.zig");
 const provider_route = @import("../provider_route.zig");
+const connection_pause = @import("../connection_pause.zig");
 const content_string = @import("../content_string.zig");
 const Bounded = @import("../bounded.zig").Bounded;
 const model_capability = @import("../model_capability.zig");
@@ -112,6 +113,11 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).served;
     }
 
+    /// Rate-limit pauses that model admission's `@admits` reads beside the served set.
+    pub fn connectionPauses(self: *Store) *connection_pause.Pauses {
+        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).pauses;
+    }
+
     pub fn modelTimingSource(self: *Store) *@import("../model_timing.zig").Source {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
     }
@@ -195,7 +201,10 @@ pub const Store = struct {
         @as(*OutOfLine, @fieldParentPtr("ring", changes)).served = options.served;
         opening = &self.engine;
         self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
-        try self.engine.serve(self.servedSet());
+        const owned = @as(*OutOfLine, @fieldParentPtr("ring", changes));
+        owned.pauses = .{};
+        owned.gate = .of(&owned.served, &owned.pauses);
+        try self.engine.serve(self.servedSet(), &owned.gate);
         if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
         try self.engine.prepareRollback();
         try loadIdentities(self, .full);
@@ -1280,7 +1289,7 @@ pub const Store = struct {
         if (action_id == 0 or action_id > std.math.maxInt(i64)) return error.ActionNotFound;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.action, action_domain.actionContent(&access, session_ref, action_id, field));
+        return entry.finish(Ordinary.action_content, action_domain.actionContent(&access, session_ref, action_id, field));
     }
 
     pub fn admitNextModelAttempt(self: *Store, faults: Faults) !?AttemptAdmission {
@@ -2116,6 +2125,8 @@ const OutOfLine = struct {
     settled_generation: std.atomic.Value(u64),
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
     served: provider_route.Served,
+    pauses: connection_pause.Pauses,
+    gate: connection_pause.Gate,
     scratch: Scratch align(scratch_align),
 };
 
@@ -2169,6 +2180,8 @@ pub const Ordinary = struct {
     const public_part = public_parts || error{RangeOutOfBounds};
     pub const action = error{ActionNotFound};
     pub const action_read = action || error{InvalidCursor};
+    /// A call field a database team deleted (#2371) is not found, not corrupt.
+    const action_content = action || content;
     const result = error{ ResultNotFound, ResultNotReady, ResultFailed };
     pub const attempt_binding = error{ StaleAttemptBinding, SupersededByControl };
     pub const historical_entry = error{ HistoricalPending, InputPartsNotSupported };

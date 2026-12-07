@@ -142,13 +142,13 @@ const recent_messages = rsql.Read(.{
 fn backgroundBranchSql(comptime index: []const u8) []const u8 {
     return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at,@payload(call_name) AS tool_name,call_name.digest AS name_digest," ++
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
-        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at,value.byte_length AS latest_length,value.digest AS latest_digest,substr(@payload(value),1," ++ std.fmt.comptimePrint("{d}", .{latest_head_bytes}) ++ ") AS latest_head " ++
+        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at," ++ content_domain.Field.columns("value", "latest.content_id") ++ ",substr(@payload(value),1," ++ std.fmt.comptimePrint("{d}", .{latest_head_bytes}) ++ ") AS latest_head " ++
         "FROM action_operation a @index(" ++ index ++ ") " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
         "CROSS JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++ reads_domain.call_subject_join("tool_call", "call_subject") ++ " " ++
         "LEFT JOIN action_value latest ON latest.action_id=a.action_id AND latest.ordinal=(SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=a.action_id) " ++
-        "LEFT JOIN content value ON value.content_id=latest.content_id " ++
+        content_domain.Field.join("value", "latest.content_id") ++
         "WHERE a.session_ref=?1 AND a.background_position IS NOT NULL AND a.resolution_code IS NULL";
 }
 
@@ -168,14 +168,18 @@ const background_actions = rsql.Read(.{
         name_digest: [32]u8,
         server: ?Bounded(64),
         call_tool: ?reads_domain.CallTool,
+        call_name_gone: bool,
         call_rejection: ?tool_proposal.Rejection,
         call_label: ?Description,
         call_subject: ?reads_domain.CallSubject,
         call_subject_label: ?Bounded(tool_presentation.max_label_bytes),
         latest_ordinal: ?rsql.Positive,
         latest_at: ?rsql.Positive,
-        latest_length: ?u64,
-        latest_digest: ?[32]u8,
+        value_ref: ?rsql.Positive,
+        value_length: ?u64,
+        value_digest: ?[32]u8,
+        value_private: ?bool,
+        value_form: ?u8,
         latest_head: ?Bounded(latest_head_bytes),
     },
     .cardinality = .each,
@@ -183,15 +187,15 @@ const background_actions = rsql.Read(.{
 
 const unresolved_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.permission_revision,a.authorized,revision.permission_mode,@payload(call_name) AS tool_name," ++
-        "call_id.byte_length AS call_id_length,call_id.digest AS call_id_digest,arguments.byte_length AS arguments_length,arguments.digest AS arguments_digest," ++
+        content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++ content_domain.Field.textColumns("arguments", "tool_call.arguments_content_id") ++ "," ++
         "call_name.digest AS name_digest," ++ action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ " FROM action_operation a " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id " ++
         "CROSS JOIN session_revision revision ON revision.session_ref=a.session_ref AND revision.revision=a.permission_revision " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
-        "CROSS JOIN content call_id ON call_id.content_id=tool_call.call_id_content_id " ++
-        "CROSS JOIN content arguments ON arguments.content_id=tool_call.arguments_content_id " ++
-        "CROSS JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++ reads_domain.call_subject_join("tool_call", "call_subject") ++ " " ++
+        "CROSS JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++
+        content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
+        reads_domain.call_subject_join("tool_call", "call_subject") ++ " " ++
         "WHERE a.session_ref=?1 AND a.acceptance_position IS NULL AND " ++ rules.render(action_domain.unresolved("a")) ++ " ORDER BY a.action_id",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -202,13 +206,16 @@ const unresolved_actions = rsql.Read(.{
         authorized: bool,
         permission_mode: u1,
         tool_name: Bounded(tool_defs.max_name_bytes),
-        call_id_length: u64,
-        call_id_digest: [32]u8,
-        arguments_length: u64,
-        arguments_digest: [32]u8,
+        call_id_ref: rsql.Positive,
+        call_id_length: ?u64,
+        call_id_digest: ?[32]u8,
+        arguments_ref: rsql.Positive,
+        arguments_length: ?u64,
+        arguments_digest: ?[32]u8,
         name_digest: [32]u8,
         server: ?Bounded(64),
         call_tool: ?reads_domain.CallTool,
+        call_name_gone: bool,
         call_rejection: ?tool_proposal.Rejection,
         call_label: ?Description,
         call_subject: ?reads_domain.CallSubject,
@@ -232,13 +239,13 @@ const publications_sql = "WITH publications AS (SELECT operation.operation_id," 
 
 const resolved_actions = rsql.Read(.{
     .sql = publications_sql ++ "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolution_code,a.acceptance_position," ++
-        "result.byte_length AS result_length,result.digest AS result_digest,result.content_id AS result_id,result.private AS result_private,result.form AS result_form," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ reads_domain.outcome_columns ++ "," ++ rules.render(tool_fulfillment.resolutionPublication("a", rules.of("publications.publication", .{}))) ++ " AS publication " ++
+        content_domain.Field.columns("result", "a.resolution_content_id") ++ "," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ reads_domain.outcome_columns ++ "," ++ rules.render(tool_fulfillment.resolutionPublication("a", rules.of("publications.publication", .{}))) ++ " AS publication " ++
         "FROM turn active @index(turn_one_active_per_session) " ++
         "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
         "CROSS JOIN action_operation a ON a.parent_operation_id=operation.operation_id " ++
-        "CROSS JOIN content result ON result.content_id=a.resolution_content_id " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
-        reads_domain.call_line_joins("CROSS JOIN", "tool_call", "call_name", "call_subject") ++ " " ++
+        content_domain.Field.join("result", "a.resolution_content_id") ++
+        reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         reads_domain.outcome_join ++ " LEFT JOIN publications ON publications.operation_id=operation.operation_id " ++
         "WHERE active.session_ref=?1 AND active.outcome_code IS NULL AND a.resolution_code IS NOT NULL ORDER BY a.action_id",
     .Args = struct { session: []const u8 },
@@ -248,12 +255,13 @@ const resolved_actions = rsql.Read(.{
         call_ordinal: u64,
         resolution_code: Bounded(32),
         acceptance_position: rsql.Positive,
-        result_length: u64,
-        result_digest: [32]u8,
-        result_id: rsql.Positive,
-        result_private: bool,
-        result_form: u8,
+        result_ref: rsql.Positive,
+        result_length: ?u64,
+        result_digest: ?[32]u8,
+        result_private: ?bool,
+        result_form: ?u8,
         call_tool: ?reads_domain.CallTool,
+        call_name_gone: bool,
         call_rejection: ?tool_proposal.Rejection,
         call_label: ?Description,
         call_subject: ?reads_domain.CallSubject,
@@ -270,16 +278,14 @@ const resolved_actions = rsql.Read(.{
 
 const rejected_calls = rsql.Read(.{
     .sql = publications_sql ++ "SELECT tool_call.operation_id,tool_call.call_ordinal,tool_call.rejection_code,tool_call.acceptance_position," ++
-        "rejection.byte_length AS rejection_length,rejection.digest AS rejection_digest,name.byte_length AS name_length,name.digest AS name_digest," ++
-        "call_id.byte_length AS call_id_length,call_id.digest AS call_id_digest,arguments.byte_length AS arguments_length,arguments.digest AS arguments_digest," ++
+        content_domain.Field.textColumns("rejection", "tool_call.rejection_content_id") ++ "," ++ content_domain.Field.textColumns("name", "tool_call.name_content_id") ++ "," ++
+        content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++ content_domain.Field.textColumns("arguments", "tool_call.arguments_content_id") ++ "," ++
         "publications.publication " ++
         "FROM turn active @index(turn_one_active_per_session) " ++
         "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=operation.operation_id " ++
-        "CROSS JOIN content name ON name.content_id=tool_call.name_content_id " ++
-        "CROSS JOIN content call_id ON call_id.content_id=tool_call.call_id_content_id " ++
-        "CROSS JOIN content arguments ON arguments.content_id=tool_call.arguments_content_id " ++
-        "CROSS JOIN content rejection ON rejection.content_id=tool_call.rejection_content_id " ++
+        content_domain.Field.join("name", "tool_call.name_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++
+        content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++
         "LEFT JOIN publications ON publications.operation_id=operation.operation_id " ++
         "WHERE active.session_ref=?1 AND active.outcome_code IS NULL AND tool_call.rejection_code IS NOT NULL " ++
         "ORDER BY tool_call.operation_id,tool_call.call_ordinal",
@@ -289,14 +295,18 @@ const rejected_calls = rsql.Read(.{
         call_ordinal: u64,
         rejection_code: Bounded(32),
         acceptance_position: rsql.Positive,
-        rejection_length: u64,
-        rejection_digest: [32]u8,
-        name_length: u64,
-        name_digest: [32]u8,
-        call_id_length: u64,
-        call_id_digest: [32]u8,
-        arguments_length: u64,
-        arguments_digest: [32]u8,
+        rejection_ref: rsql.Positive,
+        rejection_length: ?u64,
+        rejection_digest: ?[32]u8,
+        name_ref: rsql.Positive,
+        name_length: ?u64,
+        name_digest: ?[32]u8,
+        call_id_ref: rsql.Positive,
+        call_id_length: ?u64,
+        call_id_digest: ?[32]u8,
+        arguments_ref: rsql.Positive,
+        arguments_length: ?u64,
+        arguments_digest: ?[32]u8,
         publication: ?rsql.Positive,
     },
     .cardinality = .each,
@@ -591,7 +601,7 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
     const latest: ?session_report.Background.Value = if (row.latest_ordinal) |ordinal| .{
         .ordinal = ordinal.get(),
         .published_at = (row.latest_at orelse return error.CorruptStore).get(),
-        .text = .{ .length = row.latest_length orelse return error.CorruptStore, .digest = row.latest_digest orelse return error.CorruptStore },
+        .text = try content_parts.publicAvailable(try content_domain.Field.maybe(row, "value") orelse return error.CorruptStore, null),
         .line = first_line.cut(first_line.max_line_bytes, first_line.firstTextLine(head.slice())),
     } else null;
     return .{
@@ -599,7 +609,7 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
             .action = row.action_id.get(),
             .tool = tool.name,
             .server = server,
-            .presentation = try reads_domain.presentationOf(.{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label }, .{}, null, row.authorized, null),
+            .presentation = try reads_domain.presentationOf(.of(row, "call_"), .{}, null, row.authorized, null),
             .attempted_at = if (row.attempt_at) |at| at.get() else null,
             .background_at = row.background_at.get(),
             .values = if (latest) |value| value.ordinal else 0,
@@ -622,10 +632,10 @@ fn unresolvedRow(row: *const unresolved_actions.Row) ValuesError!session_report.
             .tool = tool.name,
             .permission_revision = row.permission_revision.get(),
             .authorization = if (core) .core else if (!row.authorized) .pending else if (row.permission_mode == 1) .bypass else .allow_once,
-            .call_id = .{ .length = row.call_id_length, .digest = row.call_id_digest },
+            .call_id = try content_parts.publicAvailable(try content_domain.Field.of(row, "call_id"), null),
             .server = server,
-            .arguments = .{ .length = row.arguments_length, .digest = row.arguments_digest },
-            .presentation = try reads_domain.presentationOf(.{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label }, .{}, null, row.authorized, null),
+            .arguments = try content_parts.publicAvailable(try content_domain.Field.of(row, "arguments"), null),
+            .presentation = try reads_domain.presentationOf(.of(row, "call_"), .{}, null, row.authorized, null),
         },
     };
 }
@@ -646,8 +656,8 @@ fn resolvedRow(row: *const resolved_actions.Row) ValuesError!session_report.Row 
             .call_ordinal = row.call_ordinal,
             .code = row.resolution_code.slice(),
             .acceptance_position = row.acceptance_position.get(),
-            .result = try @import("content_parts.zig").publicValue(&.{ .byte_length = row.result_length, .digest = row.result_digest, .private = row.result_private, .form = row.result_form }, .{ .action = row.action_id.get() }),
-            .presentation = try reads_domain.presentationOf(.{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label }, .{ .text = row.outcome_text, .link_at = row.outcome_link_at, .link_session = row.outcome_link_session, .label = row.outcome_label, .completion = row.outcome_completion }, try presentedCode(row.resolution_code.slice()), null, optional(row.publication)),
+            .result = try content_parts.publicAvailable(try content_domain.Field.of(row, "result"), .{ .action = row.action_id.get() }),
+            .presentation = try reads_domain.presentationOf(.of(row, "call_"), .{ .text = row.outcome_text, .link_at = row.outcome_link_at, .link_session = row.outcome_link_session, .label = row.outcome_label, .completion = row.outcome_completion }, try presentedCode(row.resolution_code.slice()), null, optional(row.publication)),
         },
     };
 }
@@ -659,10 +669,10 @@ fn rejectedRow(row: *const rejected_calls.Row) ValuesError!session_report.Row {
             .call_ordinal = row.call_ordinal,
             .code = row.rejection_code.slice(),
             .acceptance_position = row.acceptance_position.get(),
-            .result = .{ .length = row.rejection_length, .digest = row.rejection_digest },
-            .name = .{ .length = row.name_length, .digest = row.name_digest },
-            .call_id = .{ .length = row.call_id_length, .digest = row.call_id_digest },
-            .arguments = .{ .length = row.arguments_length, .digest = row.arguments_digest },
+            .result = try content_parts.publicAvailable(try content_domain.Field.of(row, "rejection"), null),
+            .name = try content_parts.publicAvailable(try content_domain.Field.of(row, "name"), null),
+            .call_id = try content_parts.publicAvailable(try content_domain.Field.of(row, "call_id"), null),
+            .arguments = try content_parts.publicAvailable(try content_domain.Field.of(row, "arguments"), null),
             .presentation = try reads_domain.presentationOf(.{ .rejection = std.meta.stringToEnum(tool_proposal.Rejection, row.rejection_code.slice()) orelse return error.CorruptStore }, .{}, try presentedCode(row.rejection_code.slice()), null, optional(row.publication)),
         },
     };

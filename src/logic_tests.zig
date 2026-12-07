@@ -4,10 +4,20 @@ const plain_value = @import("plain_value.zig");
 
 /// Client files that only decode input, run effects, draw and keep the clock and terminal. The
 /// deep-modules lints `shell-state` and `core-read` check them; a file joins once it passes.
-const shells = .{};
+const shells = .{
+    .{ "AppScreen.zig", @import("AppScreen.zig") },
+    .{ "TerminalApp.zig", @import("TerminalApp.zig") },
+    .{ "keys_panel.zig", @import("keys_panel.zig") },
+    .{ "panel_editor.zig", @import("panel_editor.zig") },
+};
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
-const per_client = .{};
+const per_client = .{
+    .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
+    .{ "DraftEditor.zig", @import("DraftEditor.zig") },
+    .{ "InputCapture.zig", @import("InputCapture.zig") },
+    .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
+};
 
 /// Values client cores exchange with their shells, which another client must be able to send and
 /// receive: each is plain and survives a JSON round trip (src/plain_value.zig).
@@ -50,6 +60,7 @@ const cores = .{
     .{ "change_ring.zig", @import("change_ring.zig") },
     .{ "chat_choice.zig", @import("chat_choice.zig") },
     .{ "chat_compose.zig", @import("chat_compose.zig") },
+    .{ "chat_core.zig", @import("chat_core.zig") },
     .{ "chat_info_focus.zig", @import("chat_info_focus.zig") },
     .{ "chat_info_save.zig", @import("chat_info_save.zig") },
     .{ "chat_open.zig", @import("chat_open.zig") },
@@ -82,6 +93,7 @@ const cores = .{
     .{ "connection_limits.zig", @import("connection_limits.zig") },
     .{ "connection_names.zig", @import("connection_names.zig") },
     .{ "connection_order.zig", @import("connection_order.zig") },
+    .{ "connection_pause.zig", @import("connection_pause.zig") },
     .{ "connections_refresh.zig", @import("connections_refresh.zig") },
     .{ "content_string.zig", @import("content_string.zig") },
     .{ "content_value.zig", @import("content_value.zig") },
@@ -201,6 +213,7 @@ const cores = .{
     .{ "queue_horizon.zig", @import("queue_horizon.zig") },
     .{ "queue_lifecycle.zig", @import("queue_lifecycle.zig") },
     .{ "queued_line.zig", @import("queued_line.zig") },
+    .{ "read_diagnostic.zig", @import("read_diagnostic.zig") },
     .{ "read_image_arguments.zig", @import("read_image_arguments.zig") },
     .{ "release_schedule.zig", @import("release_schedule.zig") },
     .{ "replay_binding.zig", @import("replay_binding.zig") },
