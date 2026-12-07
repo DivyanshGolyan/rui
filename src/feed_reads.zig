@@ -11,6 +11,32 @@ pub const Prefetch = enum { allow_margin, defer_margin };
 /// Who paces the open chat's scans: itself, host_link, or a read host_link owes it now.
 pub const Pacing = enum { own, linked, owed };
 
+/// New rows a scan added below the view while the reader was not following the end. The count
+/// shows beside the feed until the reader follows the end again or jumps there.
+pub const Unseen = struct {
+    count: usize = 0,
+
+    /// `scanned`: a scan added `rows` new rows. `viewed`: the view moved or drew. `jumped`: the
+    /// reader jumped to the end, or an opening read reset the feed.
+    pub const Event = union(enum) { scanned: struct { rows: usize, following: bool }, viewed: struct { following: bool }, jumped };
+
+    pub fn update(self: *Unseen, event: Event) void {
+        switch (event) {
+            .scanned => |scanned| if (!scanned.following) {
+                self.count += scanned.rows;
+            },
+            .viewed => |viewed| if (viewed.following) {
+                self.count = 0;
+            },
+            .jumped => self.count = 0,
+        }
+    }
+
+    pub fn rows(self: *const Unseen) usize {
+        return self.count;
+    }
+};
+
 pub const Read = enum {
     opening,
     scan,
@@ -324,6 +350,15 @@ pub const Opening = struct {
         self.owed = self.owed or !at_end;
         return if (at_end) .follow else .keep_frame;
     }
+
+    pub fn owing(self: *const Opening) bool {
+        return self.owed;
+    }
+
+    /// The feed read a page takes: the owed opening read on an activity page, otherwise a scan.
+    pub fn feedRead(self: *const Opening, activity_page: bool) Read {
+        return if (self.owed and activity_page) .opening else .scan;
+    }
 };
 
 test "feed_reads owes an opening read from acceptance, creation and a jump away from the end until one lands" {
@@ -348,6 +383,20 @@ test "feed_reads owes an opening read from acceptance, creation and a jump away 
             try std.testing.expectEqual(@as(Jump, if (at_end) .follow else .keep_frame), opening.jumpToEnd(at_end));
             try std.testing.expectEqual(owed or !at_end, opening.owed);
         }
+    }
+}
+
+test "feed_reads takes the owed opening read only on an activity page" {
+    const cases = [_]struct { owed: bool, activity: bool, read: Read }{
+        .{ .owed = false, .activity = false, .read = .scan },
+        .{ .owed = false, .activity = true, .read = .scan },
+        .{ .owed = true, .activity = false, .read = .scan },
+        .{ .owed = true, .activity = true, .read = .opening },
+    };
+    for (cases) |case| {
+        const opening: Opening = .{ .owed = case.owed };
+        try std.testing.expectEqual(case.read, opening.feedRead(case.activity));
+        try std.testing.expectEqual(case.owed, opening.owing());
     }
 }
 
@@ -775,5 +824,25 @@ test "feed_reads lands a page: stale or counted pages stay out, and staging name
             try std.testing.expectEqual(case[6][step], at.index);
             try std.testing.expectEqual(case[7][step], at.prepend);
         }
+    }
+}
+
+test "feed_reads counts new rows below only while the reader looks away, until it follows or jumps" {
+    const Case = struct { events: []const Unseen.Event, rows: usize };
+    const away: Unseen.Event = .{ .scanned = .{ .rows = 2, .following = false } };
+    const cases = [_]Case{
+        .{ .events = &.{}, .rows = 0 },
+        .{ .events = &.{away}, .rows = 2 },
+        .{ .events = &.{ away, away }, .rows = 4 },
+        .{ .events = &.{.{ .scanned = .{ .rows = 2, .following = true } }}, .rows = 0 },
+        .{ .events = &.{ away, .{ .viewed = .{ .following = false } } }, .rows = 2 },
+        .{ .events = &.{ away, .{ .viewed = .{ .following = true } } }, .rows = 0 },
+        .{ .events = &.{ away, .jumped }, .rows = 0 },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var unseen: Unseen = .{};
+        for (case.events) |event| unseen.update(event);
+        try std.testing.expectEqual(case.rows, unseen.rows());
     }
 }
