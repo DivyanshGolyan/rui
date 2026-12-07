@@ -350,11 +350,7 @@ pub fn cancel(self: *Engine, record: *Record) void {
 
 pub fn take(self: *Engine, record: *Record, bytes: usize) void {
     std.debug.assert(self.receiver == null);
-    std.debug.assert(record.flags.sink_is_buffer and bytes <= record.sink_written);
-    const held: usize = @intCast(record.sink_written);
-    const buffer: [*]u8 = @ptrFromInt(record.sink_target);
-    std.mem.copyForwards(u8, buffer[0 .. held - bytes], buffer[bytes..held]);
-    record.sink_written -= bytes;
+    record.take(bytes);
 }
 
 pub fn nextFinished(self: *Engine) ?*Record {
