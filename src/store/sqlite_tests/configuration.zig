@@ -227,7 +227,7 @@ test "a Session saved with a retired built-in is offered, listed and resaved wit
     try store_testing.settleItemsForTesting(&storage, &tmp, binding, &.{answer}, "hello");
 }
 
-test "persisted settings survive reopen and corrupt canonical provider fences current and historical reads" {
+test "persisted settings survive reopen and corrupt canonical provider damages its Session and fences historical reads" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
@@ -279,7 +279,8 @@ test "persisted settings survive reopen and corrupt canonical provider fences cu
     try testingStore(&storage, &tmp, std.testing.io);
 
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET provider='x_y' WHERE session_ref=?1", .{created_session_0.slice()});
-    try std.testing.expectError(error.CorruptStore, storage.inspectSessionForTesting(created_session_0.slice()));
+    try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(created_session_0.slice()));
+    try std.testing.expect(!storage.isFenced());
 }
 
 test "a Session pinned to a codec this Host cannot build fences its settings" {

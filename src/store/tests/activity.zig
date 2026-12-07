@@ -163,7 +163,7 @@ test "the newest queued Message whose content a database team deleted reads as u
     }.run);
 }
 
-test "a Turn answer a database team deleted reads as unavailable on its assistant and turn_ended rows, and a private one fences" {
+test "a Turn answer a database team deleted reads as unavailable on its assistant and turn_ended rows, and a private one reads as a damaged Session" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { deleted, private };
         const Kinds = enum { full, assistant, turn_ended };
@@ -212,8 +212,8 @@ test "a Turn answer a database team deleted reads as unavailable on its assistan
             switch (damage) {
                 .private => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
-                    try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
-                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+                    try std.testing.expect(!storage.isFenced());
                 },
                 .deleted => {
                     try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
@@ -241,7 +241,7 @@ test "a Turn answer a database team deleted reads as unavailable on its assistan
     }.run);
 }
 
-test "content a database team deleted reads as unavailable on its tool_result, instruction, skill and AGENTS.md rows, and a private one fences" {
+test "content a database team deleted reads as unavailable on its tool_result, instruction, skill and AGENTS.md rows, and a private one reads as a damaged Session" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { deleted, private };
         /// `result` is a resolved Action's output on a tool_result row, and `rejection` a refused call's text on one.
@@ -334,8 +334,8 @@ test "content a database team deleted reads as unavailable on its tool_result, i
             switch (damage) {
                 .private => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
-                    try std.testing.expectError(error.CorruptStore, readAll(&storage, request, &after));
-                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expectError(error.SessionDamaged, readAll(&storage, request, &after));
+                    try std.testing.expect(!storage.isFenced());
                 },
                 .deleted => {
                     try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
@@ -396,7 +396,7 @@ test "content a database team deleted reads as unavailable on its tool_result, i
     }.run);
 }
 
-test "a call field or rejection text a database team deleted reads as unavailable on the activity page and in the Session report, and a private one fences" {
+test "a call field or rejection text a database team deleted reads as unavailable on the activity page and in the Session report, and a private one reads as a damaged Session" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { deleted, private_page, private_report };
         /// A refused call's fields and text, and a call still awaiting permission's fields, whose Action the report lists.
@@ -457,10 +457,10 @@ test "a call field or rejection text a database team deleted reads as unavailabl
                 .private_page, .private_report => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
                     if (damage == .private_page)
-                        try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request))
+                        try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request))
                     else
-                        try std.testing.expectError(error.CorruptStore, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
-                    try std.testing.expect(storage.isFenced());
+                        try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
+                    try std.testing.expect(!storage.isFenced());
                 },
                 .deleted => {
                     try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
@@ -1817,8 +1817,8 @@ test "instruction rows serve each entry that gave the model its instructions, at
 
             const refused = try store_testing.queryU64(&storage, "SELECT session_position FROM conversation_entry WHERE session_ref=?1 AND entry_kind=2 ORDER BY session_position LIMIT 1 OFFSET 3", .{session.slice()});
             try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND session_position=?2)", .{ session.slice(), refused });
-            try std.testing.expectError(error.CorruptStore, storage.openActivityContent(&.{ .session = session, .position = refused }));
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, storage.openActivityContent(&.{ .session = session, .position = refused }));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -1941,8 +1941,8 @@ test "skill rows serve each skill a Message bound, at its own position" {
 
             const refused = try store_testing.queryU64(&storage, "SELECT session_position FROM conversation_entry WHERE session_ref=?1 AND entry_kind=4 ORDER BY session_position LIMIT 1 OFFSET 4", .{session.slice()});
             try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND session_position=?2)", .{ session.slice(), refused });
-            try std.testing.expectError(error.CorruptStore, storage.openActivityContent(&.{ .session = session, .position = refused }));
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, storage.openActivityContent(&.{ .session = session, .position = refused }));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
