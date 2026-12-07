@@ -619,7 +619,15 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
     session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
     self.frames += 1;
-    return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children };
+    // The list has no widget of its own to focus, so Root holds focus for it and shows the caret a list field drew.
+    const caret = if (!covering and self.input.area == .list) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
+    return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret };
+}
+
+fn caretIn(surface: vxfw.Surface, origin: vxfw.RelativePoint) ?vxfw.CursorState {
+    if (surface.cursor) |cursor| return .{ .row = @intCast(origin.row + cursor.row), .col = @intCast(origin.col + cursor.col), .shape = cursor.shape };
+    for (surface.children) |child| if (caretIn(child.surface, .{ .row = origin.row + child.origin.row, .col = origin.col + child.origin.col })) |found| return found;
+    return null;
 }
 
 fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.Allocator.Error!vxfw.Surface {

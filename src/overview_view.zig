@@ -4338,7 +4338,8 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
     built.begin();
     if (search.rows.len == 0) {
         const message: []const u8 = switch (search.status) {
-            .idle => "Search messages and tool descriptions",
+            // The box above says what search covers; an empty query has no results to describe.
+            .idle => "",
             .loading => "Searching…",
             .ready => if (search.catching_up) "Indexing · Ctrl+R refresh" else "No matching sessions",
             .building => "Search index is building",
@@ -4388,26 +4389,22 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .target = .{ .search_result = .{ .generation = search.generation, .target = row.target } } };
 }
 
-pub fn searchQuerySegments(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}![]const Segment {
-    const search = searchPresentation(state) orelse return &.{};
+pub const SearchField = struct { query: []const u8, cursor: usize };
+
+/// The search box's text and caret while search is open.
+pub fn searchField(state: *const State) ?SearchField {
+    const search = searchPresentation(state) orelse return null;
+    return .{ .query = search.query, .cursor = search.cursor };
+}
+
+/// Draws the visible part of the query, or the placeholder while the query is empty.
+pub fn searchFieldSegments(arena: Allocator, shown: []const u8, empty: bool, width: u16, caps: Caps) error{OutOfMemory}![]const Segment {
     var built: Spans = .of(arena, caps, width);
     built.begin();
-    const query = search.query;
-    if (query.len == 0) {
-        _ = try built.put(1, "Search messages and tool descriptions", width -| 2, .{ .colour = .quiet });
-    } else {
-        const cursor = @min(search.cursor, query.len);
-        const before = query[0..cursor];
-        var column: usize = 1 + try built.put(1, before, width -| 2, .{ .colour = .strong });
-        var end = cursor;
-        if (end < query.len) {
-            end += 1;
-            while (end < query.len and query[end] & 0xc0 == 0x80) end += 1;
-        }
-        const current = if (end == cursor) " " else query[cursor..end];
-        column += try built.put(column, current, width -| column -| 1, .{ .colour = .strong, .underline = true });
-        _ = try built.put(column, query[end..], width -| column -| 1, .{ .colour = .strong });
-    }
+    if (empty)
+        _ = try built.put(1, @import("overview_search.zig").placeholder, width -| 2, .{ .colour = .quiet })
+    else
+        _ = try built.put(1, shown, width -| 2, .{ .colour = .strong });
     return segmentsOf(arena, try built.finish(), width, .{});
 }
 
@@ -12357,7 +12354,7 @@ test "overview redraw ignores roster animation while search results are visible"
     var search: search_module.Search = .{};
     state.search = &search;
     _ = search.step(.{ .open = false });
-    _ = search.step(.{ .text = "match" });
+    _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = false };
     _ = search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
@@ -12378,12 +12375,12 @@ test "overview search renders result lines and search control" {
         found = true;
     };
     try std.testing.expect(found);
-    try std.testing.expectEqual(@as(usize, 0), (try searchQuerySegments(a, &state, 40, .{})).len);
+    try std.testing.expectEqual(@as(?SearchField, null), searchField(&state));
     const search_module = @import("overview_search.zig");
     var search: search_module.Search = .{};
     state.search = &search;
     _ = search.step(.{ .open = false });
-    _ = search.step(.{ .text = "match" });
+    _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = true };
     _ = search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });

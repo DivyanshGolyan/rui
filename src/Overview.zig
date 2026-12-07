@@ -383,6 +383,9 @@ hooks: Hooks,
 ops: Operations,
 state: view.State,
 search: overview_search.Search = .{},
+/// The search box's text, edited by the chat box's editor; bound to `search_bytes` when search opens.
+search_editor: @import("DraftEditor.zig") = .init(&.{}),
+search_bytes: [@typeInfo(@FieldType(overview_search.Query, "bytes")).array.len]u8 = undefined,
 search_worker: ?SearchWorker = null,
 /// Whether the last defaults save wrote them; null before the first one finishes.
 defaults_written: ?bool = null,
@@ -682,18 +685,23 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if ((input == .paste_start or input == .paste_end) and delivery.under == .main and self.search.presentation() != null and (delivery.list_origin or self.root.session == null)) {
+        _ = try self.searchKey(ctx, input, delivery.pasted);
+        ctx.consumeAndRedraw();
+        return;
+    }
     if (input == .key_press and delivery.under == .main) {
         const key = input.key_press;
         if (!delivery.pasted and key.matchExact('s', .{ .alt = true })) {
             if (self.search.presentation() == null) {
-                _ = self.search.step(.{ .open = self.root.session != null and !self.root.input.listFocused() });
+                self.openSearch();
             }
             try self.root.focusSearch(ctx);
             ctx.consumeAndRedraw();
             return;
         }
         if (self.search.presentation() != null and (delivery.list_origin or self.root.session == null or key.matchExact(vaxis.Key.escape, .{}) or key.matchExact(vaxis.Key.up, .{ .alt = true }) or key.matchExact(vaxis.Key.down, .{ .alt = true }))) {
-            if (try self.searchKey(ctx, key, delivery.pasted)) {
+            if (try self.searchKey(ctx, input, delivery.pasted)) {
                 ctx.consumeAndRedraw();
                 return;
             }
@@ -742,30 +750,38 @@ pub fn failSearch(self: *Self, generation: u64, status: overview_search.Status) 
     return self.search.step(.{ .failure = .{ .generation = generation, .status = status, .at_ms = self.realMs() } }).accepted;
 }
 
-fn searchKey(self: *Self, ctx: *vxfw.EventContext, key: vaxis.Key, pasted: bool) !bool {
-    if (!pasted and key.matchExact(vaxis.Key.escape, .{})) {
+fn openSearch(self: *Self) void {
+    if (self.search.presentation() != null) return;
+    self.search_editor = .initLocked(&self.search_bytes, .line_refusals_release);
+    _ = self.search.step(.{ .open = self.root.session != null and !self.root.input.listFocused() });
+}
+
+/// Search's keys go to the editor the chat box uses; the core hears the query it holds and the keys it names.
+fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bool) !bool {
+    if (!pasted and input == .key_press and input.key_press.matchExact(vaxis.Key.escape, .{})) {
         const effect = self.search.step(.close);
+        self.search_editor = .init(&.{});
         if (effect.focus_chat and self.root.session != null) try self.root.focusChat(ctx);
         return true;
     }
-    const action: ?@FieldType(overview_search.Event, "key") = if (pasted) null else action: {
-        if (key.matchExact(vaxis.Key.up, .{}) or key.matchExact(vaxis.Key.up, .{ .alt = true })) break :action .previous;
-        if (key.matchExact(vaxis.Key.down, .{}) or key.matchExact(vaxis.Key.down, .{ .alt = true })) break :action .next;
-        if (key.matchExact('r', .{ .ctrl = true })) break :action .refresh;
-        if (key.matchExact(vaxis.Key.enter, .{})) break :action .enter;
-        if (key.matchExact(vaxis.Key.left, .{}) or key.matchExact('b', .{ .ctrl = true })) break :action .left;
-        if (key.matchExact(vaxis.Key.right, .{}) or key.matchExact('f', .{ .ctrl = true })) break :action .right;
-        if (key.matchExact(vaxis.Key.home, .{}) or key.matchExact('a', .{ .ctrl = true })) break :action .home;
-        if (key.matchExact(vaxis.Key.end, .{}) or key.matchExact('e', .{ .ctrl = true })) break :action .end;
-        if (key.matchExact(vaxis.Key.backspace, .{})) break :action .backspace;
-        if (key.matchExact(vaxis.Key.delete, .{})) break :action .delete;
-        break :action null;
+    // Tab moves focus, and the query is one line.
+    if (input == .key_press and !pasted) switch (keypress.classify(input.key_press)) {
+        .edit => |command| if (command == .tab or command == .newline) return false,
+        else => {},
     };
-    const effect = if (action) |value| self.search.step(.{ .key = value }) else switch (keypress.classify(key)) {
-        .text => |text| self.search.step(.{ .text = text }),
-        else => return false,
-    };
-    if (effect.follow) self.app_sessions.followSelection();
+    const outcome = self.search_editor.appEvent(overview_search.keys, input, pasted);
+    var flat: @TypeOf(self.search_bytes) = undefined;
+    const text = flat[0..self.search_editor.text().len];
+    @memcpy(text, self.search_editor.text());
+    if (overview_search.oneLine(text)) self.search_editor.revert(text, self.search_editor.cursor());
+    var follow = self.search.step(.{ .typed = .{ .text = self.search_editor.text(), .cursor = self.search_editor.cursor() } }).follow;
+    switch (outcome) {
+        .action => |action| follow = self.search.step(.{ .key = action }).follow or follow,
+        .submit => follow = self.search.step(.{ .key = .enter }).follow or follow,
+        .none => if (input == .key_press and !pasted and keypress.classify(input.key_press) != .text) return false,
+        .append, .redraw, .refused => {},
+    }
+    if (follow) self.app_sessions.followSelection();
     return true;
 }
 
@@ -879,7 +895,7 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerro
     const self: *Self = @ptrCast(@alignCast(raw));
     if (click == .search) {
         if (self.search.presentation() == null) {
-            _ = self.search.step(.{ .open = self.root.session != null and !self.root.input.listFocused() });
+            self.openSearch();
         }
         try self.root.focusSearch(ctx);
         ctx.redraw = true;
@@ -1680,7 +1696,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     });
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
-    self.app_new_session.present(self.caps, card);
+    self.app_new_session.present(self.caps, card, self.search.presentation() != null and (self.root.session == null or self.root.input.listFocused()));
     const header = try ctx.arena.create(vxfw.BoundedColumn);
     const header_rows = [_]vxfw.Widget{ list_top_space.widget(), self.app_new_session.widget(), self.app_header.widget() };
     header.* = .{
@@ -3236,12 +3252,17 @@ const Rig = struct {
     }
 
     fn shown(rig: *Rig, width: u16, height: u16) !Shown {
+        return rig.shownTo(width, height, rig.overview.root.session orelse rig.overview.widget());
+    }
+
+    /// Draws as the terminal shows it while `focused` has the keyboard: only its caret is drawn.
+    fn shownTo(rig: *Rig, width: u16, height: u16, focused: vxfw.Widget) !Shown {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         errdefer arena.deinit();
         const surface = try rig.overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
         var screen: vaxis.Screen = try .init(arena.allocator(), .{ .rows = height, .cols = width, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
-        try surface.render(window, rig.overview.root.session orelse rig.overview.widget());
+        try surface.render(window, focused);
         return .{ .arena = arena, .screen = screen };
     }
 
@@ -3844,7 +3865,7 @@ test "overview search preserves canonical Store failures during polling upgrade 
         defer rig.close();
         const overview = rig.overview;
         _ = overview.search.step(.{ .open = false });
-        _ = overview.search.step(.{ .text = "search" });
+        _ = overview.search.step(.{ .typed = .{ .text = "search", .cursor = 6 } });
         const request = overview.search.step(.take_work).work.?;
         const file = try tmp.dir.createFile(std.testing.io, "search", .{ .read = true });
         overview.search_worker = .{ .io = std.testing.io, .store = "/store", .file = file, .work = request };
@@ -11300,6 +11321,62 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expect(try rig.press("\x1b") == null);
     try std.testing.expect(overview.search.presentation() == null);
     try std.testing.expect(overview.root.session != null);
+}
+
+test "overview search box shows the terminal cursor at the caret and its hint once" {
+    for ([_]u16{ 46, 140 }) |width| {
+        const rig = try openListed();
+        defer rig.close();
+        {
+            var frame = try rig.shown(width, 24);
+            defer frame.deinit();
+        }
+        try std.testing.expect(try rig.press("\x1bs") == null);
+        {
+            var frame = try rig.shownTo(width, 24, rig.last_focus.?);
+            defer frame.deinit();
+            const all = try frame.text();
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, all, overview_search.placeholder));
+            const caret = frame.cursor().?;
+            try std.testing.expect(std.mem.indexOf(u8, try frame.line(caret.row), overview_search.placeholder) != null);
+        }
+        try std.testing.expect(try rig.press("one two\x1b[1;3D") == null);
+        var frame = try rig.shownTo(width, 24, rig.last_focus.?);
+        defer frame.deinit();
+        const caret = frame.cursor().?;
+        const line = try frame.line(caret.row);
+        const at = std.mem.indexOf(u8, line, "one two").?;
+        try std.testing.expectEqual(@as(u16, @intCast(try std.unicode.utf8CountCodepoints(line[0..at]) + "one ".len)), caret.col);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try frame.text(), overview_search.placeholder));
+    }
+}
+
+test "overview search edits its query with the chat box's keys" {
+    const cases = [_]struct { typed: []const u8, query: []const u8, cursor: usize }{
+        .{ .typed = "first second\x1b\x7fZ", .query = "first Z", .cursor = 7 },
+        .{ .typed = "one two\x1b[1;3DX", .query = "one Xtwo", .cursor = 5 },
+        .{ .typed = "one two\x1bbY\x1bfZ", .query = "one YtwoZ", .cursor = 9 },
+        .{ .typed = "one two\x17", .query = "one ", .cursor = 4 },
+        .{ .typed = "one two\x01\x0b", .query = "", .cursor = 0 },
+        .{ .typed = "one two\x15", .query = "", .cursor = 0 },
+        .{ .typed = "ab\x1b[D\x1b[3~", .query = "a", .cursor = 1 },
+        .{ .typed = "\x1b[200~pasted\nline\x1b[201~", .query = "pasted line", .cursor = 11 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("typed {s}\n", .{case.typed});
+        const rig = try openListed();
+        defer rig.close();
+        {
+            var frame = try rig.shown(140, 24);
+            defer frame.deinit();
+        }
+        try std.testing.expect(try rig.press("\x1bs") == null);
+        try std.testing.expect(try rig.press(case.typed) == null);
+        const shown = rig.overview.search.presentation().?;
+        try std.testing.expectEqualStrings(case.query, shown.query);
+        try std.testing.expectEqual(case.cursor, shown.cursor);
+        if (case.query.len != 0) try std.testing.expectEqualStrings(case.query, rig.overview.takeSearchWork().?.request.start.slice());
+    }
 }
 
 test "overview search never acts on the hidden roster selection" {
