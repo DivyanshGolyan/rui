@@ -1242,7 +1242,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         },
         .drop_image => {
             self.notice.update(.withdraw);
-            self.input.dropLastImage();
+            self.input.dropImage(self.input.images().len -| 1);
         },
         .edit => |edit| {
             self.notice.update(.withdraw);
@@ -1412,6 +1412,14 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     try self.afterInput(ctx);
 }
 
+/// A tile's ✕ removes that image from the draft.
+fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: u8) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.notice.update(.withdraw);
+    self.input.dropImage(index);
+    ctx.consumeAndRedraw();
+}
+
 /// A notification may have been made by a reader already settled by a tick or departure.
 pub fn readerWake(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence != .here or self.reader.thread == null or !self.reader.completed()) return;
@@ -1533,6 +1541,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .caps = caps,
         .images = @intCast(self.input.images().len),
         .thumbnails = self.thumbnails_shown[0..self.input.images().len],
+        .on_remove = .{ .userdata = self, .removed = imageRemoved },
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or self.line.empty()) "What shall we work on?" else "",
