@@ -152,7 +152,8 @@ const indexed = blk: {
             }
             table.texts.set(ground, colours);
         }
-        table.thread = nearestIndex(palette(mode).thread);
+        // The nearest entry to the light thread's tan, 181, reads pink; 180 keeps it tan.
+        table.thread = if (mode == .light) 180 else nearestIndex(palette(mode).thread);
     }
     break :blk tables;
 };
@@ -194,7 +195,7 @@ test "THM-2 indexed colours use nearest xterm entries with accessible distinct s
                 try std.testing.expectEqual(ink, text(mode, .indexed, fg, bg).indexed);
             }
         }
-        try std.testing.expectEqual(nearestIndex(thread(mode, .direct).direct), thread(mode, .indexed).indexed);
+        try std.testing.expectEqual(if (mode == .light) 180 else nearestIndex(thread(mode, .direct).direct), thread(mode, .indexed).indexed);
     }
     for (16..256) |i| try std.testing.expectEqual(@as(u8, @intCast(i)), nearestIndex(xtermRgb(@intCast(i))));
 }

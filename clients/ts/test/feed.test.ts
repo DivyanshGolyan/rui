@@ -98,6 +98,8 @@ function narrowed(entry: FeedEntry): void {
 			const first: string | null = entry.firstEventMs;
 			const status: string = entry.status;
 			const attempts: string = entry.attempts;
+			const tools: { sha256: string; count: string } | null = entry.tools;
+			void tools;
 			// @ts-expect-error Model calls do not expose message text.
 			void entry.text;
 			void [model, served, input, output, cached, latency, first, status, attempts];

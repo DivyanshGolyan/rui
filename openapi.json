@@ -3232,6 +3232,16 @@
                       },
                       "attempts": {
                         "$ref": "#/components/schemas/Decimal"
+                      },
+                      "tools": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/OfferedToolSet"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       }
                     },
                     "required": [
@@ -3244,7 +3254,8 @@
                       "latency_ms",
                       "first_event_ms",
                       "status",
-                      "attempts"
+                      "attempts",
+                      "tools"
                     ],
                     "additionalProperties": false
                   }
@@ -12882,6 +12893,23 @@
           "kind",
           "store",
           "key"
+        ],
+        "additionalProperties": false
+      },
+      "OfferedToolSet": {
+        "type": "object",
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "count": {
+            "$ref": "#/components/schemas/Decimal"
+          }
+        },
+        "required": [
+          "sha256",
+          "count"
         ],
         "additionalProperties": false
       },
