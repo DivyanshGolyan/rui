@@ -20,6 +20,7 @@ import tokenize
 from typing import NamedTuple
 
 import build_files
+import fixture_reach
 from import_architecture import scoped_imports
 from platform_boundary import mac_path
 from qualification import RESOURCES
@@ -854,7 +855,8 @@ def shared_helper_importers(paths, graph):
     return union - PR_OWN_FILE_TARGETS
 
 
-def fast_tier(targets, paths, bootstrap_only=False, linked=frozenset(), unclassified=False, importers=frozenset()):
+def fast_tier(targets, paths, bootstrap_only=False, linked=frozenset(), unclassified=False, importers=frozenset(),
+              ran=frozenset()):
     targets = set(targets)
     fast = targets & PR_UNIT_ROOTS
     if targets & WHOLE_SUITE_GATES:
@@ -868,6 +870,7 @@ def fast_tier(targets, paths, bootstrap_only=False, linked=frozenset(), unclassi
              if touches_own_files(target, paths)}
     fast |= targets & PR_SELECTED_TARGETS
     fast |= set(importers) - PR_UNIT_ROOTS
+    fast |= set(ran) - PR_UNIT_ROOTS
     for broad, covered in FIXTURE_COVERS.items():
         if broad in fast:
             fast -= covered
@@ -955,7 +958,7 @@ QUALIFICATION_ROOT = "tests/qualification/"
 QUALIFICATION_GO = (".go", "go.mod", "go.sum")
 
 
-def select(paths, phase, available, graph=None, contents=None, fixture_literals=None):
+def select(paths, phase, available, graph=None, contents=None, fixture_literals=None, reach=None):
     graph = graph or tree_graph()
     changed = list(paths)
     build_paths = [BUILD_HUB if BUILD_MODULES.get(path) == BUILD_HUB else path for path in paths]
@@ -1106,8 +1109,11 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
     product = [path for path in changed if path not in bootstrap]
     bootstrap_only = bool(whole_suite_gates and bootstrap) and not (
         product and select(product, phase, available, graph, contents, fixture_literals)["whole_suite_gates"])
+    ran = fixture_reach.reached_by(paths, contents, reach) & targets if reach is not None else set()
+    if ran:
+        reasons.add("Fixture reach: fixtures that ran a function this change edits (tests/ci/fixture_reach.py)")
     fast_targets = fast_tier(targets, paths, bootstrap_only, linked or set(), unclassified,
-                             shared_helper_importers(paths, graph))
+                             shared_helper_importers(paths, graph), ran)
     mysql_legs = mysql_leg_tests(changed, contents)
     mysql_migration = touches_mysql_migration(changed, contents) or bool(mysql_legs)
     if mysql_migration:
@@ -1254,11 +1260,13 @@ def main():
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--phase", choices=("development", "review"), default="review")
     parser.add_argument("--pr-screens", action="store_true", help="also classify screen evidence for this checkout")
+    parser.add_argument("--reach", help="main's fixture reach map (tests/ci/fixture_reach.py fetch); absent uses file rules alone")
     args = parser.parse_args()
     available = set(build_files.steps())
     paths, base = changed_paths(args.base, args.head)
     head = subprocess.check_output(["git", "rev-parse", args.head], text=True).strip()
-    result = select(paths, args.phase, available, contents=revision_contents(paths, base, head))
+    reach = json.loads(Path(args.reach).read_text()) if args.reach and Path(args.reach).is_file() else None
+    result = select(paths, args.phase, available, contents=revision_contents(paths, base, head), reach=reach)
     result["base"] = base
     result["head"] = head
     if args.pr_screens:

@@ -178,7 +178,11 @@ pub fn build(b: *std.Build) void {
         }
         break :shared null;
     };
-    const release_safe_compile = if (pr_actor_core) |core|
+    const reach_dir = b.option([]const u8, "fixture-reach", "Fixtures run rui built with edge counters, and each process records what it ran under this absolute directory (tests/ci/fixture_reach.py)");
+    if (reach_dir) |directory| if (!std.fs.path.isAbsolute(directory)) @panic("-Dfixture-reach takes an absolute directory");
+    const release_safe_compile = if (reach_dir) |directory|
+        product.addReachRui(b, target, "rui-reach-check", pinned_transport, directory, false)
+    else if (pr_actor_core) |core|
         product.linkPrActor(b, core, "rui-pr-check", product.buildIdentity(b))
     else if (pr_ci)
         product.addIntegrationRui(b, target, "rui-pr-check", pinned_transport, pr_ci, product.buildIdentity(b))
@@ -188,7 +192,15 @@ pub fn build(b: *std.Build) void {
     const rui_under_test = b.option([]const u8, "rui-under-test", "Run ReleaseSafe integrations against this prebuilt rui instead of compiling one");
     const release_safe: std.Build.LazyPath = if (rui_under_test) |path| .{ .cwd_relative = path } else ci.path(release_safe_compile);
     const debug = product.addRui(b, target, .Debug, "rui-debug-check", pinned_transport);
-    const pause_rui = product.addPauseIntegrationRui(b, target, "rui-pause-check", pinned_transport, pr_ci, ci_mode);
+    const pause_rui = if (reach_dir) |directory|
+        product.addReachRui(b, target, "rui-reach-pause-check", pinned_transport, directory, true)
+    else
+        product.addPauseIntegrationRui(b, target, "rui-pause-check", pinned_transport, pr_ci, ci_mode);
+    if (reach_dir != null) {
+        const binaries = b.step("fixture-reach-binaries", "Install the reach builds, which tests/ci/fixture_reach.py reads each recording against");
+        binaries.dependOn(&b.addInstallArtifact(release_safe_compile, .{}).step);
+        binaries.dependOn(&b.addInstallArtifact(pause_rui, .{}).step);
+    }
     const pause_fixture = b.addExecutable(.{
         .name = "pause-socket-fixture",
         .root_module = b.createModule(.{
