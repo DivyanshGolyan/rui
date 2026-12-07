@@ -110,6 +110,7 @@ pub fn serviceLifecycle(state: *State, context: anytype) bool {
         state.reconciled_controls = controls;
         made_progress = hint;
     }
+    if (context.advanceDurableLaunches()) made_progress = true;
     if (context.advanceBashPreparation()) made_progress = true;
     if (context.advanceLiveBash()) made_progress = true;
     if (state.retained_cleanup_at == null) state.retained_cleanup_at = now;
@@ -452,6 +453,10 @@ const Recording = struct {
     fn reconcileControls(self: *Recording) void {
         self.record(.reconcile);
         self.reconcile_count += 1;
+    }
+
+    fn advanceDurableLaunches(_: *Recording) bool {
+        return false;
     }
 
     fn advanceBashPreparation(self: *Recording) bool {

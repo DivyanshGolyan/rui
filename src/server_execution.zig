@@ -404,6 +404,8 @@ const ProviderSlot = struct {
     /// The connection's own rules for reading a refused request; they live as long as the run's settings.
     refusals: []const connection.RefusalRule = &.{},
     transfer: provider.Transfer = undefined,
+    /// Nonzero while the request waits for this ticket's sync before it is handed to the transport.
+    awaiting_sync: store_module.Ticket = 0,
 };
 
 fn transferFailureCode(rejection: providers.Credential.Rejection, failure: execution.TransferFailure, buffer: *[96]u8) []const u8 {
@@ -440,7 +442,14 @@ const BashPreparedCleanupSlot = struct {
 
 const BashPreparingSlot = struct {
     attempt: action_attempt.Attempt,
+    /// Nonzero once the Bash is prepared and waits for this ticket's sync before it starts.
+    awaiting_sync: store_module.Ticket = 0,
 };
+
+/// What a preparing Bash holds: its preparation, or once prepared and waiting for its sync, the prepared Bash.
+fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.PreparedCleanup {
+    return if (slot.bash_preparing.awaiting_sync != 0) workspace.bash_prepared.takeCleanup() else workspace.bash_preparation.cancel();
+}
 
 const bash_labels: action_attempt.Labels = .{
     .admission = "Bash Attempt admission",
@@ -1040,7 +1049,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| {
-                run.shared.store.settleForLines() catch |err| {
+                run.shared.store.requestSyncForLines() catch |err| {
                     run.shared.lifecycle.fenceDispatch("live line settlement", err);
                     break;
                 };
@@ -1192,7 +1201,11 @@ const NativeTurn = struct {
     pub noinline fn reconcileControls(self: *NativeTurn) void {
         self.workspace.model_admission.deinit();
         cancelSupersededTransfers(self.run, self.workspace);
-        stopSupersededBash(self.run, &self.workspace.bash_preparation);
+        stopSupersededBash(self.run, self.workspace);
+    }
+
+    pub noinline fn advanceDurableLaunches(self: *NativeTurn) bool {
+        return callAdvanceDurableLaunches(self.run, self.reactor);
     }
 
     pub noinline fn advanceBashPreparation(self: *NativeTurn) bool {
@@ -1682,6 +1695,7 @@ fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingS
 const callServiceOneCompletion = serviceOneCompletion;
 const callAdvanceBashPreparation = advanceBashPreparation;
 const callAdvanceModelPreparation = advanceModelPreparation;
+const callAdvanceDurableLaunches = advanceDurableLaunches;
 const callAdvanceRetainedCleanup = advanceRetainedCleanup;
 
 fn serviceOneCompletion(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace) bool {
@@ -2450,7 +2464,16 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
     const slot = run.slots.first(.bash_preparing) orelse return false;
     const preparation = &workspace.bash_preparation;
     if (!run.shared.lifecycle.launchAllowed()) {
-        discardBashResources(run, slot, preparation.cancel());
+        discardBashResources(run, slot, takeBashPreparing(slot, workspace));
+        return true;
+    }
+    const ticket = slot.bash_preparing.awaiting_sync;
+    if (ticket != 0) {
+        switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+            .wait => return false,
+            .launch => startDurableBash(run, slot, &workspace.bash_prepared, ticket),
+            .discard => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
+        }
         return true;
     }
     var progress = preparation.advance(&workspace.bash_prepared);
@@ -2502,7 +2525,6 @@ fn discardBashResources(
 }
 
 fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared) void {
-    const token = slot.bash_preparing.attempt.token;
     const action_binding = slot.bash_preparing.attempt.binding;
     if (comptime test_pause.enabled) reachAction(run, .action_before_handoff, action_binding);
     run.shared.probes.holdAt(.{ .action_launch = action_binding });
@@ -2515,9 +2537,62 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
+    const ticket = launchTicket(run, "Bash dispatch handoff") orelse {
+        discardBashResources(run, slot, prepared.takeCleanup());
+        return;
+    };
+    switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+        .wait => slot.bash_preparing.awaiting_sync = ticket,
+        .launch => startDurableBash(run, slot, prepared, ticket),
+        .discard => discardBashResources(run, slot, prepared.takeCleanup()),
+    }
+}
+
+/// Asks for the commits a launch depends on to become durable; null once dispatch is fenced.
+fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
+    return run.shared.store.durableTicket() catch |err| {
+        run.shared.lifecycle.fenceDispatch(phase, err);
+        return null;
+    };
+}
+
+const ParkedStep = enum { launch, wait, discard };
+
+/// What a launch waiting on `ticket` does now. A ticket that will never land fences dispatch.
+fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8) ParkedStep {
+    const allowed = run.shared.lifecycle.launchAllowed();
+    const state = run.shared.store.ticketState(ticket);
+    if (allowed and state == .lost) run.shared.lifecycle.fenceDispatch(phase, error.StoreFenced);
+    return parkedStep(allowed, state);
+}
+
+fn parkedStep(allowed: bool, state: store_module.TicketState) ParkedStep {
+    if (!allowed) return .discard;
+    return switch (state) {
+        .durable => .launch,
+        .pending => .wait,
+        .lost => .discard,
+    };
+}
+
+test "a parked launch starts only while launching is allowed and its ticket is durable" {
+    const cases = .{
+        .{ true, .durable, .launch },
+        .{ true, .pending, .wait },
+        .{ true, .lost, .discard },
+        .{ false, .durable, .discard },
+        .{ false, .pending, .discard },
+        .{ false, .lost, .discard },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(@as(ParkedStep, case[2]), parkedStep(case[0], case[1]));
+}
+
+fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
+    const token = slot.bash_preparing.attempt.token;
+    const action_binding = slot.bash_preparing.attempt.binding;
     const work = &run.bash_work[token.index];
     var refused: bash.ArgumentSizes = .{};
-    switch (slot.bash_preparing.attempt.launch(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), .{
+    switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, .{
         .shared = run.shared,
         .bash_facts = run.settings.bash_facts,
         .prepared = prepared,
@@ -2560,7 +2635,7 @@ fn startBash(context: anytype) !void {
     context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
 }
 
-fn stopSupersededBash(run: *Run, preparation: *bash.Preparation) void {
+fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
     inline for (.{ .bash_preparing, .bash }) |kind| {
         var walk = run.slots.each(kind);
         while (walk.next()) |slot| switch (slot.*) {
@@ -2571,7 +2646,7 @@ fn stopSupersededBash(run: *Run, preparation: *bash.Preparation) void {
                     .stopped => |control| control,
                 };
                 run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
-                var cleanup = preparation.cancel();
+                var cleanup = takeBashPreparing(slot, workspace);
                 settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
                 cleanup.cleanup(bashScratch(run)) catch |cleanup_err| {
                     retainBashPreparedCleanup(run, slot, cleanup, cleanup_err);
@@ -3097,8 +3172,48 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
+    const ticket = launchTicket(run, "dispatch handoff") orelse {
+        active.transfer.deinit();
+        finishCustodyNow(run, slot);
+        return;
+    };
+    switch (parkedLaunch(run, ticket, "dispatch handoff")) {
+        .wait => active.awaiting_sync = ticket,
+        .launch => handOffRequest(run, reactor, slot, ticket),
+        .discard => {
+            active.transfer.deinit();
+            finishCustodyNow(run, slot);
+        },
+    }
+}
+
+/// Launches each request whose commits are now durable; the rest keep waiting while the loop serves others.
+fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
+    var moved = false;
+    var walk = run.slots.each(.provider);
+    while (walk.next()) |slot| {
+        const ticket = slot.provider.awaiting_sync;
+        if (ticket == 0) continue;
+        const next = parkedLaunch(run, ticket, "dispatch handoff");
+        if (next == .wait) continue;
+        slot.provider.awaiting_sync = 0;
+        moved = true;
+        if (next == .launch) {
+            handOffRequest(run, reactor.?, slot, ticket);
+        } else {
+            slot.provider.transfer.deinit();
+            finishCustodyNow(run, slot);
+        }
+    }
+    return moved;
+}
+
+fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) void {
+    const active = &slot.provider;
+    const binding = active.owner.binding;
     run.shared.store.withDispatchHandoff(
         binding,
+        ticket,
         .{ .shared = run.shared, .reactor = reactor, .transfer = &active.transfer },
         struct {
             fn handoff(context: anytype) !void {
@@ -3526,7 +3641,7 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
                 active.deinit();
                 finishCustodyNow(run, slot);
             },
-            .bash_preparing => discardBashResources(run, slot, workspace.bash_preparation.cancel()),
+            .bash_preparing => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
             .bash => |*active| active.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
             .bash_prepared_cleanup, .named_scratch => {},
             .provider => |*active| {

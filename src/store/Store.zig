@@ -98,6 +98,9 @@ const SupersedingControl = action_domain.SupersedingControl;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
 const Syncer = @import("syncer.zig").Syncer;
+pub const Ticket = @import("syncer.zig").Ticket;
+/// Whether an effect waiting on a ticket may start, must wait, or never will.
+pub const TicketState = enum { durable, pending, lost };
 
 pub const Observed = command_reply.Observed;
 
@@ -209,7 +212,7 @@ pub const Store = struct {
         opening = &self.engine;
         self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
         const owned = @as(*OutOfLine, @fieldParentPtr("ring", changes));
-        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed });
+        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
         errdefer owned.syncer.stop();
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
@@ -568,13 +571,13 @@ pub const Store = struct {
         return owned.settled_generation.load(.acquire);
     }
 
-    /// The execution loop calls this before waiting. One settle covers the commits of the turn.
-    pub fn settleForLines(self: *Store) error{StoreFenced}!void {
+    /// The execution loop calls this before waiting. One sync covers the commits of the turn;
+    /// the loop does not wait for it, and lines hear the commits once it lands.
+    pub fn requestSyncForLines(self: *Store) error{StoreFenced}!void {
         const subscriber = self.commitSubscriber().load(.acquire) orelse return;
         const has_lines = subscriber.has_lines orelse return;
         if (!has_lines(subscriber.context) or self.settledGeneration() == self.commitGeneration()) return;
-        try self.queue().callHeld(settle, .{self});
-        self.queue().release();
+        _ = try self.durableTicket();
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
@@ -590,7 +593,7 @@ pub const Store = struct {
 
     /// Asks for every commit so far to become durable, and answers the ticket to wait on.
     /// Null when a sync failed; the Store is fenced then.
-    fn requestDurable(self: *Store) ?@import("syncer.zig").Ticket {
+    fn requestDurable(self: *Store) ?Ticket {
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
@@ -614,6 +617,12 @@ pub const Store = struct {
         self.unlockChanges();
         if (!moved) return;
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
+    }
+
+    /// A launch parked on a ticket learns from the dispatch wake that the helper thread landed or failed it.
+    fn landedWoken(context: *anyopaque) void {
+        const self: *Store = @ptrCast(@alignCast(context));
+        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
     fn landedFailed(context: *anyopaque, err: anyerror) void {
@@ -1634,24 +1643,25 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null });
         defer self.queue().release();
         try handoff(context);
     }
 
-    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
+    /// With a ticket, launches an Action whose commits that ticket made durable; without one, syncs first.
+    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, context: anytype, comptime handoff: anytype) !void {
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket });
         defer self.queue().release();
         try handoff(context, watch);
     }
 
-    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding) !attempt.MessageCutoff {
+    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding));
-        try self.settle();
+        if (ticket == null or !self.durable(ticket.?)) try self.settle();
         return watch;
     }
 
@@ -2185,22 +2195,46 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, model_settlement_domain.operationSupersededByControl(&access, binding));
     }
 
+    /// Launches a model request whose commits `ticket` made durable. Later commits need not be:
+    /// validation reads them only for what stops the launch.
     pub fn withDispatchHandoff(
         self: *Store,
         binding: AttemptBinding,
+        ticket: Ticket,
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        try self.queue().callHeld(withDispatchHandoffHeld, .{ self, binding });
+        try self.queue().callHeld(withDispatchHandoffHeld, .{ self, binding, ticket });
         defer self.queue().release();
         try handoff(context);
     }
 
-    fn withDispatchHandoffHeld(self: *Store, binding: AttemptBinding) !void {
+    fn withDispatchHandoffHeld(self: *Store, binding: AttemptBinding, ticket: Ticket) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
-        try self.settle();
+        if (!self.durable(ticket)) try self.settle();
+    }
+
+    /// Asks for every commit so far to become durable. An effect built from those commits
+    /// starts once `durable(ticket)`; the execution loop is woken when a ticket lands.
+    pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
+        return self.queue().run(durableTicketHeld, .{self});
+    }
+
+    fn durableTicketHeld(self: *Store) error{StoreFenced}!Ticket {
+        if (self.isFenced()) return error.StoreFenced;
+        return self.requestDurable() orelse error.StoreFenced;
+    }
+
+    pub fn durable(self: *Store, ticket: Ticket) bool {
+        return self.syncer().durable(ticket);
+    }
+
+    /// A fenced Store lands no more tickets.
+    pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
+        if (self.durable(ticket)) return .durable;
+        return if (self.isFenced()) .lost else .pending;
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {

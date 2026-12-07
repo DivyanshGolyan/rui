@@ -191,10 +191,12 @@ fn sendChunk(socket: std.posix.fd_t, bytes: []const u8) bool {
 fn requestIn(self: *const Script) bool {
     const seen = self.seen[0..self.seen_len];
     const head_end = (std.mem.indexOf(u8, seen, "\r\n\r\n") orelse return false) + 4;
-    const marker = "content-length: ";
-    const at = std.mem.indexOf(u8, seen[0..head_end], marker).? + marker.len;
-    const line_end = std.mem.indexOfPos(u8, seen, at, "\r\n").?;
-    return seen.len >= head_end + (std.fmt.parseInt(usize, seen[at..line_end], 10) catch unreachable);
+    var lines = std.mem.splitSequence(u8, seen[0 .. head_end - 4], "\r\n");
+    const length = while (lines.next()) |line| {
+        if (std.ascii.startsWithIgnoreCase(line, "content-length:"))
+            break std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " "), 10) catch unreachable;
+    } else 0;
+    return seen.len >= head_end + length;
 }
 
 pub fn releaseGated(self: *Script, reply: []const u8) bool {

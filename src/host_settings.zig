@@ -287,7 +287,7 @@ pub const McpServer = struct {
     background_after_ms: ?Count(u64, 0, std.math.maxInt(i64), default_background_after_ms) = null,
     pub const doc = .{
         .url = "HTTPS, or plain HTTP to a loopback host.",
-        .bearer_token = "HTTP bearer-token source.",
+        .bearer_token = "HTTP bearer-token source. Leave it unset for a server that needs no token.",
         .stdio = "Local MCP process. Select either stdio or the HTTP URL and token.",
         .call_timeout_ms = "The longest one tool call may run.",
         .background_after_ms = "Background this server's calls after this many milliseconds; 0 never backgrounds them. Default: execution.backgroundAfterMs.",
@@ -1539,7 +1539,8 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
         } else {
             if (server.url.slice().len == 0)
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
-            if (!secret_value.valid(server.bearer_token.value()))
+            // No token source: the server needs none, or says how to sign in when it answers.
+            if (server.bearer_token.source != .default and !secret_value.valid(server.bearer_token.value()))
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}) catch unreachable, "credential source has not been resolved");
         }
     }
@@ -2006,7 +2007,8 @@ test "Host settings seal a single transport per MCP name after composition" {
     for ([_]Case{
         .{ .input = "\"web\":" ++ http_input ++ ",\"child\":" ++ stdio_input },
         .{ .input = "\"name\":{}", .at = "tools.mcp.name" },
-        .{ .input = "\"name\":{\"url\":\"http://127.0.0.1/mcp\"}", .at = "tools.mcp.name.bearerToken" },
+        .{ .input = "\"open\":{\"url\":\"http://127.0.0.1/mcp\"}" },
+        .{ .input = "\"name\":{\"url\":\"http://127.0.0.1/mcp\",\"bearerToken\":{\"env\":\"HTTP_KEY\"}}", .at = "tools.mcp.name.bearerToken" },
         .{ .input = "\"name\":{\"stdio\":{\"args\":[]}}", .at = "tools.mcp.name.stdio.command" },
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"url\":\"http://127.0.0.1/mcp\"}", .at = "tools.mcp.name" },
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"bearerToken\":{\"env\":\"HTTP_KEY\"}}", .at = "tools.mcp.name" },

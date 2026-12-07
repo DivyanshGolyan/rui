@@ -1,8 +1,6 @@
 //! The draft's image viewer: which held image it shows, and what each of its keys does. The draft owns the images; the
 //! viewer holds only the place of the one it shows, so a removal here and the draft's own count cannot disagree.
 const std = @import("std");
-const vaxis = @import("vaxis");
-const vxfw = vaxis.vxfw;
 
 pub const Key = enum { previous, next, remove, close };
 
@@ -11,7 +9,7 @@ pub const Outcome = struct { removed: ?usize = null, shown: ?usize };
 
 /// The outcome of `key` while the viewer shows place `at` of `count` held images. Arrows stop at the ends; removing
 /// shows the image that took the removed one's place, or the one before it at the end, and closes on the last.
-pub fn step(at: usize, count: usize, key: Key) Outcome {
+fn step(at: usize, count: usize, key: Key) Outcome {
     std.debug.assert(at < count);
     return switch (key) {
         .previous => .{ .shown = at -| 1 },
@@ -21,26 +19,43 @@ pub fn step(at: usize, count: usize, key: Key) Outcome {
     };
 }
 
+/// The viewer the chat holds: which place it shows, if any. Each answer takes the draft's current image count.
+pub const Viewer = struct {
+    at: ?usize = null,
+
+    /// A click opens a place, a tile's own remove closes the viewer, and a key steps it.
+    pub const Event = union(enum) { open: usize, close, key: Key };
+
+    /// Steps the viewer over `count` held images; returns the place the draft must drop first, if any. A key
+    /// while nothing is shown does nothing.
+    pub fn update(self: *Viewer, count: usize, event: Event) ?usize {
+        switch (event) {
+            .open => |place| self.at = place,
+            .close => self.at = null,
+            .key => |key| {
+                const at = self.shown(count) orelse return null;
+                const outcome = step(at, count, key);
+                self.at = outcome.shown;
+                return outcome.removed;
+            },
+        }
+        return null;
+    }
+
+    pub fn shown(self: *const Viewer, count: usize) ?usize {
+        return shownOf(self.at, count);
+    }
+
+    /// A place the draft no longer holds closes the viewer for good, so a later paste cannot reopen it.
+    pub fn settle(self: *Viewer, count: usize) void {
+        self.at = self.shown(count);
+    }
+};
+
 /// The place the viewer shows while the draft holds `count` images: none once its place is gone.
-pub fn shown(viewing: ?usize, count: usize) ?usize {
+fn shownOf(viewing: ?usize, count: usize) ?usize {
     const at = viewing orelse return null;
     return if (at < count) at else null;
-}
-
-/// The cells `image` takes inside `slot` cells, keeping its shape, given the terminal's `cell` size in pixels.
-pub fn fitted(image: vaxis.Image, cell: vxfw.Size, slot: vxfw.Size) vxfw.Size {
-    std.debug.assert(cell.width != 0 and cell.height != 0 and slot.width != 0 and slot.height != 0);
-    const cell_width: f64 = @floatFromInt(cell.width);
-    const cell_height: f64 = @floatFromInt(cell.height);
-    const width: f64 = @floatFromInt(@max(1, image.width));
-    const height: f64 = @floatFromInt(@max(1, image.height));
-    const slot_cols: f64 = @floatFromInt(slot.width);
-    const slot_rows: f64 = @floatFromInt(slot.height);
-    const scale = @min(slot_cols * cell_width / width, slot_rows * cell_height / height);
-    return .{
-        .width = @intFromFloat(std.math.clamp(@round(width * scale / cell_width), 1, slot_cols)),
-        .height = @intFromFloat(std.math.clamp(@round(height * scale / cell_height), 1, slot_rows)),
-    };
 }
 
 test "the viewer's keys move between held images, stop at the ends, remove in place and close on the last" {
@@ -57,7 +72,22 @@ test "the viewer's keys move between held images, stop at the ends, remove in pl
         .{ .at = 1, .count = 3, .key = .close, .outcome = .{ .shown = null } },
     };
     for (cases) |case| try std.testing.expectEqual(case.outcome, step(case.at, case.count, case.key));
-    try std.testing.expectEqual(@as(?usize, null), shown(null, 3));
-    try std.testing.expectEqual(@as(?usize, 2), shown(2, 3));
-    try std.testing.expectEqual(@as(?usize, null), shown(3, 3));
+    try std.testing.expectEqual(@as(?usize, null), shownOf(null, 3));
+    try std.testing.expectEqual(@as(?usize, 2), shownOf(2, 3));
+    try std.testing.expectEqual(@as(?usize, null), shownOf(3, 3));
+}
+
+test "the viewer opens on a click, steps on keys only while shown, and closes for good once its place is gone" {
+    var viewer: Viewer = .{};
+    try std.testing.expectEqual(@as(?usize, null), viewer.update(3, .{ .key = .remove }));
+    try std.testing.expectEqual(@as(?usize, null), viewer.shown(3));
+    _ = viewer.update(3, .{ .open = 2 });
+    try std.testing.expectEqual(@as(?usize, 2), viewer.shown(3));
+    try std.testing.expectEqual(@as(?usize, 2), viewer.update(3, .{ .key = .remove }));
+    try std.testing.expectEqual(@as(?usize, 1), viewer.shown(2));
+    viewer.settle(1);
+    try std.testing.expectEqual(@as(?usize, null), viewer.shown(3));
+    _ = viewer.update(3, .{ .open = 0 });
+    _ = viewer.update(3, .close);
+    try std.testing.expectEqual(@as(?usize, null), viewer.shown(3));
 }
