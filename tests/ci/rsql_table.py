@@ -2,8 +2,8 @@
 
     python3 tests/ci/rsql_table.py generate   rewrite the table from a collect build
     python3 tests/ci/rsql_table.py check      compare statements exactly and matching fixtures with a collect build:
-                                              exit 1 when the table is stale, 2 when an entry whose key still
-                                              holds renders differently (the key misses an input)
+                                              exit 3 when the table is stale, 2 when an entry whose key still
+                                              holds renders differently (the key misses an input); 1 is a crash
     (either takes --zig PATH, the compiler to build with; default zig on PATH)
 
 A collect build (-Drsql-collect=true) compiles the product and the unit roots on rsql's comptime path, and every
@@ -376,6 +376,10 @@ def formatted(zig, records):
     return subprocess.run([zig, "fmt", "--stdin"], input=text, capture_output=True, text=True, check=True).stdout, count, fixtures
 
 
+# Distinct from 1, which Python exits with on any crash, so a failed collect build is never read as stale.
+STALE = 3
+
+
 def staged(zig):
     """Collects one target per build, so a hosted runner holds one target's compiles at a time.
 
@@ -406,7 +410,7 @@ def main(argv):
     error, missing, unused = table_error(checked_in, text)
     if error:
         print(error, file=sys.stderr)
-        return 1
+        return STALE
     print(f"{TABLE.relative_to(ROOT)}: {count} statements, {fixtures} fixture texts "
           f"({missing} missing, {unused} unused)")
     return 0

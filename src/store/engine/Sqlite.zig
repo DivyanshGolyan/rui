@@ -306,17 +306,31 @@ pub fn openSink(self: *Sqlite, content_id: u64, length: u64) Failure!ContentSink
     return .{ .blob = blob.? };
 }
 
-pub fn settle(self: *Sqlite, synced: *u32) Failure!void {
+/// Moves whenever this connection or another commits.
+pub fn dataVersion(self: *Sqlite) Failure!u32 {
     var version: u32 = 0;
     if (c.sqlite3_file_control(self.database, "main", c.SQLITE_FCNTL_DATA_VERSION, &version) != c.SQLITE_OK) return error.StatementFailed;
-    if (version == synced.*) return;
+    return version;
+}
+
+/// Syncs the WAL through SQLite itself, which also syncs the directory entry of a new WAL once.
+pub fn syncWal(self: *Sqlite) Failure!void {
     var file: ?*c.sqlite3_file = null;
     if (c.sqlite3_file_control(self.database, "main", c.SQLITE_FCNTL_JOURNAL_POINTER, @ptrCast(&file)) != c.SQLITE_OK) return error.StatementFailed;
     if (file) |wal| if (wal.pMethods) |methods| {
         const flags: c_int = if (@import("os").full_fsync) c.SQLITE_SYNC_FULL else c.SQLITE_SYNC_NORMAL;
         if (methods.*.xSync.?(wal, flags) != c.SQLITE_OK) return error.StatementFailed;
     };
-    synced.* = version;
+}
+
+/// A descriptor of its own on the WAL file, for syncing it from another thread.
+/// The file keeps its inode while the connection is open in exclusive locking mode.
+pub fn openWal(self: *Sqlite) error{WalOpenFailed}!std.posix.fd_t {
+    const database_path = c.sqlite3_db_filename(self.database, "main") orelse return error.WalOpenFailed;
+    const wal_path = c.sqlite3_filename_wal(database_path) orelse return error.WalOpenFailed;
+    const fd = std.c.open(wal_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.WalOpenFailed;
+    return fd;
 }
 
 pub fn control(self: *Sqlite, comptime which: Control) engine.ControlError!void {
