@@ -129,6 +129,37 @@ fn take(record: *Record, tokens: grant.Tokens, now_seconds: i64) void {
 
 const Field = enum { generation, state, resource, issuer, client_id, client_secret, auth_method, token_endpoint, revocation_endpoint, scope, access_token, refresh_token, expires_at };
 
+/// One field of a record, as the file's line for it reads and writes it.
+const Value = union(enum) {
+    generation: *u64,
+    expires_at: *i64,
+    state: *State,
+    auth_method: *grant.AuthMethod,
+    text: struct { bytes: []u8, len: *usize },
+};
+
+fn fieldOf(record: *Record, field: Field) Value {
+    return switch (field) {
+        .generation => .{ .generation = &record.generation },
+        .expires_at => .{ .expires_at = &record.expires_at },
+        .state => .{ .state = &record.state },
+        .auth_method => .{ .auth_method = &record.auth_method },
+        .resource => text(&record.resource),
+        .issuer => text(&record.issuer),
+        .client_id => text(&record.client_id),
+        .client_secret => text(&record.client_secret),
+        .token_endpoint => text(&record.token_endpoint),
+        .revocation_endpoint => text(&record.revocation_endpoint),
+        .scope => text(&record.scope),
+        .access_token => text(&record.access_token),
+        .refresh_token => text(&record.refresh_token),
+    };
+}
+
+fn text(bounded: anytype) Value {
+    return .{ .text = .{ .bytes = &bounded.bytes, .len = &bounded.len } };
+}
+
 pub fn encode(record: *const Record, destination: []u8) Error![]const u8 {
     try validate(record);
     var writer: std.Io.Writer = .fixed(destination);
@@ -138,13 +169,15 @@ pub fn encode(record: *const Record, destination: []u8) Error![]const u8 {
 
 fn writeFields(writer: *std.Io.Writer, record: *const Record) std.Io.Writer.Error!void {
     try writer.print("version={d}\n", .{version});
-    inline for (comptime std.enums.values(Field)) |field| {
-        const value = @field(record, @tagName(field));
-        try writer.writeAll(@tagName(field) ++ "=");
-        switch (@TypeOf(value)) {
-            u64, i64 => try writer.print("{d}", .{value}),
-            State, grant.AuthMethod => try writer.writeAll(@tagName(value)),
-            else => try writer.writeAll(value.slice()),
+    for (std.enums.values(Field)) |field| {
+        try writer.print("{t}=", .{field});
+        // Read only: `fieldOf` serves parse too, which writes through it.
+        switch (fieldOf(@constCast(record), field)) {
+            .generation => |number| try writer.print("{d}", .{number.*}),
+            .expires_at => |number| try writer.print("{d}", .{number.*}),
+            .state => |state| try writer.print("{t}", .{state.*}),
+            .auth_method => |method| try writer.print("{t}", .{method.*}),
+            .text => |bounded| try writer.writeAll(bounded.bytes[0..bounded.len.*]),
         }
         try writer.writeByte('\n');
     }
@@ -157,19 +190,30 @@ pub fn parse(bytes: []const u8, record: *Record) Error!void {
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     const head = lines.next() orelse return error.InvalidRecord;
     if (!std.mem.eql(u8, head, std.fmt.comptimePrint("version={d}", .{version}))) return error.UnsupportedVersion;
-    inline for (comptime std.enums.values(Field)) |field| {
+    for (std.enums.values(Field)) |field| {
         const line = lines.next() orelse return error.InvalidRecord;
-        if (!std.mem.startsWith(u8, line, @tagName(field) ++ "=")) return error.InvalidRecord;
-        const text = line[@tagName(field).len + 1 ..];
-        const slot = &@field(record, @tagName(field));
-        switch (@TypeOf(slot.*)) {
-            u64, i64 => slot.* = std.fmt.parseInt(@TypeOf(slot.*), text, 10) catch return error.InvalidRecord,
-            State, grant.AuthMethod => slot.* = std.meta.stringToEnum(@TypeOf(slot.*), text) orelse return error.InvalidRecord,
-            else => slot.set(text) catch return error.InvalidRecord,
+        const name, const content = splitLine(line) orelse return error.InvalidRecord;
+        if (std.meta.stringToEnum(Field, name) != field) return error.InvalidRecord;
+        switch (fieldOf(record, field)) {
+            .generation => |number| number.* = std.fmt.parseInt(u64, content, 10) catch return error.InvalidRecord,
+            .expires_at => |number| number.* = std.fmt.parseInt(i64, content, 10) catch return error.InvalidRecord,
+            .state => |state| state.* = std.meta.stringToEnum(State, content) orelse return error.InvalidRecord,
+            .auth_method => |method| method.* = std.meta.stringToEnum(grant.AuthMethod, content) orelse return error.InvalidRecord,
+            .text => |bounded| {
+                if (content.len > bounded.bytes.len) return error.InvalidRecord;
+                @memcpy(bounded.bytes[0..content.len], content);
+                bounded.len.* = content.len;
+            },
         }
     }
     if (!std.mem.eql(u8, lines.next() orelse return error.InvalidRecord, "") or lines.next() != null) return error.InvalidRecord;
+    // Every text field is printable ASCII, so also valid UTF-8, as Bounded keeps it.
     try validate(record);
+}
+
+fn splitLine(line: []const u8) ?struct { []const u8, []const u8 } {
+    const equals = std.mem.indexOfScalar(u8, line, '=') orelse return null;
+    return .{ line[0..equals], line[equals + 1 ..] };
 }
 
 fn validate(record: *const Record) Error!void {
