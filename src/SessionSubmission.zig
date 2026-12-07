@@ -104,6 +104,11 @@ pub fn view(self: *const Self) ?View {
     return .{ .kind = intent.kind(), .state = self.progress.state, .key = self.key, .last_error = self.last_error };
 }
 
+/// Whether the send worker is out: a submission or resend still runs.
+pub fn running(self: *const Self) bool {
+    return self.task.thread != null;
+}
+
 pub fn published(self: *const Self) bool {
     return self.task.thread == null and self.progress.publication == .published;
 }

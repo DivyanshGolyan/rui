@@ -1127,7 +1127,7 @@ pub const Store = struct {
         out.* = .{ .full = .{ .token = null } };
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finish(Ordinary.none, command_domain.observeCommand(&access, key, &out.full.observation));
+        try entry.finishSessionRead(Ordinary.none, command_domain.observeCommand(&access, key, &out.full.observation));
         const observation = &out.full.observation;
         if (observation.status != .absent and session_id.valid(observation.target.slice())) {
             out.full.token = .{ .instance = self.instance, .generation = generation, .session = observation.target.slice()[0..session_id.bytes].* };
@@ -1143,7 +1143,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.result, command_domain.commandResult(&access, key));
+        return entry.finishSessionRead(Ordinary.result, command_domain.commandResult(&access, key));
     }
 
     pub fn inspectSession(self: *Store, session_ref: []const u8, out: *SessionObservation) !void {
@@ -1155,7 +1155,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, reads_domain.inspectSession(&access, session_ref, out));
+        return entry.finishSessionRead(Ordinary.none, reads_domain.inspectSession(&access, session_ref, out));
     }
 
     const ActivityAnswer = union(enum) {
@@ -1183,7 +1183,7 @@ pub const Store = struct {
         if (self.unchangedSessionHeld(activitySince(request), generation)) |token| return .{ .not_modified = token };
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finish(Ordinary.page, reads_domain.activityPage(&access, request, out));
+        try entry.finishSessionRead(Ordinary.page, reads_domain.activityPage(&access, request, out));
         if (request.direction == .forward and request.end == null and !out.more and
             out.work.work.state != .retrying and out.work.work.state != .pending) out.token = .{
             .instance = self.instance,
@@ -1237,7 +1237,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.page, reads_domain.searchActivity(&access, request, out));
+        return entry.finishSessionRead(Ordinary.page, reads_domain.searchActivity(&access, request, out));
     }
 
     pub fn openActivityBody(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
@@ -1250,7 +1250,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.activity_content, reads_domain.openActivityBody(&access, request));
+        return entry.finishSessionRead(Ordinary.activity_content, reads_domain.openActivityBody(&access, request));
     }
 
     /// A row's stored content; a model call's row has a tool set instead (`openActivityBody`) and none.
@@ -1275,7 +1275,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.content, reads_domain.activityTool(&access, request));
+        return entry.finishSessionRead(Ordinary.content, reads_domain.activityTool(&access, request));
     }
 
     pub fn failedResponseBinding(self: *Store, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
@@ -1332,6 +1332,8 @@ pub const Store = struct {
                         token.* = .{ .instance = self.instance, .generation = generation, .session = session_ref[0..session_id.bytes].* };
                         return false;
                     }
+                    // Damage in one Session's report is that Session's (#3221), as in `finishSessionRead`.
+                    if (err == error.CorruptStore) return error.SessionDamaged;
                 }
                 try entry.finishCapture(watched.failed, result);
                 return true;
@@ -1387,7 +1389,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.action_read, action_read_domain.actionRead(&access, request, out));
+        return entry.finishSessionRead(Ordinary.action_read, action_read_domain.actionRead(&access, request, out));
     }
 
     pub fn actionArguments(self: *Store, session_ref: []const u8, action_id: u64) !ContentReference {
@@ -1408,7 +1410,7 @@ pub const Store = struct {
         if (action_id == 0 or action_id > std.math.maxInt(i64)) return error.ActionNotFound;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.action_content, action_domain.actionContent(&access, session_ref, action_id, field));
+        return entry.finishSessionRead(Ordinary.action_content, action_domain.actionContent(&access, session_ref, action_id, field));
     }
 
     pub fn admitNextModelAttempt(self: *Store, faults: Faults) !?AttemptAdmission {
@@ -1485,8 +1487,9 @@ pub const Store = struct {
         };
     }
 
-    /// Admits from the Session the ready set picks for the kind, while it is trusted, else from the whole Store. A pick whose Session's work ended without a commit touching it (a parent's stop owed to it) is read
-    /// again, applied, and the next pick taken; a second miss in one call forgets the set and reads the Store.
+    /// Admits from the Session the ready set picks for the kind, while it is trusted, else from the whole Store.
+    /// A pick whose Session's work ended without a commit touching it (a parent's stop owed to it) is read again,
+    /// applied, and the next pick taken; a second miss in one call forgets the set and reads the Store.
     fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
         const store = entry.store;
         const ready = &store.identities().ready;
@@ -2147,7 +2150,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.public_parts, @import("domain/public_parts.zig").step(&access, reader));
+        return entry.finishSessionRead(Ordinary.public_parts, @import("domain/public_parts.zig").step(&access, reader));
     }
 
     pub fn openPublicPart(self: *Store, session: []const u8, owner: @import("../content_value.zig").Owner, part: u32, start: u64) !ContentLocation {
@@ -2159,7 +2162,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.public_part, @import("domain/public_parts.zig").openPart(&access, session, owner, part, start));
+        return entry.finishSessionRead(Ordinary.public_part, @import("domain/public_parts.zig").openPart(&access, session, owner, part, start));
     }
 
     pub fn modelOperationKind(self: *Store, binding: AttemptBinding) !ModelOperationKind {
@@ -2645,6 +2648,25 @@ pub const Entry = struct {
             if (Ordinary.contains(Expected, err)) return err;
             return fence(self.store, err);
         };
+    }
+
+    /// Ends a read of one Session. Damage it finds is that Session's (#3221): the read answers SessionDamaged
+    /// and leaves the Store unfenced, so every other Session goes on. Writes still fence on CorruptStore.
+    pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
+        const Result = @TypeOf(result);
+        const names = @typeInfo(@typeInfo(Result).error_union.error_set).error_set.error_names;
+        const damage = comptime if (names) |listed| for (listed) |name| {
+            if (std.mem.eql(u8, name, "CorruptStore")) break true;
+        } else false else true;
+        if (result) |value| return value else |err| {
+            if (damage and err == error.CorruptStore) return error.SessionDamaged;
+            return self.finish(Expected, @as(Result, err));
+        }
+    }
+
+    fn SessionRead(comptime Result: type) type {
+        const info = @typeInfo(Result).error_union;
+        return (info.error_set || error{SessionDamaged})!info.payload;
     }
 
     fn finishCapture(self: Entry, ordinary: bool, result: anytype) @TypeOf(result) {
