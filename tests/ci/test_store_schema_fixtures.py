@@ -3,18 +3,16 @@ import re
 import sys
 import unittest
 
+from release_numbers import format_source, schema_version
+
 ROOT = Path(__file__).resolve().parents[2]
-SCHEMA = re.compile(r"^pub const schema_version: u32 = (\d+);$", re.MULTILINE)
 SCANNED = (("tests/integration", (".py", ".sh")), ("tests/qualification", (".go", ".py")))
 PINNED_NAME = re.compile(r"^\s*(?:export\s+|const\s+|var\s+)?\w*SCHEMA\w*\s*:?=\s*\d", re.I)
 SCHEMA_WORD = re.compile(r"schema|user_version", re.I)
 
 
 def owner_schema(root):
-    matches = SCHEMA.findall((root / "src/store/schema.zig").read_text())
-    if len(matches) != 1:
-        raise AssertionError(f"src/store/schema.zig declares {len(matches)} schema_version values")
-    return int(matches[0])
+    return schema_version(format_source(root))
 
 
 def pin_findings(root, schema):
@@ -49,7 +47,9 @@ class StoreSchemaFixturesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "src/store").mkdir(parents=True)
-            (root / "src/store/schema.zig").write_text("pub const schema_version: u32 = 60;\n")
+            (root / "src/store/migrations.zig").write_text(
+                "pub const baseline: u32 = 58;\npub const steps = [_]Step{\n    .{ .sqlite = &.{}, .mysql = &.{} },\n"
+                "    .{ .sqlite = &.{}, .mysql = &.{} },\n};\n")
             (root / "tests/integration").mkdir(parents=True)
             (root / "tests/integration/pinned.py").write_text(
                 "STORE_SCHEMA = 60\n"
