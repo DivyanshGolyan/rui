@@ -104,6 +104,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../page_slots.zig"),
         @embedFile("../pass_plan.zig"),
         @embedFile("../queue.zig"),
+        @embedFile("../syncer.zig"),
         @embedFile("../round_order.zig"),
         @embedFile("../write_batch.zig"),
         @embedFile("../transition.zig"),
@@ -223,7 +224,8 @@ test "Store entry points queue and fence only through canonical access" {
             try std.testing.expect(std.mem.indexOf(u8, body, "entry.finish") != null);
         }
     }
-    try std.testing.expectEqual(@as(usize, 5), locks);
+    // The queue's five, and the Syncer's one.
+    try std.testing.expectEqual(@as(usize, 6), locks);
     try std.testing.expectEqual(@as(usize, 1), fence_stores);
     try std.testing.expectEqual(@as(usize, 1), fence_loads);
     try std.testing.expect(entered > 0);

@@ -95,6 +95,7 @@ const SessionRetryReply = @import("../command_reply.zig").SessionRetryReply;
 const SupersedingControl = action_domain.SupersedingControl;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
+const Syncer = @import("syncer.zig").Syncer;
 
 pub const Observed = command_reply.Observed;
 
@@ -206,6 +207,8 @@ pub const Store = struct {
         opening = &self.engine;
         self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
         const owned = @as(*OutOfLine, @fieldParentPtr("ring", changes));
+        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed });
+        errdefer owned.syncer.stop();
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
         try self.engine.serve(self.servedSet(), &owned.gate);
@@ -500,6 +503,7 @@ pub const Store = struct {
 
     pub fn close(self: *Store) !void {
         self.queue().closing();
+        self.syncer().stop();
         const closed = self.engine.close();
         destroyRing(self.changes);
         try closed;
@@ -577,20 +581,45 @@ pub const Store = struct {
     fn settleForObservation(self: *Store) Queue.Settlement {
         // A MySQL survey shares the COMMIT message, but its failure cannot undo an acknowledged COMMIT.
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
+        const ticket = self.requestDurable() orelse return .failed;
+        return if (self.syncer().wait(ticket)) .durable else .failed;
+    }
+
+    /// Asks for every commit so far to become durable, and answers the ticket to wait on.
+    /// Null when a sync failed; the Store is fenced then.
+    fn requestDurable(self: *Store) ?@import("syncer.zig").Ticket {
+        return self.syncer().request(&self.engine, self.commitGeneration());
+    }
+
+    pub fn syncerForTesting(self: *Store) *Syncer {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        return self.syncer();
+    }
+
+    fn syncer(self: *Store) *Syncer {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        self.engine.settle(&owned.synced_version) catch |err| {
-            stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
-            _ = @errorName(fence(self, err));
-            return .failed;
-        };
-        const generation = self.commitGeneration();
-        if (generation == self.settledGeneration()) return .durable;
+        return &owned.syncer;
+    }
+
+    fn landedDurable(context: *anyopaque, generation: u64) void {
+        const self: *Store = @ptrCast(@alignCast(context));
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         // Serialize publication with a new line choosing its starting cursor and joining the waker.
         self.lockChanges();
-        owned.settled_generation.store(generation, .release);
+        const moved = generation > owned.settled_generation.raw;
+        if (moved) owned.settled_generation.store(generation, .release);
         self.unlockChanges();
+        if (!moved) return;
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
-        return .durable;
+    }
+
+    fn landedFailed(context: *anyopaque, err: anyerror) void {
+        syncFailed(@ptrCast(@alignCast(context)), err);
+    }
+
+    fn syncFailed(self: *Store, err: anyerror) void {
+        stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
+        _ = @errorName(fence(self, err));
     }
 
     pub fn queue(self: *Store) *Queue {
@@ -2342,7 +2371,7 @@ const OutOfLine = struct {
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     changes_lock: std.Io.Mutex,
-    synced_version: u32,
+    syncer: Syncer,
     settled_generation: std.atomic.Value(u64),
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
     served: provider_route.Served,
@@ -2373,7 +2402,6 @@ fn createRing() error{OutOfMemory}!*change_ring.Ring {
     owned.commit_wake = .init(null);
     owned.commit_subscriber = .init(null);
     owned.changes_lock = .init;
-    owned.synced_version = 0;
     owned.settled_generation = .init(0);
     owned.served = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
