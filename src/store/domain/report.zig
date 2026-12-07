@@ -517,8 +517,8 @@ fn excludedByCutoffSql(comptime columns: []const u8, comptime session: []const u
 }
 
 fn stopAfterSql(comptime columns: []const u8, comptime session: []const u8, comptime admission: []const u8) []const u8 {
-    return "SELECT " ++ columns ++ " FROM session_stop @index(session_stop_exclusion) WHERE session_ref=" ++ session ++
-        " AND admission_cutoff>=" ++ admission ++ " ORDER BY admission_cutoff,position LIMIT 1";
+    return "SELECT " ++ columns ++ " FROM command @index(command_stop_exclusion) WHERE session_ref=" ++ session ++
+        " AND admission_cutoff>=" ++ admission ++ " ORDER BY admission_cutoff,stop_position LIMIT 1";
 }
 
 const work_latest = WorkLatest(struct { session: []const u8 }, "?1");
@@ -530,11 +530,11 @@ fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, c
         o ++ "purpose AS compaction,coalesce(" ++ o ++ "resolution_code," ++ o ++ "last_failure_code) AS operation_code," ++ o ++ "retry_due_at_ms," ++ o ++ "attempt_ordinal," ++
         o ++ "attempt_at," ++ o ++ "retry_scheduled_at," ++ o ++ "resolved_at," ++
         "(" ++ command_domain.unresolvedModelOperationSql(operation) ++ " AND " ++ command_domain.currentModelOperationSql(operation, turn) ++ ") AS interruptible," ++
-        "CASE WHEN EXISTS(SELECT 1 FROM session_stop WHERE selected_turn_id=" ++ t ++ "turn_id) THEN (" ++
+        "CASE WHEN EXISTS(SELECT 1 FROM command WHERE selected_turn_id=" ++ t ++ "turn_id) THEN (" ++
         rules.render(command_domain.pendingAdmissionAfterStop(rules.of(session, .{}))) ++ " OR " ++
         "(" ++ obligation.firstChildSql(session, "") ++ " IS NOT NULL)) ELSE 0 END AS stop_remaining," ++
         content_domain.Field.boundedBytes(o ++ "resolution_content_id", Quota.max_bytes, t ++ "outcome_code NOT IN ('completed','cancelled')") ++ " AS diagnostic," ++
-        "(SELECT stopped_at FROM session_stop @index(session_stop_turn) WHERE selected_turn_id=" ++ t ++ "turn_id ORDER BY position LIMIT 1) AS stopped_at," ++
+        "(SELECT stopped_at FROM command @index(command_stop_turn) WHERE selected_turn_id=" ++ t ++ "turn_id ORDER BY stop_position LIMIT 1) AS stopped_at," ++
         command_domain.retryOfferSql(turn, operation) ++ " AS retry_offer";
 }
 
@@ -691,7 +691,7 @@ const work_excluded = rsql.Read(.{
 });
 
 const work_stop = rsql.Read(.{
-    .sql = stopAfterSql("position,stopped_at", "?1", "?2"),
+    .sql = stopAfterSql("stop_position AS position,stopped_at", "?1", "?2"),
     .Args = struct { session: []const u8, admission: u64 },
     .Row = struct { position: rsql.Positive, stopped_at: rsql.Positive },
     .cardinality = .each,
@@ -716,7 +716,7 @@ pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_se
     rules.render(command_domain.newestStopCutoff(rules.of(work_session_ref, .{}))) ++ " AS stop_cutoff," ++
     "work_queued.admitted_at AS queued_at,CASE WHEN work_queued.retry_turn_id IS NULL THEN coalesce(queued_payload.admission_position,0) END AS queued_position," ++
     "work_excluded.admission_id AS excluded_admission," ++
-    "work_stop.command_key IS NOT NULL AS stop_found,work_stop.position AS stop_position,work_stop.stopped_at AS stop_at," ++
+    "work_stop.command_key IS NOT NULL AS stop_found,work_stop.stop_position AS stop_position,work_stop.stopped_at AS stop_at," ++
     "work_session.obligation_since AS owed_since," ++ obligation.backgroundSql(work_session_ref) ++ " AS background";
 
 pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.turn_id " ++ command_domain.latestTurnFromSql(work_session_ref) ++ ") " ++
@@ -728,7 +728,7 @@ pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.
     "LEFT JOIN session_admission work_queued ON work_queued.admission_id=(" ++ pendingAfterSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
     "LEFT JOIN message_admission queued_payload ON queued_payload.admission_id=work_queued.admission_id " ++
     "LEFT JOIN session_admission work_excluded ON work_excluded.admission_id=(" ++ excludedByCutoffSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
-    "LEFT JOIN session_stop work_stop ON work_stop.command_key=(" ++ stopAfterSql("command_key", work_session_ref, "work_excluded.admission_id") ++ ") ";
+    "LEFT JOIN command work_stop ON work_stop.command_seq=(" ++ stopAfterSql("command_seq", work_session_ref, "work_excluded.admission_id") ++ ") ";
 
 pub const work_rows_source = "SELECT work_session.session_ref AS work_ref," ++ work_columns ++ " FROM session work_session " ++ work_joins ++
     "WHERE work_session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
@@ -1748,9 +1748,9 @@ pub const full_messages = rsql.Page(.{
         .alias = "m",
         .columns = "m.admission_id,admitted.command_key,m.content_id," ++ content_domain.Field.columns("input", "m.content_id") ++ "," ++
             "admitted.turn_id,t.operation_id,o.attempt_ordinal,t.outcome_code,t.outcome_content_id," ++ content_domain.Field.columns("outcome", "t.outcome_content_id") ++ "," ++
-            "CASE WHEN admitted.turn_id IS NULL THEN (SELECT stopped.command_key FROM session_stop stopped " ++
+            "CASE WHEN admitted.turn_id IS NULL THEN (SELECT stopped.command_key FROM command stopped " ++
             "WHERE stopped.session_ref=m.session_ref AND stopped.admission_cutoff>=m.admission_id " ++
-            "ORDER BY stopped.admission_cutoff,stopped.position LIMIT 1) END AS excluding_stop",
+            "ORDER BY stopped.admission_cutoff,stopped.stop_position LIMIT 1) END AS excluding_stop",
         .joins = "LEFT JOIN session_admission admitted ON admitted.admission_id=m.admission_id " ++ content_domain.Field.join("input", "m.content_id") ++
             "LEFT JOIN turn t ON t.turn_id=admitted.turn_id LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
             content_domain.Field.join("outcome", "t.outcome_content_id"),
@@ -2130,17 +2130,16 @@ const Actions = struct {
 
 const full_decisions = rsql.Page(.{
     .arms = &.{.{
-        .on = .{ .index = "core_command_target_order" },
+        .on = .{ .index = "command_target_order" },
         .alias = "command",
         .fixed = &.{.{ .column = "kind", .value = "5" }},
-        .columns = "decision.command_key,decision.action_id,decision.decision,command.accepted,command.code",
-        .joins = "LEFT JOIN permission_decision_command decision ON decision.command_key=command.command_key",
+        .columns = "command.command_key,command.action_id,command.decision,command.accepted,command.code",
     }},
     .Row = struct {
         command_seq: rsql.Positive,
         command_key: Bounded(128),
-        action_id: Bounded(20),
-        decision: mutation_answer.PermissionDecision,
+        action_id: ?i64,
+        decision: ?mutation_answer.PermissionDecision,
         accepted: bool,
         code: Bounded(96),
     },
@@ -2152,12 +2151,17 @@ const Decisions = struct {
     pub const failed = error.PermissionReadFailed;
     pub const list = session_report.FullList.permission_decisions;
     pub const kept_rows = 0;
+    pub const State = struct { action: [20]u8 = undefined };
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, _: *ListState(@This())) error{}!session_report.FullRow {
+    pub fn check(_: *State, row: *const S.Row) error{CorruptStore}!void {
+        if (row.action_id == null or row.decision == null) return error.CorruptStore;
+    }
+
+    pub fn values(_: *ReadAccess, row: *const S.Row, state: *State) error{}!session_report.FullRow {
         return .{ .decision = .{
             .command_key = row.command_key.slice(),
-            .action = row.action_id.slice(),
-            .decision = row.decision,
+            .action = idText(&state.action, row.action_id.?),
+            .decision = row.decision.?,
             .accepted = row.accepted,
             .code = row.code.slice(),
         } };
@@ -2166,11 +2170,10 @@ const Decisions = struct {
 
 pub const full_stops = rsql.Page(.{
     .arms = &.{.{
-        .on = .{ .index = "core_command_target_order" },
+        .on = .{ .index = "command_target_order" },
         .alias = "command",
         .fixed = &.{.{ .column = "kind", .value = "3" }},
-        .columns = "command.command_key,command.accepted,command.code,stop.selected_turn_id,stop.admission_cutoff",
-        .joins = "LEFT JOIN session_stop stop ON stop.command_key=command.command_key",
+        .columns = "command.command_key,command.accepted,command.code,command.selected_turn_id,command.admission_cutoff",
     }},
     .Row = struct {
         command_seq: rsql.Positive,
@@ -2202,20 +2205,18 @@ const Stops = struct {
 
 pub const full_interruptions = rsql.Page(.{
     .arms = &.{.{
-        .on = .{ .index = "core_command_target_order" },
+        .on = .{ .index = "command_target_order" },
         .alias = "command",
         .fixed = &.{.{ .column = "kind", .value = "4" }},
-        .columns = "command.command_key,command.accepted,command.code,interruption.turn_id,interruption.operation_id",
-        .joins = "LEFT JOIN model_interruption_command interruption ON interruption.command_key=command.command_key " ++
-            "AND interruption.session_ref=command.target",
+        .columns = "command.command_key,command.accepted,command.code,command.turn_id,command.operation_id",
     }},
     .Row = struct {
         command_seq: rsql.Positive,
         command_key: Bounded(128),
         accepted: bool,
         code: Bounded(96),
-        turn_id: Bounded(20),
-        operation_id: Bounded(20),
+        turn_id: ?i64,
+        operation_id: ?i64,
     },
     .take = takes(Interruptions.kept_rows),
 });
@@ -2225,22 +2226,27 @@ const Interruptions = struct {
     pub const failed = error.InterruptionReadFailed;
     pub const list = session_report.FullList.model_interruptions;
     pub const kept_rows = 0;
-    pub const State = struct {};
+    pub const State = struct { turn: [20]u8 = undefined, operation: [20]u8 = undefined };
 
     pub fn check(_: *State, row: *const S.Row) error{CorruptStore}!void {
-        if (row.turn_id.slice().len == 0) return error.CorruptStore;
+        if (row.turn_id == null or row.operation_id == null) return error.CorruptStore;
     }
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, _: *ListState(@This())) error{}!session_report.FullRow {
+    pub fn values(_: *ReadAccess, row: *const S.Row, state: *State) error{}!session_report.FullRow {
         return .{ .interruption = .{
             .command_key = row.command_key.slice(),
             .accepted = row.accepted,
             .code = row.code.slice(),
-            .turn = row.turn_id.slice(),
-            .operation = row.operation_id.slice(),
+            .turn = idText(&state.turn, row.turn_id.?),
+            .operation = idText(&state.operation, row.operation_id.?),
         } };
     }
 };
+
+/// A request id as sent, from its stored two's complement.
+fn idText(buffer: *[20]u8, saved: i64) []const u8 {
+    return std.fmt.bufPrint(buffer, "{d}", .{@as(u64, @bitCast(saved))}) catch unreachable;
+}
 
 pub const full_results = rsql.Page(.{
     .arms = &.{

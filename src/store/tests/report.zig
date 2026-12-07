@@ -758,7 +758,7 @@ test "Current, activity pages and Message progress report one work in each state
             try expectProgress(&storage, "one-work-bash-message", .in_flight);
             var stop = try completeSessionStop("one-work-stop", bash.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT stopped_at FROM session_stop", .{}), try expectOneWork(&storage, &tmp, bash.slice(), "stopping"));
+            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT stopped_at FROM command WHERE session_ref IS NOT NULL", .{}), try expectOneWork(&storage, &tmp, bash.slice(), "stopping"));
             try expectProgress(&storage, "one-work-bash-message", .in_flight);
             _ = try storage.settleActionAttempt(action, .succeeded, "Bash succeeded.", .{});
             _ = try expectOneWork(&storage, &tmp, bash.slice(), "stopped");

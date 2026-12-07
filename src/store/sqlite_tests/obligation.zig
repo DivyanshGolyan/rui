@@ -38,7 +38,7 @@ fn expectDescendantHistoryCost(kind: DescendantHistory) !void {
                 "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
                 "SELECT value,'{1s}',printf('excluded-%d',value),1,value+1,1,1 FROM sequence; " ++
-                "INSERT INTO session_stop(command_key,session_ref,admission_cutoff,position,stopped_at) VALUES('history-stop','{1s}',{0},{0}+2,1); " ++
+                "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) VALUES('history-stop',3,'{1s}',zeroblob(32),1,'',0,0,1000000,'{1s}',NULL,{0},0,{0}+2,1,0); " ++
                 "UPDATE session SET next_position={0}+3 WHERE session_ref='{1s}'",
             .{ history, child.slice() },
             0,

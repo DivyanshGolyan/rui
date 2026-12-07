@@ -232,7 +232,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             "WHERE session_ref=?1 AND item_kind=3 AND " ++ on(4) ++ " AND " ++ range("session_position", "0") ++ order,
         "SELECT position,ordinal,kind,NULL AS id FROM tool_completions UNION ALL SELECT position,ordinal,kind,id FROM visible_values" ++
             " UNION ALL SELECT outcome_position,0,6,turn_id FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_code IS NOT NULL AND " ++ on(6) ++ " AND " ++ range("outcome_position", "0") ++
-            " UNION ALL SELECT position,0,7,NULL FROM session_stop @index(session_stop_position) WHERE session_ref=?1 AND " ++ on(7) ++ " AND " ++ range("position", "0") ++ order,
+            " UNION ALL SELECT stop_position,0,7,NULL FROM command @index(command_stop_position) WHERE session_ref=?1 AND " ++ on(7) ++ " AND " ++ range("stop_position", "0") ++ order,
         "SELECT session_position AS position,0 AS ordinal,10 AS kind,NULL AS id FROM model_output_item @index(model_output_hosted_history) " ++
             "WHERE session_ref=?1 AND item_kind=5 AND " ++ on(10) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT approval_position,1,12,action_id FROM action_operation @index(action_operation_approval) " ++
@@ -330,7 +330,7 @@ const activity_backward = ActivityPage(false);
 
 pub const activity_sequence_guard = rsql.Read(.{
     .sql = "SELECT 1 AS found FROM message_admission @index(message_admission_unpositioned) WHERE session_ref=?1 AND admission_position IS NULL " ++
-        "UNION ALL SELECT 1 FROM session_stop @index(session_stop_unpositioned) WHERE session_ref=?1 AND position IS NULL " ++
+        "UNION ALL SELECT 1 FROM command @index(command_stop_unpositioned) WHERE session_ref=?1 AND session_ref IS NOT NULL AND stop_position IS NULL " ++
         "UNION ALL SELECT 1 FROM turn @index(turn_unpositioned) WHERE session_ref=?1 AND ((outcome_code IS NULL)!=(outcome_position IS NULL)) LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { found: bool },
@@ -341,7 +341,7 @@ pub const activity_sequence_guard = rsql.Read(.{
 pub const queued = rsql.Read(.{
     .sql = "SELECT m.admission_id,m.admission_position," ++
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_admission_id=m.admission_id AND e.session_position<=?2) OR " ++
-        "EXISTS(SELECT 1 FROM session_stop s WHERE s.session_ref=?1 AND s.admission_cutoff>=m.admission_id AND s.position<=?2) AS taken," ++
+        "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=?1 AND s.admission_cutoff>=m.admission_id AND s.stop_position<=?2) AS taken," ++
         content_domain.Field.columns("c", "m.content_id") ++ " " ++
         "FROM message_admission m @index(message_admission_person) " ++ content_domain.Field.join("c", "m.content_id") ++ "WHERE m.session_ref=?1 AND " ++ rules.render(sourced_input.person("m")) ++ " " ++
         "AND m.admission_position<=?2 ORDER BY m.admission_position DESC",
@@ -1310,12 +1310,12 @@ const peer_label = rsql.Read(.{
 const activity_message = rsql.Read(.{
     .sql = "SELECT admitted.command_key,admitted.turn_id,m.content_id," ++
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=m.session_ref AND e.source_admission_id=m.admission_id AND e.session_position<=?2) AS applied," ++
-        "EXISTS(SELECT 1 FROM session_stop s WHERE s.session_ref=m.session_ref AND s.admission_cutoff>=m.admission_id AND s.position<=?2) AS excluded," ++
+        "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=m.session_ref AND s.admission_cutoff>=m.admission_id AND s.stop_position<=?2) AS excluded," ++
         rules.render(sourced_input.consistent("m", "c")) ++ " " ++
         "AND (admitted.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
         "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=admitted.turn_id AND e.content_id=m.content_id))) AS consistent," ++
         "admitted.admitted_at,m.source_kind,m.sender_session_ref," ++ rules.render(sourced_input.actionId("m")) ++ " AS source_action_id FROM message_admission m " ++
-        "JOIN session_admission admitted ON admitted.admission_id=m.admission_id LEFT JOIN core_command c ON c.command_key=admitted.command_key LEFT JOIN turn t ON t.turn_id=admitted.turn_id " ++
+        "JOIN session_admission admitted ON admitted.admission_id=m.admission_id LEFT JOIN command c ON c.command_key=admitted.command_key LEFT JOIN turn t ON t.turn_id=admitted.turn_id " ++
         "WHERE m.session_ref=?1 AND m.admission_id=?3",
     .Args = struct { session: []const u8, end: u64, admission: u64 },
     .Row = struct {
@@ -1466,7 +1466,7 @@ fn checkCallDetails(details: *const call_details.Row, metadata: *const activity_
 const turn_outcome = rsql.Read(.{
     .sql = "SELECT t.session_ref,t.turn_id,t.operation_id,t.outcome_code,t.outcome_content_id," ++ turn_domain.report_columns ++ ",o.session_ref=t.session_ref AND o.turn_id=t.turn_id " ++
         "AND o.resolution_code IS NOT NULL AS consistent,o.resolution_content_id,t.outcome_at," ++
-        "EXISTS(SELECT 1 FROM session_stop stop @index(session_stop_turn) WHERE stop.selected_turn_id=t.turn_id) AS stopped " ++
+        "EXISTS(SELECT 1 FROM command stop @index(command_stop_turn) WHERE stop.selected_turn_id=t.turn_id) AS stopped " ++
         "FROM turn t LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
         "WHERE t.turn_id=?3 AND ((t.session_ref=?1 AND t.outcome_position=?2) OR EXISTS(SELECT 1 FROM session_forward f @index(session_forward_feed) WHERE f.target_ref=?1 AND f.position=?2 AND f.kind=2 AND f.source_id=t.turn_id AND f.child_ref=t.session_ref))",
     .Args = struct { session: []const u8, position: u64, turn: u64 },
@@ -1490,9 +1490,9 @@ const turn_outcome = rsql.Read(.{
 
 const session_stop = rsql.Read(.{
     .sql = "SELECT s.command_key,s.selected_turn_id,s.admission_cutoff," ++ rules.render(action_domain.stopCompleted("s", "t", rules.of("?3", .{}))) ++ " AS completed," ++
-        "(c.kind=3 OR (c.kind=6 AND EXISTS(SELECT 1 FROM session_archive_command archived WHERE archived.command_key=c.command_key AND archived.archived=1))) " ++
-        "AND c.accepted=1 AND c.target=s.session_ref AND (s.selected_turn_id IS NULL OR t.session_ref=s.session_ref) AS consistent,s.stopped_at " ++
-        "FROM session_stop s LEFT JOIN core_command c ON c.command_key=s.command_key LEFT JOIN turn t ON t.turn_id=s.selected_turn_id WHERE s.session_ref=?1 AND s.position=?2",
+        "(s.kind=3 OR (s.kind=6 AND s.archived=1)) " ++
+        "AND s.accepted=1 AND s.target=s.session_ref AND (s.selected_turn_id IS NULL OR t.session_ref=s.session_ref) AS consistent,s.stopped_at " ++
+        "FROM command s LEFT JOIN turn t ON t.turn_id=s.selected_turn_id WHERE s.session_ref=?1 AND s.stop_position=?2",
     .Args = struct { session: []const u8, position: u64, end: u64 },
     .Row = struct {
         command_key: Bounded(idempotency_key.max_bytes),

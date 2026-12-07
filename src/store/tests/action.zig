@@ -1259,7 +1259,7 @@ test "native promotion rollback and target refusal leave the original foreground
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expectEqual(contents, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key='rollback'", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key='rollback'", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE background_position IS NOT NULL OR attempt_ordinal!=0 OR resolution_code IS NOT NULL", .{}));
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
             const accepted = storage.backgroundAction(.{ .command = &request }, .{});
@@ -1748,7 +1748,7 @@ test "native promotion replays an old capacity refusal while fresh selection has
             const session = try shared_fixtures.configureTestSessionWithMode(&storage, "configure", "bypass");
             var old = try NativePromotion.command(session.slice(), "old-capacity-refusal", 0);
             try std.testing.expect(storage.backgroundAction(.{ .command = &old }, .{}) == .rejected);
-            try store_testing.exec(&storage, "UPDATE core_command SET code='background_unavailable' WHERE command_key=?1", .{old.key.slice()});
+            try store_testing.exec(&storage, "UPDATE command SET code='background_unavailable' WHERE command_key=?1", .{old.key.slice()});
             const replay = storage.backgroundAction(.{ .command = &old }, .{});
             try std.testing.expect(replay == .rejected and replay.rejected.replayed);
             try std.testing.expectEqual(@import("../../action_control.zig").Rejection.background_unavailable, replay.rejected.code);
@@ -1816,7 +1816,7 @@ test "background owed stop suppresses final admission across settlement recovery
                 var stop = try completeSessionStop("stop-parent", parent.slice());
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_stop_owed WHERE child_ref=?1 AND settled=0", .{child.slice()}));
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_stop WHERE session_ref=?1", .{child.slice()}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1", .{child.slice()}));
                 switch (ending) {
                     .settle => {
                         try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(binding.?, .succeeded, "Final after parent stop", .{})).outcome);
@@ -2232,7 +2232,7 @@ test "EXR-10 an Action read projects a compound Resolution as its owned parts va
                     },
                     .nested_value => {
                         try store_testing.submitTestMessageParts(&storage, &tmp, "resolution-nested", session.slice(), &.{ .{ .bytes = "nested first" }, .{ .bytes = "nested last" } });
-                        const nested = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM core_command WHERE command_key='resolution-nested'", .{});
+                        const nested = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key='resolution-nested'", .{});
                         try store_testing.exec(&storage, "UPDATE content_part SET part_content_id=?2 WHERE content_id=?1 AND ordinal=16", .{ value, nested });
                     },
                     .private_part => {
@@ -2379,7 +2379,7 @@ const ValueRowCounts = struct {
     fn read(storage: *Store) !ValueRowCounts {
         return .{
             .content = try store_testing.queryU64(storage, "SELECT count(*) FROM content", .{}),
-            .commands = try store_testing.queryU64(storage, "SELECT count(*) FROM core_command", .{}),
+            .commands = try store_testing.queryU64(storage, "SELECT count(*) FROM command", .{}),
             .admissions = try store_testing.queryU64(storage, "SELECT count(*) FROM message_admission", .{}),
             .values = try store_testing.queryU64(storage, "SELECT count(*) FROM action_value", .{}),
         };

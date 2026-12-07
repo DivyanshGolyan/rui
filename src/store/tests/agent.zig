@@ -532,7 +532,7 @@ test "core call writes roll back on injected faults and save every bound skill" 
             const taken = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             var key_buffer: [128]u8 = undefined;
             const key = try std.fmt.bufPrint(&key_buffer, "rui.core/message_agent/{d}", .{taken.binding.action_id});
-            try store_testing.exec(&storage, "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,1,'',0,0,1000000)", .{ key, receiver.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest("taken") } });
+            try store_testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,1,'',0,0,1000000)", .{ key, receiver.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest("taken") } });
             try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(taken.binding, receiver.slice(), "hello", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{receiver.slice()}));
             try expectFailedOutcomeLine(&storage, taken.binding.action_id, "Messaged ", receiver.slice());
@@ -841,7 +841,7 @@ test "the step to format 97 drops the sender-side record and keeps the sender of
             try history.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='sent-peer' AND m.session_ref='d8mv7p' AND m.sender_session_ref='brhkcj' AND m.source_kind=2 AND m.admission_position=6", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key='sent-refused' AND accepted=0 AND code='unknown_session'", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key='sent-refused' AND accepted=0 AND code='unknown_session'", .{}));
             try std.testing.expectEqual(@as(u64, 11), try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref='brhkcj'", .{}));
         }
     }.run);
@@ -1022,12 +1022,12 @@ test "received Activity rejects disagreement with their accepted Message source"
                     try expectContent(&storage, try testingContentReference(&storage, id), original);
                     try std.testing.expect(!storage.isFenced());
                     switch (damage) {
-                        .kind => try store_testing.exec(&storage, "UPDATE core_command SET kind=1 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .accepted => try store_testing.exec(&storage, "UPDATE core_command SET accepted=0 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .target => try store_testing.exec(&storage, "UPDATE core_command SET target=?1 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?2)", .{ sender.slice(), receiver.slice() }),
-                        .content => try store_testing.exec(&storage, "UPDATE core_command SET primary_content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='source-check-task') WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .missing_content => try store_testing.exec(&storage, "UPDATE core_command SET primary_content_id=NULL WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .missing_command => try store_testing.withoutForeignKeys(&storage, "DELETE FROM core_command WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .kind => try store_testing.exec(&storage, "UPDATE command SET kind=1 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .accepted => try store_testing.exec(&storage, "UPDATE command SET accepted=0 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .target => try store_testing.exec(&storage, "UPDATE command SET target=?1 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?2)", .{ sender.slice(), receiver.slice() }),
+                        .content => try store_testing.exec(&storage, "UPDATE command SET primary_content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='source-check-task') WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .missing_content => try store_testing.exec(&storage, "UPDATE command SET primary_content_id=NULL WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .missing_command => try store_testing.withoutForeignKeys(&storage, "DELETE FROM command WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
                     }
                     try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
                     try std.testing.expect(storage.isFenced());

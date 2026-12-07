@@ -212,7 +212,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             expect_count(f"SELECT count(*) FROM session WHERE session_ref='{child}' AND parent_ref='{parent}'", 1)
             expected_messages = int(door == "start")
             expect_count(f"SELECT count(*) FROM message_admission WHERE session_ref='{child}'", expected_messages)
-            expect_count(f"SELECT count(*) FROM core_command WHERE target='{child}'", 1)
+            expect_count(f"SELECT count(*) FROM command WHERE target='{child}'", 1)
             if door == "configure":
                 assert current["first_message"] is None and current["pending_messages"] == "0", current
             else:

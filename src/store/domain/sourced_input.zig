@@ -87,7 +87,7 @@ pub const Final = struct {
         if (!state.background or state.stopped) return;
         const key = std.fmt.bufPrint(&final.key_buffer, "rui.core/action-final/{d}", .{action_id}) catch unreachable;
         const digest = content_string.digest(key);
-        try command_domain.queueCommand(a, key, .message, &session.ref, &digest, content_id, null, &.{ .accepted = true });
+        try command_domain.queueCommand(a, key, .message, &session.ref, &digest, content_id, null, &.{ .accepted = true }, .{});
         _ = try queue(a, session, .{ .action_final = .{ .key = key, .action_id = action_id } }, content_id);
     }
 };

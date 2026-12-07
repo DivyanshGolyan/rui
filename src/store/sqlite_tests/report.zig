@@ -307,7 +307,7 @@ test "Current pending count skips excluded Message history by indexed cutoff" {
 
     var costs: [2]i32 = undefined;
     for ([_]usize{ 100, 10_000 }, 0..) |history, index| {
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM session_stop", .{});
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM command WHERE session_ref IS NOT NULL", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
@@ -318,8 +318,8 @@ test "Current pending count skips excluded Message history by indexed cutoff" {
                 "SELECT admission_id,session_ref,command_key,1,admitted_at,1 FROM session_admission; " ++
                 "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at,retry_turn_id) " ++
                 "VALUES(2*{0}+2,'{1s}','queued-retry',1,1); " ++
-                "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) " ++
-                "VALUES('history-stop','{1s}',NULL,{0},1)",
+                "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
+                "VALUES('history-stop',3,'{1s}',zeroblob(32),1,'',0,0,1000000,'{1s}',NULL,{0},0,NULL,1,0)",
             .{ history, session.slice() },
             0,
         );
@@ -523,8 +523,9 @@ test "a Current report and inspection do no more work than main at the cost fixt
     var failure: ?anyerror = null;
     inline for (.{
         // 3123 and 5861: each call field also reads `private`, so a private row fences (#2371); the metadata subquery adds 11 (#1654).
-        .{ 1, [4]i64{ 37, 3143, 12, 633 } },
-        .{ 8, [4]i64{ 37, 5861, 12, 633 } },
+        // 3159 and 5877: until action_stop folds into command (#2369 P6), an Action's direct stop is a probe of each.
+        .{ 1, [4]i64{ 37, 3159, 12, 633 } },
+        .{ 8, [4]i64{ 37, 5877, 12, 633 } },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

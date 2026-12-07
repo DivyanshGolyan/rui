@@ -248,7 +248,7 @@ def committed_cases(state):
             proxy.close()
         fixture.stop_host(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
-            assert database.execute("SELECT count(*) FROM core_command WHERE command_key=?", (key,)).fetchone() == (1,)
+            assert database.execute("SELECT count(*) FROM command WHERE command_key=?", (key,)).fetchone() == (1,)
     finally:
         fixture.stop_host(host)
     print("canonical callers: committed-then-fatal retains original key/bytes, replay not resubmit; observation/read errors passed", flush=True)

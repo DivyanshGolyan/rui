@@ -130,10 +130,8 @@ test "format 87 archiving probe finds an open turn and an unpositioned turn with
     try sqlite.exec(raw, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,continuation_operation_id) " ++
         "SELECT 3,'rhvzwc',first_admission_id,input_cutoff,operation_id,NULL,NULL,NULL,NULL,NULL FROM turn WHERE turn_id=1");
     try sqlite.exec(raw, "UPDATE turn SET outcome_position=NULL WHERE turn_id=1 AND outcome_code IS NOT NULL");
-    try sqlite.exec(raw, "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES" ++
-        "('open-turn-arch',6,'rhvzwc',zeroblob(32),1,'',0,0,40),('pos-turn-arch',6,'d8mv7p',zeroblob(32),1,'',0,0,41);" ++
-        "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at,parent_caused,action_cutoff) VALUES" ++
-        "('open-turn-arch','rhvzwc',3,NULL,0,1793781800,0,0),('pos-turn-arch','d8mv7p',1,NULL,0,1793781800,0,0);" ++
+    try sqlite.exec(raw, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,archived,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at,parent_caused,action_cutoff) VALUES" ++
+        "('open-turn-arch',6,'rhvzwc',zeroblob(32),1,'',0,0,40,1,'rhvzwc',3,NULL,0,1793781800,0,0),('pos-turn-arch',6,'d8mv7p',zeroblob(32),1,'',0,0,41,1,'d8mv7p',1,NULL,0,1793781800,0,0);" ++
         "UPDATE session SET archive_seq=40 WHERE session_ref='rhvzwc';UPDATE session SET archive_seq=41 WHERE session_ref='d8mv7p';");
     const turn_page = try sqlite.prepare(raw, session_list_read.live_turn_page.sql);
     defer _ = c.sqlite3_finalize(turn_page);

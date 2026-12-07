@@ -1110,8 +1110,8 @@ test "skills schema 58 wire 10 MySQL migration preserves archive refusal and ord
     const saved_facts = "SELECT c.command_key,c.kind,c.target,HEX(c.input_digest),c.accepted,c.code,c.command_seq,a.archived,s.session_ref,s.selected_turn_id,s.position,s.admission_cutoff,s.stopped_at,s.parent_caused,intent.session_ref " ++
         "FROM core_command c LEFT JOIN session_archive_command a ON a.command_key=c.command_key LEFT JOIN session_stop s ON s.command_key=c.command_key LEFT JOIN session_archive intent ON intent.command_key=c.command_key " ++
         "WHERE c.command_key IN ('skills-58-archive','skills-58-refusal') ORDER BY c.command_key";
-    const saved_facts_after = "SELECT c.command_key,c.kind,c.target,HEX(c.input_digest),c.accepted,c.code,c.command_seq,a.archived,s.session_ref,s.selected_turn_id,s.position,s.admission_cutoff,s.stopped_at,s.parent_caused,intent.session_ref " ++
-        "FROM core_command c LEFT JOIN session_archive_command a ON a.command_key=c.command_key LEFT JOIN session_stop s ON s.command_key=c.command_key LEFT JOIN session intent ON intent.archive_seq=c.command_seq " ++
+    const saved_facts_after = "SELECT c.command_key,c.kind,c.target,HEX(c.input_digest),c.accepted,c.code,c.command_seq,c.archived,c.session_ref,c.selected_turn_id,c.stop_position,c.admission_cutoff,c.stopped_at,c.parent_caused,intent.session_ref " ++
+        "FROM command c LEFT JOIN session intent ON intent.archive_seq=c.command_seq " ++
         "WHERE c.command_key IN ('skills-58-archive','skills-58-refusal') ORDER BY c.command_key";
     var before_facts: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer before_facts.deinit();
@@ -1511,21 +1511,21 @@ test "schema 75 MySQL pin migration handles fresh and historically upgraded kind
         }
         try expectCatalog(history_sql, .plain);
         try expectSameResults(&.{
-            "SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM core_command ORDER BY command_seq",
-            "SELECT command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at,parent_caused FROM session_stop ORDER BY command_key",
+            "SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM command ORDER BY command_seq",
+            "SELECT command_key,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at,parent_caused FROM command WHERE session_ref IS NOT NULL ORDER BY command_key",
             "SELECT count(*) FROM session_pin",
-            "SELECT count(*) FROM session_pin_command",
+            "SELECT count(*) FROM command WHERE pinned IS NOT NULL",
         }, &.{
             "SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM original_pin_commands ORDER BY command_seq",
             "SELECT command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at,parent_caused FROM original_pin_stops ORDER BY command_key",
             "SELECT 0",
             "SELECT 0",
         });
-        try expectSameResults(&.{ "SELECT count(*) FROM session_stop WHERE action_cutoff<>0", "SELECT count(*) FROM core_command WHERE missing_settings IS NOT NULL" }, &.{ "SELECT 0", "SELECT 0" });
-        try load(history_sql, "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES('pin-upgrade',7,'d8mv7p',UNHEX(REPEAT('00',32)),1,'',0,0,100);INSERT INTO session_pin_command(command_key,pinned) VALUES('pin-upgrade',1);INSERT INTO session_pin(session_ref,command_key) VALUES('d8mv7p','pin-upgrade');UPDATE session_pin SET command_key=NULL WHERE session_ref='d8mv7p'", false);
+        try expectSameResults(&.{ "SELECT count(*) FROM command WHERE action_cutoff<>0", "SELECT count(*) FROM command WHERE missing_settings IS NOT NULL" }, &.{ "SELECT 0", "SELECT 0" });
+        try load(history_sql, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,pinned) VALUES('pin-upgrade',7,'d8mv7p',UNHEX(REPEAT('00',32)),1,'',0,0,100,1);INSERT INTO session_pin(session_ref,command_key) VALUES('d8mv7p','pin-upgrade');UPDATE session_pin SET command_key=NULL WHERE session_ref='d8mv7p'", false);
         try expectSameResults(&.{
             "SELECT count(*) FROM session_pin WHERE command_key IS NULL",
-            "SELECT pinned FROM session_pin_command WHERE command_key='pin-upgrade'",
+            "SELECT pinned FROM command WHERE command_key='pin-upgrade'",
         }, &.{ "SELECT 1", "SELECT 1" });
         done.migrations += 1;
         writeRecord();

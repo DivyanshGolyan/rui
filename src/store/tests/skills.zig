@@ -296,7 +296,7 @@ test "skills a Message's refusal diagnostic that fails to import saves nothing" 
             const rejected = storage.submitMessageCapturedSkills(&message, null, null, &captured, .{});
             try std.testing.expect(rejected == .rejected and !rejected.rejected.replayed);
             try std.testing.expectEqual(protocol.MessageRejection.skill_file_unavailable, rejected.rejected.code);
-            try std.testing.expectEqual(@as(u64, diagnostic.len), try store_testing.queryU64(&storage, "SELECT content.byte_length FROM core_command JOIN content ON content.content_id=core_command.secondary_content_id WHERE command_key=?1", .{"skills-diagnostic-message"}));
+            try std.testing.expectEqual(@as(u64, diagnostic.len), try store_testing.queryU64(&storage, "SELECT content.byte_length FROM command JOIN content ON content.content_id=command.secondary_content_id WHERE command_key=?1", .{"skills-diagnostic-message"}));
         }
     }.run);
 }
@@ -497,7 +497,7 @@ test "skills reload settles catalog and result atomically across faults retry re
                 const baseline = (try store_core.readSessionForTesting(&storage, session.slice())).?;
                 try std.testing.expectEqual(@as(u64, 1), baseline.revision);
                 const original_content = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
-                const original_commands = try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command", .{});
+                const original_commands = try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{});
                 const original_snapshot = try store_testing.queryU64(&storage, "SELECT position FROM session_skill_catalog WHERE session_ref=?1", .{session.slice()});
                 var command: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
                 try command.key.set("skills-reload-atomic");
@@ -521,8 +521,8 @@ test "skills reload settles catalog and result atomically across faults retry re
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 opened = true;
                 try std.testing.expectEqual(original_content, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-                try std.testing.expectEqual(original_commands, try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command", .{}));
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key=?1", .{command.key.slice()}));
+                try std.testing.expectEqual(original_commands, try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{command.key.slice()}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog WHERE session_ref=?1", .{session.slice()}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND source_catalog_position IS NOT NULL", .{session.slice()}));
                 try std.testing.expectEqual(baseline.next_position, (try store_core.readSessionForTesting(&storage, session.slice())).?.next_position);
@@ -533,7 +533,7 @@ test "skills reload settles catalog and result atomically across faults retry re
                 try std.testing.expectEqual(@as(u64, 1), accepted.accepted.revision);
                 try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, accepted.accepted.skills.?);
                 try std.testing.expectEqual(original_content + 3, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-                try std.testing.expectEqual(original_commands + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command", .{}));
+                try std.testing.expectEqual(original_commands + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{}));
                 try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog WHERE session_ref=?1", .{session.slice()}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog s JOIN content c ON c.content_id=s.catalog_content_id WHERE s.session_ref=?1 AND s.position=?2 AND c.digest=?3 AND c.private=0", .{ session.slice(), baseline.next_position, store_testing.Blob{ .bytes = &protocol.contentDigest(encoded) } }));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=?1 AND e.session_position=?2 AND e.source_catalog_position=e.session_position AND e.entry_kind=2 AND e.turn_id IS NULL AND c.digest=?3 AND c.private=0", .{ session.slice(), baseline.next_position, store_testing.Blob{ .bytes = &protocol.contentDigest(delta_text) } }));
@@ -551,7 +551,7 @@ test "skills reload settles catalog and result atomically across faults retry re
                     try expectResult(&storage, command.key.slice(), "Skills catalog reloaded.");
                     try expectCatalog(&storage, arena.allocator(), session.slice(), encoded);
                     try std.testing.expectEqual(original_content + 3, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-                    try std.testing.expectEqual(original_commands + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command", .{}));
+                    try std.testing.expectEqual(original_commands + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{}));
                     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog WHERE session_ref=?1", .{session.slice()}));
                     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND source_catalog_position IS NOT NULL", .{session.slice()}));
                 }
@@ -678,7 +678,7 @@ test "a skills reload is refused when it carries settings or has no catalog, and
             const refused = try storage.configureWithCapturedSkills(&command, null, null, &failed, std.testing.allocator, .{});
             try std.testing.expect(refused == .rejected and !refused.rejected.replayed);
             try std.testing.expectEqual(protocol.ConfigurationRejection.skills_unavailable, refused.rejected.code);
-            const diagnostic_id = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM core_command WHERE command_key=?1 AND accepted=0 AND code='skills_unavailable'", .{command.key.slice()});
+            const diagnostic_id = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key=?1 AND accepted=0 AND code='skills_unavailable'", .{command.key.slice()});
             var reader: ContentReader = undefined;
             reader.open(try storage.openContent(try testingContentReference(&storage, diagnostic_id)));
             defer reader.close();
@@ -818,7 +818,7 @@ test "inline skills initial failure preserves all ordinary configuration refusal
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
                 try std.testing.expectEqual(baseline + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command cmd JOIN content c ON c.content_id=cmd.primary_content_id WHERE cmd.command_key=?1 AND cmd.accepted=0 AND c.byte_length=8 AND c.digest=?2 AND c.form=0 AND cmd.secondary_content_id IS NULL", .{ command.key.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest("authored") } }));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command cmd JOIN content c ON c.content_id=cmd.primary_content_id WHERE cmd.command_key=?1 AND cmd.accepted=0 AND c.byte_length=8 AND c.digest=?2 AND c.form=0 AND cmd.secondary_content_id IS NULL", .{ command.key.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest("authored") } }));
             }
         }
     }.run);
@@ -923,7 +923,7 @@ test "find_tools and the skill tool leave a call whose Session owes a stop to th
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, open_sql, .{model.operation_id}));
             try std.testing.expectEqual(revisions, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()}));
             const key = try std.fmt.allocPrint(arena.allocator(), "rui.core/find_tools/{d}", .{find.binding.action_id});
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key=?1", .{key}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{key}));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);

@@ -1219,7 +1219,7 @@ test "SL-3: Session list dates meaningful work transitions" {
             try expectClock(&store, &tmp, session.slice(), 300);
             var stop = try completeSessionStop("sl3-stop", session.slice());
             try std.testing.expect(store.stopSession(&stop, .{}) == .accepted);
-            try store_testing.exec(&store, "UPDATE session_stop SET stopped_at=350 WHERE command_key='sl3-stop'", .{});
+            try store_testing.exec(&store, "UPDATE command SET stopped_at=350 WHERE command_key='sl3-stop'", .{});
             try expectClock(&store, &tmp, session.slice(), 350);
         }
 
@@ -1331,7 +1331,7 @@ test "SL-3: Session list dates meaningful work transitions" {
                 .stop => {
                     var stop = try completeSessionStop("sl3-compact-stop", session.slice());
                     try std.testing.expect(store.stopSession(&stop, .{}) == .accepted);
-                    try store_testing.exec(&store, "UPDATE session_stop SET stopped_at=400 WHERE command_key='sl3-compact-stop'", .{});
+                    try store_testing.exec(&store, "UPDATE command SET stopped_at=400 WHERE command_key='sl3-compact-stop'", .{});
                     try store_testing.exec(&store, "UPDATE turn SET outcome_at=400 WHERE turn_id=?1 AND outcome_at IS NOT NULL", .{compact.turn_id});
                 },
             }
@@ -1578,7 +1578,7 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
             try archive.key.set("rollup-filter-archive");
             try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
             try store_testing.exec(&storage, "UPDATE session SET created_at=CASE WHEN session_ref=?1 THEN 100 WHEN session_ref=?2 THEN 200 ELSE 300 END WHERE session_ref IN (?1,?2,?3)", .{ filter_root.slice(), filter_child.slice(), filter_leaf.slice() });
-            try store_testing.exec(&storage, "UPDATE session_stop SET stopped_at=200 WHERE session_ref=?1", .{filter_child.slice()});
+            try store_testing.exec(&storage, "UPDATE command SET stopped_at=200 WHERE session_ref=?1", .{filter_child.slice()});
             const start = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{filter_root.slice()});
             const end = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{filter_leaf.slice()});
             const ids = [3][]const u8{ filter_root.slice(), filter_child.slice(), filter_leaf.slice() };

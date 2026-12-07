@@ -952,7 +952,7 @@ test "historical compound Cursor certifies complete manifests before yielding an
                         try store_testing.exec(&storage, "UPDATE content_part SET part_content_id=?3 WHERE content_id=?1 AND ordinal=?2", .{ input.value.content_id, count - 1, shorter });
                     },
                     .extra_row => try store_testing.exec(&storage, "INSERT INTO content_part(content_id,ordinal,part_content_id) SELECT content_id,?2,part_content_id FROM content_part WHERE content_id=?1 AND ordinal=0", .{ input.value.content_id, count }),
-                    .manifest_digest => try store_testing.zeroContent(&storage, "SELECT primary_content_id FROM core_command WHERE command_key='compound-cursor-message'"),
+                    .manifest_digest => try store_testing.zeroContent(&storage, "SELECT primary_content_id FROM command WHERE command_key='compound-cursor-message'"),
                 }
                 try view.page.openMessage(input);
                 if (damage != .none) {
@@ -1095,7 +1095,7 @@ test "historical compound action-final provenance fences a Message that differs 
             try store_testing.submitTestMessageParts(&storage, &tmp, "forged-final-parts", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const content = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='forged-final-parts'", .{});
-            try store_testing.exec(&storage, "UPDATE core_command SET primary_content_id=?1 WHERE command_key IN (SELECT a.command_key FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE m.source_action_id=?2)", .{ content, action });
+            try store_testing.exec(&storage, "UPDATE command SET primary_content_id=?1 WHERE command_key IN (SELECT a.command_key FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE m.source_action_id=?2)", .{ content, action });
             try store_testing.exec(&storage, "UPDATE message_admission SET content_id=?1 WHERE source_action_id=?2", .{ content, action });
             try store_testing.exec(&storage, "UPDATE conversation_entry SET content_id=?1 WHERE source_admission_id IN (SELECT admission_id FROM message_admission WHERE source_action_id=?2)", .{ content, action });
             var view: TestingPage = undefined;

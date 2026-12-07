@@ -634,7 +634,7 @@ fn sh5_session_pin_concurrent_commands_derive_distinct_ranks(case: *store_testin
     for (&workers, &ranks) |*worker, *rank| {
         try pt.expectAccepted(worker.reply, true, false);
         rank.* = (try pt.order(&storage, &tmp, worker.input.session.slice())).?;
-        const sequence = try testing.queryU64(&storage, "SELECT command_seq FROM core_command WHERE command_key=?1", .{worker.input.key.slice()});
+        const sequence = try testing.queryU64(&storage, "SELECT command_seq FROM command WHERE command_key=?1", .{worker.input.key.slice()});
         try std.testing.expectEqual(sequence, rank.*);
     }
     std.mem.sort(u64, &ranks, {}, std.sort.asc(u64));
@@ -1366,7 +1366,7 @@ fn sh3_canonical_step_faults_fence_rather_than_reading(case: *store_testing.Case
         const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         const result: anyerror!void = switch (route) {
             .result => blk: {
-                try store_testing.failReadsOf(&storage, "core_command");
+                try store_testing.failReadsOf(&storage, "command");
                 break :blk if (storage.commandResult("step-fault-message")) |_| {} else |err| err;
             },
             .success => blk: {

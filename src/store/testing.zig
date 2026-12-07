@@ -1263,7 +1263,7 @@ const clock_columns = [_][]const u8{
 };
 
 fn masked(table: []const u8, name: []const u8, mask_forward_id: bool) bool {
-    if (std.mem.eql(u8, table, "core_command") and std.mem.eql(u8, name, "input_digest")) return true;
+    if (std.mem.eql(u8, table, "command") and std.mem.eql(u8, name, "input_digest")) return true;
     if (mask_forward_id and std.mem.eql(u8, table, "session_forward") and std.mem.eql(u8, name, "forward_id")) return true;
     if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
     for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;

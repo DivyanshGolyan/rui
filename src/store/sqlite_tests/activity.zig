@@ -35,7 +35,7 @@ test "activity revalidation takes the same steps however long a Session's histor
 
     var steps: [2]i32 = undefined;
     for ([_]usize{ 10, 10_000 }, &steps) |history, *cost| {
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM session_stop; DELETE FROM turn", .{});
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM turn", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
@@ -47,8 +47,8 @@ test "activity revalidation takes the same steps however long a Session's histor
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 "SELECT value,'h1st0r',value,value,value,'cancelled',3*value+1,1 FROM sequence; " ++
                 "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,position,stopped_at) " ++
-                "SELECT printf('stop-%d',value),'h1st0r',value,value,3*value+2,1 FROM sequence",
+                "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
+                "SELECT printf('stop-%d',value),3,'h1st0r',zeroblob(32),1,'',0,0,1000000+value,'h1st0r',value,value,0,3*value+2,1,0 FROM sequence",
             .{history},
             0,
         );
@@ -110,7 +110,7 @@ test "public proposal structural corruption fences the activity page" {
 test "public activity admission corruption fences page and content independently" {
     const faults = [_][:0]const u8{
         "UPDATE message_admission SET admission_position=NULL WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='message')",
-        "UPDATE core_command SET target='f0re1g' WHERE command_key='message'",
+        "UPDATE command SET target='f0re1g' WHERE command_key='message'",
         "DELETE FROM conversation_entry WHERE source_admission_id=(SELECT admission_id FROM session_admission WHERE command_key='message')",
     };
     for (faults) |fault| {
@@ -159,7 +159,7 @@ test "the queued Messages cost the queue, not the history after a page's end" {
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     var steps: [2][2]i32 = undefined;
     for ([_]usize{ 10, 10_000 }, &steps) |history, *cost| {
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM session_stop", .{});
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM command WHERE session_ref IS NOT NULL", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
@@ -167,7 +167,7 @@ test "the queued Messages cost the queue, not the history after a page's end" {
                 "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
                 "SELECT value,'qu3u3d',printf('queued-%d',value),1,2*value,1,1 FROM sequence; " ++
-                "INSERT INTO session_stop(command_key,session_ref,admission_cutoff,position,stopped_at) VALUES('stop','qu3u3d',{0}-1,2*{0}+1,1)",
+                "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) VALUES('stop',3,'qu3u3d',zeroblob(32),1,'',0,0,1000000,'qu3u3d',NULL,{0}-1,0,2*{0}+1,1,0)",
             .{history},
             0,
         );
@@ -720,8 +720,8 @@ test "a long history of Action values does not increase one-row Activity page wo
                 "SELECT value,next_position+2*value-2 AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
                 "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,decided_at,background_content_id,background_position,background_at) SELECT 5000,1,1,'{1s}',1,1,1,1,instructions_content_id,1,1 FROM session WHERE session_ref='{1s}'; " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) VALUES(1,'{1s}',1001,1001,1,'cancelled',1,1); " ++
-                "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,primary_content_id) " ++
-                "SELECT printf('value-%d',value),2,'{1s}',zeroblob(32),1,'',0,0,(SELECT max(command_seq) FROM core_command)+value,content FROM value_history; " ++
+                "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,primary_content_id) " ++
+                "SELECT printf('value-%d',value),2,'{1s}',zeroblob(32),1,'',0,0,(SELECT max(command_seq) FROM command)+value,content FROM value_history; " ++
                 "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
                 "SELECT 1000+value,'{1s}',printf('value-%d',value),1,1 FROM value_history; " ++
                 "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
