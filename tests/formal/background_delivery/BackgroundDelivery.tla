@@ -13,6 +13,8 @@
 (*                                      owed settlement), DecidePermission *)
 (*   src/store/domain/model_admission.zig queued_input_sql, bind_messages  *)
 (*   src/store/domain/turn.zig          parent stop owes child stops       *)
+(*   src/store/domain/action_task.zig   HandToServer: an MCP task handle   *)
+(*   src/server_mcp_tasks.zig           polls a server-held task, settles  *)
 (*                                                                         *)
 (* Every Store write is one serialized transaction, so each action below  *)
 (* is one transaction. One Session is modelled; a stop of its attached     *)
@@ -32,7 +34,7 @@ CONSTANTS
     BreakResolvedGuard   \* a Resolution may be written twice
 
 VARIABLES
-    phase,       \* [Actions -> "idle" | "fg" | "bg" | "done"]
+    phase,       \* [Actions -> "idle" | "fg" | "bg" | "server" | "done"]
     orphan,      \* [Actions -> BOOL]: its Host died before it resolved
     admitted,    \* set of final inputs: [a, id, afterStop, bound]
     resolutions, \* [Actions -> Nat]: Resolutions written
@@ -86,7 +88,7 @@ StoppedForAdmit(a) ==
 Resolve(a) ==
     /\ resolutions' = [resolutions EXCEPT ![a] = resolutions[a] + 1]
     /\ phase' = [phase EXCEPT ![a] = "done"]
-    /\ IF phase[a] = "bg" /\ ~StoppedForAdmit(a)
+    /\ IF phase[a] \in {"bg", "server"} /\ ~StoppedForAdmit(a)
        THEN /\ admitted' = admitted \cup
                  {[a |-> a, id |-> nextId, afterStop |-> (stopAsked \/ actStopped[a]), bound |-> FALSE]}
             /\ nextId' = nextId + 1
@@ -96,6 +98,25 @@ Resolve(a) ==
 (* ends stopped. Always possible for a live call: deadlines bound it.      *)
 Settle(a) ==
     /\ hostUp /\ phase[a] \in {"fg", "bg"} /\ ~orphan[a]
+    /\ Resolve(a)
+    /\ UNCHANGED <<orphan, stopCut, actStopped, owed, stopAsked, turnOpen,
+                   hostUp, waiter>>
+
+(* HandToServer: the server took the call as a task. One transaction      *)
+(* records the handle and backgrounds the Action; the Host's custody ends  *)
+(* there, so the credit is free. A stopped Action is refused.              *)
+HandToServer(a) ==
+    /\ hostUp /\ phase[a] \in {"fg", "bg"} /\ ~orphan[a]
+    /\ ~actStopped[a] /\ ~(AdmitChecksOwed /\ owed)   \* action.actionStopped
+    /\ phase' = [phase EXCEPT ![a] = "server"]
+    /\ UNCHANGED <<orphan, admitted, resolutions, nextId, stopCut, actStopped,
+                   owed, stopAsked, turnOpen, hostUp, waiter>>
+
+(* The poller settles a server-held task: its result, its ttl, a stop or   *)
+(* a question. No custody: the Store's resolved-once guard keeps it single. *)
+(* Host death leaves it alone and recovery skips it, so any Host settles it. *)
+SettleHeld(a) ==
+    /\ hostUp /\ phase[a] = "server"
     /\ Resolve(a)
     /\ UNCHANGED <<orphan, stopCut, actStopped, owed, stopAsked, turnOpen,
                    hostUp, waiter>>
@@ -143,7 +164,7 @@ UserStops ==
 
 (* A per-Action stop selects only this unresolved Action.                 *)
 StopAction(a) ==
-    /\ hostUp /\ phase[a] \in {"fg", "bg"} /\ ~actStopped[a]
+    /\ hostUp /\ phase[a] \in {"fg", "bg", "server"} /\ ~actStopped[a]
     /\ actStopped' = [actStopped EXCEPT ![a] = TRUE]
     /\ UNCHANGED <<phase, orphan, admitted, resolutions, nextId, stopCut,
                    owed, stopAsked, turnOpen, hostUp, waiter>>
@@ -215,14 +236,14 @@ WaiterEnds ==
 
 Next ==
     \/ \E a \in Actions : Dispatch(a) \/ Promote(a) \/ Settle(a) \/ Recover(a) \/ StopAction(a)
-                          \/ SettleAgain(a)
+                          \/ SettleAgain(a) \/ HandToServer(a) \/ SettleHeld(a)
     \/ HostDies \/ HostStarts \/ UserStops \/ ParentStops \/ OwedStopSettles
     \/ StartTurn \/ InputBoundary \/ PersonStartsTurn \/ TurnEnds
     \/ WaiterArrives \/ WaiterRuns \/ WaiterEnds
 
 \* Deadlines end every live call; the Host comes back; owed stops settle.
 Fairness ==
-    /\ \A a \in Actions : SF_vars(Settle(a)) /\ SF_vars(Recover(a))
+    /\ \A a \in Actions : SF_vars(Settle(a)) /\ SF_vars(Recover(a)) /\ SF_vars(SettleHeld(a))
     /\ WF_vars(HostStarts) /\ SF_vars(WaiterRuns) /\ SF_vars(OwedStopSettles)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
