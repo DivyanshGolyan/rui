@@ -10,7 +10,7 @@ const c = sqlite.c;
 const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 110;
+pub const schema_version: u32 = 111;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -82,7 +82,8 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
     .{ .schema_version = 109, .digest = 0x5f4f0399a629e0e0 },
-    .{ .schema_version = 110, .digest = 0xc88538b97ef8a5ed },
+    .{ .schema_version = 110, .digest = 0x8526911bb90b95f5 },
+    .{ .schema_version = 111, .digest = 0x56db894c3d051914 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1631,15 +1632,31 @@ pub const migrations = [_]Migration{
             "CREATE TABLE history_import(\n import_id BIGINT NOT NULL,\n session_ref VARCHAR(6) NOT NULL,\n source_system VARCHAR(64) NOT NULL,\n source_version TEXT NOT NULL,\n source_id VARCHAR(256) NOT NULL,\n transcript_version BIGINT NOT NULL,\n next_ordinal BIGINT NOT NULL,\n lost_calls BIGINT NOT NULL,\n dropped_reasoning BIGINT NOT NULL,\n begun_at BIGINT NOT NULL,\n sealed_at BIGINT,\n PRIMARY KEY(import_id),\n UNIQUE(session_ref),\n UNIQUE(source_system,source_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
-    // An imported call keeps the tool its source named under the imported owner. SQLite keeps exact table SQL, so a strict
-    // Store rebuilds tool_record to take the wider owner CHECK; a plain one copies it unchanged. MySQL Stores are plain.
     .{
         .from = 109,
         .sqlite = &.{
-            "ALTER TABLE tool_record RENAME TO tool_record_before_110",
+            // Host-written compaction instructions (#1650) are a Session setting kept beside the revision it belongs to.
+            "CREATE TABLE session_compaction_instructions(\n session_ref TEXT NOT NULL,\n revision INTEGER NOT NULL,\n content_id INTEGER,\n PRIMARY KEY(session_ref,revision)\n) STRICT, WITHOUT ROWID",
+            // A strict Store's field CHECK is generated from revision_fields, so the new tag rebuilds session_change.
+            "ALTER TABLE session_change RENAME TO session_change_before_110",
+            "CREATE TABLE session_change(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n revision INTEGER NOT NULL CHECK(revision>1),\n field TEXT NOT NULL CHECK((field='provider' OR field='model' OR field='instructions' OR field='tools' OR field='loaded_tools' OR field='permission_mode' OR field='output_schema' OR field='compaction_trigger' OR field='output_reservation' OR field='reasoning_effort' OR field='label' OR field='reasoning_effort_refused' OR field='app_tools' OR field='compaction_instructions')),\n changed_at INTEGER NOT NULL CHECK(changed_at>0),\n provider_text TEXT CHECK(provider_text IS NULL OR length(CAST(provider_text AS BLOB))<=520),\n refused_operation_id INTEGER,\n PRIMARY KEY(session_ref,position,ordinal),\n UNIQUE(session_ref,revision,field),\n FOREIGN KEY(session_ref,revision) REFERENCES session_revision(session_ref,revision),\n FOREIGN KEY(refused_operation_id,session_ref,revision) REFERENCES model_operation(operation_id,session_ref,effort_source_revision),\n CHECK((field='reasoning_effort_refused')=(provider_text IS NOT NULL)),\n CHECK((field='reasoning_effort_refused')=(refused_operation_id IS NOT NULL))\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) SELECT session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id FROM session_change_before_110",
+            "DROP TABLE session_change_before_110",
+            "CREATE INDEX session_change_refused_operation ON session_change(refused_operation_id,session_ref,revision)",
+        },
+        .mysql = &.{
+            "CREATE TABLE session_compaction_instructions(\n session_ref VARCHAR(6) NOT NULL,\n revision BIGINT NOT NULL,\n content_id BIGINT,\n PRIMARY KEY(session_ref,revision),\n KEY(content_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
+    // An imported call keeps the tool its source named under the imported owner. SQLite keeps exact table SQL, so a strict
+    // Store rebuilds tool_record to take the wider owner CHECK; a plain one copies it unchanged. MySQL Stores are plain.
+    .{
+        .from = 110,
+        .sqlite = &.{
+            "ALTER TABLE tool_record RENAME TO tool_record_before_111",
             "CREATE TABLE tool_record(\n tool_record_id INTEGER PRIMARY KEY NOT NULL,\n name TEXT NOT NULL,\n remote_name TEXT NOT NULL,\n owner TEXT NOT NULL,\n server TEXT NOT NULL,\n replay TEXT NOT NULL,\n restart_limit INTEGER NOT NULL,\n wait_ms INTEGER NOT NULL,\n description_content_id INTEGER NOT NULL,\n input_schema_content_id INTEGER NOT NULL,\n UNIQUE(name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id)\n) STRICT",
-            "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) SELECT tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record_before_110",
-            "DROP TABLE tool_record_before_110",
+            "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) SELECT tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record_before_111",
+            "DROP TABLE tool_record_before_111",
             "CREATE TABLE history_import_turn(\n turn_id INTEGER PRIMARY KEY NOT NULL,\n import_id INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
         },
         .mysql = &.{
@@ -3931,8 +3948,9 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        // Recreate format 106: its catalog and metadata differ only by the tables later steps create and the format number.
-        try sqlite.exec(database, "DROP TABLE history_import_turn;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
+        // number (the step from 108 rebuilds session_change whatever its field CHECK).
+        try sqlite.exec(database, "DROP TABLE history_import_turn;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -3940,7 +3958,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
     }
 }
 
-test "schema 110 migration keeps every tool record and lets a strict SQLite Store hold an imported one" {
+test "schema 111 migration keeps every tool record and lets a strict SQLite Store hold an imported one" {
     inline for (.{ Form.strict, Form.plain }) |form| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -3955,7 +3973,7 @@ test "schema 110 migration keeps every tool record and lets a strict SQLite Stor
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            "DROP TABLE history_import_turn;PRAGMA user_version=109;UPDATE store_meta SET meta_value='109' WHERE meta_key='format'");
+            "DROP TABLE history_import_turn;PRAGMA user_version=110;UPDATE store_meta SET meta_value='110' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000"));
