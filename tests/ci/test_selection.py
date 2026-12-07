@@ -965,19 +965,21 @@ class SelectionTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn("host-launch-integration", select([path], "review", AVAILABLE)["fast_targets"])
 
-    def test_a_fixture_runs_on_every_pr_that_edits_a_function_it_ran(self):
+    def test_a_pr_runs_a_fixture_that_ran_each_function_it_edits(self):
         path = "src/host_restart_report.zig"
         before = (fixture_reach.ROOT / path).read_text()
         name = fixture_reach.functions(before)[0][2]
         first = fixture_reach.functions(before)[0][0]
         lines = before.splitlines()
         after = "\n".join([*lines[:first], "    _ = 0;", *lines[first:]]) + "\n"
-        reach = {"fixtures": {"host-launch-integration": {path: [name]}, "skills-integration": {path: ["other"]}}}
+        reach = {"fixtures": {"host-launch-integration": {path: [name]}, "skills-integration": {path: ["other"]},
+                              "peer-integration": {path: [name, "other"]}}}
         self.assertNotIn("host-launch-integration", select([path], "review", AVAILABLE)["fast_targets"],
                          "without a reach map only file rules decide")
         fast = select([path], "review", AVAILABLE, contents={path: (before, after)}, reach=reach)["fast_targets"]
         self.assertIn("host-launch-integration", fast)
         self.assertNotIn("skills-integration", fast, "a fixture that ran other functions of the file stays out")
+        self.assertNotIn("peer-integration", fast, "one fixture that ran the function is enough")
 
     def test_upgrade_run_core_selects_logic_and_the_upgrade_fixture(self):
         result = select(["src/upgrade_run.zig"], "review", AVAILABLE)

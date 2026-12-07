@@ -1,0 +1,192 @@
+//! History import (#2081): a Session filled from a conversation Rui did not run.
+//! The Session is made the ordinary way (configure); `Begin` binds it, while it has had no
+//! input, to one foreign conversation, and `Seal` ends the import. The record is keyed by
+//! its source, so a crashed or repeated import finds the same Session and goes on from
+//! `next_ordinal`, the count of `transcript/1` items already landed.
+
+const std = @import("std");
+const rsql = @import("../rsql.zig");
+const transition = @import("../transition.zig");
+
+const limits = @import("../../history_import_limits.zig");
+
+/// The foreign conversation, named so the lazy and eager paths of a reader converge on one
+/// Session: `system` and `id` key it, `version` records the format the reader read.
+pub const Source = struct {
+    system: []const u8,
+    version: []const u8,
+    id: []const u8,
+
+    pub fn valid(source: Source) bool {
+        return between(source.system, limits.max_system_bytes) and between(source.version, limits.max_version_bytes) and between(source.id, limits.max_source_id_bytes);
+    }
+
+    fn between(text: []const u8, max: usize) bool {
+        return text.len != 0 and text.len <= max;
+    }
+};
+
+pub const Refusal = enum {
+    session_not_found,
+    /// The Session has taken input, so imported history could not come first.
+    session_not_fresh,
+    /// This source is already imported into another Session.
+    source_in_other_session,
+    /// This Session already holds another source's import.
+    session_holds_other_source,
+    /// The import began under another source version or transcript version; its items so
+    /// far would not match what this reader writes.
+    source_format_changed,
+};
+
+pub const Begun = struct {
+    import_id: u64,
+    next_ordinal: u64,
+    sealed: bool,
+};
+
+pub const BeginAnswer = union(enum) {
+    begun: Begun,
+    refused: Refusal,
+};
+
+const session_facts = rsql.Read(.{
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position," ++
+        "EXISTS(SELECT 1 FROM message_admission a WHERE a.session_ref=s.session_ref) AS has_input," ++
+        "(SELECT COALESCE(MAX(import_id),0)+1 FROM history_import) AS next_import_id " ++
+        "FROM session s WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { session: rsql.SessionHead, has_input: bool, next_import_id: rsql.Positive },
+    .cardinality = .optional,
+});
+
+const by_source = rsql.Read(.{
+    .sql = "SELECT import_id,session_ref=?3 AS same_session,source_version=?4 AND transcript_version=?5 AS same_format,next_ordinal,sealed_at IS NOT NULL AS sealed " ++
+        "FROM history_import WHERE source_system=?1 AND source_id=?2",
+    .Args = struct { system: []const u8, id: []const u8, session: []const u8, version: []const u8, transcript_version: u32 },
+    .Row = Bound,
+    .cardinality = .optional,
+});
+
+const by_session = rsql.Read(.{
+    .sql = "SELECT import_id,1 AS same_session,1 AS same_format,next_ordinal,sealed_at IS NOT NULL AS sealed FROM history_import WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = Bound,
+    .cardinality = .optional,
+});
+
+const Bound = struct {
+    import_id: rsql.Positive,
+    same_session: bool,
+    same_format: bool,
+    next_ordinal: u64,
+    sealed: bool,
+
+    fn begun(bound: Bound) Begun {
+        return .{ .import_id = bound.import_id.get(), .next_ordinal = bound.next_ordinal, .sealed = bound.sealed };
+    }
+};
+
+const insert = rsql.Write(.{
+    .sql = "INSERT INTO history_import(import_id,session_ref,source_system,source_version,source_id,transcript_version,next_ordinal,lost_calls,dropped_reasoning,begun_at,sealed_at) " ++
+        "VALUES(?1,@session(?2),?3,?4,?5,?6,0,0,0,@now,NULL)",
+    .Args = struct { import_id: u64, session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: u32 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+/// Bind a fresh Session to `source`, or answer the import already bound to it.
+pub const Begin = struct {
+    pub const rounds = transition.rounds(.{ .facts = .{.always} });
+    pub const round_budget = 2;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = .facts;
+    pub const Input = struct { session: []const u8, source: Source, transcript_version: u32 };
+    pub const Result = BeginAnswer;
+    pub const Ordinary = error{};
+    pub const Guards = Ordinary;
+    pub const Declined = error{};
+
+    input: Input,
+    session: session_facts.Result = undefined,
+    source_bound: by_source.Result = undefined,
+    session_bound: by_session.Result = undefined,
+    import_id: u64 = 0,
+
+    pub fn step(t: *Begin, r: *transition.Round(Begin), ran: ?rounds.At) !transition.Next(Begin) {
+        const input = t.input;
+        if (ran == null) {
+            r.read(session_facts, .{ .session = input.session }, &t.session);
+            r.read(by_source, .{ .system = input.source.system, .id = input.source.id, .session = input.session, .version = input.source.version, .transcript_version = input.transcript_version }, &t.source_bound);
+            r.read(by_session, .{ .session = input.session }, &t.session_bound);
+            return .{ .round = .facts };
+        }
+        const found = t.session orelse return .{ .done = .{ .refused = .session_not_found } };
+        if (t.source_bound) |bound| {
+            if (!bound.same_session) return .{ .done = .{ .refused = .source_in_other_session } };
+            if (!bound.same_format) return .{ .done = .{ .refused = .source_format_changed } };
+            return .{ .done = .{ .begun = bound.begun() } };
+        }
+        if (t.session_bound != null) return .{ .done = .{ .refused = .session_holds_other_source } };
+        if (found.has_input) return .{ .done = .{ .refused = .session_not_fresh } };
+        t.import_id = found.next_import_id.get();
+        r.write(insert, .{ .import_id = t.import_id, .session = found.session, .system = input.source.system, .version = input.source.version, .id = input.source.id, .transcript_version = input.transcript_version });
+        return .commit;
+    }
+
+    pub fn committed(t: *const Begin) BeginAnswer {
+        return .{ .begun = .{ .import_id = t.import_id, .next_ordinal = 0, .sealed = false } };
+    }
+};
+
+pub const SealAnswer = union(enum) {
+    sealed,
+    import_not_found,
+    /// The reader sent another count than landed: items are missing, so the import stays open.
+    count_mismatch: struct { landed: u64 },
+};
+
+const seal_facts = rsql.Read(.{
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,i.next_ordinal,i.sealed_at IS NOT NULL AS sealed " ++
+        "FROM history_import i JOIN session s ON s.session_ref=i.session_ref WHERE i.import_id=?1",
+    .Args = struct { import_id: u64 },
+    .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool },
+    .cardinality = .optional,
+});
+
+const seal = rsql.Write(.{
+    .sql = "UPDATE history_import SET sealed_at=@now WHERE import_id=?1 AND session_ref=@session(?2) AND sealed_at IS NULL",
+    .Args = struct { import_id: u64, session: rsql.SessionHead },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+/// End an import once every item the reader sent has landed. Sealing twice answers `sealed`.
+pub const Seal = struct {
+    pub const rounds = transition.rounds(.{ .facts = .{.always} });
+    pub const round_budget = 2;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = .facts;
+    pub const Input = struct { import_id: u64, items: u64 };
+    pub const Result = SealAnswer;
+    pub const Ordinary = error{};
+    pub const Guards = Ordinary;
+    pub const Declined = error{};
+
+    input: Input,
+    facts: seal_facts.Result = undefined,
+
+    pub fn step(t: *Seal, r: *transition.Round(Seal), ran: ?rounds.At) !transition.Next(Seal) {
+        if (ran == null) {
+            r.read(seal_facts, .{ .import_id = t.input.import_id }, &t.facts);
+            return .{ .round = .facts };
+        }
+        const found = t.facts orelse return .{ .done = .import_not_found };
+        if (found.sealed) return .{ .done = .sealed };
+        if (found.next_ordinal != t.input.items) return .{ .done = .{ .count_mismatch = .{ .landed = found.next_ordinal } } };
+        r.write(seal, .{ .import_id = t.input.import_id, .session = found.session });
+        return .commit;
+    }
+
+    pub fn committed(_: *const Seal) SealAnswer {
+        return .sealed;
+    }
+};

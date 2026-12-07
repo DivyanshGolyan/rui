@@ -9,6 +9,7 @@ const tool_defs = @import("../tool_record.zig");
 const prefix_seal = @import("../prefix_seal.zig");
 const retry_policy = @import("../retry_policy.zig");
 const turn_policy = @import("../turn_policy.zig");
+const history_import = @import("../history_import_limits.zig");
 const r = @import("rules/rule.zig");
 
 pub const Dialect = enum { sqlite, mysql };
@@ -586,6 +587,25 @@ pub const tables = blk: {
             .primary_key = &.{"action_id"},
             .foreign_keys = &.{references("action_id", "action_operation", &.{"action_id"})},
             .without_rowid = true,
+        },
+        .{
+            .name = "history_import",
+            .columns = &.{
+                .{ .name = "import_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "source_system", .type = .{ .text = .{ .min = 1, .max = history_import.max_system_bytes } } },
+                .{ .name = "source_version", .type = .{ .text = .{ .min = 1, .max = history_import.max_version_bytes } } },
+                .{ .name = "source_id", .type = .{ .text = .{ .min = 1, .max = history_import.max_source_id_bytes } } },
+                .{ .name = "transcript_version", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "next_ordinal", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "lost_calls", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "dropped_reasoning", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "begun_at", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+            },
+            .primary_key = &.{"import_id"},
+            .uniques = &.{ &.{"session_ref"}, &.{ "source_system", "source_id" } },
+            .foreign_keys = &.{references("session_ref", "session", session_reference)},
         },
         .{
             .name = "app_call",
