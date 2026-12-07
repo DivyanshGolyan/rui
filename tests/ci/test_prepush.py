@@ -95,7 +95,11 @@ class PrepushTest(unittest.TestCase):
         self.file("shared", "resolved\n")
         run("commit", "-qam", "merge main")
         self.assertEqual(prepush.merge_only_paths({pushed}, "main"), ["shared"])
-        self.assertIsNone(prepush.merge_only_paths({"0" * 40}, "main"), "the branch's own commit is new too")
+        self.assertIsNone(prepush.merge_only_paths({"0" * 40}, "main"), "a new branch, or its own commit is new too")
+        with redirect_stdout(io.StringIO()):
+            prepush.run([], "quick", "BASE", reusable=False)
+        self.assertIsNone(prepush.read_receipt()["tree"],
+                          "a merge-scoped receipt covers no later push, such as the same HEAD to a new branch")
         run("checkout", "-q", "main")
         self.assertIsNone(prepush.merge_only_paths({pushed}, "main"), "not a merge")
 
