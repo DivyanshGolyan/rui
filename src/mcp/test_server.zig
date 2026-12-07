@@ -161,7 +161,7 @@ fn serve(self: *Script, reply: []const u8) bool {
 }
 
 fn isSubscribe(seen: []const u8) bool {
-    return std.mem.indexOf(u8, seen, "\r\nMcp-Method: subscriptions/listen\r\n") != null;
+    return std.mem.indexOf(u8, seen, "\r\nmcp-method: subscriptions/listen\r\n") != null;
 }
 
 fn subscribeId(seen: []const u8) u64 {
@@ -191,7 +191,7 @@ fn sendChunk(socket: std.posix.fd_t, bytes: []const u8) bool {
 fn requestIn(self: *const Script) bool {
     const seen = self.seen[0..self.seen_len];
     const head_end = (std.mem.indexOf(u8, seen, "\r\n\r\n") orelse return false) + 4;
-    const marker = "Content-Length: ";
+    const marker = "content-length: ";
     const at = std.mem.indexOf(u8, seen[0..head_end], marker).? + marker.len;
     const line_end = std.mem.indexOfPos(u8, seen, at, "\r\n").?;
     return seen.len >= head_end + (std.fmt.parseInt(usize, seen[at..line_end], 10) catch unreachable);

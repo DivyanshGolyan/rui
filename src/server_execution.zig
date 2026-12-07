@@ -6219,13 +6219,13 @@ const ReloadScript = struct {
     const Script = @import("mcp/test_server.zig");
     script: Script,
     servers: [1]server_mcp_settings.Server,
-    fn start(self: *ReloadScript, startup: []const u8, later: []const []const u8) !void {
+    fn start(self: *ReloadScript, mcp_client: *@import("mcp/Transport.zig"), startup: []const u8, later: []const []const u8) !void {
         self.script = .{ .reply = startup, .more = later };
         try self.script.start();
         errdefer self.script.stop();
         var url: [128]u8 = undefined;
         const endpoint = try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{self.script.port});
-        self.servers[0] = try .testingHttp("docs", endpoint, "secret", server_mcp_settings.default_timeout_ms);
+        self.servers[0] = try .testingHttp(mcp_client, "docs", endpoint, "secret", server_mcp_settings.default_timeout_ms);
     }
 };
 
@@ -6268,7 +6268,10 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fixture: ReloadScript = undefined;
-    try fixture.start(listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta" })});
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta" })});
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6337,7 +6340,10 @@ test "a reload while a list is in flight folds into the next list, one extra lis
     defer tmp.cleanup();
     const same = listOf(&.{"alpha"});
     var fixture: ReloadScript = undefined;
-    try fixture.start(same, &.{ same, same });
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, same, &.{ same, same });
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6384,7 +6390,10 @@ test "a reload does not hold back a later core Action in another Session" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fixture: ReloadScript = undefined;
-    try fixture.start(listOf(&.{"alpha"}), &.{});
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6469,7 +6478,10 @@ test "a find_tools reload with words reports the asks, then the loaded tools, an
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fixture: ReloadScript = undefined;
-    try fixture.start(listOf(&.{"alpha"}), &.{});
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6519,7 +6531,10 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fixture: ReloadScript = undefined;
-    try fixture.start(listOf(&.{"alpha"}), &.{});
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6560,7 +6575,10 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     defer tmp.cleanup();
     const same = listOf(&.{"alpha"});
     var fixture: ReloadScript = undefined;
-    try fixture.start(same, &.{ same, same, same });
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, same, &.{ same, same, same });
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6960,6 +6978,9 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
 }
 
 test "EXR-92 a Host started before its MCP server serves holds the server's new tool after a pushed list change" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const poll = @import("test_poll");
     const testing = store_module.testing;
@@ -6979,6 +7000,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
     try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    try server.attach(&mcp_client);
     var servers = [_]server_mcp_settings.Server{server};
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();

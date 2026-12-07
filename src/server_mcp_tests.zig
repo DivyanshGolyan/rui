@@ -100,6 +100,9 @@ test "Host MCP independent Sessions progress while another Session holds a reply
 }
 
 fn run(case: Case) !void {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -159,8 +162,8 @@ fn run(case: Case) !void {
         else => 5_000,
     };
     var servers = [_]mcp.Server{
-        try mcp.Server.testingHttp("docs", url, "secret", timeout_ms),
-        try mcp.Server.testingHttp("other", other_url, "other-secret", 5_000),
+        try mcp.Server.testingHttp(&mcp_client, "docs", url, "secret", timeout_ms),
+        try mcp.Server.testingHttp(&mcp_client, "other", other_url, "other-secret", 5_000),
     };
     const retention = @import("output_retention.zig");
     const root_buffer = try allocator.create([protocol.max_store_bytes]u8);
@@ -482,6 +485,9 @@ test "Host MCP task whose server is no longer configured settles outcome unknown
 }
 
 fn runTask(case: TaskCase) !void {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -518,7 +524,7 @@ fn runTask(case: TaskCase) !void {
     defer script.stop();
     var url_buffer: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
-    var servers = [_]mcp.Server{try mcp.Server.testingHttp("docs", url, "secret", 5_000)};
+    var servers = [_]mcp.Server{try mcp.Server.testingHttp(&mcp_client, "docs", url, "secret", 5_000)};
     const retention = @import("output_retention.zig");
     const root_buffer = try allocator.create([protocol.max_store_bytes]u8);
     defer allocator.destroy(root_buffer);
