@@ -3830,7 +3830,7 @@ pub const Band = session_class.Band;
 
 /// The provider trouble the band shows; none while search takes the list's place, so the search box sits directly above its results.
 pub fn band(state: *const State) ?Band {
-    if (searchOpen(state)) return null;
+    if (state.search) |search| if (search.presentation() != null) return null;
     const Reader = struct {
         fn at(context: *const anyopaque, index: usize) session_class.Facts {
             const owner: *const State = @ptrCast(@alignCast(context));
