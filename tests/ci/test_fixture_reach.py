@@ -115,6 +115,15 @@ class CoverTest(unittest.TestCase):
         self.assertEqual(fixture_reach.cover([set()], set(), self.REACH), set())
 
 
+class LoadTest(unittest.TestCase):
+    def test_a_named_map_is_read_and_a_missing_one_is_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            found = Path(directory, "map.json")
+            found.write_text('{"fixtures": {"a": {}}}')
+            self.assertEqual(fixture_reach.load(found), {"fixtures": {"a": {}}})
+            self.assertIs(fixture_reach.load(Path(directory, "absent.json")), fixture_reach.UNKNOWN)
+
+
 class RecordingsTest(unittest.TestCase):
     def test_recordings_group_by_the_binary_that_wrote_them(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -77,7 +77,7 @@ Diagnose failures through [rui-ci-triage](../../.claude/skills/rui-ci-triage/SKI
 The pre-push hook re-runs the last CI red as described in local feedback evidence.
 A red whose failing file or fixture is outside the PR's diff is first reproduced on `main`; when `main` itself is red, it gets one fix owner, and the PR's owner is not asked to fix it.
 
-`main` is red while an open `main-red` issue says so. While it is red, a PR selects nothing and `admission` fails naming those issues; a PR whose body names one as `#N` (usually `Fixes #N`) runs as usual. Enforced by [main_red.py](../../tests/ci/main_red.py).
+`main` is red while an open `main-red` issue says so. PR CI runs as usual while it is red: a PR that a red target fails reads that issue rather than fixing it.
 PRs run a fast tier, so a break can reach `main`; [scheduled promotion](../verification/release.md#scheduled-promotion) finds it and files one `main-red` issue per cause.
 The thread that authored the named commit's PR owns the fix and starts it promptly: a fix-forward PR with `Fixes #N`, or a pure revert of that one PR, which merges on green `admission` without another Codex review.
 If that thread has ended, or the issue is bot-filed, the coordinating agent hands it to the thread that owns the failing fixture.

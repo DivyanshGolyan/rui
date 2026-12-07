@@ -69,8 +69,6 @@ permissions:
   contents: read
   pull-requests: read
   actions: read
-  # plan lists the open main-red issues (main_red.py).
-  issues: read
   # Aggregates read GitHub's annotations to name a lost or never-acquired runner.
   checks: read
 
@@ -214,6 +212,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ inputs.promotion-head }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
       - name: Retain the Host memory table
         # Written even when the gate fails, so the failing scenario and its runs are on record.
@@ -391,7 +390,6 @@ jobs:
       pr_setup_targets: ${{ steps.select.outputs.pr_setup_targets }}
       pr_unit_cache: ${{ steps.select.outputs.pr_unit_cache }}
       compile_only: ${{ steps.select.outputs.compile_only }}
-      main_red: ${{ steps.main_red.outputs.main_red }}
     steps:
       - name: PR admission trigger ${{ github.event.pull_request.number }} ready
         if: ${{ github.event_name == 'pull_request' }}
@@ -403,14 +401,6 @@ jobs:
           # a user-supplied base can compare any earlier revision.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           filter: blob:none
-      - name: Pause PR CI while main is red
-        id: main_red
-        if: ${{ github.event_name == 'pull_request' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: python3 -B tests/ci/main_red.py
       # A stale GitHub preview can be replaced by a verified merge of the same parents.
       - name: Merge onto current main
         id: fresh
@@ -430,7 +420,7 @@ jobs:
           retention-days: 30
       - name: Fetch main's fixture reach map
         # tests/ci/fixture_reach.py: what each fixture ran, recorded daily on main. Without one,
-        # selection uses its file rules alone.
+        # selection runs every fixture for a Zig source edit.
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -438,7 +428,6 @@ jobs:
       - name: Select existing targets
         id: select
         env:
-          MAIN_RED: ${{ steps.main_red.outputs.main_red }}
           CANDIDATE_REF: ${{ steps.fresh.outputs.ref || github.sha }}
           # A PR's base.sha can trail the main its merge commit was built on.
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || inputs.base }}
@@ -454,7 +443,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
           options=()
           if [ "$EVENT_NAME" = pull_request ]; then options+=(--pr-screens); fi
-          if [ -f "${RUNNER_TEMP:-}/fixture-reach.json" ]; then options+=(--reach "$RUNNER_TEMP/fixture-reach.json"); fi
+          options+=(--reach "${RUNNER_TEMP:-}/fixture-reach.json")
           python3 tests/ci/select_tests.py --base "$BASE" --phase review "${options[@]}" > selection.json
           cat selection.json
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
@@ -471,8 +460,7 @@ jobs:
           result = plan(selection, event_name=os.environ['EVENT_NAME'],
                         draft=os.environ['DRAFT'] == 'true', promotion=os.environ['PROMOTION'] == 'true',
                         change_kind=kind, compile_only=os.environ['COMPILE_ONLY'] == 'true',
-                        full_selection=os.environ.get('FULL_SELECTION') == 'true',
-                        main_red=bool(os.environ.get('MAIN_RED')), **focused)
+                        full_selection=os.environ.get('FULL_SELECTION') == 'true', **focused)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               print('candidate_ref=' + os.environ['CANDIDATE_REF'], file=f)
               for key, value in result.outputs.items():
@@ -492,13 +480,13 @@ jobs:
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
           python3 tests/ci/pr_shape.py "$BASE" --screens-required "$(jq -er '.screens_required | tostring' selection.json)"
       - name: Check wire compatibility before starting Linux
-        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.main_red.outputs.main_red == '' }}
+        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
         run: bash tests/ci/require_wire.sh --candidate
       - name: Require renderer mutation anchors before starting Linux
-        if: ${{ github.event_name == 'pull_request' && steps.select.outputs.change_kind == 'normal' && steps.main_red.outputs.main_red == '' }}
+        if: ${{ github.event_name == 'pull_request' && steps.select.outputs.change_kind == 'normal' }}
         run: python3 -B tests/ci/renderer_mutation_test.py MutationGateTests.test_every_protection_anchor_occurs_exactly_once_in_current_source
       - name: Require screen evidence before starting Linux
-        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.main_red.outputs.main_red == '' && steps.shape.outputs.screens_required == 'true' }}
+        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.shape.outputs.screens_required == 'true' }}
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -1044,6 +1032,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   cache_execution:
     # Admission requires Linux when cache policy changes; promotion adds macOS.
@@ -1139,6 +1128,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   linux_suites:
     name: linux suites (${{ matrix.name }})
@@ -1288,6 +1278,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
       - name: Existing Linux measurement-tool checks, not resource qualification
         if: ${{ needs.plan.outputs.linux_memory == 'true' && contains(matrix.targets, 'test-logic') }}
@@ -1426,6 +1417,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   macos:
     # Keep the existing required status. A failed/cancelled matrix member must
@@ -1493,13 +1485,6 @@ jobs:
           CANDIDATE_RECEIPT: ${{ needs.plan.outputs.candidate_local }}
           CANDIDATE_HEAD: ${{ github.event.pull_request.head.sha }}
         run: python3 -B tests/ci/fresh_candidate.py --bundle "$RUNNER_TEMP/candidate.bundle" --restore
-      - name: Stop when main is red
-        if: ${{ needs.plan.outputs.main_red != '' }}
-        env:
-          MAIN_RED: ${{ needs.plan.outputs.main_red }}
-        run: |
-          echo "::error::main is red (#${MAIN_RED// /, #}); this PR's build and tests were skipped to save runner minutes. Push again or reopen the PR once it is closed; a rerun reuses the old PR body."
-          exit 1
       - name: Require the wire contract against the newest release
         if: ${{ needs.plan.result == 'success' }}
         run: bash tests/ci/require_wire.sh --candidate
