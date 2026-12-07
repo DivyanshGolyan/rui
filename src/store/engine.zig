@@ -273,6 +273,14 @@ pub const Engine = union(Kind) {
         };
     }
 
+    /// A descriptor of its own on the WAL, for syncing it from another thread; MySQL has none.
+    pub inline fn walForSyncing(e: *Engine) ?std.posix.fd_t {
+        return switch (e.*) {
+            .sqlite => |*s| s.openWal() catch null,
+            .mysql => null,
+        };
+    }
+
     pub inline fn syncWal(e: *Engine) Failure!void {
         return switch (e.*) {
             .sqlite => |*s| s.syncWal(),

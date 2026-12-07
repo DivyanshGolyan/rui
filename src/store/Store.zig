@@ -552,32 +552,9 @@ pub const Store = struct {
     }
 
     /// Asks for every commit so far to become durable, and answers the ticket to wait on.
-    /// Until the helper thread starts (and always on MySQL, which has nothing to sync) the
-    /// caller syncs inline. Null when that inline sync failed; the Store is fenced then.
+    /// Null when a sync failed; the Store is fenced then.
     fn requestDurable(self: *Store) ?@import("syncer.zig").Ticket {
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        const durability = &owned.syncer;
-        const version = self.engine.dataVersion() catch |err| {
-            syncFailed(self, err);
-            return null;
-        };
-        const generation = self.commitGeneration();
-        if (version == owned.requested_version and durability.asked(generation)) return durability.newest();
-        owned.requested_version = version;
-        const ticket = durability.request(generation);
-        if (durability.started()) return ticket;
-        self.engine.syncWal() catch |err| {
-            durability.failInline(err);
-            return null;
-        };
-        durability.landInline(ticket, generation);
-        // The first sync went through SQLite, which also made a new WAL's directory entry durable.
-        if (self.engine == .sqlite) if (self.engine.sqlite.openWal()) |wal| {
-            durability.start(wal) catch {
-                _ = std.c.close(wal);
-            };
-        } else |_| {};
-        return ticket;
+        return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
     pub fn syncerForTesting(self: *Store) *Syncer {
@@ -2335,7 +2312,6 @@ const OutOfLine = struct {
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     changes_lock: std.Io.Mutex,
-    requested_version: u32,
     syncer: Syncer,
     settled_generation: std.atomic.Value(u64),
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
@@ -2367,7 +2343,6 @@ fn createRing() error{OutOfMemory}!*change_ring.Ring {
     owned.commit_wake = .init(null);
     owned.commit_subscriber = .init(null);
     owned.changes_lock = .init;
-    owned.requested_version = 0;
     owned.settled_generation = .init(0);
     owned.served = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;

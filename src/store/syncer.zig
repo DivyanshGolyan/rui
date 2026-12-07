@@ -23,6 +23,7 @@ pub const Syncer = struct {
     work: std.Io.Condition = .init,
     synced: std.Io.Condition = .init,
     requested: Ticket = 0,
+    requested_version: u32 = 0,
     requested_generation: u64 = 0,
     done: std.atomic.Value(Ticket) = .init(0),
     failed: bool = false,
@@ -35,55 +36,32 @@ pub const Syncer = struct {
         return .{ .io = io, .landed = landed };
     }
 
-    /// From now on a request is synced on the helper thread through `wal`, which the Syncer closes at `stop`.
-    pub fn start(self: *Syncer, wal: std.posix.fd_t) error{SystemResources}!void {
-        std.debug.assert(self.thread == null);
-        self.wal = wal;
-        self.thread = std.Thread.spawn(.{}, run, .{self}) catch {
-            self.wal = -1;
-            return error.SystemResources;
+    /// Asks for everything `engine` has written, through commit `generation`, to become durable,
+    /// and answers the ticket to wait on. Only the thread holding the Store asks. Until the helper
+    /// thread starts (and always on MySQL, which has nothing to sync) the asker syncs inline; the
+    /// first sync goes through SQLite, which also makes a new WAL's directory entry durable.
+    /// Null once a sync failed.
+    pub fn request(self: *Syncer, engine: anytype, generation: u64) ?Ticket {
+        const version = engine.dataVersion() catch |err| {
+            self.fail(err);
+            return null;
         };
-    }
-
-    pub fn started(self: *const Syncer) bool {
-        return self.thread != null;
-    }
-
-    /// Asks for everything written so far, through commit `generation`, to become durable.
-    pub fn request(self: *Syncer, generation: u64) Ticket {
-        self.hold();
-        defer self.mutex.unlock(self.io);
-        self.requested += 1;
-        self.requested_generation = @max(self.requested_generation, generation);
-        self.work.signal(self.io);
-        return self.requested;
-    }
-
-    /// Whether a request already covers commit `generation`. Only threads that request call this.
-    pub fn asked(self: *const Syncer, generation: u64) bool {
-        return generation <= self.requested_generation;
-    }
-
-    /// The newest ticket asked for; durable means everything requested so far is.
-    pub fn newest(self: *Syncer) Ticket {
-        self.hold();
-        defer self.mutex.unlock(self.io);
-        return self.requested;
+        if (version == self.requested_version and generation <= self.requested_generation) return self.newest();
+        const ticket = self.ask(version, generation);
+        if (self.thread != null) return ticket;
+        engine.syncWal() catch |err| {
+            self.fail(err);
+            return null;
+        };
+        self.land(ticket, generation);
+        if (engine.walForSyncing()) |wal| self.start(wal) catch {
+            _ = std.c.close(wal);
+        };
+        return ticket;
     }
 
     pub fn durable(self: *const Syncer, ticket: Ticket) bool {
         return self.done.load(.acquire) >= ticket;
-    }
-
-    /// Records that the caller made `ticket` durable itself; only before `start`.
-    pub fn landInline(self: *Syncer, ticket: Ticket, generation: u64) void {
-        std.debug.assert(self.thread == null);
-        self.land(ticket, generation);
-    }
-
-    pub fn failInline(self: *Syncer, err: anyerror) void {
-        std.debug.assert(self.thread == null);
-        self.fail(err);
     }
 
     /// Blocks until `ticket` is durable; false once a sync failed.
@@ -106,6 +84,32 @@ pub const Syncer = struct {
         self.thread = null;
         _ = std.c.close(self.wal);
         self.wal = -1;
+    }
+
+    fn ask(self: *Syncer, version: u32, generation: u64) Ticket {
+        self.hold();
+        defer self.mutex.unlock(self.io);
+        self.requested_version = version;
+        self.requested += 1;
+        self.requested_generation = @max(self.requested_generation, generation);
+        self.work.signal(self.io);
+        return self.requested;
+    }
+
+    fn newest(self: *Syncer) Ticket {
+        self.hold();
+        defer self.mutex.unlock(self.io);
+        return self.requested;
+    }
+
+    /// From now on a request is synced on the helper thread through `wal`, which `stop` closes.
+    fn start(self: *Syncer, wal: std.posix.fd_t) error{SystemResources}!void {
+        std.debug.assert(self.thread == null);
+        self.wal = wal;
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch {
+            self.wal = -1;
+            return error.SystemResources;
+        };
     }
 
     fn run(self: *Syncer) void {
@@ -183,7 +187,7 @@ test "a ticket lands after its sync and publishes the generation it was asked fo
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
     try syncer.start(try tempWal(&tmp));
     defer syncer.stop();
-    const ticket = syncer.request(7);
+    const ticket = syncer.ask(0, 7);
     try std.testing.expect(syncer.wait(ticket));
     try std.testing.expect(syncer.durable(ticket));
     try std.testing.expectEqual(@as(u64, 7), recorder.generations.load(.acquire));
@@ -220,9 +224,9 @@ test "a failed sync fails every waiter and lands nothing after it" {
     // A pipe cannot be synced, so the first sync fails.
     try syncer.start(fds[0]);
     defer syncer.stop();
-    const first = syncer.request(1);
+    const first = syncer.ask(0, 1);
     try std.testing.expect(!syncer.wait(first));
-    try std.testing.expect(!syncer.wait(syncer.request(2)));
+    try std.testing.expect(!syncer.wait(syncer.ask(0, 2)));
     try std.testing.expectEqual(@as(u32, 1), recorder.failures.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), recorder.landings.load(.acquire));
 }
@@ -233,7 +237,7 @@ test "stop syncs what is still requested" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
     try syncer.start(try tempWal(&tmp));
-    const ticket = syncer.request(3);
+    const ticket = syncer.ask(0, 3);
     syncer.stop();
     try std.testing.expect(syncer.durable(ticket));
     try std.testing.expectEqual(@as(u64, 3), recorder.generations.load(.acquire));
@@ -242,9 +246,9 @@ test "stop syncs what is still requested" {
 test "a ticket landed inline before the thread starts is durable" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
-    const ticket = syncer.request(4);
+    const ticket = syncer.ask(0, 4);
     try std.testing.expect(!syncer.durable(ticket));
-    syncer.landInline(ticket, 4);
+    syncer.land(ticket, 4);
     try std.testing.expect(syncer.wait(ticket));
     try std.testing.expectEqual(@as(u64, 4), recorder.generations.load(.acquire));
 }

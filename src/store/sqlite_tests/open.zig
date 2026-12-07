@@ -143,14 +143,13 @@ test "settle syncs on the helper thread, once for every write since the last req
     try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE settle_probe(x)");
     try storage.settle();
     const durability = storage.syncerForTesting();
-    try std.testing.expect(durability.started());
-    const requested = durability.newest();
-    try storage.settle();
-    try std.testing.expectEqual(requested, durability.newest());
+    try std.testing.expect(durability.thread != null);
+    const requested = durability.request(&storage.engine, storage.commitGeneration()).?;
+    try std.testing.expectEqual(requested, durability.request(&storage.engine, storage.commitGeneration()).?);
     // A write that moves no commit generation is still synced.
     try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO settle_probe VALUES (1)");
     try storage.settle();
-    try std.testing.expectEqual(requested + 1, durability.newest());
+    try std.testing.expectEqual(requested + 1, durability.request(&storage.engine, storage.commitGeneration()).?);
     try std.testing.expect(durability.durable(requested + 1));
     try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
     try std.testing.expect(!storage.isFenced());
