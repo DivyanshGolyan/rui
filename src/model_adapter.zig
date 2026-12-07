@@ -840,16 +840,16 @@ pub const Preparation = struct {
     ) !void {
         retained.* = null;
         errdefer self.page.close();
-        self.state = .{ .routes = routes, .faults = faults, .memos = memos };
+        // A replay leaves the Session's history memos to the requests it will send.
+        self.state = .{ .routes = routes, .faults = faults, .memos = if (self.page.replay == null) memos else null };
         if (faults.first_step) return error.InjectedFirstPreparationFailure;
         var scratch = try std.Io.Dir.cwd().openDir(io, scratch_path, .{});
         defer scratch.close(io);
         var name_buffer: [96]u8 = undefined;
-        const name = try named_scratch.NumericName.@"provider-request".format(
-            &name_buffer,
-            self.page.binding.operation_id,
-            self.page.binding.attempt_ordinal,
-        );
+        const name = if (self.page.replay) |reader|
+            try named_scratch.NumericName.@"request-replay".format(&name_buffer, self.page.binding.operation_id, reader)
+        else
+            try named_scratch.NumericName.@"provider-request".format(&name_buffer, self.page.binding.operation_id, self.page.binding.attempt_ordinal);
         const file = try scratch.createFile(io, name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
         const readonly = scratch.openFile(io, name, .{}) catch |err| {
             retained.* = .init(io, file, null, name, budget, 0, .native);
@@ -1516,7 +1516,8 @@ pub const Preparation = struct {
         const span = &(self.state.span orelse return);
         std.debug.assert(span.source != .copying);
         const next = span.next orelse return;
-        if (span.source == .rebuild) {
+        // The seal belongs to the Session's next request. A replay of a request from before a compaction sees another anchor and would record a stale seal, so a replay neither checks nor records one.
+        if (span.source == .rebuild and self.page.replay == null) {
             const stored = try self.page.prefixSeal();
             var bound = if (stored) |held| if (held.binds(next.key.anchor, next.admission_position)) held else null else null;
             const later = if (stored) |held| held.anchor == next.key.anchor and held.admission_position > next.admission_position else false;
@@ -3188,6 +3189,64 @@ test "a Responses Session replays an Operation from another connection as neutra
         const kind = item.object.get("type") orelse continue;
         try std.testing.expect(!std.mem.eql(u8, kind.string, "reasoning"));
     }
+}
+
+test "a replay rebuilds each resolved Operation's request byte for byte after the Session moved on" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("replay-config");
+    try setup.submit("replay-input", "replay-input-key", session.slice(), "hi");
+    var admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const first = try admitted.permit.consume();
+    const first_sent = try prepareMemoForTesting(&setup, first, null, .{});
+    defer std.testing.allocator.free(first_sent.bytes);
+    try setup.submit("replay-next", "replay-next-key", session.slice(), "next");
+    try settleComposedForTesting(&setup, first, "replay-first", .message, "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first answer\"}]}", &.{});
+    var successor = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const second = try successor.permit.consume();
+    const second_sent = try prepareMemoForTesting(&setup, second, null, .{});
+    defer std.testing.allocator.free(second_sent.bytes);
+    // Input still waiting keeps the Turn open, so a settlement without an answer is valid.
+    try setup.submit("replay-last", "replay-last-key", session.slice(), "last");
+    try settleComposedForTesting(&setup, second, "replay-second", .message, "{\"type\":\"message\",\"id\":\"n\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second answer\"}]}", &.{});
+    try std.testing.expect(std.mem.indexOf(u8, first_sent.bytes, "\"text\":\"next\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, second_sent.bytes, "first answer") != null);
+    for ([_]struct { binding: store.AttemptBinding, sent: []const u8 }{ .{ .binding = first, .sent = first_sent.bytes }, .{ .binding = second, .sent = second_sent.bytes } }, 1..) |case, reader| {
+        const replayed = try replayForTesting(&setup, case.binding, reader);
+        defer std.testing.allocator.free(replayed);
+        try std.testing.expectEqualStrings(case.sent, replayed);
+    }
+    // A seal from another anchor, as after a compaction, stays the live request's to check and replace.
+    var third_admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const third = try third_admitted.permit.consume();
+    var anchored = (try setup.storage.prefixSealForTesting(third)).?;
+    anchored.anchor = 1;
+    anchored.digest[31] ^= 1;
+    try setup.storage.setPrefixSealForTesting(third, &anchored);
+    const again = try replayForTesting(&setup, second, 3);
+    defer std.testing.allocator.free(again);
+    try std.testing.expectEqualStrings(second_sent.bytes, again);
+    try std.testing.expectEqual(anchored, (try setup.storage.prefixSealForTesting(third)).?);
+    var foreign = second;
+    foreign.turn_id += 1;
+    try std.testing.expectError(error.StaleAttemptBinding, replayForTesting(&setup, foreign, 4));
+    var unmade = second;
+    unmade.attempt_ordinal += 1;
+    try std.testing.expectError(error.StaleAttemptBinding, replayForTesting(&setup, unmade, 5));
+}
+
+fn replayForTesting(setup: *PreparationTestSetup, binding: store.AttemptBinding, reader: u64) ![]u8 {
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained: ?named_scratch.Owner = null;
+    var preparation: Preparation = undefined;
+    preparation.page.openReplay(binding, reader);
+    var memos: history_memo.Table = .{};
+    try preparation.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), &memos, .{}, &retained);
+    defer if (preparation.state.active) preparation.cancel();
+    try std.testing.expect(preparation.state.memos == null);
+    const drained = try drainPreparation(&preparation, &setup.storage, 7, 3, 1 << 16);
+    return drained.bytes;
 }
 
 test "request preparation replays a large private reasoning item within each advance's allowance" {
