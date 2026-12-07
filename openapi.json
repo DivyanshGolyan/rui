@@ -13352,16 +13352,27 @@
                         "published_at": {
                           "$ref": "#/components/schemas/Decimal"
                         },
+                        "content": {
+                          "$ref": "#/components/schemas/AvailableContent"
+                        },
                         "text": {
-                          "type": "string",
-                          "maxLength": 16384,
-                          "x-rui-max-bytes": 16384
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "maxLength": 16384,
+                              "x-rui-max-bytes": 16384
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         }
                       },
                       "required": [
                         "ordinal",
                         "key",
                         "published_at",
+                        "content",
                         "text"
                       ],
                       "additionalProperties": false
@@ -13483,16 +13494,27 @@
                         "published_at": {
                           "$ref": "#/components/schemas/Decimal"
                         },
+                        "content": {
+                          "$ref": "#/components/schemas/AvailableContent"
+                        },
                         "text": {
-                          "type": "string",
-                          "maxLength": 16384,
-                          "x-rui-max-bytes": 16384
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "maxLength": 16384,
+                              "x-rui-max-bytes": 16384
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         }
                       },
                       "required": [
                         "ordinal",
                         "key",
                         "published_at",
+                        "content",
                         "text"
                       ],
                       "additionalProperties": false
@@ -13558,7 +13580,7 @@
                     "x-rui-max-bytes": 96
                   },
                   "content": {
-                    "$ref": "#/components/schemas/ContentValue"
+                    "$ref": "#/components/schemas/AvailableContent"
                   },
                   "window": {
                     "type": "null"
@@ -13591,16 +13613,27 @@
                         "published_at": {
                           "$ref": "#/components/schemas/Decimal"
                         },
+                        "content": {
+                          "$ref": "#/components/schemas/AvailableContent"
+                        },
                         "text": {
-                          "type": "string",
-                          "maxLength": 16384,
-                          "x-rui-max-bytes": 16384
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "maxLength": 16384,
+                              "x-rui-max-bytes": 16384
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         }
                       },
                       "required": [
                         "ordinal",
                         "key",
                         "published_at",
+                        "content",
                         "text"
                       ],
                       "additionalProperties": false
