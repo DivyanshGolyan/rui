@@ -27,7 +27,7 @@ CAUSES = {
     "stale": ("FBCA04", "CI red: a test lagged a deliberate change, or restated a value the product owns"),
     "fixture": ("C5DEF5", "CI red: a test or fixture bug, race or platform assumption"),
     "flake": ("BFD4F2", "CI red: intermittent; passed on rerun with no fix found yet"),
-    "policy": ("D4C5F9", "CI red: CI's own policy checks or tooling (whitespace, generated files, schema number, reporting)"),
+    "policy": ("D4C5F9", "CI red: CI's own policy checks or tooling (whitespace, generated files, reporting)"),
     "infra": ("EDEDED", "CI red: runner, network or service setup, not the tested code"),
 }
 

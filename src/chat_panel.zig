@@ -59,6 +59,11 @@ pub const Panel = struct {
         };
     }
 
+    /// How the panel's save is going, for info_save's questions.
+    pub fn saveEffect(self: *const Panel) info_save.Effect {
+        return self.save;
+    }
+
     /// Whether chat info covers the chat: the panel, or a footer choice shown on its own.
     pub fn covers(self: *const Panel, choice_shown: bool) bool {
         return self.open or choice_shown;
