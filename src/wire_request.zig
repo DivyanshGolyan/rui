@@ -255,6 +255,10 @@ pub const Ingress = struct {
                 self.take(&command.text);
                 moved += 1;
             },
+            .app_call_result => |*command| {
+                self.take(&command.text);
+                moved += 1;
+            },
             .message => |*command| {
                 if (command.configuration) |*configuration| moved += self.takeConfiguration(configuration);
                 if (command.text.state == .value) {
@@ -1221,6 +1225,56 @@ test "APV-1 action publication captures exact decoded content" {
         try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
         try std.testing.expect(retained == null);
     }
+}
+
+test "an app call claim names its served digests in hex, and a result captures the app's answer" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root);
+    const digest = "00000000000000000000000000000000000000000000000000000000000000ab";
+    const head = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"app_call_claim\",\"store\":\"s\",\"lane\":\"k7m2qx\",\"line\":\"5\",\"claim\":\"9\",\"served\":";
+    const cases = [_]struct { body: []const u8, kind: protocol.Kind, failure: ?anyerror = null }{
+        .{ .body = head ++ "[\"" ++ digest ++ "\",\"" ++ digest ++ "\"]}", .kind = .app_call_claim },
+        .{ .body = head ++ "[]}", .kind = .app_call_claim, .failure = error.InvalidJsonShape },
+        .{ .body = head ++ "[\"abc\"]}", .kind = .app_call_claim, .failure = error.InvalidJsonShape },
+        .{ .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"app_call_result\",\"store\":\"s\",\"handle\":\"00000000000000000000000000000000\",\"outcome\":\"failed\",\"value\":\"no\\n\"}", .kind = .app_call_result },
+    };
+    var used = std.atomic.Value(u64).init(0);
+    var retained: ?named_scratch.Owner = null;
+    for (cases, 0..) |case, index| {
+        const ingress = try std.testing.allocator.create(Ingress);
+        defer std.testing.allocator.destroy(ingress);
+        ingress.init(std.testing.allocator, .{ .io = io, .content_length = case.body.len, .scratch_path = root[0..root_len], .request_number = index, .retained_scratch = &retained, .scratch_budget = .{ .used = &used, .limit = protocol.max_action_value_bytes }, .expected_kind = case.kind });
+        defer ingress.deinit();
+        const result: anyerror!*Request = blk: {
+            ingress.feed(case.body) catch |err| break :blk err;
+            break :blk ingress.finish();
+        };
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, result);
+            continue;
+        }
+        const request = try result;
+        defer request.removeTemporaryContent(io) catch unreachable;
+        switch (request.*) {
+            .app_call_claim => |claim| {
+                try std.testing.expectEqual(@as(u64, 5), claim.line);
+                try std.testing.expectEqual(@as(u64, 9), claim.claim);
+                try std.testing.expectEqual(@as(usize, 2), claim.served_len);
+                try std.testing.expectEqual(@as(u8, 0xab), claim.served[1][31]);
+            },
+            .app_call_result => |*answer| {
+                try std.testing.expectEqual(protocol.AppCallOutcome.failed, answer.outcome);
+                var bytes: [8]u8 = undefined;
+                const n = try answer.text.file.?.readPositionalAll(io, &bytes, 0);
+                try std.testing.expectEqualStrings("no\n", bytes[0..n]);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 }
 
 test "APV-11 invalid publication requests release scratch" {

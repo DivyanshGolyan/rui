@@ -27,6 +27,11 @@ pub const Range = struct { low: [handle_bytes]u8, high: [handle_bytes]u8 };
 /// Who holds a claimed call. Its handle is the attempt's `sender_handle`: 8 hex digits of the Host
 /// instance, 8 of the claimant line, then 16 of the claim. So the settle guard checks a claimant like
 /// any attempt's sender, and a line's or an instance's claims are one prefix range of the handle index.
+/// A Host instance's claimant number: the first four bytes of its instance id.
+pub fn instanceNumber(instance: [16]u8) u32 {
+    return std.mem.readInt(u32, instance[0..4], .big);
+}
+
 pub const Claimant = struct {
     instance: u32,
     line: u32,
@@ -307,7 +312,7 @@ const claim_facts = rsql.Read(.{
 /// so an app built against one declaration never runs a call made against another.
 const OfferedChoice = struct {
     served: []const [32]u8,
-    chosen: ?struct { action_id: u64, wait_ms: u64 } = null,
+    chosen: ?struct { action_id: u64, wait_ms: u64, name: Bounded(tool_record.max_name_bytes) } = null,
     corrupt: bool = false,
 
     pub fn visit(choice: *OfferedChoice, row: *const offered.Row) bool {
@@ -329,7 +334,7 @@ const OfferedChoice = struct {
         };
         const digest = identity.digest();
         for (choice.served) |served| if (std.mem.eql(u8, &served, &digest)) {
-            choice.chosen = .{ .action_id = row.action_id.get(), .wait_ms = row.wait_ms };
+            choice.chosen = .{ .action_id = row.action_id.get(), .wait_ms = row.wait_ms, .name = row.name };
             return false;
         };
         return true;
@@ -339,32 +344,68 @@ const OfferedChoice = struct {
 /// The most record digests one claim may name.
 pub const max_served = 64;
 
+/// The call a claim handle already holds, so a claim retried after a lost reply answers the same call.
+const held_by_handle = rsql.Read(.{
+    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position," ++
+        "(" ++ action.offeredCallSelectSql("action", "operation", "tool.name") ++ " LIMIT 1) AS name FROM action_operation action " ++
+        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
+        "WHERE action.sender_handle=?1 AND action.resolution_code IS NULL AND action.attempt_ordinal=1",
+    .Args = struct { handle: []const u8 },
+    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, name: ?Bounded(tool_record.max_name_bytes) },
+    .cardinality = .optional,
+});
+
+/// A claimed call: its Attempt, its Session and its tool's name.
+pub const Claimed = struct { binding: ActionAttemptBinding, session: rsql.SessionHead, name: Bounded(tool_record.max_name_bytes) };
+
+fn claimedOf(held: @typeInfo(held_by_handle.Result).optional.child) !Claimed {
+    return .{
+        .binding = .{ .action_id = held.action_id.get(), .parent_operation_id = held.parent_operation_id.get(), .turn_id = held.turn_id.get() },
+        .session = held.session,
+        .name = held.name orelse return error.CorruptStore,
+    };
+}
+
+/// The unanswered call `handle` holds; null once it was answered, cut off, stopped or expired.
+pub fn heldBy(a: anytype, handle: *const [handle_bytes]u8) !?Claimed {
+    var row: held_by_handle.Result = null;
+    a.read(held_by_handle, .{ .handle = handle }, &row);
+    try a.run();
+    return if (row) |found| try claimedOf(found) else null;
+}
+
 /// The first claim wins: in one transaction it picks the oldest offered call in `lane` that the
 /// claimant serves and writes its attempt, with the claimant's handle as the attempt's sender.
-/// Null when no such call waits.
+/// A handle that already holds a call answers that call. Null when no such call waits.
 pub const ClaimNext = struct {
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .scan;
     pub const Input = struct { lane: []const u8, served: []const [32]u8, handle: *const [handle_bytes]u8, now_ms: u64 };
-    pub const Result = ?ActionAttemptBinding;
+    pub const Result = ?Claimed;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
 
     input: Input,
     choice: OfferedChoice = undefined,
+    held: held_by_handle.Result = null,
     facts: claim_facts.Result = null,
-    claimed: ?ActionAttemptBinding = null,
+    claimed: ?Claimed = null,
 
     pub fn step(t: *ClaimNext, r: *transition.Round(ClaimNext), ran: ?rounds.At) !transition.Next(ClaimNext) {
         const at = ran orelse {
             t.choice = .{ .served = t.input.served };
             t.claimed = null;
+            r.read(held_by_handle, .{ .handle = t.input.handle }, &t.held);
             r.readEach(offered, .{ .lane = t.input.lane, .now_ms = t.input.now_ms }, std.math.maxInt(u64), &t.choice);
             return .{ .round = .scan };
         };
+        if (t.held) |found| {
+            t.claimed = try claimedOf(found);
+            return .{ .done = t.claimed };
+        }
         if (t.choice.corrupt) return error.CorruptStore;
         const chosen = t.choice.chosen orelse return .{ .done = null };
         if (at == .scan) {
@@ -373,7 +414,11 @@ pub const ClaimNext = struct {
         }
         const found = t.facts orelse return error.ActionSelectionChanged;
         r.write(action.attempt_action, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
-        t.claimed = .{ .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() };
+        t.claimed = .{
+            .binding = .{ .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },
+            .session = found.session,
+            .name = chosen.name,
+        };
         return .commit;
     }
 

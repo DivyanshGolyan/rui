@@ -823,6 +823,98 @@
         }
       }
     },
+    "/v1/app-call-claim": {
+      "post": {
+        "operationId": "appCallClaim",
+        "summary": "Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. A retry with the same line and claim answers the call that claim holds; read its arguments with /v1/read-action-arguments.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WireVersion"
+          },
+          {
+            "$ref": "#/components/parameters/HostInstance"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AppCallClaimRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppCallClaimReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A refusal or failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/app-call-result": {
+      "post": {
+        "operationId": "appCallResult",
+        "summary": "Answers a claimed call. `settled` is false when the handle no longer holds the call.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WireVersion"
+          },
+          {
+            "$ref": "#/components/parameters/HostInstance"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AppCallResultRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppCallResultReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A refusal or failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/read-action": {
       "post": {
         "operationId": "readAction",
@@ -3876,6 +3968,124 @@
         ],
         "additionalProperties": false
       },
+      "AppCallClaimReply": {
+        "type": "object",
+        "properties": {
+          "call": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClaimedAppCall"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "call"
+        ],
+        "additionalProperties": false
+      },
+      "AppCallClaimRequest": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "const": "51"
+          },
+          "kind": {
+            "const": "app_call_claim"
+          },
+          "store": {
+            "type": "string",
+            "maxLength": 492,
+            "x-rui-max-bytes": 492
+          },
+          "lane": {
+            "type": "string",
+            "maxLength": 128,
+            "x-rui-max-bytes": 128
+          },
+          "line": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "claim": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "served": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServedDigest"
+            },
+            "maxItems": 64,
+            "uniqueItems": false
+          }
+        },
+        "required": [
+          "version",
+          "kind",
+          "store",
+          "lane",
+          "line",
+          "claim",
+          "served"
+        ],
+        "additionalProperties": false
+      },
+      "AppCallResultReply": {
+        "type": "object",
+        "properties": {
+          "settled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "settled"
+        ],
+        "additionalProperties": false
+      },
+      "AppCallResultRequest": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "const": "51"
+          },
+          "kind": {
+            "const": "app_call_result"
+          },
+          "store": {
+            "type": "string",
+            "maxLength": 492,
+            "x-rui-max-bytes": 492
+          },
+          "handle": {
+            "type": "string",
+            "maxLength": 32,
+            "x-rui-max-bytes": 32
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "succeeded",
+              "failed"
+            ]
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 1073737728,
+            "x-rui-max-bytes": 1073737728
+          }
+        },
+        "required": [
+          "version",
+          "kind",
+          "store",
+          "handle",
+          "outcome",
+          "value"
+        ],
+        "additionalProperties": false
+      },
       "ArchivedRowFields": {
         "type": "object",
         "properties": {
@@ -4061,6 +4271,36 @@
           "connection",
           "model",
           "effort"
+        ],
+        "additionalProperties": false
+      },
+      "ClaimedAppCall": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "string",
+            "maxLength": 32,
+            "x-rui-max-bytes": 32
+          },
+          "session": {
+            "type": "string",
+            "maxLength": 6,
+            "x-rui-max-bytes": 6
+          },
+          "action": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 64,
+            "x-rui-max-bytes": 64
+          }
+        },
+        "required": [
+          "handle",
+          "session",
+          "action",
+          "name"
         ],
         "additionalProperties": false
       },
@@ -13750,6 +13990,10 @@
           "highlights"
         ],
         "additionalProperties": false
+      },
+      "ServedDigest": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
       },
       "SessionArchiveConflictReply": {
         "type": "object",

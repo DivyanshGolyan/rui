@@ -48,6 +48,7 @@ pub const OwedStop = action_domain.OwedStop;
 pub const OwedEnding = action_domain.OwedEnding;
 pub const ActionDispatchPermit = action_domain.ActionDispatchPermit;
 pub const ActionResolutionCode = action_domain.ActionResolutionCode;
+pub const app_call_handle_bytes = @import("store/domain/app_call.zig").handle_bytes;
 pub const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 pub const application_id = store_schema.application_id;
 pub const AttemptBinding = store_core.AttemptBinding;

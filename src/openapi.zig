@@ -174,6 +174,20 @@ pub const routes = [_]Route{
         .reply = jsonReply(.{protocol.action_publish_reply}),
     },
     .{
+        .path = "/v1/app-call-claim",
+        .kind = .app_call_claim,
+        .summary = "Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. A retry with the same line and claim answers the call that claim holds; read its arguments with /v1/read-action-arguments.",
+        .variants = &.{variant(protocol.app_call_claim_request_head ++ .{BoundedListOf(ServedDigest, protocol.max_app_call_served, false)} ++ .{"]}"}, .{})},
+        .reply = jsonReply(.{protocol.app_call_claim_reply}),
+    },
+    .{
+        .path = "/v1/app-call-result",
+        .kind = .app_call_result,
+        .summary = "Answers a claimed call. `settled` is false when the handle no longer holds the call.",
+        .variants = &.{variant(protocol.app_call_result_request, .{})},
+        .reply = jsonReply(.{protocol.app_call_result_reply}),
+    },
+    .{
         .path = "/v1/read-action",
         .kind = .read_action,
         .summary = "Reads one Session-owned Action's status and one bounded final-result window without waiting or consuming it.",
@@ -362,6 +376,10 @@ const SearchWitness = struct {
 };
 const SearchHit = struct {
     pub const openapi_shape = search_wire.hit_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"],\"witnesses\":["} ++ .{BoundedListOf(SearchWitness, @import("session_search.zig").max_terms, false)} ++ .{"]}"};
+};
+
+const ServedDigest = struct {
+    pub const openapi_shape = protocol.app_call_served_digest;
 };
 
 const PublicPart = struct {
