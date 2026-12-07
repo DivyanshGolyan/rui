@@ -840,7 +840,7 @@ def main():
             required_fields={"descriptor_limit": "1024"},
         )
         requirement = int(documented_fields["descriptor_requirement"])
-        assert requirement <= 1024 < requirement + 5, documented_fields
+        assert requirement <= 1024 < requirement + 6, documented_fields  # one more running Bash costs 6
         assert int(documented_fields["active_capacity"]) >= 1, documented_fields
         stop_process(documented)
         documented = None
