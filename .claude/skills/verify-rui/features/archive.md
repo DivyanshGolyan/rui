@@ -8,7 +8,7 @@ Archive state is unit-tested in [session_archive.zig](../../../../src/session_ar
 
 ## How to get to it (user POV)
 
-Archive with Alt-A, `/archive` or **Archive** in Chat info. Open **Archived** from the list's tabs. `/unarchive` restores an open archived chat.
+Archive with `/archive`, **Archive** in Chat info, or by dragging a chat to **Archived**. Open **Archived** from the list's tabs. `/unarchive` restores an open archived chat.
 
 ## Driving it with verify-rui
 

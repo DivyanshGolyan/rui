@@ -38,18 +38,18 @@ Restart may interrupt Sessions across all eligible same-user Hosts, even when yo
 
 ## Chat info
 
-Press **Alt+I** in a conversation, or click its Session footer line, to open the same info panel above the input.
+Click a conversation’s Session footer line to open the info panel above the input.
 Use `rui session inspect` or TypeScript Session status to read allowed and loaded names; `rui session inspect --profile full` also reports each model operation’s frozen `offered_tools`.
 Use the **Account** row to move a chat to another connection of the same wire format.
-While an original submission is held unresolved or rejected, **Alt+D** or the footer’s **alt+d details** opens its separate repair and identity page, not chat info.
+While an original submission is held unresolved or rejected, the footer’s **details** control opens its separate repair and identity page, not chat info.
 An environment-too-large notice also has clickable **details**.
 
 ## Approve Bash commands
 
 By default, Bash runs without asking (`bypass`).
-To review each command first, open chat info with **Alt+I**, select **Permissions**, press Enter and choose **ask first** before your first request in each new Session.
+To review each command first, click the Session footer line to open chat info, select **Permissions**, press Enter and choose **ask first** before your first request in each new Session.
 
-Review the command and choose **Allow once** or **Deny**. If you were drafting when the request arrived, press Esc or Ctrl-G to show the choice.
+Review the command and choose **Allow once** or **Deny**. If you were drafting when the request arrived, press Esc to show the choice.
 Your draft stays intact and typing does not authorize the command.
 
 ## Long-running Bash commands
@@ -86,7 +86,7 @@ Scroll with PgUp, PgDn, the arrow keys or the mouse wheel.
 Keep scrolling up to read older conversation in the same feed.
 Rui loads rows needed for the visible feed and your scroll before fetching an optional title from the first message; it loads extra rows around the feed afterward.
 While you are scrolled up, `↓ N new` counts arriving rows; click it to return to the end.
-Esc or Ctrl-G returns to the latest messages, and from there to the overview.
+Esc returns to the latest messages, and from there to the overview.
 Ctrl-End, or End on an empty draft, returns to the latest messages and stays in the conversation.
 
 Normal exit, Ctrl-C and SIGTERM restore the previous screen.

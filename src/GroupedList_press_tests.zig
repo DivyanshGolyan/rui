@@ -17,6 +17,7 @@ const targets = [_]Target{
     .search,
     .{ .search_result = .{ .generation = 7, .target = .{ .session = "k7m2qx".*, .position = 12, .ordinal = 2 } } },
     .settings,
+    .next_question,
     .{ .update = .{ .available = null, .run = null } },
     .{ .update = .{ .available = .{ .schema = 42, .patch = 17 }, .run = null } },
     .{ .update = .{ .available = .{ .schema = 43, .patch = 2 }, .run = .{ .installing = .{ .found = .{ .host = .{ .running = 23 } }, .step = .restarting } } } },

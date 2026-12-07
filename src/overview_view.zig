@@ -133,7 +133,6 @@ pub const Action = enum {
 
 pub const keys: keymap.Keymap(Action) = .init(.{
     .escape = .clear,
-    .ctrl_g = .clear,
     .ctrl_c = .exit,
     .ctrl_d = .exit,
     .ctrl_n = null,
@@ -142,8 +141,6 @@ pub const keys: keymap.Keymap(Action) = .init(.{
     .ctrl_r = null,
     .ctrl_s = .search,
     .ctrl_x = .stop,
-    .alt_a = .archive,
-    .alt_question = .next_question,
     .alt_up = .previous_session,
     .alt_down = .next_session,
     .up = .previous,
@@ -484,6 +481,8 @@ pub const Click = union(enum) {
     archived,
     settings,
     update: upgrade_status.Target,
+    /// The needs-you edge of the session list: runs the next_question action.
+    next_question,
 };
 
 pub const Unconfirmed = struct { reference: Reference, recovery: submission.Recovery };
@@ -2347,6 +2346,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 .archived => try selectView(state, .archived, &effects),
                 .update => |target| if (input.upgrade_admitted and std.meta.eql(target, upgrade_status.Target{ .available = state.upgrade.available, .run = state.upgrade.run }) and !state.upgrading()) startUpgrade(state),
                 .settings => effects.add(.open_settings),
+                .next_question => try nextQuestion(state, &effects),
             }
         },
         .unconfirmed => |left| {
@@ -7660,7 +7660,7 @@ test "a pressed chat dropped on the other tab archives or restores it, and no ot
     };
 }
 
-test "a chat already being archived takes no drop, as Alt-A refuses it" {
+test "a chat already being archived takes no drop, as the archive action refuses it" {
     var archiving = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
     archiving.archive_state = .archiving;
     const b = session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" });
@@ -8865,7 +8865,7 @@ test "archive tab switches keep an unanswered not_modified roster walk" {
     try std.testing.expectEqual(testToken(2), state.walk.token.?);
 }
 
-test "Alt-A conversation archive uses exact unlisted Session at once and shares guards and ledger" {
+test "conversation archive uses exact unlisted Session at once and shares guards and ledger" {
     const ref = "k7m2qx".*;
     for ([_]Kind{ .idle, .working, .approval }) |work| {
         var state = try testState();
@@ -9450,7 +9450,7 @@ test "a busy Session archives at once, asking nothing, and never hides before se
     try std.testing.expect(state.notice == null);
 }
 
-test "Alt-A archives the selected row at once, busy or not, without a composer" {
+test "the archive action archives the selected row at once, busy or not, without a composer" {
     const a = session("aaaaaa", .{ .working = ago(1) }, .{});
     const b = session("bbbbbb", .{ .idle = ago(2) }, .{});
     for ([_]Reference{ a.reference, b.reference }) |ref| {

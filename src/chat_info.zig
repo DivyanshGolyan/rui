@@ -500,7 +500,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     defer if (input == .paste_end) {
         self.pasting = false;
     };
-    if (input == .key_press and (keypress.named(input.key_press) == .escape or keypress.named(input.key_press) == .ctrl_g) and (self.hasChoice() or self.standalone != null) and !self.pasting) {
+    if (input == .key_press and keypress.named(input.key_press) == .escape and (self.hasChoice() or self.standalone != null) and !self.pasting) {
         if (self.standalone != null) self.closeStandaloneChoice() else self.cancelChoice();
         ctx.consumeAndRedraw();
         return;

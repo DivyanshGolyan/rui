@@ -1002,8 +1002,7 @@ test "App root gives Escape to a cancellable Upgrade after a choice and before c
     try std.testing.expect(!events.consume_event);
     try page.openSettings(&events);
     try page.widget().captureEvent(&events, .{ .key_press = .{ .codepoint = 'g', .mods = .{ .ctrl = true } } });
-    try std.testing.expect(!page.input.layer.settingsOpen());
-    try page.openSettings(&events);
+    try std.testing.expect(page.input.layer.settingsOpen());
     try page.widget().captureEvent(&events, escape);
     try std.testing.expect(!page.input.layer.settingsOpen());
     var fixture: Fixture = .{ .run = .checking };

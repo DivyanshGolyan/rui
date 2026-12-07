@@ -67,15 +67,12 @@ pub const keys: keymap.Keymap(Move) = .init(.{
     .escape = null,
     .ctrl_c = null,
     .ctrl_d = null,
-    .ctrl_g = null,
     .ctrl_n = null,
     .ctrl_o = null,
     .ctrl_p = null,
     .ctrl_r = null,
     .ctrl_s = null,
     .ctrl_x = null,
-    .alt_a = null,
-    .alt_question = null,
     .alt_up = null,
     .alt_down = null,
     .up = null,
@@ -375,7 +372,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         const key = input.key;
         if (state.pasting) return if (page.takes_paste) .{} else .{ .route = .swallow };
         if (key.named == .ctrl_c or key.named == .ctrl_d) return .{ .route = app_keys, .redraw = true };
-        const closes = key.named == .escape or key.named == .ctrl_g;
+        const closes = key.named == .escape;
         if (closes and page.reference_open) return .{ .page = .close_reference, .route = .swallow, .redraw = true };
         if (closes and page.choice_open) return .{ .page = .cancel_choice, .route = .swallow, .redraw = true };
         if (closes and !page.upgrade_takes_escape) {
@@ -393,7 +390,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         if (!page.takes_key) return .{ .route = app_keys, .redraw = true };
         return .{};
     }
-    if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and (input.key.named == .alt_up or input.key.named == .alt_down or input.key.named == .alt_question or input.key.named == .ctrl_s))
+    if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and (input.key.named == .alt_up or input.key.named == .alt_down or input.key.named == .ctrl_s))
         return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .wide = facts.wide, .list_origin = state.listFocused() or !facts.session_open } } };
     if (input == .key and !state.pasting and !facts.frame.modal) {
         const move = if (facts.accepts_tab and state.area == .main and state.field == .input and input.key.named == .tab) null else if (input.key.named) |name| keys.get(name) else null;
@@ -405,7 +402,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         switch (state.area) {
             .settings_row, .button => {
                 if (input.key.enter) return .{ .activate = currentFocus(state.*), .route = .swallow, .redraw = true };
-                if (input.key.named == .escape or input.key.named == .ctrl_g) {
+                if (input.key.named == .escape) {
                     state.area = .main;
                     return .{ .field = .input, .focus = .main, .route = .swallow, .redraw = true };
                 }
@@ -493,13 +490,13 @@ const app_keys: Effects.Route = .{ .overview = .{ .under = .settings, .pasted = 
 pub fn sui4RootRouting() !void {
     const LayerCase = enum { main, settings, sign_in_over_main, sign_in_over_settings };
     const Page = enum { plain, reference_open, choice_open, model_filter, upgrade_cancellable };
-    const Event = enum { printable, pasted_printable, enter, pasted_enter, escape, ctrl_g, ctrl_c, paste_start, paste_end, click, pasted_click, wheel, key_release, colors, focus_out, open_settings, show_main, open_sign_in, close_sign_in, signed_in };
+    const Event = enum { printable, pasted_printable, enter, pasted_enter, escape, ctrl_c, paste_start, paste_end, click, pasted_click, wheel, key_release, colors, focus_out, open_settings, show_main, open_sign_in, close_sign_in, signed_in };
     const all_layers = std.enums.values(LayerCase);
     const all_pages = std.enums.values(Page);
     const shown = [_]LayerCase{ .main, .settings };
     const signing = [_]LayerCase{ .sign_in_over_main, .sign_in_over_settings };
-    const pressed = [_]Event{ .printable, .pasted_printable, .enter, .pasted_enter, .escape, .ctrl_g, .ctrl_c };
-    const closing = [_]Event{ .escape, .ctrl_g };
+    const pressed = [_]Event{ .printable, .pasted_printable, .enter, .pasted_enter, .escape, .ctrl_c };
+    const closing = [_]Event{ .escape };
     const Row = struct {
         layers: []const LayerCase = all_layers,
         sessions: []const bool = &.{ false, true },
@@ -535,11 +532,11 @@ pub fn sui4RootRouting() !void {
         .{ .layers = &.{.main}, .sessions = &.{true}, .events = &.{.paste_start}, .effects = Main.session(true), .pasting = true },
         .{ .layers = &.{.main}, .sessions = &.{true}, .events = &.{.paste_end}, .effects = Main.session(false), .pasting = false },
         .{ .layers = &.{.main}, .sessions = &.{true}, .events = &.{ .pasted_printable, .pasted_enter }, .effects = Main.session(true) },
-        .{ .layers = &.{.main}, .sessions = &.{true}, .events = &.{ .printable, .enter, .escape, .ctrl_g, .ctrl_c }, .effects = Main.session(false) },
+        .{ .layers = &.{.main}, .sessions = &.{true}, .events = &.{ .printable, .enter, .escape, .ctrl_c }, .effects = Main.session(false) },
         .{ .layers = &.{.main}, .sessions = &.{false}, .events = &.{.paste_start}, .effects = overview(true), .pasting = true },
         .{ .layers = &.{.main}, .sessions = &.{false}, .events = &.{.paste_end}, .effects = overview(false), .pasting = false },
         .{ .layers = &.{.main}, .sessions = &.{false}, .events = &.{ .pasted_printable, .pasted_enter }, .effects = overview(true) },
-        .{ .layers = &.{.main}, .sessions = &.{false}, .events = &.{ .printable, .enter, .escape, .ctrl_g, .ctrl_c }, .effects = overview(false) },
+        .{ .layers = &.{.main}, .sessions = &.{false}, .events = &.{ .printable, .enter, .escape, .ctrl_c }, .effects = overview(false) },
         .{ .layers = &.{.settings}, .pages = &.{.model_filter}, .events = &.{ .pasted_printable, .pasted_enter, .printable }, .effects = .{} },
         .{ .layers = &.{.settings}, .pages = &.{ .plain, .reference_open, .choice_open, .upgrade_cancellable }, .events = &.{ .pasted_printable, .pasted_enter }, .effects = .{ .route = .swallow } },
         .{ .layers = &.{.settings}, .sessions = &.{false}, .pages = &.{ .plain, .reference_open, .choice_open, .upgrade_cancellable }, .events = &.{.printable}, .effects = .{ .route = app_keys, .redraw = true } },
@@ -594,7 +591,6 @@ pub fn sui4RootRouting() !void {
                 .printable, .pasted_printable => .{ .key = .{ .named = null, .printable = true } },
                 .enter, .pasted_enter => .{ .key = .{ .named = null } },
                 .escape => .{ .key = .{ .named = .escape } },
-                .ctrl_g => .{ .key = .{ .named = .ctrl_g } },
                 .ctrl_c => .{ .key = .{ .named = .ctrl_c } },
                 .paste_start => .paste_start,
                 .paste_end => .paste_end,
@@ -676,7 +672,7 @@ test "Settings gives exit keys to the app even while a form takes input" {
 test "SUI-243 every layer, area and input moves the state as the table says" {
     const LayerCase = enum { main, settings, sign_in_over_main, sign_in_over_settings };
     const AreaCase = enum { main, list, settings_row, button };
-    const Event = enum { printable, enter, escape, ctrl_g, tab, footer_tab, footer_text, paste_start, paste_end, click_list, list_click, chat_click, divider_press, wheel, key_release, colors, other, back_to_list, session_closed, focus_input, focus_chat, show_main, open_settings, open_sign_in, close_sign_in, signed_in };
+    const Event = enum { printable, enter, escape, tab, footer_tab, footer_text, paste_start, paste_end, click_list, list_click, chat_click, divider_press, wheel, key_release, colors, other, back_to_list, session_closed, focus_input, focus_chat, show_main, open_settings, open_sign_in, close_sign_in, signed_in };
     const Row = struct {
         layers: []const LayerCase = std.enums.values(LayerCase),
         areas: []const AreaCase = std.enums.values(AreaCase),
@@ -700,10 +696,10 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
         .{ .layers = &.{.sign_in_over_main}, .events = &.{.close_sign_in}, .layer = .main },
         .{ .layers = &.{.sign_in_over_settings}, .events = &.{.close_sign_in}, .layer = .settings },
         .{ .layers = &.{.settings}, .events = &.{.printable}, .layer = .main, .area = .main },
-        .{ .layers = &.{.settings}, .events = &.{ .escape, .ctrl_g }, .layer = .main },
-        .{ .layers = &.{.main}, .areas = &.{ .settings_row, .button }, .events = &.{ .printable, .escape, .ctrl_g, .tab, .paste_start }, .area = .main },
-        .{ .layers = &.{.main}, .areas = &.{ .main, .list }, .events = &.{ .printable, .escape, .ctrl_g, .tab, .paste_start } },
-        .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .printable, .escape, .ctrl_g } },
+        .{ .layers = &.{.settings}, .events = &.{ .escape }, .layer = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .settings_row, .button }, .events = &.{ .printable, .escape, .tab, .paste_start }, .area = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .main, .list }, .events = &.{ .printable, .escape, .tab, .paste_start } },
+        .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .printable, .escape } },
         .{ .layers = &.{ .settings, .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .enter, .tab, .paste_start, .paste_end, .wheel, .key_release, .back_to_list, .list_click, .click_list, .chat_click, .focus_input } },
         .{ .layers = &.{.main}, .events = &.{ .enter, .paste_end, .wheel, .key_release } },
         .{ .events = &.{ .divider_press, .colors, .other } },
@@ -724,7 +720,6 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
                 .printable => .{ .key = .{ .named = null, .printable = true } },
                 .enter => .{ .key = .{ .named = null, .enter = true } },
                 .escape => .{ .key = .{ .named = .escape } },
-                .ctrl_g => .{ .key = .{ .named = .ctrl_g } },
                 .tab => .{ .key = .{ .named = .tab } },
                 .footer_tab => .{ .footer_tab = .{ .has_effort = true, .reverse = false } },
                 .footer_text => .{ .footer = .{ .has_effort = true, .input = .text } },
@@ -986,7 +981,7 @@ pub fn sui4PasteOwnership() !void {
 }
 
 test "Option session navigation routes main chords without taking paste or modal custody" {
-    for ([_]keymap.Key{ .alt_up, .alt_down, .alt_question }) |key| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |focused| for ([_]bool{ false, true }) |pasted| for ([_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } } }) |layer| {
+    for ([_]keymap.Key{ .alt_up, .alt_down }) |key| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |focused| for ([_]bool{ false, true }) |pasted| for ([_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } } }) |layer| {
         var state: State = .{ .layer = layer, .area = if (focused) .list else .main, .pasting = pasted };
         const effects = step(&state, .{ .wide = wide, .session_open = open }, .{ .key = .{ .named = key } });
         if (layer == .sign_in) {

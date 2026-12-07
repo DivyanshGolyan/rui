@@ -530,7 +530,7 @@ class FramesTest(unittest.TestCase):
             self.assertIn("Allow once", state["expect"])
             narrow = self.helper["frame_viewport_state"](state, 46, 30)
             self.assertEqual(narrow["expect_regex"], [])
-            self.assertEqual(narrow["expect"], ["Allow once", "Deny", "alt+i info"])
+            self.assertEqual(narrow["expect"], ["Allow once", "Deny"])
             self.assertIn("Opening", narrow["absent"])
             self.assertEqual(before["expect_viewport"], {})
             split = committed("Chats  Archived".ljust(40) + "│ chat\nQuestion leaf\nAllow once\nSettings", columns=140)
@@ -2717,6 +2717,17 @@ while True:
         self.assertEqual(fresh["cast"][0]["messages"], ["Check context budget"])
         for text in ("context left", "100% left", "alt+i info"):
             self.assertIn(text, fresh["absent"])
+
+    def test_chat_info_frames_open_by_clicking_the_footer_end_not_a_key(self):
+        states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
+        click = {"mouse": {"at": "chat footer end", "do": "click"}}
+        for state in states:
+            with self.subTest(state=state["name"]):
+                self.assertNotIn("M-i", repr(state))
+        for name in ("chat-info", "chat-info-model", "chat-info-tools", "chat-info-archive", "panels-chat-info"):
+            with self.subTest(state=name):
+                state = next(state for state in states if state["name"] == name)
+                self.assertIn(click, state["steps"])
 
     def test_panels_chat_info_requires_numeric_context_at_both_sizes(self):
         states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]

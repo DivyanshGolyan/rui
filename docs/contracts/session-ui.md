@@ -122,8 +122,8 @@ There is no history mode, frozen transcript or seam listing.
 Sending invalidates a page requested before it.
 The three-screen fill margin is a loading target, not a promise at arbitrary terminal sizes.
 Inspection, Action and Message pages remain separate bounded documents.
-Esc, Ctrl-G or Ctrl-O returns from a Message page to the same view and rows.
-A Message page asked for before a send, Esc, Ctrl-G or a newer Ctrl-O never opens.
+Esc or Ctrl-O returns from a Message page to the same view and rows.
+A Message page asked for before a send, Esc or a newer Ctrl-O never opens.
 A Message page never shows or decides an Action.
 
 A turn still working folds its finished steps like a finished one.
@@ -170,7 +170,7 @@ A `/requests` row offers only what applies; a rejected original is released by `
 Typed `/recover`, like Ctrl-R, retries nothing while an Action waits.
 A quote or backslash ends the slash list, because that text is the shell grammar's.
 The footer shows the keys available now.
-Esc or Ctrl-G closes the keys reference back to Settings before any other close, and never leaves a conversation on that first press.
+Esc closes the keys reference back to Settings before any other close, and never leaves a conversation on that first press.
 
 `/copy` reads the newest assistant answer after the current read.
 Rui cannot see whether the terminal took the clipboard bytes.

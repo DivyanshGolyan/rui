@@ -15,7 +15,7 @@ Run `rui` inside a tmux session, or attach to one later.
 Precondition: `doctor` PASS. The private socket is `"$(jq -r .scratch "$RUN/run.json")/tmux.sock"`; `doctor` checks it once a tmux terminal exists.
 
 - **Attached journey.** Run `$V journey "$RUN" a1 --surface tmux-attached`. It prints PASS, and `terms/a1.client/term.json` lists the client tty.
-- **Client-typed input.** Run `$V send "$RUN" a2 --keys M-i --via client`. `injections.jsonl` shows `via: client`, and `terms/a2/input.jsonl` shows the bytes tmux forwarded.
+- **Client-typed input.** Run `$V send "$RUN" a2 --text x --via client`. `injections.jsonl` shows `via: client`, and `terms/a2/input.jsonl` shows the bytes tmux forwarded.
 - **Compare views.** Run `$V screen "$RUN" a2 --label info`. Diff `shots/info.committed.txt` (Rui's frame) against `shots/info.tmux.txt` (tmux's cells) and `terms/a2.client/display.txt` (what the attached terminal shows).
 - **Control.** Repeat with `--no-tap`. That run records no `input.jsonl`, so rely on frames from `capture-pane`.
 
