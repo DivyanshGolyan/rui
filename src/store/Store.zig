@@ -1541,6 +1541,8 @@ pub const Store = struct {
     pub const AttemptResult = struct {
         value: ActionValue,
         agents_md: []const agents_md_domain.Candidate = &.{},
+        /// An app's answer to a call it claimed: it settles only while this handle still holds the call.
+        claimant: ?*const [app_call_domain.handle_bytes]u8 = null,
     };
 
     pub fn settleActionAttempt(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, faults: Faults) !ActionSettlement {
@@ -1569,7 +1571,7 @@ pub const Store = struct {
             .parts => &.{},
         };
         var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
-        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io }, faults);
+        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant }, faults);
     }
 
     /// The server answered this Attempt's call with a task: from this commit on the server holds it.
@@ -1826,12 +1828,40 @@ pub const Store = struct {
         return transition.apply(self, action_domain.ResolveSelected, .{ .selected = selected, .code = code, .text = text }, faults);
     }
 
+    /// Ends one attempted call whose runner is gone after a start. App calls claimed under this Host
+    /// instance's handles (`claimInstance`) are still held by their apps.
     pub fn recoverOneUncertainAction(self: *Store, active: ActiveOperationFilter) !bool {
         return self.queue().write(recoverOneUncertainActionHeld, .{ self, active });
     }
 
+    /// Names this Host instance's claim handles once, before any line claims a call, so start-up
+    /// recovery never ends a call a live line holds.
+    pub fn claimInstance(self: *const Store, instance: u32) void {
+        self.identities().live_claims = app_call_domain.Claimant.instanceRange(instance);
+    }
+
+    /// Ends one call a closed claimant line held (handles in `line`); false once none is left.
+    pub fn cutOffAppCall(self: *Store, line: app_call_domain.Range) !bool {
+        return self.queue().write(cutOffAppCallHeld, .{ self, line });
+    }
+
+    fn cutOffAppCallHeld(self: *Store, line: app_call_domain.Range) !bool {
+        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .line = line } }, .{});
+    }
+
     fn recoverOneUncertainActionHeld(self: *Store, active: ActiveOperationFilter) !bool {
-        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active }, .{});
+        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = self.identities().live_claims } }, .{});
+    }
+
+    /// The first claim wins: the oldest offered call in `lane` whose record digest is in `served`
+    /// becomes attempted under `handle`. Null when none waits.
+    pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?ActionAttemptBinding {
+        if (served.len == 0 or served.len > app_call_steps.max_served) return error.InvalidAppCallClaim;
+        return self.queue().write(claimAppCallHeld, .{ self, lane, served, handle, now_ms, faults });
+    }
+
+    fn claimAppCallHeld(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?ActionAttemptBinding {
+        return transition.apply(self, app_call_steps.ClaimNext, .{ .lane = lane, .served = served, .handle = handle, .now_ms = now_ms }, faults);
     }
 
     pub fn tryAdmitNextModelRetry(
@@ -2714,6 +2744,8 @@ const HostValues = struct {
     /// Moves whenever a transaction writes an app call's wait, so the Host rereads the next deadline only then.
     /// Atomic: the Host's execution thread reads it outside the Store queue.
     app_call_waits: std.atomic.Value(u64) = .init(1),
+    /// This Host instance's claim handles; empty (no handle) until `claimInstance`.
+    live_claims: app_call_domain.Range = .{ .low = @splat('0'), .high = @splat('0') },
     /// The newest recorded generation through which every open Turn's continuation marker read clean; null before the first full check.
     idle_checked: ?u64 = null,
     /// Room for the Sessions an idle check reads; more than this many changed Sessions fall back to every open Turn.
