@@ -2244,7 +2244,8 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, claimed_text, .{ call.action_id, @as([]const u8, &first) }));
             // The second claim finds the call taken; a claim past the wait finds nothing either.
             try std.testing.expectEqual(@as(?@import("../../attempt.zig").ActionAttemptBinding, null), try storage.claimAppCall(call.root, &.{askDigest()}, &second, now, .{}));
-            // Another line's answer, then the claimant's, then a repeat.
+            // An answer with no claimant, another line's answer, then the claimant's, then a repeat.
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttempt(binding, .succeeded, "nobody's", .{}));
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "theirs" }, .claimant = &second }, .{}));
             _ = try storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "answered" }, .claimant = &first }, .{});
             try resolutionText(&storage, call.action_id, "answered");
@@ -2254,6 +2255,12 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             try std.testing.expect(try storage.expireAppCall(now + 1, .{}));
             try resolutionText(&storage, call.action_id, "answered");
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
+            // A call in a stopped Session is never offered.
+            var stopped_buffer: [128]u8 = undefined;
+            const stopped = try appCall(&storage, &tmp, "sh193-stopped", "bypass", two_app_tools, &stopped_buffer);
+            var stop = try shared_fixtures.completeSessionStop("sh193-stop", stopped.root);
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try std.testing.expectEqual(@as(?@import("../../attempt.zig").ActionAttemptBinding, null), try storage.claimAppCall(stopped.root, &.{askDigest()}, &second, now, .{}));
         }
     }.run);
 }

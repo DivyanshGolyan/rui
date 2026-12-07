@@ -263,21 +263,22 @@ pub const ExpireOne = struct {
     }
 };
 
-/// Calls an app may claim in `lane`, oldest first: ready, unresolved, unclaimed and inside their
-/// wait, with the frozen record each was made against.
+/// Calls an app may claim in `lane`, oldest first: ready to run as any Action is (`action.ready_sql`:
+/// authorized, unattempted, eligible, not stopped) and inside their wait, with the frozen record each
+/// was made against.
 const offered = rsql.Read(.{
     .sql = "SELECT waiting.action_id,waiting.wait_ms,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms AS record_wait_ms," ++
         "description.digest AS description,input_schema.digest AS input_schema " ++
         "FROM app_call waiting JOIN action_operation action ON action.action_id=waiting.action_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
-        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
         "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
         "JOIN content name ON name.content_id=tool_call.name_content_id " ++
         "JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id AND @bytes(tool.name)=@payload(name) AND tool.owner='app' " ++
         "JOIN content description ON description.content_id=tool.description_content_id " ++
         "JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id " ++
-        "WHERE s.app_lane=?1 AND waiting.wait_until>?2 AND action.resolution_code IS NULL AND action.attempt_ordinal=0 AND action.authorized=1 " ++
+        "WHERE s.app_lane=?1 AND waiting.wait_until>?2 AND " ++ action.ready_sql ++ " " ++
         "ORDER BY waiting.action_id",
     .Args = struct { lane: []const u8, now_ms: u64 },
     .Row = struct {
@@ -298,8 +299,8 @@ const offered = rsql.Read(.{
 
 const claim_facts = rsql.Read(.{
     .sql = "SELECT action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position FROM action_operation action " ++
-        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action.attempt_ordinal=0 AND action.authorized=1",
+        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+        "JOIN session s ON s.session_ref=action.session_ref WHERE action.action_id=?1 AND " ++ action.ready_sql,
     .Args = struct { action_id: u64 },
     .Row = struct { parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead },
     .cardinality = .optional,

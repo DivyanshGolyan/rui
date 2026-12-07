@@ -258,7 +258,7 @@ pub fn eligible(comptime action: []const u8, comptime operation: []const u8, com
 }
 
 /// An authorized call that has not been attempted may still run.
-const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
+pub const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
 
 fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
@@ -884,10 +884,12 @@ pub const SettleAttempt = struct {
         switch (at) {
             .facts => {
                 if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
-                if (t.input.claimant) |claimant| {
+                // An app call settles only by its claimant's answer, and only an app call has a claimant.
+                if (found.runner == .app) {
+                    const claimant = t.input.claimant orelse return error.StaleActionAttemptBinding;
                     const held = found.sender_handle orelse return error.StaleActionAttemptBinding;
                     if (!std.mem.eql(u8, held.slice(), claimant)) return error.StaleActionAttemptBinding;
-                }
+                } else if (t.input.claimant != null) return error.StaleActionAttemptBinding;
                 const stopped = found.direct_stop or (found.stopped and found.runner != tool_defs.Runner.mcp);
                 t.code = if (stopped) .cancelled else t.input.code;
                 if (stopped) {
