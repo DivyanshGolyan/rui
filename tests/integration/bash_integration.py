@@ -1346,7 +1346,7 @@ def main():
         assert_cleanup_population(success_milestones, actions=[success_action["action"]],
                                   models=2, inspection_limit=321 + 2)
         success_milestones = None
-        host = fixture.start_host(store, endpoint_url, "--test-phase-trace", "--set", "execution.paused=true")
+        host = fixture.start_host(store, endpoint_url, "--test-phase-trace", call_ceiling=0)
         HostDiagnostics(host).wait("lifecycle_service_observation", timeout=5)
         assert host.poll() is None, host.returncode
         session = configure(state, store, "rollback-config")
@@ -1515,7 +1515,7 @@ def main():
         before_launch_binding = fixture.observe(store, "before-launch-message")["binding"]
         fixture.stop_host(host)
         host, milestones = None, None
-        host = fixture.start_host(store, endpoint_url, "--set", "execution.paused=true")
+        host = fixture.start_host(store, endpoint_url, call_ceiling=0)
         allow(state, store, "before-launch-allow", session, pending["action"])
         fixture.stop_host(host)
         assert rows(
@@ -2109,7 +2109,7 @@ def main():
             ("import", "content-import", import_marker),
             ("commit", "result-before-commit", commit_marker),
         ):
-            host = fixture.start_host(store, endpoint_url, "--set", "execution.paused=true")
+            host = fixture.start_host(store, endpoint_url, call_ceiling=0)
             session = configure(state, store, f"{name}-config")
             fixture.stop_host(host)
             host = fixture.start_host(store, endpoint_url)

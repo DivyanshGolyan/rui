@@ -503,7 +503,7 @@ def finish_command(process, expect=0):
     return json.loads(stdout)
 
 
-def host_arguments(store, endpoint, *extra, accelerated_retries=True, call_ceiling=None):
+def host_arguments(store, endpoint, *extra, accelerated_retries=True, call_ceiling=1):
     explicit = {str(argument) for argument in extra}
     args = [
         str(RUI),
@@ -523,7 +523,7 @@ def host_arguments(store, endpoint, *extra, accelerated_retries=True, call_ceili
     return args
 
 
-def start_host(store, endpoint, *extra, accelerated_retries=True, call_ceiling=None, observations=None, stderr_pipe=None, pause=None):
+def start_host(store, endpoint, *extra, accelerated_retries=True, call_ceiling=1, observations=None, stderr_pipe=None, pause=None):
     args = host_arguments(
         store,
         endpoint,

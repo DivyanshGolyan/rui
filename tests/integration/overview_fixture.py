@@ -76,7 +76,7 @@ class Screen:
 
 class World:
 
-    def __init__(self, prefix, responses_by_input=None, *, call_ceiling=None, host_factory=None,
+    def __init__(self, prefix, responses_by_input=None, *, call_ceiling=1, host_factory=None,
                  host_options=(), store_setup=None):
         self.root = self.endpoint = self.host = None
         try:

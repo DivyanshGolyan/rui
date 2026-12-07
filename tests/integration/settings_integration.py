@@ -448,7 +448,7 @@ def main(network, ci):
     assert host.wait(timeout=30) == 0, output(host)
     assert not sock.exists()
 
-    host = launch(frame(dict(good, execution=dict(good["execution"], paused=True))))
+    host = launch(frame(dict(good, execution=dict(good.get("execution", {}), paused=True))))
     wait_for_host(sock, store, host)
     info = host_info(sock, str(store))
     assert info["paused"] is True, info

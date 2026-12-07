@@ -1832,7 +1832,7 @@ def main(mode="all", correlation_case="all"):
         continuation_host = start_host(
             continuation_store,
             f"http://127.0.0.1:{continuation_endpoint.server_port}/responses",
-            "--set", "execution.paused=true",
+            call_ceiling=0,
         )
         processes.append(continuation_host)
         command(
@@ -1855,7 +1855,7 @@ def main(mode="all", correlation_case="all"):
         continuation_host = start_host(
             continuation_store,
             f"http://127.0.0.1:{continuation_endpoint.server_port}/responses",
-            "--set", "execution.paused=true",
+            call_ceiling=0,
         )
         processes.append(continuation_host)
         command(
@@ -2000,7 +2000,7 @@ def main(mode="all", correlation_case="all"):
         continuation_host = start_host(
             continuation_store,
             f"http://127.0.0.1:{continuation_endpoint.server_port}/responses",
-            "--set", "execution.paused=true",
+            call_ceiling=0,
         )
         processes.append(continuation_host)
         message(

@@ -242,7 +242,7 @@ test "the hidden serve options narrow a Host" {
     try std.testing.expectEqual(@as(?usize, 2), (try tuningFor(&.{ "--test-retention-entry-capacity", "2" })).limits.retention_entry_capacity);
     try std.testing.expectError(error.InvalidOptionValue, tuningFor(&.{ "--test-retention-entry-capacity", "1" }));
     try std.testing.expectEqual(@as(?usize, 3), (try tuningFor(&.{ "--test-call-ceiling", "3" })).limits.test_call_ceiling);
-    try std.testing.expectError(error.InvalidOptionValue, tuningFor(&.{ "--test-call-ceiling", "0" }));
+    try std.testing.expectEqual(@as(?usize, 0), (try tuningFor(&.{ "--test-call-ceiling", "0" })).limits.test_call_ceiling);
     try std.testing.expectError(error.InvalidOptionValue, tuningFor(&.{ "--test-before-launch-delay-ms", "10001" }));
     try std.testing.expectError(error.InvalidOptionValue, tuningFor(&.{ "--test-provider-inactivity-seconds", "0" }));
     try std.testing.expectError(error.InvalidOptionValue, tuningFor(&.{ "--test-request-preparation-byte-allowance", "0" }));

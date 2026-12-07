@@ -129,7 +129,7 @@ def command(*args, expect=0, timeout=15, input=None):
     return json.loads(completed.stdout)
 
 
-def start_host(store, endpoint=None, *extra, call_ceiling=None, observations=None, pause=None):
+def start_host(store, endpoint=None, *extra, call_ceiling=2, observations=None, pause=None):
     args = [
         str(RUI),
         "host", "serve",

@@ -966,8 +966,9 @@ pub noinline fn serve(
         }
         return err;
     };
+    // Tests may hold every call (a ceiling of 0) to queue work; descriptors are still sized for one call.
     const active_capacity = if (limits.test_call_ceiling) |ceiling| @min(ceiling, fitted_calls) else fitted_calls;
-    const descriptor_requirement = try hostDescriptors(descriptor_observation, active_capacity, line_capacity, served, http_servers, stdio_servers);
+    const descriptor_requirement = try hostDescriptors(descriptor_observation, @max(active_capacity, 1), line_capacity, served, http_servers, stdio_servers);
     const intake_capacity = product_defaults.intake_capacity;
     var descriptor_limit_buffer: [32]u8 = undefined;
     const descriptor_limit_text = try std.fmt.bufPrint(&descriptor_limit_buffer, "{d}", .{descriptor_observation.soft_limit});

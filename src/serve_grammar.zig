@@ -51,7 +51,7 @@ const serve_test = &[_]Option{
     .{ .name = "fault", .argument = "VALUE", .hidden = true, .repeated = true },
     hiddenNumber("test-bash-scratch-limit-bytes", 0, std.math.maxInt(u64)),
     hiddenNumber("test-retention-entry-capacity", 2, retention_capacity.entries),
-    hiddenNumber("test-call-ceiling", 1, std.math.maxInt(usize)),
+    hiddenNumber("test-call-ceiling", 0, std.math.maxInt(usize)),
     hiddenFlag("test-retention-removal-failure"),
     hiddenNumber("test-provider-inactivity-seconds", 1, std.math.maxInt(i64) / 1_000_000_000),
     hiddenValue("test-retry-waits-ms"),

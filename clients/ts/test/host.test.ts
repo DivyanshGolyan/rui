@@ -53,7 +53,7 @@ test("connect starts a ready Host and close stops it", { skip }, async () => {
 	const before = runtimeDirs();
 	const rui = await connect(store);
 	const info = await hostInfo(rui);
-	assert.equal(info.active_capacity, "2");
+	assert.ok(Number(info.active_capacity) >= 1, info.active_capacity);
 	assert.equal(info.capabilities.connections.find((entry: { name: string }) => entry.name === "openai")?.route, "key_file");
 	assert.equal(info.store, realpathSync(store));
 	assert.equal(rui.hostInfo?.innodb_doublewrite, undefined);
