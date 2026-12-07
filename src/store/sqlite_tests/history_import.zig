@@ -8,6 +8,8 @@ const fixtures = @import("../tests.zig");
 const wire_request = @import("../../wire_request.zig");
 const command_domain = @import("../domain/command.zig");
 const retry_policy = @import("../../retry_policy.zig");
+const tool_record = @import("../../tool_record.zig");
+const import_open = @import("../domain/import_open.zig");
 
 const pi_durable_release = "1.6.0";
 const source: history_import.Source = .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/conversation-1" };
@@ -263,4 +265,52 @@ fn userItemsLandInOrderOnce(case: *store_testing.Case) !void {
 
 test "user items of an import land in order, once each, only while it is open" {
     try store_testing.forEachEngine(userItemsLandInOrderOnce);
+}
+
+fn importedSet(storage: *Store) !u64 {
+    const record: tool_record.Record = .{ .name = "read_file", .owner = .imported };
+    const set: tool_record.HostToolSet = .{ .records = &.{record}, .digests = &.{tool_record.recordDigest(&record)} };
+    const saved = try storage.saveImportedToolSet(&set);
+    try std.testing.expectEqual(saved, try storage.saveImportedToolSet(&set));
+    return saved;
+}
+
+fn assistantItemsOpenOneOperation(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const tools = try importedSet(&storage);
+
+    // An assistant item with nothing before it has nothing to answer.
+    const empty = try configure(&storage, "import-open-empty");
+    const bare = try begun(try storage.beginHistoryImport(empty.slice(), .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/empty" }, 1, .{}));
+    try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(empty.slice(), .{ .import_id = bare.import_id, .ordinal = 0 }, tools, .{}));
+
+    const session = try configure(&storage, "import-open");
+    const import = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+    const question: history_import.Step = .{ .import_id = import.import_id, .ordinal = 0 };
+    var key: [history_import.Step.max_key_bytes]u8 = undefined;
+    var item = try importedMessage(&tmp, "import-open-0", question.key(&key), session.slice(), "hello");
+    defer item.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&item, question, .{}) == .accepted);
+
+    // Only the next item opens, once: the same item again finds the Operation a crash would leave.
+    const answer: history_import.Step = .{ .import_id = import.import_id, .ordinal = 1 };
+    try std.testing.expectEqual(import_open.Answer{ .refused = .not_next }, try storage.openImportedOperation(session.slice(), .{ .import_id = import.import_id, .ordinal = 2 }, tools, .{}));
+    const opened = (try storage.openImportedOperation(session.slice(), answer, tools, .{})).opened;
+    try std.testing.expectEqual(@as(u64, 1), opened.attempt_ordinal);
+    try std.testing.expectEqual(import_open.Answer{ .opened = opened }, try storage.openImportedOperation(session.slice(), answer, tools, .{}));
+
+    // The Operation took the queued Message and offers the imported records; the scheduler leaves it alone.
+    try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
+    try std.testing.expect((try fixtures.admitRetryForTesting(&storage)) == null);
+    try std.testing.expectEqual(tools, try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE operation_id=?1", .{opened.operation_id}));
+    try std.testing.expectEqual(opened.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM session_admission WHERE session_ref=?1", .{session.slice()}));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "an imported assistant item opens one Operation over the queued input, only as the next item" {
+    try store_testing.forEachEngine(assistantItemsOpenOneOperation);
 }

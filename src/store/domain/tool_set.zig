@@ -162,7 +162,13 @@ pub const SaveHostToolSet = struct {
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .set;
-    pub const Input = struct { offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize };
+    pub const Input = struct {
+        offered: *const tool_record.HostToolSet,
+        digest: *const [32]u8,
+        start: ?usize,
+        /// Whether the saved set becomes the Host's own; an imported Operation's set is saved without it.
+        point: bool = true,
+    };
     pub const Result = ?u64;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};
@@ -187,14 +193,14 @@ pub const SaveHostToolSet = struct {
             }
             const set_id = try r.identity(.tool_set_id);
             insertHostToolSet(r, offered, t.input.digest, set_id);
-            pointHostToolSet(r, set_id);
+            if (t.input.point) pointHostToolSet(r, set_id);
             t.set_id = set_id;
             return .commit;
         };
         switch (at) {
             .set => {
                 const row = t.set orelse return .{ .done = null };
-                if (row.current) return .{ .done = row.tool_set_id.get() };
+                if (row.current or !t.input.point) return .{ .done = row.tool_set_id.get() };
                 pointHostToolSet(r, row.tool_set_id.get());
                 t.set_id = row.tool_set_id.get();
                 return .commit;

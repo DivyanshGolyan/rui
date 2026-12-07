@@ -1020,6 +1020,82 @@ const insert_operation = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+/// What opening an imported Operation in one Session reads: the Session's settings, its queued
+/// input, its open Turn, and its unresolved Operation (an opening a crash cut off before settlement).
+pub const imported_opening = rsql.Read(.{
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
+        "(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.compaction_trigger,s.output_reservation," ++
+        compaction_writer.instructionsSql("s.session_ref", "s.revision") ++ " IS NOT NULL AS host_compacts," ++
+        "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
+        agents_md_domain.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
+        "(SELECT min(m.admission_id) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
+        "(SELECT max(m.admission_id) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
+        "(SELECT count(*) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
+        "(SELECT count(*) FROM session_admission m JOIN message_skill k ON k.admission_id=m.admission_id WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
+        "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
+        "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt " ++
+        "FROM session s LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
+        "LEFT JOIN model_operation pending ON pending.session_ref=s.session_ref AND pending.resolution_code IS NULL WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct {
+        session: rsql.SessionHead,
+        revision: rsql.Positive,
+        model: Bounded(model_capability.max_model_bytes),
+        codec: provider_name.Codec,
+        compaction_trigger: ?rsql.Positive,
+        output_reservation: ?u64,
+        host_compacts: bool,
+        instructions: u64,
+        agents_md: u64,
+        first_queued: ?rsql.Positive,
+        last_queued: ?rsql.Positive,
+        queued: u64,
+        skills: u64,
+        open_turn: ?rsql.Positive,
+        open_first: ?rsql.Positive,
+        open_cutoff: ?rsql.Positive,
+        unresolved: ?rsql.Positive,
+        unresolved_turn: ?rsql.Positive,
+        unresolved_attempt: ?rsql.Positive,
+    },
+    .cardinality = .optional,
+});
+
+/// Open an imported assistant item's Operation: it takes the Session's queued input into its open
+/// Turn, or into a new one, under `tool_set_id`, the imported records named after its calls.
+/// Null when the Session has neither queued input nor an open Turn to answer.
+pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64) !?Opened {
+    const first = if (facts.open_turn != null) (facts.first_queued orelse facts.open_first.?).get() else (facts.first_queued orelse return null).get();
+    const cutoff = if (facts.last_queued) |last| last.get() else (facts.open_cutoff orelse return error.CorruptStore).get();
+    const model = facts.model.slice();
+    const policy = model_capability.compactionPolicy(model, configuration_domain.compactsWith(facts.codec, facts.host_compacts), if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
+    return try queueOpen(r, &.{
+        .session = facts.session,
+        .turn = if (facts.open_turn) |turn| turn.get() else null,
+        .first_admission = first,
+        .cutoff = cutoff,
+        .bound = facts.queued,
+        .project = true,
+        .skills = facts.skills,
+        .agents_md = facts.agents_md,
+        .instructions = facts.instructions,
+        .operation = .{
+            .revision = facts.revision.get(),
+            .compaction = false,
+            .compaction_trigger = policy.compaction_trigger,
+            .output_reservation = policy.output_reservation,
+            .reasoning_effort = null,
+            .history_floor = null,
+            .history_level = null,
+            .history_dropped = null,
+            .model = model,
+            .shipped_context_window = model_capability.contextWindow(model_catalog.shipped, model),
+            .tool_set_id = tool_set_id,
+            .shipped_output_limit = model_capability.outputLimit(model_catalog.shipped, model),
+        },
+    });
+}
+
 /// One Operation's opening: the Turn it opens or continues, the queued input it binds and projects, and the Operation row.
 pub const Opening = struct {
     session: rsql.SessionHead,
