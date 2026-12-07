@@ -49,15 +49,16 @@ FORMAT_OWNERS = {"src/store/history.zig", "src/store/schema.zig", "src/store/mig
 FORMAT_GENERATED = {"src/store/rsql_table.zig"}
 FORMAT_WRITE = {
     "user_version": re.compile(r"PRAGMA\s+user_version\s*="),
-    "format update": re.compile(r"UPDATE\s+store_meta\s+SET\s+meta_value\s*=(?:(?!WHERE|;).)*?WHERE\s+meta_key\s*=\s*'format'"),
+    "format update": re.compile(r"UPDATE\s+store_meta\s+SET\s+meta_value\s*=(?:(?!WHERE|;).)*?WHERE\s+meta_key\s*=\s*'format'"
+                                r"|UPDATE\s+store\s+SET\s+(?:(?!WHERE|;)[^\"])*?\bformat\s*="),
     "format insert": re.compile(r"(?:INSERT|REPLACE)\s+INTO\s+store_meta\b(?:(?!;).)*?\(\s*'format'\s*,"),
     "drop column": re.compile(r"\bDROP\s+COLUMN\b"),
 }
 FORMAT_RULE = ("only src/store/history.zig, src/store/schema.zig and src/store/migrations.zig write the Store format; build an old format with "
                "history.openAt or history.build (src/store/history.zig)")
 FORMAT_WRITERS = {
-    ("src/store/mysql_dialect_check.zig", "format insert"): 12,
-    ("src/store/mysql_testing.zig", "format update"): 6,
+    ("src/store/mysql_dialect_check.zig", "format insert"): 9,
+    ("src/store/mysql_testing.zig", "format update"): 4,
     ("src/store/sqlite_tests/archive_membership.zig", "format insert"): 1,
     ("src/store/sqlite_tests/archive_membership.zig", "user_version"): 1,
     ("src/store/sqlite_tests/context_window_migration.zig", "format insert"): 1,
@@ -65,8 +66,7 @@ FORMAT_WRITERS = {
     ("src/store/sqlite_tests/migration.zig", "format insert"): 13,
     ("src/store/sqlite_tests/migration.zig", "format update"): 2,
     ("src/store/sqlite_tests/migration.zig", "user_version"): 14,
-    ("src/store/sqlite_tests/schema.zig", "format insert"): 2,
-    ("src/store/sqlite_tests/schema.zig", "format update"): 3,
+    ("src/store/sqlite_tests/schema.zig", "format update"): 2,
     ("src/store/sqlite_tests/schema.zig", "user_version"): 2,
     ("src/store/sqlite_tests/skills_migration.zig", "format insert"): 2,
     ("src/store/sqlite_tests/skills_migration.zig", "user_version"): 2,
@@ -251,6 +251,8 @@ class FormatWriteTest(unittest.TestCase):
         self.assertEqual(format_writes('const s = "PRAGMA user_version={d}";'), {"user_version": 1, "format update": 0, "drop column": 0, "format insert": 0})
         self.assertEqual(format_writes('x("UPDATE store_meta SET meta_value=\'" ++ f ++ "\' WHERE meta_key=\'format\'");'),
                          {"user_version": 0, "format update": 1, "drop column": 0, "format insert": 0})
+        self.assertEqual(format_writes('const s = "UPDATE store SET format={d} WHERE slot=1";'),
+                         {"user_version": 0, "format update": 1, "drop column": 0, "format insert": 0})
         self.assertEqual(format_writes('const s = "ALTER TABLE t DROP COLUMN c";'), {"user_version": 0, "format update": 0, "drop column": 1, "format insert": 0})
         self.assertEqual(format_writes('const s = "PRAGMA user_version=5";'), {"user_version": 1, "format update": 0, "drop column": 0, "format insert": 0})
         self.assertEqual(format_writes('\\\\PRAGMA user_version=5'), {"user_version": 1, "format update": 0, "drop column": 0, "format insert": 0})
@@ -263,7 +265,8 @@ class FormatWriteTest(unittest.TestCase):
         for source in ('// PRAGMA user_version=5', '// \\\\ALTER TABLE t DROP COLUMN c',
                        'const s = "PRAGMA user_version";', 'try pragmaInt(db, "PRAGMA user_version");',
                        'const s = "UPDATE store_meta SET meta_value=\'x\' WHERE meta_key=\'store_id\'";',
-                       'const s = "INSERT INTO store_meta(meta_key,meta_value) VALUES(\'store_id\',\'x\')";'):
+                       'const s = "INSERT INTO store_meta(meta_key,meta_value) VALUES(\'store_id\',\'x\')";',
+                       'const s = "UPDATE store SET store_selector=?1"; const t = "SELECT format FROM store";'):
             self.assertEqual(sum(format_writes(source).values()), 0, source)
         self.assertEqual(format_writes("-- PRAGMA user_version=5\n", ".sql")["user_version"], 0)
 

@@ -54,7 +54,7 @@ fn matchingNamesSql(comptime set_column: []const u8, comptime filter: []const u8
 }
 
 pub fn hostShadowsSql(comptime alias: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM host_tool_set host_s JOIN tool_set_member host_m ON host_m.tool_set_id=host_s.tool_set_id " ++
+    return "EXISTS(SELECT 1 FROM store host_s JOIN tool_set_member host_m ON host_m.tool_set_id=host_s.host_tool_set_id " ++
         "JOIN tool_record host_t ON host_t.tool_record_id=host_m.tool_record_id WHERE host_s.slot=1 AND host_t.name=" ++ alias ++ ".name)";
 }
 
@@ -212,20 +212,14 @@ pub const SaveHostToolSet = struct {
 };
 
 const lookup_tool_set = rsql.Read(.{
-    .sql = "SELECT tool_set_id,EXISTS(SELECT 1 FROM host_tool_set host WHERE host.tool_set_id=tool_set.tool_set_id) AS current FROM tool_set WHERE digest=?1",
+    .sql = "SELECT tool_set_id,EXISTS(SELECT 1 FROM store host WHERE host.host_tool_set_id=tool_set.tool_set_id) AS current FROM tool_set WHERE digest=?1",
     .Args = struct { digest: [32]u8 },
     .Row = struct { tool_set_id: rsql.Positive, current: bool },
     .cardinality = .optional,
 });
 
-const start_host_tool_set = rsql.Write(.{
-    .sql = "INSERT INTO host_tool_set(slot,tool_set_id) SELECT 1,?1 WHERE NOT EXISTS(SELECT 1 FROM host_tool_set)",
-    .Args = struct { set: u64 },
-    .expect = .{ .at_most = 1 },
-});
-
 const update_host_tool_set = rsql.Write(.{
-    .sql = "UPDATE host_tool_set SET tool_set_id=?1 WHERE slot=1",
+    .sql = "UPDATE store SET host_tool_set_id=?1 WHERE slot=1",
     .Args = struct { set: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -235,14 +229,13 @@ pub fn lookupHostToolSet(a: anytype, digest: *const [32]u8, set: *lookup_tool_se
 }
 
 pub fn pointHostToolSet(a: anytype, set_id: u64) void {
-    a.write(start_host_tool_set, .{ .set = set_id });
     a.write(update_host_tool_set, .{ .set = set_id });
 }
 
 const ToolSetHead = struct { tool_set_id: rsql.Positive, member_count: u64 };
 
 const saved_tool_set = rsql.Read(.{
-    .sql = "SELECT host.tool_set_id,tool_set.member_count FROM host_tool_set host JOIN tool_set ON tool_set.tool_set_id=host.tool_set_id",
+    .sql = "SELECT tool_set.tool_set_id,tool_set.member_count FROM store host JOIN tool_set ON tool_set.tool_set_id=host.host_tool_set_id WHERE host.slot=1",
     .Args = struct {},
     .Row = ToolSetHead,
     .cardinality = .optional,

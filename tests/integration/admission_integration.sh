@@ -1026,7 +1026,7 @@ require_test 'format fixture Host crash leaves its Unix socket' -S "$format_sock
 python3 - "$format_store/rui.sqlite3" <<'PY'
 import sqlite3, sys
 database = sqlite3.connect(sys.argv[1])
-database.execute("UPDATE store_meta SET meta_value='future' WHERE meta_key='format'")
+database.execute("UPDATE store SET format=format+1")
 database.commit()
 database.close()
 PY

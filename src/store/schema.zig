@@ -33,7 +33,7 @@ pub const migrations = numbered: {
     break :numbered result;
 };
 
-const mysql_migration_metadata = "UPDATE store_meta SET meta_value='" ++ format_text ++ "' WHERE meta_key='format';\n";
+const mysql_migration_metadata = "UPDATE store SET format=" ++ format_text ++ " WHERE slot=1;\n";
 
 const MysqlMigrations = struct {
     script: [:0]const u8,
@@ -114,7 +114,7 @@ test "SH-8 MySQL schema export emits bootstrap and requested migrations" {
             };
         }
         if (from < schema_version) try expected.writer.print(
-            "UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format';\n",
+            "UPDATE store SET format={d} WHERE slot=1;\n",
             .{schema_version},
         );
         try std.testing.expectEqualStrings(expected.written(), mysqlMigrationFrom(@intCast(from)).?);
@@ -145,51 +145,34 @@ pub const tables = catalog.tables;
 const references = catalog.references;
 pub const indexes = catalog.indexes;
 
-pub const MetaKey = catalog.MetaKey;
-pub const MetaPresence = std.EnumSet(MetaKey);
-
-const MetaSeed = struct {
-    key: MetaKey,
-    value: union(enum) { binding: u8, literal: []const u8, random_id },
-};
-
-pub fn metaSeed(comptime dialect: rsql.Dialect) []const MetaSeed {
-    return comptime blk: {
-        var seed: []const MetaSeed = &.{};
-        for (std.enums.values(MetaKey)) |key| {
-            const value: @FieldType(MetaSeed, "value") = switch (key) {
-                .store_selector => .{ .binding = 1 },
-                .format => .{ .literal = format_text },
-                .store_id => if (dialect == .sqlite) .random_id else .{ .binding = 2 },
-            };
-            seed = seed ++ .{MetaSeed{ .key = key, .value = value }};
-        }
-        break :blk seed;
-    };
-}
-
 pub fn drawStoreId(io: std.Io) [2 * store_id_bytes]u8 {
     var random: [store_id_bytes]u8 = undefined;
     io.random(&random);
     return std.fmt.bytesToHex(random, .lower);
 }
 
-pub fn writeMissingMeta(w: *std.Io.Writer, seen: MetaPresence, id: *const [2 * store_id_bytes]u8, selector: []const u8) !void {
-    for (comptime metaSeed(.mysql)) |entry| {
-        if (seen.contains(entry.key)) continue;
-        const value = switch (entry.value) {
-            .literal => |value| value,
-            .binding => |binding| if (binding == 1) selector else id,
-            .random_id => unreachable,
-        };
-        if (entry.key == .store_selector) {
-            try w.writeAll("INSERT INTO store_meta(meta_key,meta_value) VALUES('store_selector',_utf8mb4 X'");
-            try @import("mysql_literal.zig").writeHex(w, value);
-            try w.writeAll("' COLLATE utf8mb4_0900_bin);");
-            continue;
-        }
-        try w.print("INSERT INTO store_meta(meta_key,meta_value) VALUES('{s}','{s}');", .{ @tagName(entry.key), value });
-    }
+/// The store row's columns a seed writes: its key, format, identity, owner fence and each identity's mark.
+const seeded_columns = blk: {
+    var columns: []const u8 = "slot,format,store_id,store_selector,epoch,commit_seq";
+    for (issued_identities) |issued| columns = columns ++ "," ++ issued.mark();
+    break :blk columns;
+};
+
+/// Each identity's mark at its table's highest row.
+pub const marks_at_rows = blk: {
+    var values: []const u8 = "";
+    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ")";
+    break :blk values;
+};
+
+/// Writes the store row a MySQL Store lacks: a database team creates a Store from the DDL alone and may delete the row
+/// (#2371), so open writes it with this build's format, a new id, the selector and each mark at its table's highest row.
+pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selector: []const u8) !void {
+    try w.writeAll("INSERT INTO store(" ++ seeded_columns ++ ") SELECT 1," ++ format_text ++ ",'");
+    try w.writeAll(id);
+    try w.writeAll("',_utf8mb4 X'");
+    try @import("mysql_literal.zig").writeHex(w, selector);
+    try w.writeAll("' COLLATE utf8mb4_0900_bin,0,0," ++ marks_at_rows ++ ";");
 }
 
 pub const content_chunk_bytes = catalog.content_chunk_bytes;
@@ -199,19 +182,6 @@ pub fn carriesSessions(comptime table: []const u8) bool {
 }
 
 pub const issued_identities = catalog.issued_identities;
-
-/// Writes identity_mark's one row when it is missing, marking each identity at its table's highest row. Each engine's
-/// open runs it, so a new Store, a MySQL Store a database team created from the DDL alone and a Store that the step creating it
-/// gave the table all start from their rows.
-pub const identity_mark_seed = blk: {
-    var columns: []const u8 = "slot";
-    var values: []const u8 = "1";
-    for (issued_identities) |issued| {
-        columns = columns ++ "," ++ issued.column;
-        values = values ++ ",(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ")";
-    }
-    break :blk std.fmt.comptimePrint("INSERT INTO identity_mark({s}) SELECT {s} WHERE NOT EXISTS(SELECT 1 FROM identity_mark WHERE slot=1)", .{ columns, values });
-};
 
 const session_ownership = blk: {
     @setEvalBranchQuota(20_000);
@@ -508,7 +478,6 @@ fn renderedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const 
         for (indexes) |index| result = result ++ .{Object{ .kind = .index, .name = index.name, .sql = createIndex(index) }};
         return result ++ &[_]Object{
             .{ .kind = .table, .name = "corpus_publication", .sql = corpus.publications },
-            .{ .kind = .table, .name = "corpus_checkpoint", .sql = corpus.checkpoint(form == .strict) },
             .{ .kind = .table, .name = "corpus_fts", .sql = corpus.words },
         };
     }
@@ -907,23 +876,15 @@ pub fn digest() u64 {
 const identity_sql = std.fmt.comptimePrint("PRAGMA application_id={d}", .{application_id});
 const version_sql = std.fmt.comptimePrint("PRAGMA user_version={d}", .{schema_version});
 const format_text = std.fmt.comptimePrint("{d}", .{schema_version});
-pub fn sqliteMetaSeedSql() [:0]const u8 {
-    return comptime blk: {
-        var sql: []const u8 = "INSERT INTO store_meta(meta_key,meta_value) VALUES";
-        for (metaSeed(.sqlite), 0..) |entry, index| {
-            sql = sql ++ (if (index == 0) "" else ",") ++ "('" ++ @tagName(entry.key) ++ "',";
-            sql = sql ++ switch (entry.value) {
-                .binding => |slot| std.fmt.comptimePrint("?{d}", .{slot}),
-                .literal => |value| "'" ++ value ++ "'",
-                .random_id => std.fmt.comptimePrint("lower(hex(randomblob({d})))", .{store_id_bytes}),
-            } ++ ")";
-        }
-        break :blk sql ++ "";
-    };
-}
-const store_meta_sql = sqliteMetaSeedSql();
+/// A new SQLite Store's store row: this build's format, a new id, the selector bound as ?1, no rows to mark yet, and an empty search checkpoint.
+pub const store_row_sql: [:0]const u8 = blk: {
+    var marks: []const u8 = "";
+    for (issued_identities) |_| marks = marks ++ ",0";
+    break :blk std.fmt.comptimePrint("INSERT INTO store({s},corpus_generation,corpus_indexed,corpus_initial,corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping) " ++
+        "VALUES(1,{s},lower(hex(randomblob({d}))),?1,0,0{s},lower(hex(randomblob(16))),0,0,0,0,0,0)", .{ seeded_columns, format_text, store_id_bytes, marks });
+};
 pub const store_id_bytes = 16;
-const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_meta_sql, corpus.initialize };
+const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_row_sql };
 
 fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (!table.engines.on(.sqlite)) @compileError("schema: " ++ table.name ++ " is not on SQLite");
@@ -1063,10 +1024,9 @@ pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Fo
     try sqlite.exec(database, "BEGIN EXCLUSIVE");
     errdefer sqlite.rollback(database);
     try sqlite.exec(database, ddlIn(.sqlite, form));
-    try sqlite.exec(database, corpus.initialize);
     try sqlite.exec(database, identity_sql);
     try sqlite.exec(database, version_sql);
-    const statement = try sqlite.prepare(database, store_meta_sql);
+    const statement = try sqlite.prepare(database, store_row_sql);
     defer _ = c.sqlite3_finalize(statement);
     try sqlite.bindText(statement, 1, selector);
     try sqlite.expectDone(statement);
@@ -1096,8 +1056,7 @@ pub noinline fn migrate(io: std.Io, database: *c.sqlite3, selector: []const u8, 
     defer sqlite.exec(database, "PRAGMA foreign_keys=ON;PRAGMA legacy_alter_table=OFF") catch {};
     try sqlite.exec(database, "BEGIN EXCLUSIVE");
     errdefer sqlite.rollback(database);
-    var from_text: [10]u8 = undefined;
-    if (!try metaEquals(database, "format", std.fmt.bufPrint(&from_text, "{d}", .{from}) catch unreachable)) return error.WrongStoreVersion;
+    if (try sqlite.pragmaInt(database, "PRAGMA user_version") != from) return error.WrongStoreVersion;
     for (steps) |step| try applySqliteStep(database, step);
     {
         const violations = try sqlite.prepare(database, "PRAGMA foreign_key_check");
@@ -1109,7 +1068,7 @@ pub noinline fn migrate(io: std.Io, database: *c.sqlite3, selector: []const u8, 
         }
     }
     try sqlite.exec(database, version_sql);
-    try sqlite.exec(database, "UPDATE store_meta SET meta_value='" ++ format_text ++ "' WHERE meta_key='format'");
+    try sqlite.exec(database, "UPDATE store SET format=" ++ format_text ++ " WHERE slot=1");
     try validateCurrent(database, selector, identity_mismatch);
     try sqlite.exec(database, "COMMIT");
 }
@@ -1286,38 +1245,22 @@ fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch
             return validateObjects(database, created_form, true);
         };
     };
-    if (!try metaEquals(database, "format", format_text)) return error.WrongStoreVersion;
-    {
-        const statement = try sqlite.prepare(database, "SELECT meta_value FROM store_meta WHERE meta_key='store_id'");
-        defer _ = c.sqlite3_finalize(statement);
-        if (c.sqlite3_step(statement) != c.SQLITE_ROW) return error.WrongStoreIdentity;
-        if (!validStoreId(try columnText(statement, 0))) return error.WrongStoreIdentity;
-    }
-    {
-        const statement = try sqlite.prepare(database, "SELECT meta_value FROM store_meta WHERE meta_key='store_selector'");
-        defer _ = c.sqlite3_finalize(statement);
-        if (c.sqlite3_step(statement) != c.SQLITE_ROW) return error.WrongStoreIdentity;
-        var stored_selector: Bounded(store_path.max_bytes) = .{};
-        try sqlite.readText(statement, 0, &stored_selector);
-        if (!stored_selector.eql(selector)) {
-            if (identity_mismatch) |out| out.saved_selector = stored_selector;
-            return error.StoreIdentityMismatch;
-        }
+    const statement = try sqlite.prepare(database, "SELECT format,store_id,store_selector FROM store WHERE slot=1");
+    defer _ = c.sqlite3_finalize(statement);
+    if (c.sqlite3_step(statement) != c.SQLITE_ROW) return error.WrongStoreVersion;
+    if (c.sqlite3_column_type(statement, 0) != c.SQLITE_INTEGER or c.sqlite3_column_int64(statement, 0) != schema_version) return error.WrongStoreVersion;
+    if (!validStoreId(try columnText(statement, 1))) return error.WrongStoreIdentity;
+    var stored_selector: Bounded(store_path.max_bytes) = .{};
+    try sqlite.readText(statement, 2, &stored_selector);
+    if (!stored_selector.eql(selector)) {
+        if (identity_mismatch) |out| out.saved_selector = stored_selector;
+        return error.StoreIdentityMismatch;
     }
 }
 
 fn columnText(statement: *c.sqlite3_stmt, column: c_int) ![]const u8 {
     const text = c.sqlite3_column_text(statement, column) orelse return error.OutOfMemory;
     return text[0..@intCast(c.sqlite3_column_bytes(statement, column))];
-}
-
-fn metaEquals(database: *c.sqlite3, comptime key: []const u8, expected: []const u8) !bool {
-    const statement = try sqlite.prepare(database, "SELECT meta_value FROM store_meta WHERE meta_key='" ++ key ++ "'");
-    defer _ = c.sqlite3_finalize(statement);
-    if (c.sqlite3_step(statement) != c.SQLITE_ROW) return false;
-    if (c.sqlite3_column_type(statement, 0) != c.SQLITE_TEXT) return false;
-    const text = c.sqlite3_column_text(statement, 0) orelse return error.OutOfMemory;
-    return std.mem.eql(u8, text[0..@intCast(c.sqlite3_column_bytes(statement, 0))], expected);
 }
 
 const mysql_test_order: Table = .{
@@ -1413,7 +1356,7 @@ test "the schema's MySQL DDL keeps each foreign key once and no SQLite spelling"
 test "each engine's DDL holds only its own tables and columns" {
     const sqlite_ddl = comptime ddl(.sqlite);
     const mysql_ddl = comptime ddl(.mysql);
-    for ([_][]const u8{ "CREATE TABLE store_owner(", "CREATE TABLE content_chunk(" }) |mysql_only| {
+    for ([_][]const u8{"CREATE TABLE content_chunk("}) |mysql_only| {
         try std.testing.expect(std.mem.indexOf(u8, sqlite_ddl, mysql_only) == null);
         try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, mysql_only) != null);
     }
@@ -1702,7 +1645,7 @@ test "schema 74 migration only deletes the saved wire label on SQLite and MySQL"
         try std.testing.expectEqualStrings("DELETE FROM store_meta WHERE meta_key='wire_version'", statements[0]);
     }
     try std.testing.expectEqualStrings("DELETE FROM store_meta WHERE meta_key='wire_version';\n", mysqlMigration(73));
-    try std.testing.expect(std.mem.endsWith(u8, mysqlMigrationFrom(migration_baseline).?, "UPDATE store_meta SET meta_value='" ++ format_text ++ "' WHERE meta_key='format';\n"));
+    try std.testing.expect(std.mem.endsWith(u8, mysqlMigrationFrom(migration_baseline).?, "UPDATE store SET format=" ++ format_text ++ " WHERE slot=1;\n"));
 }
 
 test "schema 72 migration updates only wire metadata on SQLite and MySQL" {
@@ -1871,8 +1814,7 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try std.testing.expectEqual(@as(?u32, null), reopened.begun);
     try std.testing.expect(!reopened.ended);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
-    try std.testing.expect(try metaEquals(database, "format", format_text));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'"));
+    try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "SELECT format FROM store"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_commands EXCEPT SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM core_command)"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM core_command EXCEPT SELECT * FROM original_commands)"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_stops EXCEPT SELECT command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at FROM session_stop)"));
@@ -1953,8 +1895,7 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
     }
     try openExisting(std.testing.io, database, root, null, null);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
-    try std.testing.expect(try metaEquals(database, "format", format_text));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'"));
+    try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "SELECT format FROM store"));
     inline for (.{ "model_output_item", "model_tool_call", "model_output_part", "action_operation", "conversation_entry" }) |name| {
         const columns_read = try sqlite.prepare(database, "SELECT group_concat('\"'||replace(name,'\"','\"\"')||'\"',',') FROM pragma_table_info('original_" ++ name ++ "')");
         defer _ = c.sqlite3_finalize(columns_read);
@@ -2318,6 +2259,30 @@ fn recreatedAfter(later: []const Migration, engine: enum { sqlite, mysql }, name
     return false;
 }
 
+/// Turns a current SQLite Store's store row back into the tables that held it before the step that folds them, so a test
+/// can recreate an older format from a fresh Store.
+pub const unfold_store_row_for_testing = blk: {
+    var marks: []const u8 = "";
+    var mark_columns: []const u8 = "";
+    var mark_values: []const u8 = "";
+    for (issued_identities) |issued| {
+        marks = marks ++ ",\n " ++ issued.column ++ " INTEGER NOT NULL";
+        mark_columns = mark_columns ++ "," ++ issued.column;
+        mark_values = mark_values ++ "," ++ issued.mark();
+    }
+    break :blk "CREATE TABLE store_meta(meta_key TEXT PRIMARY KEY NOT NULL, meta_value TEXT NOT NULL) STRICT;" ++
+        "INSERT INTO store_meta(meta_key,meta_value) SELECT 'format',CAST(format AS TEXT) FROM store UNION ALL SELECT 'store_id',store_id FROM store UNION ALL SELECT 'store_selector',store_selector FROM store;" ++
+        "CREATE TABLE identity_mark(\n slot INTEGER PRIMARY KEY NOT NULL" ++ marks ++ "\n) STRICT;" ++
+        "INSERT INTO identity_mark(slot" ++ mark_columns ++ ") SELECT 1" ++ mark_values ++ " FROM store;" ++
+        "CREATE TABLE host_tool_set(slot INTEGER PRIMARY KEY NOT NULL, tool_set_id INTEGER NOT NULL) STRICT;" ++
+        "INSERT INTO host_tool_set(slot,tool_set_id) SELECT 1,host_tool_set_id FROM store WHERE host_tool_set_id IS NOT NULL;" ++
+        "CREATE TABLE model_catalog_source(slot INTEGER PRIMARY KEY NOT NULL, etag TEXT, generation INTEGER NOT NULL, fetched_at INTEGER NOT NULL) STRICT;" ++
+        "INSERT INTO model_catalog_source(slot,etag,generation,fetched_at) SELECT 1,catalog_etag,catalog_generation,catalog_fetched_at FROM store WHERE catalog_generation IS NOT NULL;" ++
+        "CREATE TABLE corpus_checkpoint(slot INTEGER PRIMARY KEY, generation TEXT NOT NULL, indexed INTEGER NOT NULL, initial INTEGER NOT NULL, field INTEGER NOT NULL, byte_offset INTEGER NOT NULL, chunk INTEGER NOT NULL, skipping INTEGER NOT NULL) STRICT;" ++
+        "INSERT INTO corpus_checkpoint SELECT 1,corpus_generation,corpus_indexed,corpus_initial,corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping FROM store;" ++
+        "DROP TABLE store;";
+};
+
 test "schema 107 migration preserves the SQLite Store's CHECK form" {
     inline for (.{ Form.strict, Form.plain }) |form| {
         var tmp = std.testing.tmpDir(.{});
@@ -2333,7 +2298,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2356,7 +2321,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++ std.fmt.comptimePrint("PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ schema_version - 4, schema_version - 4 }));
+            unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++ std.fmt.comptimePrint("PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ schema_version - 5, schema_version - 5 }));
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000"));
@@ -2766,7 +2731,15 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
             const marker = "TABLE_NAME='";
             const start = std.mem.indexOf(u8, statement, marker) orelse continue;
             const rest = statement[start + marker.len ..];
-            result = result ++ .{rest[0..std.mem.indexOfScalar(u8, rest, '\'').?]};
+            const name = rest[0..std.mem.indexOfScalar(u8, rest, '\'').?];
+            // A table a later step drops is no longer in the strict form.
+            var dropped = false;
+            for (migrations[101 - migration_baseline + 1 ..]) |step| for (step.mysql) |later| {
+                if (!std.mem.startsWith(u8, later, "DROP TABLE ")) continue;
+                var dropped_tables = std.mem.tokenizeAny(u8, later["DROP TABLE ".len..], ", ;\n");
+                while (dropped_tables.next()) |table| dropped = dropped or std.mem.eql(u8, table, name);
+            };
+            if (!dropped) result = result ++ .{name};
         }
         break :blk result;
     };

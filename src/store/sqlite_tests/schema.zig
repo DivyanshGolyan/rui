@@ -88,21 +88,23 @@ test "existing Store strictly validates current format metadata and keeps no wir
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     var storage: Store = undefined;
     try opening.open(&storage, std.testing.io, database, root);
-    try std.testing.expectEqual(@as(u64, schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'", .{}));
+    try std.testing.expectEqual(@as(u64, schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT format FROM store", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM sqlite_schema WHERE name='store_meta'", .{}));
     try storage.close();
     try opening.open(&storage, std.testing.io, database, root);
     try storage.close();
+    const pristine = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, database, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(pristine);
     const Case = struct { sql: [:0]const u8, refusal: anyerror };
     const cases = [_]Case{
-        .{ .sql = std.fmt.comptimePrint("UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{schema_version - 1}), .refusal = error.WrongStoreVersion },
-        .{ .sql = "DELETE FROM store_meta WHERE meta_key='format'", .refusal = error.WrongStoreVersion },
+        .{ .sql = std.fmt.comptimePrint("UPDATE store SET format={d}", .{schema_version - 1}), .refusal = error.WrongStoreVersion },
+        .{ .sql = "DELETE FROM store", .refusal = error.WrongStoreVersion },
     };
     for (cases) |case| {
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = database, .data = pristine });
         var raw: ?*c.sqlite3 = null;
         var path_buffer: [platform.max_database_path_bytes + 1:0]u8 = undefined;
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(try std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{database}, 0), &raw));
-        try sqlite.exec(raw.?, "UPDATE store_meta SET meta_value='" ++ std.fmt.comptimePrint("{d}", .{schema_version}) ++ "' WHERE meta_key='format'");
         try sqlite.exec(raw.?, case.sql);
         _ = c.sqlite3_close(raw);
         const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, database, std.testing.allocator, .unlimited);
@@ -112,11 +114,8 @@ test "existing Store strictly validates current format metadata and keeps no wir
         const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, database, std.testing.allocator, .unlimited);
         defer std.testing.allocator.free(after);
         try std.testing.expectEqualSlices(u8, before, after);
-        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(try std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{database}, 0), &raw));
-        try sqlite.exec(raw.?, "DELETE FROM store_meta WHERE meta_key='format'");
-        try sqlite.exec(raw.?, std.fmt.comptimePrint("INSERT INTO store_meta(meta_key,meta_value) VALUES('format','{d}')", .{schema_version}));
-        _ = c.sqlite3_close(raw);
     }
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = database, .data = pristine });
     try opening.open(&storage, std.testing.io, database, root);
     try storage.close();
 }
@@ -156,13 +155,13 @@ test "SQLite selector mismatch retains migration evidence and rolls back metadat
     {
         const raw = try openRaw(database);
         defer _ = c.sqlite3_close(raw);
-        try sqlite.exec(raw, "UPDATE store_meta SET meta_value='56' WHERE meta_key='format';PRAGMA user_version=56");
+        try sqlite.exec(raw, "UPDATE store SET format=56;PRAGMA user_version=56");
         var evidence: store_schema.IdentityMismatch = .{};
         try std.testing.expectError(error.StoreIdentityMismatch, store_schema.migrate(std.testing.io, raw, "/different/canonical/store", 56, &.{}, &evidence));
         try std.testing.expectEqualStrings(root, evidence.saved_selector.slice());
         try std.testing.expectEqual(@as(u32, 56), try sqlite.pragmaInt(raw, "PRAGMA user_version"));
-        try std.testing.expectEqual(@as(u32, 56), try sqlite.pragmaInt(raw, "SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'"));
-        const selector = try sqlite.prepare(raw, "SELECT meta_value FROM store_meta WHERE meta_key='store_selector'");
+        try std.testing.expectEqual(@as(u32, 56), try sqlite.pragmaInt(raw, "SELECT format FROM store"));
+        const selector = try sqlite.prepare(raw, "SELECT store_selector FROM store");
         defer _ = c.sqlite3_finalize(selector);
         try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(selector));
         var saved: protocol.Bounded(protocol.max_store_bytes) = .{};
@@ -172,22 +171,14 @@ test "SQLite selector mismatch retains migration evidence and rolls back metadat
     try std.testing.expectEqualStrings(&original_id, &try storeId(database));
 }
 
-test "metadata seed preserves exact SQLite bootstrap bytes" {
-    try std.testing.expectEqualStrings(
-        "INSERT INTO store_meta(meta_key,meta_value) VALUES('store_selector',?1),('format','" ++
-            std.fmt.comptimePrint("{d}", .{schema_version}) ++ "'),('store_id',lower(hex(randomblob(16))))",
-        comptime store_schema.sqliteMetaSeedSql(),
-    );
-}
-
 test "SQLite invalid identity metadata is not a selector mismatch" {
     const cases = .{
         .{ "PRAGMA application_id=0", error.WrongStoreIdentity },
-        .{ "DELETE FROM store_meta WHERE meta_key='store_selector'", error.WrongStoreIdentity },
-        .{ "DELETE FROM store_meta WHERE meta_key='store_id'", error.WrongStoreIdentity },
-        .{ "UPDATE store_meta SET meta_value='not-an-id' WHERE meta_key='store_id'", error.WrongStoreIdentity },
-        .{ "UPDATE store_meta SET meta_value=CAST(x'ff' AS TEXT) WHERE meta_key='store_selector'", error.InvalidUtf8 },
-        .{ "UPDATE store_meta SET meta_value=printf('%0493d',0) WHERE meta_key='store_selector'", error.ValueTooLong },
+        .{ "DELETE FROM store", error.WrongStoreVersion },
+        // Tests create strict Stores; a plain one, as production creates, takes these without the CHECKs.
+        .{ "PRAGMA ignore_check_constraints=ON;UPDATE store SET store_id='not-an-id'", error.WrongStoreIdentity },
+        .{ "UPDATE store SET store_selector=CAST(x'ff' AS TEXT)", error.InvalidUtf8 },
+        .{ "PRAGMA ignore_check_constraints=ON;UPDATE store SET store_selector=printf('%0493d',0)", error.ValueTooLong },
     };
     inline for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});
@@ -233,7 +224,7 @@ test "a new Store draws its own Store id, keeps it, and is refused without it" {
     try opening.open(&storage, std.testing.io, first, root);
     try storage.close();
     try std.testing.expectEqualStrings(&id, &try storeId(first));
-    for ([_][:0]const u8{ "UPDATE store_meta SET meta_value=upper(meta_value) WHERE meta_key='store_id'", "DELETE FROM store_meta WHERE meta_key='store_id'" }) |damage| {
+    for ([_][:0]const u8{ "PRAGMA ignore_check_constraints=ON;UPDATE store SET store_id=upper(store_id)", "PRAGMA ignore_check_constraints=ON;UPDATE store SET store_id=''" }) |damage| {
         {
             const raw = try openRaw(first);
             defer _ = c.sqlite3_close(raw);

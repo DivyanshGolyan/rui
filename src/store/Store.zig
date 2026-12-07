@@ -2760,9 +2760,9 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
 pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, forward_id };
 comptime {
     const values = std.enums.values(Identity);
-    if (values.len != store_schema.issued_identities.len) @compileError("Identity and identity_mark's columns differ: a new identity is a Store format step");
+    if (values.len != store_schema.issued_identities.len) @compileError("Identity and the store row's marks differ: a new identity is a Store format step");
     for (values, store_schema.issued_identities) |column, issued| if (!std.mem.eql(u8, @tagName(column), issued.column))
-        @compileError("Identity and identity_mark's columns differ: a new identity is a Store format step");
+        @compileError("Identity and the store row's marks differ: a new identity is a Store format step");
 }
 
 pub const SavedHostToolSet = struct {
@@ -2847,9 +2847,9 @@ pub fn reloadIdentitiesForTesting(self: *Store) !void {
 /// Reads a column's highest row and its mark, the highest identity a committed transaction issued.
 fn IdentityCeiling(comptime column: Identity) type {
     const name = @tagName(column);
+    const issued = store_schema.issued_identities[@backingInt(column)];
     return rsql.Read(.{
-        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT m." ++ name ++ " FROM identity_mark m WHERE m.slot=1) AS mark FROM " ++
-            store_schema.issued_identities[@backingInt(column)].table,
+        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT m." ++ issued.mark() ++ " FROM store m WHERE m.slot=1) AS mark FROM " ++ issued.table,
         .Args = struct {},
         .Row = struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
@@ -2861,8 +2861,8 @@ fn IdentityCeiling(comptime column: Identity) type {
 /// another row's, so a reload starts past the mark as well as past the table.
 pub const IdentityMarks = rsql.Write(.{
     .sql = blk: {
-        var sql: []const u8 = "UPDATE identity_mark SET ";
-        for (std.enums.values(Identity), 1..) |column, slot| sql = sql ++ (if (slot == 1) "" else ",") ++ @tagName(column) ++ std.fmt.comptimePrint("=?{d}", .{slot});
+        var sql: []const u8 = "UPDATE store SET ";
+        for (store_schema.issued_identities, 1..) |issued, slot| sql = sql ++ (if (slot == 1) "" else ",") ++ issued.mark() ++ std.fmt.comptimePrint("=?{d}", .{slot});
         break :blk sql ++ " WHERE slot=1";
     },
     .Args = blk: {
