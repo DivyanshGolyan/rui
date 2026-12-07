@@ -10,7 +10,8 @@ Default and --quick run the same cheap feedback. --full is an opt-in diagnostic
 that adds the CI policy suite, development builds, cross-compilation, all-unit compilation and
 reachable live MySQL checks. UID-global Upgrade stays hosted.
 Generation runs only for the emitter's input closure or generated wire inputs.
-The hook reuses a passing receipt for the same tree and merge base.
+The hook reuses a passing receipt for the same tree and merge base. A push whose
+only new commit merges main checks only the paths that merge resolved.
 Receipts describe local feedback only. Hosted acceptance is never evaluated
 here, and cached output retains every recorded CI deferral.
 
@@ -529,6 +530,20 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
+def merge_only_paths(remote_heads, base_ref):
+    """When the push's one new commit merges `base_ref` into the branch's pushed head: the paths that merge wrote
+    itself (its conflict resolutions), which differ from both parents. The branch's own commits passed this hook
+    on their earlier push, and CI judges the combination with main. None for any other push."""
+    parents = git("rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+    if len(parents) != 2 or parents[0] not in remote_heads:
+        return None
+    if subprocess.run(["git", "merge-base", "--is-ancestor", parents[1], base_ref], cwd=ROOT).returncode:
+        return None
+    ours = set(git("diff", "--name-only", parents[0], "HEAD").splitlines())
+    theirs = set(git("diff", "--name-only", parents[1], "HEAD").splitlines())
+    return sorted(ours & theirs)
+
+
 def receipt_path():
     return Path(git("rev-parse", "--path-format=absolute", "--git-path", RECEIPT))
 
@@ -556,7 +571,9 @@ def receipt_covers(receipt, pushes):
     return bool(ran) and all(result.get("exit") == 0 for result in ran)
 
 
-def run(planned, mode, base, red=None):
+def run(planned, mode, base, red=None, reusable=True):
+    """reusable=False (a merge-scoped run) writes a receipt that covers no later push, since it judged only the
+    merge's own paths."""
     before = clean_tree()
     results = []
     for name, command in planned:
@@ -567,10 +584,10 @@ def run(planned, mode, base, red=None):
         print(f"== {name}: {' '.join(command)}", flush=True)
         code = subprocess.run(command, cwd=ROOT).returncode
         results.append({"name": name, "command": command, "exit": code})
-    tree = before if clean_tree() == before else None
+    tree = before if clean_tree() == before and reusable else None
     path = receipt_path()
     path.write_text(json.dumps({"tree": tree, "base": base, "mode": mode, "scope": "local-feedback", "red": red, "results": results}, indent=2) + "\n")
-    if tree is None:
+    if tree is None and reusable:
         print(f"The working tree differs from HEAD, so {path} matches no push.")
     return results
 
@@ -690,7 +707,11 @@ def main():
         if refusal := other_checkout([git("rev-parse", sha + "^{commit}") for sha in pushed], git("rev-parse", "HEAD")):
             raise SystemExit(refusal)
     base = git("merge-base", "HEAD", args.base)
-    paths, _ = changed_paths(base, "HEAD")
+    merged = merge_only_paths(set(os.environ.get(REMOTE_REFS, "").split()[1::2]), args.base) if pushed else None
+    if merged is not None:
+        print(f"prepush: this push only merges {args.base}; checking the {len(merged)} paths the merge itself resolved.",
+              flush=True)
+    paths = merged if merged is not None else changed_paths(base, "HEAD")[0]
     planned = list(checks(paths, available, base, mode,
                           mode == "full" and mysql_reachable(os.environ))) + red_checks
     if args.plan:
@@ -699,7 +720,7 @@ def main():
             for name, command in planned]}, indent=2))
         raise SystemExit(0)
     print("Local feedback only. Hosted acceptance is not evaluated.", flush=True)
-    results = run(planned, mode, base, red)
+    results = run(planned, mode, base, red, reusable=merged is None)
     failed = [result["name"] for result in results if result.get("exit")]
     print(json.dumps({"failed": failed, "skipped": [result["name"] for result in results if "skipped" in result]}))
     raise SystemExit(1 if failed else 0)

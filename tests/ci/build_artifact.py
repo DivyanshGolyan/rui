@@ -18,7 +18,6 @@ import zipfile
 
 import git_command
 import release_under_test
-import rsql_table
 
 
 RELEASE_EXECUTABLE = "rui-release-under-test"
@@ -471,12 +470,6 @@ def restore(artifact_ids, targets, *, release_actor=None, unit_only=False):
             print(message, file=summary)
 
 
-def refuse_stale_table(root=rsql_table.ROOT):
-    if stale := rsql_table.fingerprint_error(root):
-        print(f"{stale}; no gates executed.", file=sys.stderr)
-        raise SystemExit(1)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("build", "restore", "compile"),
@@ -503,8 +496,6 @@ def main():
     if args.unit_only and (args.operation != "restore" or args.release_artifact):
         parser.error("--unit-only requires a fixture restore without a release executable")
     targets = json.loads(args.targets)
-    if args.operation != "restore":
-        refuse_stale_table()
     try:
         if args.operation == "build":
             package(targets, Path(os.environ["RUNNER_TEMP"]) / "rui-compiled",

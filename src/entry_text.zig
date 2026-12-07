@@ -14,7 +14,7 @@ const skipped = .{
     .{ "ApprovalRequested", "description" },
 };
 
-const Leaf = enum { integer, flag, tag, quoted, presentation, hosted, report, body };
+const Leaf = enum { integer, flag, tag, quoted, presentation, hosted, report, tool_set, body };
 
 fn leaf(comptime Owner: type, comptime name: []const u8, comptime T: type) Leaf {
     const Base = switch (@typeInfo(T)) {
@@ -34,6 +34,8 @@ fn leaf(comptime Owner: type, comptime name: []const u8, comptime T: type) Leaf 
             .hosted
         else if (Base == failure_report.Report)
             .report
+        else if (Base == facts.Item.ToolSet)
+            .tool_set
         else if (Base == content_value.Reference or Base == activity_read.ProposalFieldReference)
             .body
         else
@@ -99,6 +101,7 @@ fn writeField(out: *std.Io.Writer, comptime Owner: type, comptime name: []const 
             try out.print(" {s}=", .{name});
             try std.json.Stringify.value(present.joined(&line), .{}, out);
         },
+        .tool_set => try out.print(" {s}.count={d}", .{ name, present.count }),
         .body => {},
     }
 }
@@ -188,6 +191,7 @@ test "INS-14 entry text prints every fact of every Activity row" {
                 .presentation => " code=",
                 .hosted => " action.kind=",
                 .report => " report=",
+                .tool_set => std.fmt.bufPrint(&needle, " {s}.count=", .{name}) catch unreachable,
                 else => std.fmt.bufPrint(&needle, " {s}=", .{name}) catch unreachable,
             };
             if (std.mem.indexOf(u8, text, expected) == null) {

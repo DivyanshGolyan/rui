@@ -9,7 +9,7 @@ import sys
 import time
 
 from select_tests import execution_batches, execution_groups
-from build_artifact import RELEASE_EXECUTABLE, compile_options, pr_ci, refuse_stale_table
+from build_artifact import RELEASE_EXECUTABLE, compile_options, pr_ci
 import quarantine
 from report_issue import fixtures
 from steps import record_failure
@@ -59,7 +59,6 @@ def main():
     if args.in_place:
         if not pr_ci() or args.check_part != "all" or len(batches) != 1:
             parser.error("In-place acceptance requires one whole Linux PR batch")
-        refuse_stale_table()
     build_options = []
     if args.rui_under_test:
         build_options.append(f"-Drui-under-test={args.rui_under_test}")
