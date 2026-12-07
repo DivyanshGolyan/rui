@@ -114,7 +114,7 @@ app_input: InputArea = undefined,
 /// The draft images' thumbnails the composer draws this frame.
 thumbnails_shown: composer_thumbnails.Shown = @splat(null),
 /// The place of the draft image opened big, while one is.
-viewing: ?usize = null,
+viewer: image_viewer.Viewer = .{},
 image_view: @import("ImageViewer.zig") = .{},
 app_screen: AppScreen.Session = undefined,
 app_preview: DocumentView = undefined,
@@ -1103,7 +1103,7 @@ pub fn keyOwner(self: *Self) Root.Keys {
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
-    if (image_viewer.shown(self.viewing, self.input.images().len)) |at| return self.viewerKey(ctx, event, at);
+    if (self.viewer.shown(self.input.images().len) != null) return self.viewerKey(ctx, event);
     const quote_held = self.app_content.cancelQuote();
     if (quote_held) ctx.redraw = true;
     const input: session_keys.Input = .{
@@ -1306,7 +1306,7 @@ fn pasteLocalImage(self: *Self) !void {
 fn attachImage(self: *Self, bytes: []u8) !void {
     defer std.heap.page_allocator.free(bytes);
     // A paste never opens the viewer: a place left from images since removed is gone before the count grows again.
-    self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
+    self.viewer.settle(self.input.images().len);
     const attachment = Input.Image.validate(bytes) catch {
         self.notice.update(.{ .post = Say.attention("Clipboard image is invalid or too large") });
         return;
@@ -1396,14 +1396,14 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.notice.update(.withdraw);
     self.input.dropImage(index);
-    self.viewing = null;
+    _ = self.viewer.update(self.input.images().len, .close);
     ctx.consumeAndRedraw();
 }
 
 /// A click on a tile's image opens it big.
 fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.viewing = index;
+    _ = self.viewer.update(self.input.images().len, .{ .open = index });
     ctx.consumeAndRedraw();
 }
 
@@ -1411,13 +1411,13 @@ fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
 fn imageCover(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
     const held = self.input.images().len;
-    const at = image_viewer.shown(self.viewing, held) orelse return null;
+    const at = self.viewer.shown(held) orelse return null;
     self.image_view.present(.{ .image = if (at < self.thumbnails_shown.len) self.thumbnails_shown[at] else null, .at = at, .count = held, .caps = self.app_hooks.caps.* });
     return self.image_view.widget();
 }
 
 /// While an image is open its keys move between the held images, remove the shown one or close; every other key waits.
-fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: usize) void {
+fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event) void {
     ctx.consumeEvent();
     const press = switch (event) {
         .key_press => |press| press,
@@ -1430,12 +1430,10 @@ fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: usize)
         vaxis.Key.escape => .close,
         else => return,
     };
-    const outcome = image_viewer.step(at, self.input.images().len, key);
-    if (outcome.removed) |index| {
+    if (self.viewer.update(self.input.images().len, .{ .key = key })) |index| {
         self.notice.update(.withdraw);
         self.input.dropImage(index);
     }
-    self.viewing = outcome.shown;
     ctx.redraw = true;
 }
 
@@ -1555,7 +1553,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
     // A place the draft no longer holds closes the viewer for good, so a later paste cannot reopen it without a click.
-    self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
+    self.viewer.settle(self.input.images().len);
     self.app_input.composer.present(.{
         .caps = caps,
         .images = self.input.images().len,
@@ -2250,7 +2248,7 @@ test "a draft holding fewer, as many or more images than get thumbnails draws, a
         _ = try held.shown();
         try imageOpened(&held.self, &ctx, count - 1);
         try std.testing.expect((try rowWith(held, "Image")) != null);
-        try std.testing.expectEqual(@as(?usize, count - 1), held.self.viewing);
+        try std.testing.expectEqual(@as(?usize, count - 1), held.self.viewer.at);
     }
 }
 
@@ -2264,21 +2262,21 @@ test "an opened draft image takes the viewer's keys, and a place left by removal
     try imageOpened(&held.self, &ctx, 1);
     // Right moves on and stops at the end; typing waits; backspace removes the shown image and shows the one before it.
     try held.keys("\x1b[C\x1b[Cx");
-    try std.testing.expectEqual(@as(?usize, 2), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, 2), held.self.viewer.at);
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
     try held.keys("\x7f");
     try std.testing.expectEqual(2, held.self.input.images().len);
-    try std.testing.expectEqual(@as(?usize, 1), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, 1), held.self.viewer.at);
     try held.keys("\x1b");
-    try std.testing.expectEqual(@as(?usize, null), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, null), held.self.viewer.at);
     try held.keys("y");
     try std.testing.expectEqualStrings("y", held.self.input.composition().bytes);
     // Removing the images from their tiles while a place is stored, then pasting again, leaves the viewer closed.
-    held.self.viewing = 1;
+    held.self.viewer.at = 1;
     try imageRemoved(&held.self, &ctx, 1);
     try imageRemoved(&held.self, &ctx, 0);
     for (0..2) |_| try held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
-    try std.testing.expectEqual(@as(?usize, null), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, null), held.self.viewer.at);
     try held.keys("z");
     try std.testing.expectEqualStrings("yz", held.self.input.composition().bytes);
 }
