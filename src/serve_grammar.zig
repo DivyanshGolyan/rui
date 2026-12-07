@@ -30,15 +30,18 @@ pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !Runni
         if (std.mem.eql(u8, option.name, settings_handoff.input_option)) continue;
         if (option.hidden and parsed.hasNamed(option.name)) restartable = false;
     }
-    var assignments: std.ArrayList([]const u8) = .empty;
-    for (parsed.all("set")) |assignment| {
-        const leaf_path = assignment[0 .. std.mem.indexOfScalar(u8, assignment, '=') orelse assignment.len];
-        if (host_settings.knows(leaf_path)) try assignments.append(arena, assignment);
+    const given = parsed.all("set");
+    const assignments = try arena.alloc([]const u8, given.len);
+    var kept: usize = 0;
+    for (given) |assignment| {
+        if (!host_settings.knows(assignment[0 .. std.mem.indexOfScalar(u8, assignment, '=') orelse assignment.len])) continue;
+        assignments[kept] = assignment;
+        kept += 1;
     }
     return .{
         .dir = parsed.get("store"),
         .settings_file = parsed.get("settings"),
-        .assignments = assignments.items,
+        .assignments = assignments[0..kept],
         .restartable = restartable,
     };
 }
