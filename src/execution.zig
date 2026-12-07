@@ -3,7 +3,7 @@ const attempt = @import("attempt.zig");
 const model_timing = @import("model_timing.zig");
 const failure_class = @import("failure_class.zig");
 const transport_policy = @import("transport_policy.zig");
-const Reserved = @import("os/reserved.zig").Reserved;
+const Reserved = @import("os").reserved.Reserved;
 
 const CaptureFailure = transport_policy.CaptureFailure;
 const TransferOutcome = transport_policy.TransferOutcome;

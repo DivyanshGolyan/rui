@@ -8,6 +8,9 @@ pub const scan_interval_ns = reading.scan_interval_ns;
 
 pub const Prefetch = enum { allow_margin, defer_margin };
 
+/// Who paces the open chat's scans: itself, host_link, or a read host_link owes it now.
+pub const Pacing = enum { own, linked, owed };
+
 pub const Read = enum {
     opening,
     scan,
@@ -127,6 +130,66 @@ pub fn Policy(comptime Cursor: type) type {
             }
         };
 
+        /// Where the chat's scans stand and when the next one is due.
+        pub const Pace = struct {
+            cycle: Cycle = .{},
+            next_ns: i96 = 0,
+
+            pub const Event = union(enum) {
+                /// Scan at the next chance.
+                poll_now,
+                /// Scan no more until something asks: the chat has nothing to read.
+                hold,
+                /// A scan landed at this cursor; the next waits its interval unless a status is owed.
+                landed: struct { asked: Page, position: u64, ordinal: ?u64, end: ?u64, now_ns: i96, status_owed: bool },
+            };
+
+            pub fn update(self: *Pace, event: Event) void {
+                switch (event) {
+                    .poll_now => self.next_ns = 0,
+                    .hold => self.next_ns = std.math.maxInt(i96),
+                    .landed => |landed| {
+                        const cursor: ?Cursor = if (landed.position != 0) .{ .position = landed.position, .ordinal = landed.ordinal orelse std.math.maxInt(u64) } else null;
+                        self.cycle = self.cycle.landed(landed.asked, cursor, landed.end);
+                        self.next_ns = scanDue(landed.now_ns, landed.status_owed);
+                    },
+                }
+            }
+
+            /// When the next scan is due. An unfinished catch-up sweep goes on the chat's own pace.
+            /// Otherwise a read host_link owes is due at once, and while host_link reads this chat it
+            /// paces the polls, so only a scan asked for now goes on the chat's own; when no Overview
+            /// links the chat, or the link cannot read, the chat polls on its own schedule.
+            pub fn due(self: Pace, pacing: Pacing) i96 {
+                if (self.cycle.catchup != null) return self.next_ns;
+                return switch (pacing) {
+                    .owed => 0,
+                    .linked => if (self.next_ns == 0) 0 else std.math.maxInt(i96),
+                    .own => self.next_ns,
+                };
+            }
+
+            /// The scan cycle the feed policy plans the next scan from.
+            pub fn scanCycle(self: Pace) Cycle {
+                return self.cycle;
+            }
+
+            /// Whether a catch-up sweep the last scan left unfinished still runs.
+            pub fn sweeping(self: Pace) bool {
+                return self.cycle.catchup != null;
+            }
+
+            /// The cursor the next scan reads from: the last landed row, and a sweep's frozen end.
+            pub fn at(self: Pace) struct { position: u64, ordinal: ?u64, end: ?u64 } {
+                const cursor = self.cycle.cursor;
+                return .{
+                    .position = if (cursor) |landed| landed.position else 0,
+                    .ordinal = if (cursor) |landed| if (landed.ordinal == std.math.maxInt(u64)) null else landed.ordinal else null,
+                    .end = if (self.cycle.catchup) |sweep| sweep.end else null,
+                };
+            }
+        };
+
         pub fn isNew(page: Page, key: Cursor) bool {
             return page.novelty_after == null or key.order(page.novelty_after.?) == .gt;
         }
@@ -171,6 +234,64 @@ pub fn Policy(comptime Cursor: type) type {
 
         pub fn applyScan(window_high: ?Cursor, scan_start: ?Cursor, replace_from: ?Cursor, window_provisional: ?Cursor, rows: usize) Scan {
             return .{ .rows = if (forwardAttaches(scan_start, replace_from, window_high, window_provisional)) .append else .{ .count_only = rows } };
+        }
+
+        /// The window a landed page meets: its edges and first provisional row when the page lands.
+        pub const Window = struct { low: ?Cursor, high: ?Cursor, provisional: ?Cursor };
+
+        /// How a landed page goes into the window, decided before any row is inserted.
+        pub const Stage = struct {
+            /// What the window drops before the rows go in; a reveal also decides row order and settle.
+            start: union(enum) { append, opening, replace_from: Cursor, reveal: Reveal },
+            backward: bool,
+
+            pub const Reveal = struct {
+                key: Cursor,
+                /// The revealed row's index in the page, inserted first so the rows around it grow outward.
+                target: usize,
+                /// The page began at the start of the feed.
+                first_page: bool,
+            };
+
+            pub fn revealed(self: Stage) ?Cursor {
+                return if (self.start == .reveal) self.start.reveal.key else null;
+            }
+
+            /// The page row to insert at `step`, and whether it goes above the rows already in.
+            pub fn row(self: Stage, step: usize, len: usize) struct { index: usize, prepend: bool } {
+                if (self.start == .reveal) {
+                    const target = self.start.reveal.target;
+                    if (step == 0) return .{ .index = target, .prepend = false };
+                    if (step <= target) return .{ .index = target - step, .prepend = true };
+                    return .{ .index = step, .prepend = false };
+                }
+                return if (self.backward) .{ .index = len - step - 1, .prepend = true } else .{ .index = step, .prepend = false };
+            }
+        };
+
+        pub const Landing = union(enum) {
+            /// The window moved past the page's edge, so the page is stale.
+            stale,
+            /// A scan that no longer attaches: only its new rows are counted.
+            count_only,
+            stage: Stage,
+        };
+
+        /// Decides how a landed page meets the window. `rows` are the page's rows in page order, each with a `key`.
+        pub fn land(read: Read, page: Page, reveal: ?Cursor, window: Window, rows: anytype) error{ActivityTargetMissing}!Landing {
+            const edge = if (read == .fill_above) window.low else window.high;
+            if (reveal == null and !applies(read, page.started_from, page.replace_from, edge, window.provisional)) return .stale;
+            if (read == .scan and applyScan(window.high, page.started_from, page.replace_from, window.provisional, 0).rows == .count_only) return .count_only;
+            const backward = page.direction == .backward;
+            if (reveal) |key| {
+                for (rows, 0..) |each, index| if (each.key.order(key) == .eq)
+                    return .{ .stage = .{ .start = .{ .reveal = .{ .key = key, .target = index, .first_page = page.started_from == null } }, .backward = backward } };
+                return error.ActivityTargetMissing;
+            }
+            return .{ .stage = .{
+                .start = if (read == .opening) .opening else if (page.replace_from != null and !page.continuing and read != .fill_above) .{ .replace_from = page.replace_from.? } else .append,
+                .backward = backward,
+            } };
         }
     };
 }
@@ -496,6 +617,50 @@ test "feed_reads scan cycle keeps novelty independent of replay pagination" {
     }
 }
 
+test "feed_reads paces the chat's scans: polled, held, landed, and who paces them" {
+    const Key = struct { position: u64, ordinal: u64 = 0 };
+    const P = Policy(Key);
+    const max = std.math.maxInt(i96);
+    const all: P.Page = .{ .direction = .forward, .kinds = .all, .started_from = null, .from = null };
+    const visible: P.Page = .{ .direction = .backward, .kinds = .visible, .started_from = null, .from = null };
+    const Landed = @FieldType(P.Pace.Event, "landed");
+    const Case = struct {
+        events: []const P.Pace.Event,
+        next_ns: i96,
+        due: [3]i96, // own, linked, owed
+        at: struct { position: u64, ordinal: ?u64, end: ?u64 } = .{ .position = 0, .ordinal = null, .end = null },
+    };
+    const landed = struct {
+        fn at(page: P.Page, position: u64, ordinal: ?u64, end: ?u64, status_owed: bool) P.Pace.Event {
+            return .{ .landed = Landed{ .asked = page, .position = position, .ordinal = ordinal, .end = end, .now_ns = 10, .status_owed = status_owed } };
+        }
+    }.at;
+    const cases = [_]Case{
+        .{ .events = &.{}, .next_ns = 0, .due = .{ 0, 0, 0 } },
+        .{ .events = &.{.hold}, .next_ns = max, .due = .{ max, max, 0 } },
+        .{ .events = &.{ .hold, .poll_now }, .next_ns = 0, .due = .{ 0, 0, 0 } },
+        .{ .events = &.{landed(all, 7, 2, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{landed(all, 7, 2, null, true)}, .next_ns = scanDue(10, true), .due = .{ scanDue(10, true), if (scanDue(10, true) == 0) 0 else max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+        .{ .events = &.{landed(all, 7, null, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = null, .end = null } },
+        .{ .events = &.{landed(all, 0, 3, null, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 } },
+        .{ .events = &.{landed(all, 7, 2, 20, false)}, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), scanDue(10, false), scanDue(10, false) }, .at = .{ .position = 7, .ordinal = 2, .end = 20 } },
+        .{ .events = &.{ landed(all, 7, 2, 20, false), landed(all, 9, 1, null, false) }, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 9, .ordinal = 1, .end = null } },
+        .{ .events = &.{ landed(all, 7, 2, null, false), landed(visible, 40, 1, 50, false) }, .next_ns = scanDue(10, false), .due = .{ scanDue(10, false), max, 0 }, .at = .{ .position = 7, .ordinal = 2, .end = null } },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var pace: P.Pace = .{};
+        for (case.events) |event| pace.update(event);
+        try std.testing.expectEqual(case.next_ns, pace.next_ns);
+        for ([_]Pacing{ .own, .linked, .owed }, case.due) |pacing, due| try std.testing.expectEqual(due, pace.due(pacing));
+        try std.testing.expectEqual(case.at.end != null, pace.sweeping());
+        const at = pace.at();
+        try std.testing.expectEqual(case.at.position, at.position);
+        try std.testing.expectEqual(case.at.ordinal, at.ordinal);
+        try std.testing.expectEqual(case.at.end, at.end);
+    }
+}
+
 test "feed_reads failed fills wait for edge intent without starving live scans or approval" {
     const Key = struct { position: u64, ordinal: u64 = 0 };
     const P = Policy(Key);
@@ -545,5 +710,70 @@ test "feed_reads failed fills wait for edge intent without starving live scans o
         state.fills = state.fills.observe(state);
         try std.testing.expect(state.fills.blocked == null);
         try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
+    }
+}
+
+test "feed_reads lands a page: stale or counted pages stay out, and staging names its start, row order and direction" {
+    const Key = struct {
+        position: u64,
+        pub fn order(a: @This(), b: @This()) std.math.Order {
+            return std.math.order(a.position, b.position);
+        }
+    };
+    const P = Policy(Key);
+    const Row = struct { key: Key };
+    const rows = [_]Row{ .{ .key = .{ .position = 10 } }, .{ .key = .{ .position = 20 } }, .{ .key = .{ .position = 30 } } };
+    const window: P.Window = .{ .low = .{ .position = 5 }, .high = .{ .position = 8 }, .provisional = null };
+    const provisional: P.Window = .{ .low = window.low, .high = window.high, .provisional = .{ .position = 7 } };
+    const moved: P.Window = .{ .low = .{ .position = 4 }, .high = .{ .position = 9 }, .provisional = null };
+    const forward: P.Page = .{ .direction = .forward, .kinds = .all, .started_from = window.high, .from = window.high };
+    const backward: P.Page = .{ .direction = .backward, .kinds = .visible, .started_from = window.low, .from = window.low };
+    const opening: P.Page = .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null };
+    var replacing = forward;
+    replacing.replace_from = .{ .position = 7 };
+    var continuing = replacing;
+    continuing.continuing = true;
+    var backward_replacing = backward;
+    backward_replacing.replace_from = .{ .position = 7 };
+    var opening_replacing = opening;
+    opening_replacing.replace_from = .{ .position = 7 };
+    const middle: Key = .{ .position = 20 };
+
+    // A fill whose edge moved is stale unless it reveals; a scan whose start moved only counts its rows, reveal or not.
+    try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_below, forward, null, moved, &rows));
+    try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_above, backward, null, moved, &rows));
+    try std.testing.expectEqual(P.Landing.count_only, try P.land(.scan, forward, null, moved, &rows));
+    try std.testing.expectEqual(P.Landing.count_only, try P.land(.scan, forward, middle, moved, &rows));
+    try std.testing.expect(try P.land(.fill_below, forward, middle, moved, &rows) == .stage);
+    try std.testing.expect(try P.land(.fill_above, backward, middle, moved, &rows) == .stage);
+    try std.testing.expectError(error.ActivityTargetMissing, P.land(.fill_below, forward, .{ .position = 25 }, window, &rows));
+
+    const Start = @FieldType(P.Stage, "start");
+    const Case = struct { Read, P.Page, ?Key, P.Window, Start, bool, [3]usize, [3]bool };
+    for ([_]Case{
+        .{ .fill_below, forward, null, window, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .fill_below, replacing, null, provisional, .{ .replace_from = .{ .position = 7 } }, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .fill_below, continuing, null, provisional, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .fill_above, backward, null, window, .append, true, .{ 2, 1, 0 }, .{ true, true, true } },
+        .{ .fill_above, backward_replacing, null, provisional, .append, true, .{ 2, 1, 0 }, .{ true, true, true } },
+        .{ .opening, opening, null, window, .opening, true, .{ 2, 1, 0 }, .{ true, true, true } },
+        .{ .opening, opening_replacing, null, provisional, .opening, true, .{ 2, 1, 0 }, .{ true, true, true } },
+        .{ .scan, replacing, null, provisional, .{ .replace_from = .{ .position = 7 } }, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .scan, continuing, null, provisional, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .fill_below, forward, middle, window, .{ .reveal = .{ .key = middle, .target = 1, .first_page = false } }, false, .{ 1, 0, 2 }, .{ false, true, false } },
+        .{ .fill_below, opening, .{ .position = 30 }, window, .{ .reveal = .{ .key = .{ .position = 30 }, .target = 2, .first_page = true } }, true, .{ 2, 1, 0 }, .{ false, true, true } },
+        .{ .fill_above, backward, .{ .position = 10 }, window, .{ .reveal = .{ .key = .{ .position = 10 }, .target = 0, .first_page = false } }, true, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .opening, opening_replacing, middle, provisional, .{ .reveal = .{ .key = middle, .target = 1, .first_page = true } }, true, .{ 1, 0, 2 }, .{ false, true, false } },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("landing case {d}\n", .{index});
+        const stage = (try P.land(case[0], case[1], case[2], case[3], &rows)).stage;
+        try std.testing.expectEqualDeep(case[4], stage.start);
+        try std.testing.expectEqual(case[5], stage.backward);
+        try std.testing.expectEqual(case[2], stage.revealed());
+        for (0..rows.len) |step| {
+            const at = stage.row(step, rows.len);
+            try std.testing.expectEqual(case[6][step], at.index);
+            try std.testing.expectEqual(case[7][step], at.prepend);
+        }
     }
 }

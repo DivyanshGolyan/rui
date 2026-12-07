@@ -41,6 +41,12 @@ pub fn writeCall(writer: *std.Io.Writer, server: Server, client: Client, id: u64
     try body.write(writer);
 }
 
+pub fn writeTask(writer: *std.Io.Writer, server: Server, client: Client, id: u64, method: message.Task.Method, task_id: []const u8) Error!void {
+    const body: message.Task = .{ .client = client, .id = id, .method = method, .task_id = task_id };
+    try writeHead(writer, server, method.name(), null, null, body.length());
+    try body.write(writer);
+}
+
 pub fn length(comptime write: anytype, args: anytype) Error!usize {
     var counter: std.Io.Writer.Discarding = .init(&.{});
     try @call(.auto, write, .{&counter.writer} ++ args);
@@ -160,6 +166,22 @@ test "EXR-77 a subscriptions/listen request asks for tool list changes with the 
         "Authorization: Bearer secret-token\r\n" ++
         std.fmt.comptimePrint("Content-Length: {d}\r\n", .{body.len}) ++ "Connection: close\r\n\r\n", body, writer.buffered());
     try std.testing.expectEqual(writer.buffered().len, try length(writeListen, .{ test_server, test_client, @as(u64, 1) }));
+}
+
+test "a tasks/get request carries the method header and the task id" {
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeTask(&writer, test_server, test_client, 6, .get, "t-1");
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tasks/get\",\"params\":{\"_meta\":{" ++
+        "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
+        "\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}," ++
+        "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}},\"taskId\":\"t-1\"}}";
+    try expectRequest("POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n" ++
+        "Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n" ++
+        "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tasks/get\r\n" ++
+        "Authorization: Bearer secret-token\r\n" ++
+        std.fmt.comptimePrint("Content-Length: {d}\r\n", .{body.len}) ++ "Connection: close\r\n\r\n", body, writer.buffered());
+    try std.testing.expectEqual(writer.buffered().len, try length(writeTask, .{ test_server, test_client, @as(u64, 6), message.Task.Method.get, @as([]const u8, "t-1") }));
 }
 
 test "a token that cannot be a header value is refused" {

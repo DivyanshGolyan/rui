@@ -31,6 +31,7 @@ pub const State = struct {
     connection: wire.Connection,
     testing_shape: if (is_test) QueryShape else void = if (is_test) .{} else {},
     served: *const provider_route.Served = &unserved,
+    pauses: *const @import("../../connection_pause.zig").Pauses = &@import("../../connection_pause.zig").none,
     epoch: u64 = 0,
     commit_seq: u64 = 0,
     changes: i64 = 0,
@@ -335,7 +336,7 @@ pub fn noteIdentityPass(self: *Mysql) void {
 
 pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
     try self.check();
-    const n = try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served });
+    const n = try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
     if (self.state.long_query) return false;
     const reserved: usize = if (comptime S.kind == .write and S.guarded) guard_bytes else 0;
     return self.state.connection.batchLen() == 0 or n + 1 + reserved <= self.state.connection.batchRoom();
@@ -366,7 +367,7 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
         }
     }
     try self.appendControls();
-    const bound: literal.Bound = .{ .now = now, .served = self.state.served };
+    const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
     const n = try literal.length(S.mysql, S.Args, args, bound);
     if (n + 1 > self.state.connection.batchRoom()) {
         if (self.state.connection.batchLen() != 0) {
