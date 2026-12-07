@@ -1999,6 +1999,15 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     meter.start();
     try std.testing.expectEqual(@as(usize, 1), try storage.readServerTasks(0, &open));
     try meter.stop(.readServerTasks);
+    var import_command = try completeConfiguration("budget-import", "", workspace, "model-a");
+    const imported = try replies.keep(storage.configure(&import_command, .{}));
+    const source: @import("domain/history_import.zig").Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "budget/conversation" };
+    meter.start();
+    const begun = try replies.keep(storage.beginHistoryImport(imported.accepted.session.slice(), source, 1, .{}));
+    try meter.stop(.beginHistoryImport);
+    meter.start();
+    _ = try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 0, .{}));
+    try meter.stop(.sealHistoryImport);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);
     try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);
