@@ -165,7 +165,7 @@ pub fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
     return "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation);
 }
 
-fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []const u8, comptime selected: []const u8) []const u8 {
+pub fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []const u8, comptime selected: []const u8) []const u8 {
     return "SELECT " ++ selected ++ " FROM model_tool_call tool_call " ++ callOfferJoinsSql(operation) ++
         "WHERE tool_call.operation_id=" ++ action ++ ".parent_operation_id AND tool_call.call_ordinal=" ++ action ++ ".call_ordinal AND " ++ offered_name_sql;
 }
@@ -473,7 +473,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
                 .arguments = actionContent(a, &found.session.ref, found.action_id.get(), .arguments) catch |err| return if (err == error.ContentNotFound) error.CorruptStore else err,
             },
         },
-        .provider, .app => error.CorruptStore,
+        .provider, .app, .imported => error.CorruptStore,
     };
 }
 
@@ -993,6 +993,7 @@ fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.
             @setEvalBranchQuota(1_000_000);
             break :blk .ofBytes(tool_defs.Runner.app.indeterminateText(), false);
         },
+        .imported => error.CorruptStore,
         .core, .provider => unreachable,
     };
 }
@@ -1120,7 +1121,7 @@ pub const ReadyAction = struct {
 
 /// The oldest ready call when `runner` runs it; null when there is none or another runner's call comes first.
 pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity) !?ReadyAction {
-    if (runner == .core or runner == .provider or runner == .app) @compileError("only Action runners can select Actions");
+    if (runner == .core or runner == .provider or runner == .app or runner == .imported) @compileError("only Action runners can select Actions");
     var next: next_ready_action.Result = undefined;
     queueNextReady(a, capacity, &next);
     try a.run();
@@ -1132,7 +1133,7 @@ pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capac
 fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void {
     switch (selected.runner) {
         inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |runner| a.read(readyFacts(runner), .{ .action_id = selected.action_id }, facts),
-        .core, .provider, .app => unreachable,
+        .core, .provider, .app, .imported => unreachable,
     }
 }
 

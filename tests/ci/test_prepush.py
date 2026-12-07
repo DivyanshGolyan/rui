@@ -71,6 +71,38 @@ class PrepushTest(unittest.TestCase):
         self.assertIn(artifact, diff)
         self.assertIn(artifact, out.getvalue())
 
+    def test_a_merge_of_main_checks_only_what_the_merge_resolved(self):
+        def run(*args):
+            return subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+        run("init", "-q", "-b", "main")
+        run("config", "user.email", "t@t")
+        run("config", "user.name", "t")
+        for name in ("shared", "ours", "theirs"):
+            self.file(name, "base\n")
+        run("add", "-A")
+        run("commit", "-qm", "base")
+        run("checkout", "-qb", "branch")
+        self.file("ours", "branch\n")
+        self.file("shared", "branch\n")
+        run("commit", "-qam", "branch")
+        pushed = run("rev-parse", "HEAD")
+        run("checkout", "-q", "main")
+        self.file("theirs", "main\n")
+        self.file("shared", "main\n")
+        run("commit", "-qam", "main")
+        run("checkout", "-q", "branch")
+        subprocess.run(["git", "merge", "-q", "main"], cwd=self.root, capture_output=True)
+        self.file("shared", "resolved\n")
+        run("commit", "-qam", "merge main")
+        self.assertEqual(prepush.merge_only_paths({pushed}, "main"), ["shared"])
+        self.assertIsNone(prepush.merge_only_paths({"0" * 40}, "main"), "a new branch, or its own commit is new too")
+        with redirect_stdout(io.StringIO()):
+            prepush.run([], "quick", "BASE", reusable=False)
+        self.assertIsNone(prepush.read_receipt()["tree"],
+                          "a merge-scoped receipt covers no later push, such as the same HEAD to a new branch")
+        run("checkout", "-q", "main")
+        self.assertIsNone(prepush.merge_only_paths({pushed}, "main"), "not a merge")
+
     def test_local_feedback_refuses_a_push_of_another_checkouts_commit(self):
         head, other = "a" * 40, "b" * 40
         self.assertIsNone(prepush.other_checkout([head], head))

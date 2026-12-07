@@ -37,6 +37,7 @@ const Store = store_core.Store;
 const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
 const content_parts = @import("content_parts.zig");
+const compaction_writer = @import("compaction_writer.zig");
 const sourced_input = @import("sourced_input.zig");
 const skills_domain = @import("skills.zig");
 const skill_reference = @import("../../skill_reference.zig");
@@ -236,7 +237,12 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++
             " UNION ALL SELECT item.session_position,part.part_ordinal,19,item.operation_id FROM model_output_item item @index(model_output_reasoning_history) " ++
             "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
-            "WHERE item.session_ref=?1 AND item.item_kind=1 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND " ++ on(19) ++ " AND " ++ range("item.session_position", "part.part_ordinal") ++ order,
+            "WHERE item.session_ref=?1 AND item.item_kind=1 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND " ++ on(19) ++ " AND " ++ range("item.session_position", "part.part_ordinal") ++
+            // A Host-written summary is the one message of its compaction Operation (#1650).
+            " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_operation o @index(model_operation_compaction_bases) " ++
+            "JOIN model_output_item summary ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
+            "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWrittenSql("o") ++
+            " AND " ++ on(14) ++ " AND " ++ range("summary.session_position", "0") ++ order,
         "SELECT position,ordinal,13 AS kind,revision AS id FROM session_change WHERE session_ref=?1 AND " ++ on(13) ++ " AND " ++ range("position", "ordinal") ++
             " UNION ALL SELECT session_position,0,14,operation_id FROM model_output_item @index(model_output_compaction_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
@@ -1330,10 +1336,12 @@ const session_change = rsql.Read(.{
 });
 
 const compaction_row = rsql.Read(.{
-    .sql = "SELECT coalesce(history_dropped,0) AS dropped,resolved_at FROM model_operation WHERE operation_id=?1 AND session_ref=?2 AND purpose=1 AND " ++
-        store_schema.resolutionIs("resolution_code", .compacted),
+    .sql = "SELECT coalesce(o.history_dropped,0) AS dropped,o.resolved_at," ++
+        "CASE WHEN " ++ compaction_writer.hostWrittenSql("o") ++ " THEN (SELECT summary.message_content_id FROM model_output_item summary WHERE summary.operation_id=o.operation_id AND summary.item_kind=2) END AS summary_id " ++
+        "FROM model_operation o WHERE o.operation_id=?1 AND o.session_ref=?2 AND o.purpose=1 AND " ++
+        store_schema.resolutionIs("o.resolution_code", .compacted),
     .Args = struct { operation: u64, session: []const u8 },
-    .Row = struct { dropped: u64, resolved_at: rsql.Positive },
+    .Row = struct { dropped: u64, resolved_at: rsql.Positive, summary_id: ?rsql.Positive },
     .cardinality = .one,
 });
 
@@ -1660,7 +1668,7 @@ pub const ItemRead = struct {
         stop: StopRead,
         approval: struct { row: approval_request.Result = null, metadata: activity_read.ProposalMetadata = undefined, proposal: ProposalRead = undefined, details: call_details.Row = undefined, found: store_access.Found = undefined },
         change: struct { row: session_change.Row = undefined, found: store_access.Found = undefined },
-        compaction: compaction_row.Row,
+        compaction: struct { row: compaction_row.Row = undefined, metadata: content_domain.content_field.Result = null },
         model_call: ModelCallRead,
         reasoning: struct { row: reasoning_part.Result = null, metadata: content_domain.content_field.Result = null },
     } = undefined,
@@ -1734,7 +1742,12 @@ pub const ItemRead = struct {
                 change.row.provider = &item.value.session_changed.provider;
                 a.readInto(session_change, .{ .session = session, .position = read.position, .ordinal = read.ordinal }, &change.row, &change.found);
             },
-            14 => a.read(compaction_row, .{ .operation = item.value.compacted.operation, .session = session }, &read.state.compaction),
+            14 => {
+                const compaction = &read.state.compaction;
+                if (read.round == 1) {
+                    a.read(compaction_row, .{ .operation = item.value.compacted.operation, .session = session }, &compaction.row);
+                } else a.read(content_domain.content_field, .{ .content_id = compaction.row.summary_id.?.get() }, &compaction.metadata);
+            },
             15 => {
                 const call = &read.state.model_call;
                 call.decoded = &a.store.reportScratch(ActivityItemReads).model_call;
@@ -1884,8 +1897,22 @@ pub const ItemRead = struct {
                 item.at = row.changed_at.get();
             },
             14 => {
-                item.value.compacted.dropped = read.state.compaction.dropped;
-                item.at = read.state.compaction.resolved_at.get();
+                const compaction = &read.state.compaction;
+                if (read.round == 1) {
+                    item.value.compacted.dropped = compaction.row.dropped;
+                    item.at = compaction.row.resolved_at.get();
+                    if (compaction.row.summary_id != null) return;
+                } else {
+                    const id = compaction.row.summary_id.?.get();
+                    const summary = try content_parts.publicAvailable(.ofMetadata(id, compaction.metadata), null);
+                    // A Host summary is text the model wrote.
+                    if (summary == .value and summary.value != .text) return error.CorruptStore;
+                    item.value.compacted.summary = summary;
+                    switch (summary) {
+                        .value => |value| read.exposes(id, value),
+                        .unavailable => {},
+                    }
+                }
             },
             15 => if (!try read.state.model_call.count.found()) return error.CorruptStore,
             19 => {
@@ -1963,7 +1990,7 @@ pub const ItemRead = struct {
             },
             14 => {
                 item.value = .{ .compacted = .{ .operation = (row.id orelse return error.CorruptStore).get(), .dropped = undefined } };
-                read.state = .{ .compaction = undefined };
+                read.state = .{ .compaction = .{} };
             },
             15 => read.state = .{ .model_call = .{ .operation = (row.id orelse return error.CorruptStore).get(), .item = item } },
             19 => {

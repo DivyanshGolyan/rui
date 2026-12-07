@@ -1,3 +1,4 @@
+const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
 const replay_binding = @import("../../replay_binding.zig");
@@ -369,7 +370,7 @@ pub const RequestPage = struct {
         std.debug.assert(self.active and self.output_frontier != null);
         const walk: Page.ToolWalk = .{ .set = declaration.tool_set_id, .position = declaration.position };
         const row = try self.toolFrom(walk, declaration.next_ordinal) orelse return false;
-        if (row.owner == .provider) return self.corrupt();
+        if (row.owner == .provider or !row.owner.offered()) return self.corrupt();
         declaration.next_ordinal = row.ordinal + 1;
         return self.serveTool(row, out);
     }
@@ -801,7 +802,7 @@ const historical_settings = rsql.Read(.{
         "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
         "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
         content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
-        content_domain.Field.join("summary_instructions", configuration_domain.compactionInstructionsSql("o.session_ref", "o.settings_revision")) ++ "WHERE o.operation_id=?1",
+        content_domain.Field.join("summary_instructions", compaction_writer.instructionsSql("o.session_ref", "o.settings_revision")) ++ "WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct {
         model: *Bounded(model_capability.max_model_bytes),
@@ -1179,9 +1180,9 @@ pub fn newestBaseSql(comptime session: []const u8, comptime boundary: []const u8
 const selected_base_sql = newestBaseSql("current.session_ref", "current.admission_position");
 
 pub fn effortBeforeSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side, comptime own_floor: []const u8, comptime first_effort: []const u8) []const u8 {
-    const same = replay_wire.sameBindingSql(replay_wire.revisionSide("effort_base_model"), request);
+    const same = compaction_writer.replaysSql("effort_base", replay_wire.revisionSide("effort_base_model"), request);
     const floor = replay_recipe.Recipe.floorSql(same, "effort_base.history_floor", own_floor);
-    const anchor = replay_recipe.Recipe.anchorSql(same, "(SELECT min(anchor.session_position) FROM model_output_item anchor @index(model_output_compaction_anchor) WHERE anchor.operation_id=effort_base.operation_id AND anchor.session_ref=" ++ session ++ " AND anchor.item_kind=4)");
+    const anchor = replay_recipe.Recipe.anchorSql(same, "(SELECT min(anchor.session_position) FROM model_output_item anchor WHERE anchor.operation_id=effort_base.operation_id AND anchor.session_ref=" ++ session ++ " AND anchor.session_position>effort_base.admission_position AND anchor.item_kind=" ++ compaction_writer.itemKindSql("effort_base") ++ ")");
     return "(SELECT CASE WHEN retained.operation_id IS NOT NULL THEN " ++ operation_effort.effectiveSql("retained") ++ " WHEN first_effort.operation_id IS NOT NULL THEN first_effort.reasoning_effort ELSE " ++ first_effort ++ " END FROM session effort_seed " ++
         "LEFT JOIN model_operation effort_base ON effort_base.operation_id=" ++ newestBaseSql(session, boundary) ++ " AND effort_base.session_ref=" ++ session ++ " " ++
         "LEFT JOIN session_revision effort_base_model ON effort_base_model.session_ref=effort_base.session_ref AND effort_base_model.revision=effort_base.settings_revision " ++
@@ -1189,19 +1190,19 @@ pub fn effortBeforeSql(comptime session: []const u8, comptime boundary: []const 
         "LEFT JOIN model_operation first_effort ON first_effort.operation_id=(SELECT first.operation_id FROM model_operation first @index(model_operation_admission) JOIN session_revision first_model ON first_model.session_ref=first.session_ref AND first_model.revision=first.settings_revision WHERE first.session_ref=" ++ session ++ " AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_model"), request) ++ " AND first.admission_position<" ++ boundary ++ " ORDER BY first.admission_position LIMIT 1) AND first_effort.session_ref=" ++ session ++ " WHERE effort_seed.session_ref=" ++ session ++ ")";
 }
 
-const base_anchors_from = "FROM model_output_item anchor @index(model_output_compaction_anchor) ";
-const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=4";
+const base_anchors_from = "FROM model_output_item anchor ";
+const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base");
 
-const selected_floor_sql = replay_recipe.Recipe.floorSql(replay_wire.sameBindingSql(replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
+const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
 const first_message_sql = "CASE WHEN coalesce(current.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
     "FROM conversation_entry first @index(conversation_entry_history) WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) END";
 
 const output_boundary = rsql.Read(.{
     .sql = "SELECT current.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
-        "current.history_floor AS own_floor,base.history_floor AS base_floor,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
+        "current.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWrittenSql("base") ++ " AS base_host,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
         "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchors," ++
         "(SELECT min(anchor.session_position) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchor_position," ++
-        "(SELECT count(*) " ++ base_anchors_from ++ "JOIN content bag ON bag.content_id=anchor.extras_content_id " ++ base_anchors_where ++ ") AS anchor_bags," ++
+        "(SELECT count(*) " ++ base_anchors_from ++ "JOIN content bag ON bag.content_id=coalesce(anchor.extras_content_id,anchor.message_content_id) " ++ base_anchors_where ++ ") AS anchor_bags," ++
         first_message_sql ++ " AS first_message," ++
         "EXISTS(SELECT 1 FROM conversation_entry message JOIN content input ON input.content_id=message.content_id " ++
         "WHERE message.session_ref=current.session_ref AND message.entry_kind=1 AND message.session_position<current.admission_position " ++
@@ -1223,6 +1224,7 @@ const output_boundary = rsql.Read(.{
         frontier: u64,
         own_floor: ?rsql.Positive,
         base_floor: ?rsql.Positive,
+        base_host: bool,
         current_provider: connection.Name,
         current_codec: provider_name.Codec,
         current_model: Bounded(model_capability.max_model_bytes),
@@ -1310,7 +1312,7 @@ fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error
         .position = row.frontier,
         .floor = if (row.base_floor) |floor| floor.get() else 0,
         .binding = try replay_wire.optionalBinding(row.base_provider, row.base_codec, if (row.base_model) |*model| model.slice() else null),
-        .writer = .provider,
+        .writer = if (row.base_host) .host else .provider,
     } else null, if (row.own_floor) |floor| floor.get() else 0);
     const compatible = (view.selected_base != 0) == (recipe.frontier != 0);
     if (!compatible) {
@@ -1397,14 +1399,23 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     }
     if (ordinary.source_action) |source| {
         if (source.ordinal() == null) {
-            const final = try action_read_domain.readResolution(a, &source.session, source.id);
+            const saved = try action_read_domain.readResolution(a, &source.session, source.id);
+            // The entry holds the Resolution's own content row, so a database team's deletion (#2371) leaves both unavailable.
+            const final = try saved.value() orelse {
+                const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
+                if (ordinary.input != null or reference.stand_in == null) return error.CorruptStore;
+                return ordinary;
+            };
             if (ordinary.input) |input| {
-                if (!std.meta.eql(input.value, final.value)) return error.CorruptStore;
+                if (!std.meta.eql(input.value, final)) return error.CorruptStore;
             } else {
                 const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
-                if (final.value.reference != .bytes or reference.content_id != final.location.content_id or
-                    reference.length != final.location.reference.length or
-                    !std.mem.eql(u8, &reference.digest, &final.location.reference.digest)) return error.CorruptStore;
+                const text = switch (final.reference) {
+                    .bytes => |text| text,
+                    .parts => return error.CorruptStore,
+                };
+                if (reference.content_id != final.content_id or reference.length != text.length or
+                    !std.mem.eql(u8, &reference.digest, &text.digest)) return error.CorruptStore;
             }
         }
     }
@@ -1496,7 +1507,7 @@ fn dropReadAhead(view: *RequestPage) void {
 const declared_members_from = "tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id";
 
 fn declared_members_where(comptime set: []const u8, comptime position: []const u8, comptime anchor: []const u8) []const u8 {
-    return "member.tool_set_id=" ++ set ++ " AND tool.owner!='provider' AND member.tool_record_id NOT IN (" ++
+    return "member.tool_set_id=" ++ set ++ " AND tool.owner<>'provider' AND " ++ tool_defs.sql.offered("tool.owner") ++ " AND member.tool_record_id NOT IN (" ++
         "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce((" ++
         "SELECT previous.tool_set_id FROM model_operation previous " ++
         "WHERE previous.session_ref=current.session_ref AND previous.admission_position<" ++ position ++

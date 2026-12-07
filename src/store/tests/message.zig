@@ -858,6 +858,48 @@ test "INS-12 every public reader projects parts with their owner" {
             try projections(case);
             try ownerless(case, .assistant);
             try ownerless(case, .rejection);
+            try deleted(case, .part);
+            try deleted(case, .message);
+            try deleted(case, .private_part);
+        }
+
+        /// A database team may delete a message's content or one of its parts (#2371): opening it answers
+        /// not found and the Store stays open; a private part still fences.
+        fn deleted(case: *store_testing.Case, target: enum { part, message, private_part }) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "deleted-parts-config");
+            try store_testing.submitTestMessageParts(&storage, &tmp, "deleted-parts-message", session.slice(), &.{
+                .{ .bytes = "look" },
+                .{ .bytes = "again" },
+            });
+            const query = "SELECT m.{s} FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='deleted-parts-message'";
+            const owner: content_value.Owner = .{ .message = try store_testing.queryU64(&storage, std.fmt.comptimePrint(query, .{"admission_id"}), .{}) };
+            const message = try store_testing.queryU64(&storage, std.fmt.comptimePrint(query, .{"content_id"}), .{});
+            const first = try store_testing.queryU64(&storage, "SELECT part_content_id FROM content_part WHERE content_id=?1 AND ordinal=0", .{message});
+            switch (target) {
+                .part, .message => {
+                    const gone = if (target == .part) first else message;
+                    if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{gone});
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{gone});
+                    try std.testing.expectError(error.ContentNotFound, storage.openPublicPart(session.slice(), owner, 0, 0));
+                    if (target == .part) {
+                        var reader: ContentReader = undefined;
+                        reader.open(try storage.openPublicPart(session.slice(), owner, 1, 0));
+                        defer reader.close();
+                        var bytes: [16]u8 = undefined;
+                        try std.testing.expectEqualStrings("again", bytes[0..try reader.read(0, &bytes)]);
+                    } else try std.testing.expectError(error.ContentNotFound, storage.openPublicPart(session.slice(), owner, 1, 0));
+                    try std.testing.expect(!storage.isFenced());
+                },
+                .private_part => {
+                    try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{first});
+                    try std.testing.expectError(error.CorruptStore, storage.openPublicPart(session.slice(), owner, 0, 0));
+                },
+            }
         }
 
         fn projections(case: *store_testing.Case) !void {
@@ -1019,7 +1061,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try store_testing.exec(&storage, "UPDATE action_operation SET resolution_content_id=?1 WHERE action_id=?2", .{ id, resolved_action });
             var result: @import("../../action_read.zig").Read = undefined;
             try storage.readAction(&.{ .session = action_session, .action_id = resolved_action }, &result);
-            try std.testing.expectEqualDeep(content_value.Value{ .parts = .{ .identity = manifest, .owner = .{ .action = resolved_action } } }, result.status.resolved_parts.content);
+            try std.testing.expectEqualDeep(content_value.Available{ .value = .{ .parts = .{ .identity = manifest, .owner = .{ .action = resolved_action } } } }, result.status.resolved_without_window.content);
             for ([_]protocol.ReportProfile{ .current, .full }) |profile| {
                 const report = try shared_fixtures.testingSessionReportWithProfile(&storage, &tmp, action_session.slice(), 1024 * 1024, profile);
                 defer std.testing.allocator.free(report);
