@@ -14,14 +14,24 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
     const statements = rsqlTable(b);
     options.addOption([]const u8, "rsql_inputs", statements.inputs);
     options.addOption(bool, "rsql_collect", statements.collect);
-    options.addOption([]const u8, "wire_version", wireVersion(b));
     compile.root_module.addOptions("build_options", options);
 }
 
 var wire_version: ?[]const u8 = null;
 
+/// The one `wire_identity` import src/wire_version.zig reads. Every module graph that holds the wire types needs it.
+pub fn addWireIdentity(b: *std.Build) *std.Build.Module {
+    if (wire_identity) |module| return module;
+    const options = b.addOptions();
+    options.addOption([]const u8, "wire_version", wireVersion(b));
+    wire_identity = options.createModule();
+    return wire_identity.?;
+}
+
+var wire_identity: ?*std.Build.Module = null;
+
 /// The wire identity (src/wire_version.zig): the first 4 bytes of SHA-256 over openapi.json, as 8 lowercase hex digits.
-pub fn wireVersion(b: *std.Build) []const u8 {
+fn wireVersion(b: *std.Build) []const u8 {
     if (wire_version) |known| return known;
     const contract = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "openapi.json" }), b.allocator, .limited(64 * 1024 * 1024)) catch
         std.debug.panic("cannot read openapi.json", .{});
@@ -404,6 +414,7 @@ fn configureTransportWithIdentity(
     const http1 = addHttp1(b);
     compile.root_module.addImport("http1", http1);
     compile.root_module.addImport("mysql_limits", addMysqlLimits(b));
+    compile.root_module.addImport("wire_identity", addWireIdentity(b));
     const os = useOs(b, compile.root_module);
     const tls = addTlsClient(b, target, optimize, maybe_pinned, url, os);
     const environment = if (tls) |module| module.import_table.get("transport_environment").? else addTransportEnvironment(b);
@@ -459,6 +470,7 @@ pub fn configureSettingsImports(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("url", addUrl(b));
     module.addImport("mysql_limits", addMysqlLimits(b));
     module.addImport("http1", addHttp1(b));
+    module.addImport("wire_identity", addWireIdentity(b));
 }
 
 /// The MySQL credential bounds. A named module because the `mysql_connection` module roots at
