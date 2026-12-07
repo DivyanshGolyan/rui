@@ -42,7 +42,7 @@ if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_scre
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     from terminal_screen import (DIVIDER_GLYPHS, DIVIDER_PATTERN, RULE_GLYPHS, RULE_PATTERN, box_rule, composer_box,
                                  composer_ready as composer_takes_typing, footer_text, overview_selected, split_pane_row,
-                                 PANE_COLUMN)
+                                 PANE_COLUMN, CELL_PIXELS)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
 FRAME_MODEL = "gpt-6.1-sol"
 
@@ -1365,9 +1365,6 @@ def term_record(run, name):
 
 
 EXIT_KEY = "C-c"
-# The cell size frames report to Rui, the one the capture's terminal uses (terminal_screen resizes with 8 by 16), so
-# images Rui sizes in pixels land on the cells the capture draws them over.
-CELL_PIXELS = (8, 16)
 
 KEYS = {"M-?": b"\x1b?", "M-Left": b"\x1b[1;3D", "M-Right": b"\x1b[1;3C", "M-i": b"\x1bi", "M-d": b"\x1bd", "Enter": b"\r", "Esc": b"\x1b", "C-c": b"\x03", "C-g": b"\x07", "C-o": b"\x0f", "C-r": b"\x12", "C-v": b"\x16", "C-x": b"\x18", "BSpace": b"\x7f",
         "PgUp": b"\x1b[5~", "PgDn": b"\x1b[6~", "Up": b"\x1b[A", "Down": b"\x1b[B", "Right": b"\x1b[C", "Left": b"\x1b[D", "End": b"\x1b[F", "Home": b"\x1b[H",

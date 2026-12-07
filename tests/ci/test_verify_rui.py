@@ -1883,6 +1883,16 @@ while True:
         self.assertEqual((graphics.shown(), graphics.images), ((), {}))
         self.assertNotIn("<img", self.helper["cells_render"](committed("x"))[2])
 
+    @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
+    def test_kitty_command_split_across_reads_places_its_image(self):
+        from terminal_screen import ScreenCapture
+        capture = ScreenCapture(20, 4)
+        self.addCleanup(capture.free)
+        for byte in b"ab\x1b_Gf=100,i=7;QUJD\x1b\\\r\ncd\x1b_Ga=p,i=7,r=2,c=3\x1b\\":
+            capture.cells(bytes([byte]))
+        self.assertEqual([(p.x, p.y, p.columns, p.rows, p.png) for p in capture.graphics.shown()],
+                         [(2, 1, 3, 2, "QUJD")])
+
     def test_fake_clipboard_holds_a_valid_screenshot_png(self):
         png = self.helper["clipboard_screenshot"]()
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))

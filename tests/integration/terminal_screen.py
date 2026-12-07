@@ -263,6 +263,9 @@ BACKGROUND = (0x28, 0x2c, 0x34)
 
 
 Placement = collections.namedtuple("Placement", "x y columns rows png")
+# The cell size in pixels the capture's terminal has; a pty that reports pixels to Rui must report this one.
+CELL_PIXELS = (8, 16)
+GRAPHICS_START = b"\x1b_G"
 
 
 class Frame(collections.namedtuple("Frame", "columns lines cursor visible cells background foreground cursor_color images",
@@ -490,7 +493,7 @@ class ScreenCapture:
         self.rows_iterator, self.row_cells = Handle(), Handle()
         assert lib.ghostty_terminal_new(None, ctypes.byref(self.terminal), columns, rows) == 0
         # The cell pixel size a resize gives, so in-band size reports carry pixels from the first frame.
-        assert lib.ghostty_terminal_resize(self.terminal, columns, rows, 8, 16) == 0
+        assert lib.ghostty_terminal_resize(self.terminal, columns, rows, *CELL_PIXELS) == 0
         for create, handle in ((lib.ghostty_render_state_new, self.state),
                                (lib.ghostty_render_state_row_iterator_new, self.rows_iterator),
                                (lib.ghostty_render_state_row_cells_new, self.row_cells)):
@@ -615,7 +618,7 @@ class ScreenCapture:
 
     def resize(self, columns, rows):
         assert 0 < columns <= 4096 and 0 < rows <= 512
-        assert library().ghostty_terminal_resize(self.terminal, columns, rows, 8, 16) == 0
+        assert library().ghostty_terminal_resize(self.terminal, columns, rows, *CELL_PIXELS) == 0
         self.columns, self.lines = columns, rows
         self.cells_by_row = [()] * rows
         self.view = None
@@ -630,7 +633,7 @@ class ScreenCapture:
     def cells(self, data):
         """Writes data to the terminal, reading each kitty graphics command at the cursor it was sent at."""
         data, self.graphics_pending = self.graphics_pending + data, b""
-        while (start := data.find(b"\x1b_G")) >= 0:
+        while (start := data.find(GRAPHICS_START)) >= 0:
             end = data.find(b"\x1b\\", start)
             if end < 0:
                 self.graphics_pending = data[start:]
@@ -645,6 +648,12 @@ class ScreenCapture:
             self.graphics.command(control, payload, Cursor(x.value, y.value))
             self.write_cells(data[start:end + 2])
             data = data[end + 2:]
+        else:
+            # Hold back a command start cut by the read, so the next read finds it whole.
+            held = next((length for length in range(min(len(GRAPHICS_START) - 1, len(data)), 0, -1)
+                         if data.endswith(GRAPHICS_START[:length])), 0)
+            if held:
+                data, self.graphics_pending = data[:-held], data[-held:]
         self.write_cells(data)
 
     def write_cells(self, data):
@@ -770,15 +779,16 @@ class ScreenCapture:
 
     def mouse(self, action, col, row, button="left", *, pressed=False):
         lib, encoder, event = library(), Handle(), Handle()
+        width, height = CELL_PIXELS
         assert lib.ghostty_mouse_encoder_new(None, ctypes.byref(encoder)) == 0
         try:
             assert lib.ghostty_mouse_event_new(None, ctypes.byref(event)) == 0
             assert lib.ghostty_mouse_encoder_set_from_terminal(encoder, self.terminal) == 0
-            geometry = MouseSize(ctypes.sizeof(MouseSize), self.columns * 8, self.lines * 16, 8, 16, 0, 0, 0, 0)
+            geometry = MouseSize(ctypes.sizeof(MouseSize), self.columns * width, self.lines * height, width, height, 0, 0, 0, 0)
             assert lib.ghostty_mouse_encoder_set(encoder, 3, ctypes.byref(geometry)) == 0
             held = ctypes.c_bool(pressed)
             assert lib.ghostty_mouse_encoder_set(encoder, 4, ctypes.byref(held)) == 0
-            assert lib.ghostty_mouse_event_set_position(event, MousePosition(col * 8 + 4, row * 16 + 8)) == 0
+            assert lib.ghostty_mouse_event_set_position(event, MousePosition(col * width + width // 2, row * height + height // 2)) == 0
             assert lib.ghostty_mouse_event_set_action(event, {"press": 0, "release": 1, "move": 2,
                                                             "wheel-up": 0, "wheel-down": 0}[action]) == 0
             identity = {"left": 1, "right": 2, "middle": 3}[button]
