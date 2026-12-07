@@ -42,6 +42,8 @@ pub const SessionControls = struct {
     caps: Caps = .{},
     /// Set while the tabs are the sidebar card's top edge.
     edge: ?Edge = null,
+    /// Set while the search box has the keyboard: the terminal's own cursor marks where typing goes.
+    caret: bool = false,
     userdata: *anyopaque,
     on_click: *const fn (*anyopaque, *vxfw.EventContext, overview_view.Click) anyerror!void,
     on_pointer: ?@import("GroupedList.zig").Pointer = null,
@@ -52,9 +54,10 @@ pub const SessionControls = struct {
     }
 
     /// Sets how the next frame draws the tabs: the terminal's capabilities, and whether they are the list card's top edge.
-    pub fn present(self: *SessionControls, caps: Caps, edge: ?Edge) void {
+    pub fn present(self: *SessionControls, caps: Caps, edge: ?Edge, caret: bool) void {
         self.caps = caps;
         self.edge = edge;
+        self.caret = caret;
     }
 
     fn event(raw: *anyopaque, ctx: *vxfw.EventContext, value: vxfw.Event) !void {
@@ -70,10 +73,21 @@ pub const SessionControls = struct {
         const line = try overview_view.controls(ctx.arena, self.state, width, self.caps);
         const regions = try ctx.arena.alloc(GroupedList.Region, line.regions.len);
         for (line.regions, regions) |region, *target| target.* = .{ .start = region.start, .end = region.end, .target = region.target };
-        const query = try overview_view.searchQuerySegments(ctx.arena, self.state, width, self.caps);
+        const field = overview_view.searchField(self.state);
+        var caret: ?u16 = null;
         const rows = try ctx.arena.create([]const GroupedList.Row);
-        const shown = [_]GroupedList.Row{ .{ .segments = line.segments, .regions = regions }, .{ .segments = query } };
-        rows.* = try ctx.arena.dupe(GroupedList.Row, &shown);
+        if (field) |typed| {
+            // The query is edited by the chat box's editor and shown the same way: scrolled to keep the caret in view.
+            const Panel = @import("widgets/Panel.zig");
+            const text = try Panel.displayText(ctx.arena, typed.query, self.caps.unicode);
+            const before = (try Panel.displayText(ctx.arena, typed.query[0..typed.cursor], self.caps.unicode)).len;
+            const shown = @import("widgets/cell_line.zig").viewport(ctx, text, before, width -| 2, .grapheme);
+            caret = shown.caret;
+            const query = try overview_view.searchFieldSegments(ctx.arena, shown.text, typed.query.len == 0, width, self.caps);
+            rows.* = try ctx.arena.dupe(GroupedList.Row, &.{ .{ .segments = line.segments, .regions = regions }, .{ .segments = query } });
+        } else {
+            rows.* = try ctx.arena.dupe(GroupedList.Row, &.{ .{ .segments = line.segments, .regions = regions }, .{ .segments = &.{} } });
+        }
         self.row.present(.{
             .rows = .of(rows),
             .caps = self.caps,
@@ -83,6 +97,9 @@ pub const SessionControls = struct {
         var surface = try self.row.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width.?, .height = @min(2, ctx.max.height.?) }));
         surface.widget = self.widget();
         if (self.edge) |edge| edgeRow(surface, 0, self.caps, edge);
+        if (self.caret) if (caret) |column| if (surface.size.height > 1) {
+            surface.cursor = .{ .row = 1, .col = @import("widgets/RowInset.zig").left + 1 + column, .shape = .block_blink };
+        };
         return surface;
     }
 };

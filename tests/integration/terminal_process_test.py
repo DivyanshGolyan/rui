@@ -846,10 +846,8 @@ class TerminalProcessTest(unittest.TestCase):
         self.assertIn(str(process.pid), report)
 
     def test_stall_report_keeps_the_stacks_ahead_of_the_image_list(self):
-        import human_cli_fixture as human
-
         sample = "Call graph:\n    Thread_1 main-thread\n      Wake.wait\n" + "\nBinary Images:\n" + "image\n" * 10000
-        report = human.thread_waits(sample, "Sampling completed\n")
+        report = os_semantics.sampled_waits(sample, "Sampling completed\n")
         self.assertEqual(report, "Call graph:\n    Thread_1 main-thread\n      Wake.wait\nSampling completed\n")
 
     def test_failed_launch_closes_terminal(self):
