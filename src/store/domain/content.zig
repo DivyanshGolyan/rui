@@ -290,6 +290,12 @@ pub const lookup_content = rsql.Read(.{
     .cardinality = .optional,
 });
 
+/// Every content row whose digest is in `digests`, an SQL list of parameters, for an import that checks many
+/// digests in one read. A row a database team deleted is not found, so its bytes are written again.
+pub fn byDigestsSql(comptime digests: []const u8) []const u8 {
+    return "SELECT content_id,digest,byte_length,private FROM content WHERE digest IN (" ++ digests ++ ")";
+}
+
 const insert_content = rsql.Write(.{
     .sql = "INSERT INTO content(content_id,digest,byte_length,payload,private,form) VALUES(?1,?2,?3,zeroblob(?3),?4,?5)",
     .Args = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8 },
