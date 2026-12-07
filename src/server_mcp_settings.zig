@@ -19,6 +19,8 @@ pub const default_timeout_ms = hs.default_mcp_call_timeout_ms;
 pub const Server = struct {
     label: protocol.Bounded(hs.max_mcp_name_bytes) = .{},
     timeout_ms: u64 = default_timeout_ms,
+    /// How long a call runs before it is backgrounded; null keeps it in the foreground.
+    background_after_ms: ?u64,
     transport: union(enum) {
         http: Http,
         stdio: Stdio,
@@ -83,7 +85,7 @@ pub const Server = struct {
 
     pub fn testingHttp(name_: []const u8, url: []const u8, token: []const u8, timeout_ms: u64) !Server {
         if (!@import("builtin").is_test) @compileError("test-only MCP fixture");
-        var server: Server = .{ .timeout_ms = timeout_ms };
+        var server: Server = .{ .timeout_ms = timeout_ms, .background_after_ms = hs.default_background_after_ms };
         try server.label.set(name_);
         try server.transport.http.url.set(url);
         if (token.len > secret_value.max_key_bytes) return error.NoRoom;
@@ -192,7 +194,7 @@ pub const Connections = struct {
             gpa.free(servers);
         }
         for (servers, settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice(), 1..) |*dest, *name, *source, generation| {
-            dest.* = .{ .timeout_ms = source.call_timeout_ms.value };
+            dest.* = .{ .timeout_ms = source.call_timeout_ms.value, .background_after_ms = backgroundAfter(settings, source) };
             dest.label.set(name.slice()) catch unreachable;
             if (source.stdio) |options| {
                 dest.transport = .{ .stdio = .{ .launch = try StdioLaunch.init(gpa, options, host_directory), .next_generation = generation } };
@@ -253,6 +255,11 @@ pub const Connections = struct {
     }
 };
 
+fn backgroundAfter(settings: *const hs.Settings, server: *const hs.McpServer) ?u64 {
+    const own = server.background_after_ms orelse return settings.execution.background_after_ms.value;
+    return if (own.value == 0) null else own.value;
+}
+
 pub fn nowMs(io: std.Io) u64 {
     return @intCast(@divTrunc(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, std.time.ns_per_ms));
 }
@@ -265,8 +272,9 @@ test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
     defer settings.deinit();
     var failure: @import("start_report.zig").Failure = undefined;
     try hs.apply(settings, gpa,
-        \\{"providers":{},"tools":{"mcp":{"web":{"url":"http://127.0.0.1:9/mcp","bearerToken":{"value":"web-key"}},
-        \\"local":{"stdio":{"command":"local-mcp","args":["--one",""],"env":{"TOKEN":{"value":"local-key"}}},"callTimeoutMs":17}}}}
+        \\{"providers":{},"execution":{"backgroundAfterMs":5},"tools":{"mcp":{"web":{"url":"http://127.0.0.1:9/mcp","bearerToken":{"value":"web-key"}},
+        \\"local":{"stdio":{"command":"local-mcp","args":["--one",""],"env":{"TOKEN":{"value":"local-key"}}},"callTimeoutMs":17,"backgroundAfterMs":0},
+        \\"slow":{"url":"http://127.0.0.1:9/mcp","bearerToken":{"value":"slow-key"},"backgroundAfterMs":120000}}}}
     , .pipe, .{
         .preset = struct {
             fn check(_: std.mem.Allocator, _: std.json.ObjectMap) error{OutOfMemory}!?[]const u8 {
@@ -295,4 +303,7 @@ test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
     try std.testing.expectEqualStrings("PATH=" ++ system_path.fixed, std.mem.span(launch.envp[1].?));
     try std.testing.expectEqualStrings("/host", launch.cwd);
     try std.testing.expectEqual(@as(u64, 17), local.timeout_ms);
+    try std.testing.expectEqual(@as(?u64, 5), runtime.find("web").?.background_after_ms);
+    try std.testing.expectEqual(@as(?u64, null), local.background_after_ms);
+    try std.testing.expectEqual(@as(?u64, 120_000), runtime.find("slow").?.background_after_ms);
 }
