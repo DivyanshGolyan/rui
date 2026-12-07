@@ -6438,7 +6438,7 @@ fn newChatMark(shown: anytype, height: u16) !struct { row: u16, col: u16 } {
     for (0..height) |row| {
         const line = try shown.line(@intCast(row));
         if (std.mem.indexOf(u8, line, "Chats  Archived") == null) continue;
-        const at = std.mem.lastIndexOfScalar(u8, line, '+') orelse return error.NewSessionNotDrawn;
+        const at = std.mem.lastIndexOf(u8, line, "✚") orelse std.mem.lastIndexOfScalar(u8, line, '+') orelse return error.NewSessionNotDrawn;
         return .{ .row = @intCast(row), .col = @intCast(try std.unicode.utf8CountCodepoints(line[0..at])) };
     }
     return error.NewSessionNotDrawn;
