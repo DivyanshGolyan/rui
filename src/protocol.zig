@@ -462,18 +462,18 @@ pub const HostedActionJson = struct {
 
     pub const openapi_name = "HostedAction";
     pub const head = .{ "{\"kind\":\"", Hole{ .tag = @import("hosted_action.zig").HostedAction }, "\",\"targets\":[" };
-    pub const tail = .{ "],\"targets_total\":\"", Hole.decimal, "\",\"pattern\":", Hole{ .optional_json = ContentTextJson }, "}" };
+    pub const tail = .{ "],\"targets_total\":\"", Hole.decimal, "\",\"pattern\":", Hole{ .optional_json = AvailableTextJson }, "}" };
     pub const max_served = activity_facts.Item.HostedAction.Targets.max_served;
-    pub const max_json_bytes = shapeBytes(head) + jsonListBytes(max_served, ContentTextJson.max_json_bytes) + shapeBytes(tail);
+    pub const max_json_bytes = shapeBytes(head) + jsonListBytes(max_served, AvailableTextJson.max_json_bytes) + shapeBytes(tail);
 
     pub fn writeJson(self: *const HostedActionJson, out: *std.Io.Writer) !void {
         const action = &self.value;
         try writeShape(out, head, .{action.kind});
-        for (action.targets.served(), 0..) |reference, index| {
+        for (action.targets.served(), 0..) |target, index| {
             if (index != 0) try out.writeByte(',');
-            try (ContentTextJson{ .reference = reference }).writeJson(out);
+            try (AvailableTextJson{ .value = target.reference() }).writeJson(out);
         }
-        try writeShape(out, tail, .{ action.targets_total, if (action.pattern) |reference| ContentTextJson{ .reference = reference } else null });
+        try writeShape(out, tail, .{ action.targets_total, if (action.pattern) |pattern| AvailableTextJson{ .value = pattern.reference() } else null });
     }
 };
 
