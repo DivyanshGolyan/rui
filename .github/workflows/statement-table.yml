@@ -4,8 +4,9 @@ name: Statement table
 # never correctness, and no release waits on it. This runs after a merge that touches the Store or the
 # key's build code, from Promote's daily run (which catches inputs outside these paths) and by hand.
 # When the table differs from what a collect build renders, it force-pushes the regenerated file to the
-# one branch statement-table/main and opens a draft PR from it if none is open; a thread or person marks
-# it ready, which starts the PR tier (a PR the workflow token opens starts none). An entry whose key
+# one branch statement-table/main, opens a PR from it if none is open, and arms auto-merge, so it lands on
+# green with no person. It pushes with the STATEMENT_TABLE_TOKEN secret, a fine-grained token with Contents
+# and Pull requests write: events from github.token start no workflows, so its PR would get no CI. An entry whose key
 # still holds but whose rendering changed means a key misses an input: the job fails instead.
 on:
   push:
@@ -21,8 +22,9 @@ permissions:
 cache-mode: read
 concurrency:
   group: statement-table
-  # A newer main supersedes a running regeneration.
-  cancel-in-progress: true
+  # A run takes ~13 min and Store PRs merge more often, so cancelling would starve it.
+  # The running regeneration finishes; GitHub keeps one pending run and replaces it with newer pushes.
+  cancel-in-progress: false
 jobs:
   regenerate:
     if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
@@ -32,7 +34,6 @@ jobs:
       contents: write
       pull-requests: write
     env:
-      GH_TOKEN: ${{ github.token }}
       TARGETS: '["test-native","test-store","session-list-integration"]'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,10 +52,16 @@ jobs:
           echo "status=$status" >> "$GITHUB_OUTPUT"
           # 1: stale, regenerate below. 2: a key holds over a changed rendering, so a key misses an input.
           if [ "$status" -ge 2 ]; then exit "$status"; fi
-      - name: Regenerate the table and open a draft PR
+      - name: Regenerate the table and open its PR
         if: ${{ steps.check.outputs.status == '1' }}
+        env:
+          GH_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
         run: |
           set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::STATEMENT_TABLE_TOKEN is missing; see this workflow's header" >&2
+            exit 1
+          fi
           python3 -B tests/ci/rsql_table.py generate --zig "$(command -v zig)"
           branch="statement-table/main"
           git config user.name "github-actions[bot]"
@@ -64,10 +71,7 @@ jobs:
           git commit -m "Regenerate the Store statement table"
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$branch"
           open=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${branch}" --jq length)
-          if [ "$open" != 0 ]; then
-            echo "Updated the open regeneration PR on $branch"
-            exit 0
-          fi
+          if [ "$open" = 0 ]; then
           {
             echo "No issue: the scheduled statement-table run found src/store/rsql_table.zig differing from a collect build."
             echo
@@ -78,8 +82,11 @@ jobs:
             echo "from main                 ${GITHUB_SHA}"
             echo '```'
             echo
-            echo "Mark ready for review to start CI, then merge on green."
+            echo "It merges itself once CI is green."
           } > "${RUNNER_TEMP}/body.md"
-          gh pr create --draft --base main --head "$branch" \
+          gh pr create --base main --head "$branch" \
             --title "Regenerate the Store statement table" \
             --body-file "${RUNNER_TEMP}/body.md"
+          fi
+          gh pr ready "$branch" --repo "$GITHUB_REPOSITORY" || true
+          gh pr merge "$branch" --repo "$GITHUB_REPOSITORY" --auto --squash

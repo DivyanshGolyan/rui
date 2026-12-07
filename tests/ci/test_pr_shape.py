@@ -353,17 +353,17 @@ class PrShapeMainTest(unittest.TestCase):
         self._screens_mode_accepts_rendered_screenshot_table()
         self._screens_mode_paginates_comments_and_fails_closed_on_api_error()
         head = "a" * 40
-        marker = "<!-- rui-screens -->"
+        marker = screens_comment.marker
         image = "| Overview | ![After](https://example.com/screen.png) |"
         cases = (
-            ("github-actions[bot]", f"{marker}\nHead: `{head}`  \n{image}", 0),
-            ("github-actions[bot]", f"{marker}\nHead: `{'b' * 40}`\n{image}", 1),
+            ("github-actions[bot]", f"{marker(1, head)}\n{image}", 0),
+            ("github-actions[bot]", f"{marker(1, 'b' * 40)}\n{image}", 1),
             # An earlier head stands when the PR head only adds commits that touch no UI path.
-            ("github-actions[bot]", f"{marker}\nHead: `{'c' * 40}`\n{image}", 0),
-            ("other-user", f"{marker}\nHead: `{head}`\n{image}", 1),
-            ("github-actions[bot]", f"{marker}\nHead: `{head}`\nNo images", 1),
+            ("github-actions[bot]", f"{marker(1, 'c' * 40)}\n{image}", 0),
+            ("other-user", f"{marker(1, head)}\n{image}", 1),
+            ("github-actions[bot]", f"{marker(1, head)}\nNo images", 1),
             ("github-actions[bot]", f"Head: `{head}`\n{image}", 1),
-            ("github-actions[bot]", f"{marker}\nHead: `{head}`\n<!-- {image} -->", 1),
+            ("github-actions[bot]", f"{marker(1, head)}\n<!-- {image} -->", 1),
         )
         for author, comment_body, expected in cases:
             def api(method, path):
@@ -420,7 +420,7 @@ class PrShapeMainTest(unittest.TestCase):
     def _screens_mode_paginates_comments_and_fails_closed_on_api_error(self):
         head = "a" * 40
         comment = {"user": {"login": "github-actions[bot]"}, "body":
-                   f"<!-- rui-screens -->\nHead: `{head}`\n![After](https://example.com/a.png)"}
+                   f"{screens_comment.marker(1, head)}\n![After](https://example.com/a.png)"}
         for fail, expected in ((False, 0), (True, 1)):
             def api(method, path):
                 if "/pulls/" in path:

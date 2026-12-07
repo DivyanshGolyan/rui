@@ -112,11 +112,11 @@ pub fn Reply(comptime Capture: type) type {
             switch (values.*) {
                 .recent_messages => |recent| try appendShape(capture, CurrentJson.Recent.json_shape, .{ recent.turn, recent.message, recent.outcome }),
                 .unresolved_actions => |action| {
-                    try appendShape(capture, CurrentJson.Unresolved.head ++ .{H{ .json = ToolName }} ++ CurrentJson.Unresolved.authorization, .{
+                    try appendShape(capture, CurrentJson.Unresolved.head ++ .{H{ .json = ReportedTool }} ++ CurrentJson.Unresolved.authorization, .{
                         action.action,
                         action.parent_operation,
                         action.call_ordinal,
-                        ToolName{ .name = action.tool },
+                        ReportedTool{ .name = action.tool },
                         action.permission_revision,
                         action.authorization,
                         available(action.call_id),
@@ -146,7 +146,7 @@ pub fn Reply(comptime Capture: type) type {
                 }),
                 .actionable_permissions => |action| try appendShape(capture, CurrentJson.Actionable.json_shape, .{ action.action, action.permission_revision }),
                 .background_actions => |action| {
-                    try appendShape(capture, CurrentJson.Background.head ++ .{H{ .json = ToolName }}, .{ action.action, ToolName{ .name = action.tool } });
+                    try appendShape(capture, CurrentJson.Background.head ++ .{H{ .json = ReportedTool }}, .{ action.action, ReportedTool{ .name = action.tool } });
                     if (action.server) |server| try appendShape(capture, CurrentJson.Background.server, .{ToolName{ .name = server }});
                     try appendShape(capture, CurrentJson.Background.tail, .{
                         presentation(action.presentation),
@@ -443,6 +443,18 @@ pub const ToolName = struct {
     }
 };
 
+/// A listed Action's tool name, or `{"type":"unavailable"}` once a database team deleted it (#2371).
+pub const ReportedTool = struct {
+    name: ?[]const u8,
+
+    pub const max_json_bytes = @max(ToolName.max_json_bytes, protocol.shapeBytes(protocol.AvailableContentJson.unavailable_shape));
+
+    pub fn writeJson(self: *const ReportedTool, out: *std.Io.Writer) !void {
+        const name = self.name orelse return protocol.writeShape(out, protocol.AvailableContentJson.unavailable_shape, .{});
+        try (ToolName{ .name = name }).writeJson(out);
+    }
+};
+
 pub const CurrentJson = struct {
     const ToolNames = struct {
         pub const openapi_tools = true;
@@ -504,6 +516,7 @@ pub const CurrentJson = struct {
         pub const openapi_shapes = .{
             head ++ .{ "\"", H{ .tag = built_in_tool.BuiltInTool }, "\"" } ++ authorization ++ tail,
             head ++ .{H{ .json = ToolName }} ++ authorization ++ server ++ tail,
+            head ++ protocol.AvailableContentJson.unavailable_shape ++ authorization ++ tail,
         };
     };
     pub const Resolved = struct {
@@ -538,6 +551,7 @@ pub const CurrentJson = struct {
         pub const openapi_shapes = .{
             head ++ .{ "\"", H{ .tag = built_in_tool.BuiltInTool }, "\"" } ++ tail,
             head ++ .{H{ .json = ToolName }} ++ server ++ tail,
+            head ++ protocol.AvailableContentJson.unavailable_shape ++ tail,
         };
     };
     pub const BackgroundValue = struct {

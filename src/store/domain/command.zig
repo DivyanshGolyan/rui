@@ -2795,7 +2795,7 @@ const recovery_actions = rsql.Read(.{
         "WHERE demand.command_key=?1 AND " ++ recovery_range_sql ++ " " ++
         "ORDER BY a.parent_operation_id DESC,a.call_ordinal DESC LIMIT 5",
     .Args = struct { key: []const u8 },
-    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, call_tool: ?reads_domain.CallTool, call_name_gone: bool, call_rejection: ?tool_proposal.Rejection, call_label: ?Bounded(tool_presentation.max_description_bytes), call_subject: ?reads_domain.CallSubject, call_subject_label: ?Bounded(tool_presentation.max_label_bytes) },
+    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, call_tool: ?reads_domain.CallTool, call_gone_name: ?[32]u8, call_rejection: ?tool_proposal.Rejection, call_label: ?Bounded(tool_presentation.max_description_bytes), call_subject: ?reads_domain.CallSubject, call_subject_label: ?Bounded(tool_presentation.max_label_bytes) },
     .cardinality = .{ .at_most = 5 },
 });
 

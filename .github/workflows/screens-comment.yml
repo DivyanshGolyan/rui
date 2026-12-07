@@ -57,7 +57,7 @@ jobs:
             git show "FETCH_HEAD:pr-$PR/$HEAD_SHA/$GEN/$manifest" > "$RUNNER_TEMP/$manifest"
           done
           jq -e --arg head "$HEAD_SHA" '.head == $head and (.base == null or (.base | type == "string" and test("^[0-9a-f]{40}$")))' "$RUNNER_TEMP/shots-meta.json" > /dev/null
-          base=$(jq -r '.base // "unavailable"' "$RUNNER_TEMP/shots-meta.json")
+          base=$(jq -r '.base // ""' "$RUNNER_TEMP/shots-meta.json")
           echo "base=$base" >> "$GITHUB_OUTPUT"
       - name: Update screenshot comment
         env:

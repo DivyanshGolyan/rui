@@ -274,13 +274,15 @@ const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.a
 /// Every call takes a free execution slot to start, whatever its runner (Divyansh 12-05: no exemption for stop_action).
 const slot_sql = "?1=1";
 
-/// The oldest call any runner can start now, read in one walk of the ready index.
+/// The oldest call any runner can start now, read in one walk of the ready index, and whether a database team
+/// deleted its arguments (#2371).
 const next_ready_action = rsql.Read(.{
     .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background," ++
-        "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server " ++
+        "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone " ++
         "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
         "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
+        content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
         "WHERE " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " " ++
         "ORDER BY action.action_id LIMIT 1",
     .Args = struct { slot_free: bool, mcp_open: bool, bash_open: bool },
@@ -294,6 +296,7 @@ const next_ready_action = rsql.Read(.{
         runner: tool_defs.Runner,
         name: Bounded(tool_defs.max_name_bytes),
         server: Bounded(tool_defs.max_server_bytes),
+        arguments_gone: bool,
     },
     .cardinality = .optional,
 });
@@ -350,7 +353,13 @@ pub const CoreWork = union(enum) {
     read_image: ReadyAction,
     github_pr_watch: ReadyAction,
     timer: ReadyAction,
+    /// A ready call whose arguments a database team deleted (#2371): it never runs, and its result says so.
+    unavailable_arguments: ReadyAction,
 };
+
+/// The result of a call refused because its arguments are gone: the model sees `{}` as the call's
+/// arguments and this as its result, so it never reads a result of arguments it did not write.
+pub const unavailable_arguments_text = "Failed, not run: this call's arguments are no longer in the Store.";
 
 pub const ending_stop_sql = "EXISTS(SELECT 1 FROM session_stop st WHERE st.selected_turn_id=e.source_id) AS stopped," ++
     "(e.suppress_message=1 OR EXISTS(SELECT 1 FROM session_stop st WHERE st.selected_turn_id=e.source_id AND st.parent_caused=1)) AS quiet";
@@ -401,8 +410,15 @@ const CoreSelection = struct {
         queueNextReady(a, capacity, &selection.ready);
     }
 
+    /// The runner of the oldest ready call, or null when there is none or its arguments are gone, which the
+    /// core lane refuses for every runner.
     fn readyRunner(selection: *const CoreSelection) ?tool_defs.Runner {
-        return if (selection.ready) |ready| ready.runner else null;
+        const ready = selection.ready orelse return null;
+        return if (ready.arguments_gone) null else ready.runner;
+    }
+
+    fn argumentsGone(selection: *const CoreSelection) bool {
+        return if (selection.ready) |ready| ready.arguments_gone else false;
     }
 };
 
@@ -415,7 +431,7 @@ pub const WorkProbe = struct {
 
     pub fn core(probe: *const WorkProbe) bool {
         const found = &probe.selection;
-        return found.stop != null or found.ending != null or found.forward != null or found.declined != null or found.readyRunner() == .core;
+        return found.stop != null or found.ending != null or found.forward != null or found.declined != null or found.readyRunner() == .core or found.argumentsGone();
     }
 
     pub fn mcp(probe: *const WorkProbe) bool {
@@ -433,7 +449,8 @@ fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child)
 }
 
 /// The work the core lane takes next: owed stops, endings and forwards first, then a Message's decline, then the
-/// oldest ready call when its runner is not Bash; a Bash call is the Bash lane's.
+/// oldest ready call when its runner is not Bash; a Bash call is the Bash lane's. A ready call whose arguments are
+/// gone is the core lane's whatever its runner.
 pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
     var selection: CoreSelection = .{};
     selection.queue(a, capacity);
@@ -458,6 +475,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
     if (selection.forward) |owed| return .{ .forward = owed.forward_id.get() };
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
+    if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };
     return switch (found.runner) {
         .bash => null,
         .mcp => .{ .mcp = readyAction(found) },
@@ -469,7 +487,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
                 .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
                 .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
                 .session = try .from(&found.session.ref),
-                // Running a call whose arguments a database team deleted (#2371) is not yet settled; it still fences.
+                // The same read found the arguments present, so a missing row now is damage, not a deletion (#2371).
                 .arguments = actionContent(a, &found.session.ref, found.action_id.get(), .arguments) catch |err| return if (err == error.ContentNotFound) error.CorruptStore else err,
             },
         },
@@ -604,7 +622,7 @@ pub const AdmitNextAttempt = struct {
             queueNextReady(r, t.input.capacity, &t.next);
             return .{ .round = .candidate };
         }
-        if (t.next != null and t.next.?.runner != .bash) t.next = null;
+        if (t.next != null and (t.next.?.runner != .bash or t.next.?.arguments_gone)) t.next = null;
         const found = t.next orelse return .{ .done = null };
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(t.input.io, &random);
@@ -668,7 +686,8 @@ pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bi
     const position = (row.position orelse return error.CorruptStore).get();
     const proposal = try reads_domain.proposal(a, out.session.slice(), position);
     if (!row.runner_matches) return error.StaleActionAttemptBinding;
-    // Running a call whose arguments a database team deleted (#2371) is not yet settled; it still fences.
+    // Selection refuses a call whose arguments a database team deleted before its attempt (#2371); a row
+    // deleted after the attempt committed is not yet settled for a running call, and still fences.
     const reference = proposal.fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
     out.arguments = .{ .length = reference.length, .digest = reference.digest };
     out.timeout_ms = row.timeout_ms.get();
@@ -936,24 +955,28 @@ pub const SettleAttempt = struct {
 /// Every attempted call no runner holds, after a Host start. App calls this Host instance's lines
 /// claimed (handles in `live`) are still held by their apps.
 const uncertain_actions = rsql.Read(.{
-    .sql = "SELECT action.action_id FROM action_operation action @index(action_operation_unresolved_attempt) " ++
+    .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
         " AND NOT (action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
         " AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id) ORDER BY action.action_id",
     .Args = struct { live_low: []const u8, live_high: []const u8 },
-    .Row = struct { action_id: rsql.Positive },
+    .Row = HeldRow,
     .cardinality = .each,
 });
 
-/// The app calls one claimant line holds, once that line has closed.
+/// One held call and its sender, so a sweep of closed lines can tell which line holds it.
+const HeldRow = struct { action_id: rsql.Positive, sender_handle: ?Bounded(app_call.handle_bytes) };
+
+/// The app calls a Host instance's claimant lines hold. A sweep rescans them from the start each
+/// pass: they number at most the open and just-closed lines' calls in flight.
 const line_claims = rsql.Read(.{
-    .sql = "SELECT action.action_id FROM action_operation action " ++
+    .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
         " AND " ++ builtinCallSql(.app) ++ " ORDER BY action.action_id",
     .Args = struct { low: []const u8, high: []const u8 },
-    .Row = struct { action_id: rsql.Positive },
+    .Row = HeldRow,
     .cardinality = .each,
 });
 
@@ -1019,10 +1042,17 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
 
 const UncertainChoice = struct {
     active: ActiveOperationFilter,
+    /// Skips the claims of lines still open.
+    open: ?app_call.OpenLine = null,
     chosen: ?u64 = null,
 
-    pub fn visit(choice: *UncertainChoice, row: anytype) bool {
+    pub fn visit(choice: *UncertainChoice, row: *const HeldRow) bool {
         if (choice.active.contains(row.action_id.get())) return true;
+        if (choice.open) |open| {
+            const handle = row.sender_handle orelse return true;
+            const line = app_call.lineOf(handle.slice()) orelse return true;
+            if (open.contains(open.context, line)) return true;
+        }
         choice.chosen = row.action_id.get();
         return false;
     }
@@ -1034,8 +1064,10 @@ pub const RecoverUncertain = struct {
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
     /// Which held calls have lost their runner: after a start, every attempted call except the app
-    /// claims this Host instance's lines hold; after a claimant line closes, the claims it held.
-    pub const Scope = union(enum) { host: app_call.Range, line: app_call.Range };
+    /// claims this Host instance's lines hold; after its lines close, the claims of every one of its
+    /// lines no longer open.
+    pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
+    pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
     pub const Input = struct { active: ActiveOperationFilter, scope: Scope };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
@@ -1055,7 +1087,10 @@ pub const RecoverUncertain = struct {
             const limit = try std.math.add(u64, t.input.active.maximum_exclusions, 1);
             switch (t.input.scope) {
                 .host => |*live| r.readEach(uncertain_actions, .{ .live_low = &live.low, .live_high = &live.high }, limit, &t.choice),
-                .line => |*held| r.readEach(line_claims, .{ .low = &held.low, .high = &held.high }, limit, &t.choice),
+                .closed => |*closed| {
+                    t.choice.open = closed.open;
+                    r.readEach(line_claims, .{ .low = &closed.instance.low, .high = &closed.instance.high }, std.math.maxInt(u64), &t.choice);
+                },
             }
             return .{ .round = .scan };
         };
@@ -1069,7 +1104,7 @@ pub const RecoverUncertain = struct {
                 const found = t.facts orelse return error.ActionSelectionChanged;
                 t.content = if (found.direct_stop) .ofBytes(stopped_text, false) else switch (t.input.scope) {
                     .host => try recoveryContent(found.runner),
-                    .line => comptime blk: {
+                    .closed => comptime blk: {
                         @setEvalBranchQuota(1_000_000);
                         break :blk .ofBytes(app_call.cut_off_text, false);
                     },
@@ -1082,7 +1117,7 @@ pub const RecoverUncertain = struct {
                 const found = &t.facts.?;
                 const text = if (found.direct_stop) stopped_text else switch (t.input.scope) {
                     .host => indeterminateText(found.runner),
-                    .line => app_call.cut_off_text,
+                    .closed => app_call.cut_off_text,
                 };
                 const content_id = try content_domain.importBytes(r, &t.content, text);
                 try endHeld(r, &t.final_input, action_id, found, t.completion, content_id);
@@ -1126,14 +1161,14 @@ pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capac
     queueNextReady(a, capacity, &next);
     try a.run();
     const found = if (next) |*row| row else return null;
-    if (found.runner != runner) return null;
+    if (found.runner != runner or found.arguments_gone) return null;
     return readyAction(found);
 }
 
 fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void {
     switch (selected.runner) {
-        inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |runner| a.read(readyFacts(runner), .{ .action_id = selected.action_id }, facts),
-        .core, .provider, .app, .imported => unreachable,
+        inline .core, .bash, .mcp, .read_image, .github_pr_watch, .timer => |runner| a.read(readyFacts(runner), .{ .action_id = selected.action_id }, facts),
+        .provider, .app, .imported => unreachable,
     }
 }
 
@@ -1229,7 +1264,7 @@ const mcp_input = rsql.Read(.{
 });
 test "MCP execution input uses each engine's tool-name content layout" {
     const mysql = comptime mcp_input.mysql.prepared();
-    const name_bytes = "coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=name.content_id AND content_chunk.chunk_index=0),X'')";
+    const name_bytes = "CASE WHEN name.content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=name.content_id AND content_chunk.chunk_index=0),X'') END";
     try std.testing.expect(std.mem.indexOf(u8, mcp_input.sql, "name.payload AS name") != null);
     try std.testing.expect(std.mem.indexOf(u8, mcp_input.sql, "CAST(tool.name AS BLOB)=name.payload") != null);
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, mysql, "name.payload"));
@@ -1256,7 +1291,8 @@ pub fn readMcpExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *Ac
     specific.bash_offered = row.bash_offered;
     out.timeout_ms = row.timeout_ms.get();
     const position = (row.position orelse return error.CorruptStore).get();
-    // Running a call whose arguments a database team deleted (#2371) is not yet settled; it still fences.
+    // Selection refuses a call whose arguments a database team deleted before its attempt (#2371); a row
+    // deleted after the attempt committed is not yet settled for a running call, and still fences.
     const reference = (try reads_domain.proposal(a, out.session.slice(), position)).fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
     out.arguments = .{ .length = reference.length, .digest = reference.digest };
     specific.root = out.session;

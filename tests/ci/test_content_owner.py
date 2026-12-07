@@ -36,17 +36,15 @@ RULE = ("read content through src/store/domain/content.zig (Field.columns, Field
 CONTENT_READERS = {
     "src/server_read_image.zig": 4,
     "src/store/domain/action.zig": 11,
-    "src/store/domain/agents_md.zig": 1,
     "src/store/domain/command.zig": 6,
     "src/store/domain/historical.zig": 5,
     "src/store/domain/history_floor.zig": 11,
     "src/store/domain/model_admission.zig": 8,
     "src/store/domain/model_settlement.zig": 2,
-    "src/store/domain/public_parts.zig": 2,
     "src/store/domain/reads.zig": 14,
     "src/store/domain/report.zig": 2,
     "src/store/domain/session_list_read.zig": 1,
-    "src/store/domain/session_report_read.zig": 5,
+    "src/store/domain/session_report_read.zig": 2,
     "src/store/domain/tool_offer.zig": 4,
     "src/store/domain/tool_set.zig": 8,
 }

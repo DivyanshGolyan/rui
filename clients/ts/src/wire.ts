@@ -3703,6 +3703,17 @@ export interface components {
             background_at: components["schemas"]["Decimal"];
             values: components["schemas"]["Decimal"];
             latest_value: components["schemas"]["domainreportCurrentJsonBackgroundValue"] | null;
+        } | {
+            action: components["schemas"]["Decimal"];
+            tool: {
+                /** @constant */
+                type: "unavailable";
+            };
+            presentation: components["schemas"]["ToolPresentation"];
+            attempted_at: components["schemas"]["Decimal"] | null;
+            background_at: components["schemas"]["Decimal"];
+            values: components["schemas"]["Decimal"];
+            latest_value: components["schemas"]["domainreportCurrentJsonBackgroundValue"] | null;
         };
         domainreportCurrentJsonBackgroundValue: {
             ordinal: components["schemas"]["Decimal"];
@@ -3795,6 +3806,20 @@ export interface components {
             authorization: "core" | "pending" | "bypass" | "allow_once";
             call_id: components["schemas"]["AvailableContent"];
             server: string;
+            arguments: components["schemas"]["AvailableContent"];
+            presentation: components["schemas"]["ToolPresentation"];
+        } | {
+            action: components["schemas"]["Decimal"];
+            parent_operation: components["schemas"]["Decimal"];
+            call_ordinal: components["schemas"]["Decimal"];
+            tool: {
+                /** @constant */
+                type: "unavailable";
+            };
+            permission_revision: components["schemas"]["Decimal"];
+            /** @enum {string} */
+            authorization: "core" | "pending" | "bypass" | "allow_once";
+            call_id: components["schemas"]["AvailableContent"];
             arguments: components["schemas"]["AvailableContent"];
             presentation: components["schemas"]["ToolPresentation"];
         };

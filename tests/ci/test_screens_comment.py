@@ -15,90 +15,91 @@ def diff(**overrides):
     return {'changed': [], 'new': [], 'removed': [], 'failed': [], 'same_count': 0, **overrides}
 
 
+HEAD = 'a' * 40
+BASE = 'b' * 40
+
+
+def url(name, head=HEAD):
+    return f'https://raw.githubusercontent.com/o/r/pr-screens/pr-7/{head}/123/{name}'
+
+
 class RenderTest(unittest.TestCase):
-    def test_screen_size_columns_cover_rendered_states(self):
+    def test_grid_columns_cover_every_size_with_known_sizes_first(self):
         cases = [
             (['46x30', '140x40'], ['140x40', '46x30']),
             (['100x30'], ['100x30']),
-            (['100x30', '46x30', '80x24', '140x40'],
-             ['140x40', '46x30', '100x30', '80x24']),
+            (['100x30', '46x30', '80x24', '140x40'], ['140x40', '46x30', '100x30', '80x24']),
         ]
-        for manifest_sizes, expected in cases:
-            with self.subTest(sizes=manifest_sizes):
-                shots = [{'name': 'screen', 'size': size, **record(f'{size}.png')}
-                         for size in manifest_sizes]
-                data = diff(new=[pair('screen', size, None, record(f'{size}.png'))
-                                 for size in reversed(manifest_sizes)],
-                            changed=[pair('partial', manifest_sizes[0], record('old.png'),
-                                          record('partial.png'))])
-                body = comment.render(data, 'o/r', 7, 'head', '123', 'base', shots)
-                heading = '| State |' + ''.join(f' {size} before / after |' for size in expected)
-                self.assertIn(heading, body)
-                screen_row = next(line for line in body.splitlines() if line.startswith('| screen |'))
-                for size in expected:
-                    self.assertIn(f'/head/123/{size}.png)', screen_row)
-                partial_row = next(line for line in body.splitlines() if line.startswith('| partial |'))
-                cells = partial_row.split(' | ')[1:]
-                for size, cell in zip(expected, cells):
-                    self.assertEqual('/head/123/partial.png)' in cell, size == manifest_sizes[0])
-                    if size != manifest_sizes[0]:
-                        self.assertEqual(cell.rstrip(' |'), '—')
+        for sizes, expected in cases:
+            with self.subTest(sizes=sizes):
+                data = diff(new=[pair('screen', size, None, record(f'{size}.png')) for size in sizes]
+                            + [pair('partial', sizes[0], None, record('partial.png'))])
+                body = comment.render(data, 'o/r', 7, HEAD, '123', None)
+                self.assertIn('| State |' + ''.join(f' {size} |' for size in expected), body)
+                screen = next(line for line in body.splitlines() if line.startswith('| screen |'))
+                self.assertEqual(screen, '| screen | ' + ' | '.join(f'![After]({url(size + ".png")})' for size in expected) + ' |')
+                partial = next(line for line in body.splitlines() if line.startswith('| partial |'))
+                for size, cell in zip(expected, partial.split(' | ')[1:]):
+                    self.assertEqual(cell.rstrip(' |'), f'![After]({url("partial.png")})' if size == sizes[0] else '—')
 
-    def test_comparison_groups_sizes_escapes_and_orders_failures(self):
-        old = record('baseline/old screen.png')
-        new = record('new.png')
-        failed = record('last.png', False, 'bad | frame\n<oops>')
-        data = diff(changed=[pair('view | <main>', '140x40', old, new),
-                             pair('view | <main>', '46x30', old, new)],
+    def test_head_only_capture_is_one_after_grid_without_empty_before_cells(self):
+        data = diff(new=[pair('search-open', size, None, record(f'open@{size}.png')) for size in ('140x40', '46x30')])
+        body = comment.render(data, 'o/r', 7, HEAD, '123', None)
+        self.assertEqual(comment.shown(body), (123, HEAD))
+        self.assertIn(f'[`aaaaaaa`](https://github.com/o/r/commit/{HEAD}), no base build to compare: 2 captures.', body)
+        self.assertNotIn('###', body)
+        self.assertIn('| search-open | ![After](', body)
+        for waste in ('—', 'before', 'Before', 'unchanged', '<details>', 'failed', 'Base'):
+            self.assertNotIn(waste, body)
+
+    def test_comparison_orders_failures_first_and_escapes_names(self):
+        old, new = record('baseline/old screen.png'), record('new.png')
+        data = diff(changed=[pair('view | <main>', '46x30', old, new), pair('view | <main>', '140x40', old, new)],
                     new=[pair('new', '46x30', None, new)],
-                    failed=[pair('broken', '140x40', old, failed)],
+                    failed=[pair('broken', '140x40', old, record('last.png', False, 'bad | frame\n<oops>'))],
                     removed=[pair('old', '46x30', old, None)], same_count=4)
-        body = comment.render(data, 'owner/repo', 42, 'headsha', '123', 'basesha')
-        self.assertIn('2 changed, 1 new, 4 unchanged, 1 failed', body)
-        self.assertIn('Head: `headsha`', body)
-        self.assertIn('Base: `basesha`', body)
-        self.assertLess(body.index('### Failures'), body.index('### Changed and new screens'))
-        self.assertIn('bad &#124; frame &lt;oops&gt;', body)
-        self.assertIn('view &#124; &lt;main&gt;', body)
-        self.assertIn('https://raw.githubusercontent.com/owner/repo/pr-screens/pr-42/headsha/123/baseline/old%20screen.png', body)
-        self.assertIn('![Last frame]', body)
-        self.assertIn('| new | — | — / ![After]', body)
-        self.assertIn('old (46x30)', body)
-        self.assertIn('<summary>4 unchanged captures</summary>', body)
+        body = comment.render(data, 'o/r', 7, HEAD, '123', BASE)
+        self.assertIn(f'against base [`bbbbbbb`](https://github.com/o/r/commit/{BASE}): '
+                      '2 changed, 1 new, 4 unchanged, 1 removed, **1 failed**.', body)
+        self.assertLess(body.index('### Failed'), body.index('### Changed'))
+        self.assertLess(body.index('### Changed'), body.index('### New'))
+        self.assertIn(f'- **broken** 140x40 (after): bad &#124; frame &lt;oops&gt;  \n  ![Last frame]({url("last.png")})', body)
+        changed = [line for line in body.splitlines() if line.startswith('| view &#124; &lt;main&gt; |')]
+        self.assertEqual([line.split(' | ')[1] for line in changed], ['140x40', '46x30'])
+        self.assertIn(f'![Before]({url("baseline/old%20screen.png")}) | ![After]({url("new.png")}) |', changed[0])
+        self.assertIn('| new | ![After](', body)
+        self.assertIn('**Removed:** old 46x30', body)
+        self.assertNotIn('<details>', body)
 
-    def test_manifest_missing_side_remains_empty(self):
-        data = diff(new=[pair('screen', '140x40', None, record('large.png'))])
-        shots = [{'name': 'screen', 'size': '46x30', **record('small.png')}]
-        body = comment.render(data, 'o/r', 7, 'head', '123', 'base', shots)
-        self.assertIn('— / ![After](https://raw.githubusercontent.com/o/r/pr-screens/pr-7/head/123/small.png)', body)
-
-    def test_selected_unchanged_pair_and_recording_are_rendered(self):
-        before = {'files': {'png': 'baseline/frame.png', 'gif': 'baseline/recording one.gif'}}
-        after = {'files': {'png': 'frame.png', 'gif': 'recording.gif'}}
-        data = diff(same=[pair('screen', '140x40', before, after)], same_count=3)
-        body = comment.render(data, 'o/r', 7, 'head', '123', 'base')
-        self.assertIn('0 changed, 0 new, 3 unchanged, 0 failed', body)
-        self.assertIn('### Selected screens', body)
-        self.assertIn('| screen |', body)
-        self.assertIn('![Before recording](https://raw.githubusercontent.com/o/r/pr-screens/pr-7/head/123/baseline/recording%20one.gif)', body)
-        self.assertIn('![After recording](https://raw.githubusercontent.com/o/r/pr-screens/pr-7/head/123/recording.gif)', body)
-        self.assertIn('/head/123/frame.png', body)
+    def test_selected_unchanged_screens_show_the_head_capture_and_recording(self):
+        before = {'files': {'png': 'baseline/frame.png', 'gif': 'baseline/recording.gif'}}
+        after = {'files': {'png': 'frame.png', 'gif': 'recording one.gif'}}
+        body = comment.render(diff(same=[pair('screen', '140x40', before, after)], same_count=3),
+                              'o/r', 7, HEAD, '123', BASE)
+        self.assertIn(': 3 unchanged.', body)
+        self.assertIn(f'| screen | ![After]({url("frame.png")})<br>![After recording]({url("recording%20one.gif")}) |', body)
+        self.assertNotIn('baseline/', body)
 
     def test_recording_without_png_is_rendered(self):
         body = comment.image({'files': {'gif': 'movie.gif'}}, 'o/r', 7, 'head', '123', 'After')
         self.assertIn('![After recording]', body)
         self.assertIn('/head/123/movie.gif', body)
 
-    def test_missing_images_are_handled(self):
-        body = comment.render(diff(failed=[pair('failed', '46x30', None,
-                                               {'ok': False, 'reason': None, 'files': {}})]),
-                              'o/r', 1, 'head', '123', 'base')
-        self.assertIn('Capture failed', body)
-        self.assertIn('  —', body)
+    def test_failed_capture_without_images_names_the_failure(self):
+        body = comment.render(diff(failed=[pair('failed', '46x30', None, {'ok': False, 'reason': None, 'files': {}})]),
+                              'o/r', 1, HEAD, '123', None)
+        self.assertIn('- **failed** 46x30: Capture failed  \n  —', body)
+
+    def test_both_failed_sides_show_their_own_last_frames(self):
+        before = record('baseline/failed.png', False, 'before failed')
+        after = record('failed.png', False, 'after failed')
+        body = comment.render(diff(failed=[pair('bad', '140x40', before, after)]), 'o/r', 7, HEAD, '123', BASE)
+        self.assertIn(f'- **bad** 140x40 (before): before failed  \n  ![Last frame]({url("baseline/failed.png")})', body)
+        self.assertIn(f'- **bad** 140x40 (after): after failed  \n  ![Last frame]({url("failed.png")})', body)
 
     def test_large_table_is_bounded_and_marked(self):
         rows = [pair(f'state-{i}', '140x40', record('a.png'), record('b.png')) for i in range(1000)]
-        body = comment.render(diff(changed=rows), 'owner/repo', 1, 'h', '123', 'b')
+        body = comment.render(diff(changed=rows), 'o/r', 1, HEAD, '123', BASE)
         self.assertLess(len(body), 65000)
         self.assertIn('Comment truncated', body)
         self.assertIn('| state-', body)
@@ -125,20 +126,20 @@ class UpsertTest(unittest.TestCase):
 
     def test_comment_generation_order_scr_3(self):
         for existing_head, existing_gen, new_gen, updates in [
-            ('head', '200', '100', False), ('head', '100', '200', True), ('head', '100', '100', True),
-            ('other', '200', '100', True),
+            (HEAD, 200, '100', False), (HEAD, 100, '200', True), (HEAD, 100, '100', True),
+            (BASE, 200, '100', True),
         ]:
             with self.subTest(existing_head=existing_head, existing_gen=existing_gen):
                 calls = []
                 def api(method, path, body=None):
                     calls.append(method)
                     if '/pulls/' in path:
-                        return {'state': 'open', 'head': {'sha': 'head', 'repo': {'full_name': 'o/r'}}}
+                        return {'state': 'open', 'head': {'sha': HEAD, 'repo': {'full_name': 'o/r'}}}
                     if method == 'GET':
                         return [{'id': 1, 'user': {'login': 'github-actions[bot]'},
-                                 'body': f'<!-- rui-screens gen={existing_gen} -->\nHead: `{existing_head}`  \n'}]
+                                 'body': comment.marker(existing_gen, existing_head) + '\n## Screens\n'}]
                     return {'id': 1}
-                comment.upsert(api, 'o/r', 7, 'head', new_gen, 'new')
+                comment.upsert(api, 'o/r', 7, HEAD, new_gen, 'new')
                 self.assertEqual('PATCH' in calls, updates)
 
     def test_creates_when_no_comment_exists(self):
@@ -161,16 +162,6 @@ class UpsertTest(unittest.TestCase):
                     return []
                 with self.assertRaises(ValueError):
                     comment.upsert(api, 'o/r', 7, 'head', '123', 'new')
-
-    def test_both_failed_sides_show_their_own_last_frames(self):
-        before = record('baseline/failed.png', False, 'before failed')
-        after = record('failed.png', False, 'after failed')
-        body = comment.render(diff(failed=[pair('bad', '140x40', before, after)]),
-                              'o/r', 7, 'head', '123', 'base')
-        self.assertIn('before failed', body)
-        self.assertIn('after failed', body)
-        self.assertIn('/baseline/failed.png', body)
-        self.assertIn('/head/123/failed.png', body)
 
 
 if __name__ == '__main__':

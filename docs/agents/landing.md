@@ -74,7 +74,7 @@ Arm auto-merge only on a PR whose base is `main`; on a stacked PR it would merge
 ## CI failures
 
 Diagnose failures through [rui-ci-triage](../../.claude/skills/rui-ci-triage/SKILL.md) and follow Evidence for reruns, strict-path holds and failure retention.
-The pre-push hook re-runs the last CI red as described in local feedback evidence.
+The pre-push hook re-runs the last CI red as described in local feedback evidence, except a red that is a Zig build, which PR CI re-runs (`prepush.py --full` runs it locally). Checks get stricter by tier: pre-push compiles no Zig, PR CI runs the selected suites, Promote runs everything.
 A red whose failing file or fixture is outside the PR's diff is first reproduced on `main`; when `main` itself is red, it gets one fix owner, and the PR's owner is not asked to fix it.
 
 `main` is red while an open `main-red` issue says so. PR CI runs as usual while it is red: a PR that a red target fails reads that issue rather than fixing it.

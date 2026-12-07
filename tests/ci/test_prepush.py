@@ -95,9 +95,22 @@ class PrepushTest(unittest.TestCase):
         self.file("shared", "resolved\n")
         run("commit", "-qam", "merge main")
         self.assertEqual(prepush.merge_only_paths({pushed}, "main"), ["shared"])
-        self.assertIsNone(prepush.merge_only_paths({"0" * 40}, "main"), "the branch's own commit is new too")
+        self.assertIsNone(prepush.merge_only_paths({"0" * 40}, "main"), "a new branch, or its own commit is new too")
+        with redirect_stdout(io.StringIO()):
+            prepush.run([], "quick", "BASE", reusable=False)
+        self.assertIsNone(prepush.read_receipt()["tree"],
+                          "a merge-scoped receipt covers no later push, such as the same HEAD to a new branch")
         run("checkout", "-q", "main")
         self.assertIsNone(prepush.merge_only_paths({pushed}, "main"), "not a merge")
+
+    def test_red_reruns_compile_no_zig_outside_full(self):
+        planned = [("unit", ["env", "x", "zig", "build", "test"]), ("python", ["python3", "-m", "unittest"]),
+                   ("skipped", prepush.Skipped("why"))]
+        quick = dict(prepush.red_scope(planned, "quick"))
+        self.assertIsInstance(quick["unit"], prepush.Skipped)
+        self.assertEqual(quick["python"], ["python3", "-m", "unittest"])
+        self.assertEqual(quick["skipped"].reason, "why")
+        self.assertEqual(dict(prepush.red_scope(planned, "full"))["unit"], ["env", "x", "zig", "build", "test"])
 
     def test_local_feedback_refuses_a_push_of_another_checkouts_commit(self):
         head, other = "a" * 40, "b" * 40
@@ -176,12 +189,17 @@ class PrepushTest(unittest.TestCase):
             "src/protocol.zig": "", "src/Root.zig": "",
         }
         graph = select_tests.Graph(files, files.__getitem__)
+        def full(paths):
+            for path in paths:
+                self.file(path)
+            return dict(prepush.checks(paths, AVAILABLE, "BASE", "full"))
         with patch.object(prepush, "tree_graph", return_value=graph):
-            self.assertIn("generated files", self.commands(["src/protocol.zig"]))
-            self.assertNotIn("generated files", self.commands(["src/Root.zig"]))
-            self.assertIn("generated files", self.commands(["openapi.json"]))
+            self.assertIn("generated files", full(["src/protocol.zig"]))
+            self.assertNotIn("generated files", full(["src/Root.zig"]))
+            self.assertIn("generated files", full(["openapi.json"]))
+            self.assertNotIn("generated files", self.commands(["openapi.json"]), "default feedback compiles no Zig")
 
-    def test_core_boundary_uses_registered_cores_in_every_mode(self):
+    def test_core_boundary_runs_only_in_full_feedback(self):
         graph = select_tests.tree_graph()
         self.assertTrue(graph.cores)
         expected = ["zig", "build", "-j1", "test-logic-only",
@@ -191,8 +209,10 @@ class PrepushTest(unittest.TestCase):
                 for path in sorted(graph.cores):
                     with self.subTest(mode=mode, path=path):
                         commands = dict(prepush.checks([path], AVAILABLE, "BASE", mode))
-                        self.assertIn("core boundary", commands)
-                        self.assertEqual(commands["core boundary"], expected)
+                        if mode == "full":
+                            self.assertEqual(commands["core boundary"], expected)
+                        else:
+                            self.assertNotIn("core boundary", commands, "default feedback compiles no Zig")
                 for path in ("src/server.zig", "docs/example.md", "tests/ci/prepush.py"):
                     with self.subTest(mode=mode, path=path):
                         self.assertNotIn("core boundary", dict(prepush.checks([path], AVAILABLE, "BASE", mode)))
@@ -300,7 +320,7 @@ class PrepushTest(unittest.TestCase):
         with_server = dict(prepush.checks(paths, AVAILABLE, "BASE", "full", mysql=True))
         for full in (without, with_server):
             focused = {name for name in default if name.startswith("tests/ci:")}
-            self.assertEqual(set(full) - set(default), {"tests/ci (CI policy suite)", "development selection", "macOS type check", "unfiltered unit compile", "live MySQL"})
+            self.assertEqual(set(full) - set(default), {"tests/ci (CI policy suite)", "generated files", "development selection", "macOS type check", "unfiltered unit compile", "live MySQL"})
             self.assertEqual(set(default) - set(full), focused)
             self.assertEqual({name: full[name] for name in default if name not in focused},
                              {name: command for name, command in default.items() if name not in focused})

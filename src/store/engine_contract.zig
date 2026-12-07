@@ -1,6 +1,5 @@
 const opening = @import("opening.zig");
 const action_domain = @import("domain/action.zig");
-const app_call_domain = @import("domain/app_call.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const Bounded = @import("../bounded.zig").Bounded;
@@ -2047,8 +2046,7 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     // The deadline is wall-clock time, so it stays out of the replies the engines must agree on.
     const due = (try storage.nextAppCallDue()).?;
     try meter.stop(.nextAppCallDue);
-    const claimant: app_call_domain.Claimant = .{ .instance = 1, .line = 1 };
-    const handle = claimant.handle(1);
+    const handle = storage.appClaimant(1).handle(1);
     const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
     meter.start();
     try std.testing.expect((try replies.keep(storage.claimAppCall(configured.accepted.session.slice(), &served, &handle, due - 1, .{}))) != null);
@@ -2057,7 +2055,12 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try std.testing.expect((try replies.keep(storage.heldAppCall(&handle))) != null);
     try meter.stop(.heldAppCall);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.cutOffAppCall(claimant.lineRange())));
+    const NoLineOpen = struct {
+        fn contains(_: *const anyopaque, _: u64) bool {
+            return false;
+        }
+    };
+    try std.testing.expect(try replies.keep(storage.cutOffAppCall(.{ .context = &storage, .contains = NoLineOpen.contains })));
     try meter.stop(.cutOffAppCall);
     // The unclaimed call fails at its wait; then the cut-off call's wait only ends.
     meter.start();
