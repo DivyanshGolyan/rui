@@ -122,6 +122,12 @@ function narrowed(entry: FeedEntry): void {
 			void turn;
 			break;
 		}
+		case "reasoning": {
+			const operation: string = entry.operation;
+			const part: "summary" | "text" = entry.part;
+			void [operation, part];
+			break;
+		}
 		default: {
 			const exhaustive: never = entry;
 			void exhaustive;
