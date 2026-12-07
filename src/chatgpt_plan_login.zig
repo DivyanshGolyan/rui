@@ -1,5 +1,6 @@
 const std = @import("std");
 const authorize_core = @import("oauth/authorize.zig");
+const loopback = @import("oauth/loopback.zig");
 const wire = @import("chatgpt_plan_wire.zig");
 const policy = @import("codex_credential_policy.zig");
 const credentials = @import("codex_credentials.zig");
@@ -11,8 +12,6 @@ pub const preferred_port: u16 = 1455;
 pub const wait_minutes = 30;
 pub const max_link_bytes = 8 * 1024;
 const wait_ns: i96 = wait_minutes * std.time.ns_per_min;
-const wake_ms = 250;
-const max_connections = 8;
 const revoke_attempts = 3;
 
 pub const Issuer = union(enum) {
@@ -50,10 +49,7 @@ pub const Failure = union(enum) {
 pub const CallbackFailure = enum { state_mismatch, client_id_mismatch, missing_client_id, damaged };
 pub const ExchangeFailure = enum { plan_scope_missing, code_refused, not_for_this_sign_in, unreadable };
 
-pub const Paste = struct {
-    fd: ?std.posix.fd_t = null,
-    read: *const fn (buffer: []u8) ?usize,
-};
+pub const Paste = loopback.Paste;
 
 const Room = struct {
     saved: credentials.Scratch = undefined,
@@ -65,29 +61,7 @@ const Room = struct {
     form: [32 * 1024]u8 = undefined,
     response: codex_auth.Response = undefined,
     scratch: wire.Scratch = undefined,
-    connections: [max_connections]Connection = undefined,
-    paste: [authorize_core.max_request_line_bytes]u8 = undefined,
-    paste_len: usize = 0,
-};
-
-const Connection = struct {
-    stream: ?std.Io.net.Stream = null,
-    bytes: [authorize_core.max_request_line_bytes]u8 = undefined,
-    len: usize = 0,
-
-    fn close(self: *Connection, io: std.Io) void {
-        if (self.stream) |stream| stream.close(io);
-        self.stream = null;
-        self.len = 0;
-    }
-
-    fn answer(self: *Connection, io: std.Io, page: []const u8) void {
-        if (self.stream) |stream| {
-            var writer = stream.writer(io, &.{});
-            writer.interface.writeAll(page) catch {};
-        }
-        self.close(io);
-    }
+    loop: loopback.Room = .{},
 };
 
 pub fn login(io: std.Io, options: Options, display: anytype, paste: Paste, cancelled: *const fn () bool, record: *policy.Record, context: anytype, publish: anytype) !void {
@@ -100,17 +74,13 @@ pub fn login(io: std.Io, options: Options, display: anytype, paste: Paste, cance
     defer mapped.unmap();
     const room = mapped.value;
     defer std.crypto.secureZero(u8, std.mem.asBytes(room));
-    room.paste_len = 0;
-    for (&room.connections) |*connection| {
-        connection.stream = null;
-        connection.len = 0;
-    }
-    defer for (&room.connections) |*connection| connection.close(io);
+    room.loop.open();
+    defer room.loop.close(io);
 
     const saved = &room.saved.current;
     const returning = try credentials.readSnapshotInto(options.credential_path, saved, &room.saved) and saved.client_id.len != 0;
 
-    var listener = listen(io);
+    var listener = loopback.listen(io, &.{ preferred_port, 0 });
     defer if (listener) |*server| server.deinit(io);
     const port = if (listener) |server| server.socket.address.getPort() else preferred_port;
 
@@ -125,8 +95,13 @@ pub fn login(io: std.Io, options: Options, display: anytype, paste: Paste, cance
     try display(Shown{ .link = link });
     if (options.opener) |opener| opener.open(io, link) catch {};
 
-    const arrived = try waitForCallback(io, room, if (listener) |*server| server else null, paste, cancelled, display, wait_ns);
-    const browser: ?*Connection = if (arrived) |index| &room.connections[index] else null;
+    const judge: Judge(display) = .{ .room = room };
+    const browser: ?*loopback.Connection = switch (try loopback.wait(io, &room.loop, if (listener) |*server| server else null, paste, cancelled, wait_ns, judge)) {
+        .browser => |connection| connection,
+        .pasted => null,
+        .timed_out => return fail(display, .timed_out),
+        .no_answer_source => return fail(display, .no_answer_source),
+    };
     errdefer if (browser) |connection| connection.answer(io, authorize_core.page_failed);
     const grant = switch (room.callback) {
         .granted => |*grant| grant,
@@ -178,115 +153,19 @@ fn hostId(io: std.Io, path: []const u8, host_id: *[wire.host_id_len]u8) !void {
     @memcpy(host_id, text);
 }
 
-fn listen(io: std.Io) ?std.Io.net.Server {
-    for ([_]u16{ preferred_port, 0 }) |port| {
-        const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-        if (address.listen(io, .{})) |server| return server else |_| {}
-    }
-    return null;
-}
+/// Judges each address for the loopback wait: this sign-in's callback ends it.
+fn Judge(comptime display: anytype) type {
+    return struct {
+        room: *Room,
 
-fn waitForCallback(io: std.Io, room: *Room, listener: ?*std.Io.net.Server, paste: Paste, cancelled: *const fn () bool, display: anytype, wait: i96) !?usize {
-    var paste_open = true;
-    const started = std.Io.Clock.Timestamp.now(io, .boot);
-    const Source = union(enum) { listener, paste, connection: usize };
-    while (true) {
-        if (cancelled()) return error.LoginInterrupted;
-        if (started.durationTo(std.Io.Clock.Timestamp.now(io, .boot)).raw.nanoseconds >= wait)
-            return fail(display, .timed_out);
-        var fds: [2 + max_connections]std.posix.pollfd = undefined;
-        var sources: [fds.len]Source = undefined;
-        var count: usize = 0;
-        if (listener) |server| {
-            fds[count] = .{ .fd = server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
-            sources[count] = .listener;
-            count += 1;
+        pub fn take(self: @This(), received: []const u8) !bool {
+            return deliver(self.room, received) catch |err| fail(display, .{ .callback = callbackFailure(err) });
         }
-        const unpolled_paste = paste_open and paste.fd == null;
-        if (paste_open) if (paste.fd) |fd| {
-            fds[count] = .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-            sources[count] = .paste;
-            count += 1;
-        };
-        for (&room.connections, 0..) |*connection, index| if (connection.stream) |stream| {
-            fds[count] = .{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
-            sources[count] = .{ .connection = index };
-            count += 1;
-        };
-        if (count == 0 and !unpolled_paste) return fail(display, .no_answer_source);
-        const ready = try std.posix.poll(fds[0..count], wake_ms);
-        if (unpolled_paste and try readPaste(room, paste, &paste_open, display)) return null;
-        if (ready == 0) continue;
-        for (fds[0..count], sources[0..count]) |fd, source| {
-            if (fd.revents == 0) continue;
-            switch (source) {
-                .listener => {
-                    const stream = listener.?.accept(io) catch continue;
-                    for (&room.connections) |*connection| {
-                        if (connection.stream == null) {
-                            connection.stream = stream;
-                            connection.len = 0;
-                            break;
-                        }
-                    } else stream.close(io);
-                },
-                .paste => if (try readPaste(room, paste, &paste_open, display)) return null,
-                .connection => |index| {
-                    const connection = &room.connections[index];
-                    const read = std.posix.read(fd.fd, connection.bytes[connection.len..]) catch 0;
-                    if (read == 0) {
-                        connection.close(io);
-                        continue;
-                    }
-                    connection.len += read;
-                    const target = authorize_core.requestTarget(connection.bytes[0..connection.len]) catch {
-                        connection.answer(io, authorize_core.page_not_found);
-                        continue;
-                    } orelse continue;
-                    if (deliver(room, target)) |delivered| {
-                        if (delivered) return index;
-                        connection.answer(io, authorize_core.page_not_found);
-                    } else |err| {
-                        connection.answer(io, authorize_core.page_failed);
-                        return fail(display, .{ .callback = callbackFailure(err) });
-                    }
-                },
-            }
+
+        pub fn stray(self: @This()) !void {
+            try display(Shown{ .stray_paste = self.room.attempt.port });
         }
-    }
-}
-
-fn readPaste(room: *Room, paste: Paste, open: *bool, display: anytype) !bool {
-    const read = paste.read(room.paste[room.paste_len..]) orelse return false;
-    if (read == 0) open.* = false;
-    room.paste_len += read;
-    const pasted = takePastedLines(room, !open.*) catch |err| return fail(display, .{ .callback = callbackFailure(err) });
-    if (pasted.delivered) return true;
-    if (pasted.strays != 0) try display(Shown{ .stray_paste = room.attempt.port });
-    return false;
-}
-
-const Pasted = struct { delivered: bool = false, strays: usize = 0 };
-
-fn takePastedLines(room: *Room, ended: bool) !Pasted {
-    var pasted: Pasted = .{};
-    while (room.paste_len != 0) {
-        const end = std.mem.indexOfScalar(u8, room.paste[0..room.paste_len], '\n') orelse
-            if (ended or room.paste_len == room.paste.len) room.paste_len else return pasted;
-        const line = std.mem.trim(u8, room.paste[0..end], " \t\r");
-        if (line.len != 0) {
-            if (try deliver(room, line)) {
-                pasted.delivered = true;
-                return pasted;
-            }
-            pasted.strays += 1;
-        }
-        const consumed = @min(end + 1, room.paste_len);
-        std.crypto.secureZero(u8, room.paste[0..consumed]);
-        std.mem.copyForwards(u8, room.paste[0 .. room.paste_len - consumed], room.paste[consumed..room.paste_len]);
-        room.paste_len -= consumed;
-    }
-    return pasted;
+    };
 }
 
 fn deliver(room: *Room, received: []const u8) !bool {
@@ -495,41 +374,6 @@ test "logout ends the device-code sign-in in each state it can be in, beside a b
     }
 }
 
-test "pasted lines are read whole, and a line that is no callback leaves the wait going" {
-    const mapped = try pages.Mapped(Room).map();
-    defer mapped.unmap();
-    const room = mapped.value;
-    var url: [4096]u8 = undefined;
-    var random: [wire.random_bytes]u8 = @splat(0);
-    _ = try wire.authorize(&random, 1455, "urn:uuid:00010203-0405-4607-8809-0a0b0c0d0e0f", null, &room.attempt, &url);
-    const state = room.attempt.state;
-    const answer = "http://127.0.0.1:1455/auth/callback?code=c&state=" ++ state ++ "&client_id=oaiapp_x";
-
-    room.paste_len = 0;
-    const typed = "\n  \nhello\n" ++ answer ++ "\r\n";
-    @memcpy(room.paste[0..typed.len], typed);
-    room.paste_len = typed.len;
-    try std.testing.expectEqual(Pasted{ .delivered = true, .strays = 1 }, try takePastedLines(room, false));
-    try std.testing.expectEqualStrings("oaiapp_x", room.callback.granted.client_id.slice());
-
-    @memcpy(room.paste[0..answer.len], answer);
-    room.paste_len = answer.len;
-    try std.testing.expectEqual(Pasted{}, try takePastedLines(room, false));
-    try std.testing.expectEqual(answer.len, room.paste_len);
-    try std.testing.expectEqual(Pasted{ .delivered = true }, try takePastedLines(room, true));
-
-    const strays = "one\ntwo\n";
-    @memcpy(room.paste[0..strays.len], strays);
-    room.paste_len = strays.len;
-    try std.testing.expectEqual(Pasted{ .strays = 2 }, try takePastedLines(room, false));
-    try std.testing.expectEqual(@as(usize, 0), room.paste_len);
-
-    const stale = "http://127.0.0.1:1455/auth/callback?code=c&state=AAAA&client_id=oaiapp_x\n";
-    @memcpy(room.paste[0..stale.len], stale);
-    room.paste_len = stale.len;
-    try std.testing.expectError(error.StateMismatch, takePastedLines(room, false));
-}
-
 const FakeCaller = struct {
     const Script = *const fn (writer: *std.Io.Writer, state: []const u8, port: []const u8) std.Io.Writer.Error!void;
     var texts: [8][96]u8 = undefined;
@@ -718,27 +562,6 @@ test "a host id file Rui did not write ends the login before any link" {
     FakeCaller.reset(null, false, false);
     try std.testing.expectError(error.Reported, testLogin(.openai, false, "not a host id\n"));
     try expectShown(&.{"invalid_host_id"});
-}
-
-test "the wait ends shown when its time is up or no source is left to answer" {
-    const mapped = try pages.Mapped(Room).map();
-    defer mapped.unmap();
-    const room = mapped.value;
-    var url: [4096]u8 = undefined;
-    var random: [wire.random_bytes]u8 = @splat(0);
-    _ = try wire.authorize(&random, 1455, "urn:uuid:00010203-0405-4607-8809-0a0b0c0d0e0f", null, &room.attempt, &url);
-    for (&room.connections) |*connection| connection.* = .{};
-
-    FakeCaller.reset(null, false, false);
-    room.paste_len = 0;
-    try std.testing.expectError(error.Reported, waitForCallback(std.testing.io, room, null, .{ .read = FakeCaller.read }, FakeCaller.cancelled, FakeCaller.display, 0));
-    try expectShown(&.{"timed_out"});
-
-    FakeCaller.reset(null, true, false);
-    FakeCaller.linked = true;
-    room.paste_len = 0;
-    try std.testing.expectError(error.Reported, waitForCallback(std.testing.io, room, null, .{ .read = FakeCaller.read }, FakeCaller.cancelled, FakeCaller.display, wait_ns));
-    try expectShown(&.{"no_answer_source"});
 }
 
 test "each callback and exchange error maps to the failure the person is shown" {
