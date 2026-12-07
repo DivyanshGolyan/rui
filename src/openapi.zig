@@ -812,7 +812,7 @@ pub const Document = struct {
             inline for (T.openapi_shapes, 0..) |shape, index| values[index] = try d.shapeSchema(shape);
             return d.anyOf(&values);
         }
-        if (T == protocol.HostedActionJson) return d.shapeSchema(T.head ++ .{BoundedListOf(protocol.ContentTextJson, T.max_served, false)} ++ T.tail);
+        if (T == protocol.HostedActionJson) return d.shapeSchema(T.head ++ .{BoundedListOf(protocol.AvailableTextJson, T.max_served, false)} ++ T.tail);
         if (T == protocol.WorkStateJson) return d.anyOf(&.{
             try d.shapeSchema(T.plain_shape),
             try d.shapeSchema(T.compacting_shape),

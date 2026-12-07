@@ -5355,27 +5355,6 @@
         ],
         "additionalProperties": false
       },
-      "ContentText": {
-        "type": "object",
-        "properties": {
-          "type": {
-            "const": "text"
-          },
-          "bytes": {
-            "$ref": "#/components/schemas/Decimal"
-          },
-          "sha256": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
-          }
-        },
-        "required": [
-          "type",
-          "bytes",
-          "sha256"
-        ],
-        "additionalProperties": false
-      },
       "ContentValue": {
         "anyOf": [
           {
@@ -6844,7 +6823,7 @@
           "targets": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ContentText"
+              "$ref": "#/components/schemas/AvailableText"
             },
             "maxItems": 8,
             "uniqueItems": false
@@ -6855,7 +6834,7 @@
           "pattern": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/ContentText"
+                "$ref": "#/components/schemas/AvailableText"
               },
               {
                 "type": "null"
