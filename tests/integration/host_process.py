@@ -50,6 +50,7 @@ if __name__ == "__main__":
 import atexit
 import contextlib
 from contextlib import contextmanager
+import hashlib
 import http.client
 import http.server
 import ctypes
@@ -392,7 +393,8 @@ def _owned(path, pattern, name):
     return match[1]
 
 
-WIRE_VERSION = _owned("src/wire_version.zig", r'^pub const wire_version = "(\d+)";$', "wire_version")
+# The first 8 hex digits of SHA-256 over openapi.json (src/wire_version.zig).
+WIRE_VERSION = hashlib.sha256((pathlib.Path(__file__).parents[2] / "openapi.json").read_bytes()).hexdigest()[:8]
 
 
 def _store_format():

@@ -5635,8 +5635,7 @@ test "host status and start classify a Host's reply however late it comes" {
             return @intCast(n);
         }
     };
-    const newer = comptime std.fmt.comptimePrint("{d}", .{(std.fmt.parseInt(u32, protocol.wire_version, 10) catch unreachable) + 1});
-    const incompatible = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " ++ newer ++ "\r\n\r\n{}";
+    const incompatible = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " ++ protocol.other_wire_version ++ "\r\n\r\n{}";
     const fenced_body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}";
     const fenced = std.fmt.comptimePrint("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{fenced_body.len}) ++ fenced_body;
 

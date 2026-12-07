@@ -59,6 +59,16 @@ pub const Panel = struct {
         };
     }
 
+    /// What the next read takes from the status page.
+    pub fn statusRead(self: *Panel) chat_status.Status.Read {
+        return self.status.read();
+    }
+
+    /// The status page on show, if a read has stored one.
+    pub fn statusPage(self: *const Panel) ?*const @import("status_page.zig").Session {
+        return self.status.page();
+    }
+
     /// How the panel's save is going, for info_save's questions.
     pub fn saveEffect(self: *const Panel) info_save.Effect {
         return self.save;
