@@ -177,6 +177,7 @@ test {
     _ = @import("preferences.zig");
     _ = @import("codecs_tests.zig");
     _ = @import("output_decode.zig");
+    _ = @import("import_output.zig");
     _ = @import("output_format.zig");
     _ = @import("request_encoding.zig");
     _ = @import("tools.zig");

@@ -1,6 +1,7 @@
 const std = @import("std");
 const codec_abi = @import("../codec_abi.zig");
 const json = @import("json.zig");
+const import_transcript = @import("../import_transcript.zig");
 
 pub const dialect: codec_abi.Dialect = .openai_responses;
 
@@ -2553,4 +2554,42 @@ test "CM-81 a tool gets a leading comma only after a tool in the same tool list"
             try std.testing.expectEqual(want, std.mem.eql(u8, pieces.items[0].literal, ","));
         }
     }
+}
+
+/// Writes one imported assistant item as the stream this codec would have received for it, so
+/// the importer settles it through the same decoder as a live response. A reasoning bag must be
+/// the `reasoning` output item exactly as the provider sent it.
+pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
+    for (replies, 0..) |reply, index| {
+        try writer.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":", .{index});
+        switch (reply) {
+            .text => |text| {
+                try writer.print("{{\"type\":\"message\",\"id\":\"imported-{d}\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"annotations\":[],\"text\":", .{index});
+                try std.json.Stringify.value(text, .{}, writer);
+                try writer.writeAll("}]}");
+            },
+            .reasoning => |bag| {
+                // Written back from its parsed value, the bag stays on one line and cannot split the event.
+                const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bag, .{}) catch |err|
+                    return if (err == error.OutOfMemory) error.OutOfMemory else error.ForeignReasoning;
+                if (value != .object) return error.ForeignReasoning;
+                const kind = value.object.get("type") orelse return error.ForeignReasoning;
+                if (kind != .string or !std.mem.eql(u8, kind.string, "reasoning")) return error.ForeignReasoning;
+                try std.json.Stringify.value(value, .{}, writer);
+            },
+            .call => |call| {
+                try writer.print("{{\"type\":\"function_call\",\"id\":\"imported-{d}\",\"status\":\"completed\",\"call_id\":", .{index});
+                try std.json.Stringify.value(call.call_id, .{}, writer);
+                try writer.writeAll(",\"name\":");
+                try std.json.Stringify.value(call.name, .{}, writer);
+                try writer.writeAll(",\"arguments\":");
+                try std.json.Stringify.value(call.arguments, .{}, writer);
+                try writer.writeAll("}");
+            },
+        }
+        try writer.writeAll("}\n\n");
+    }
+    try writer.writeAll("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"imported\",\"status\":\"completed\",\"output\":[],\"model\":");
+    try std.json.Stringify.value(model, .{}, writer);
+    try writer.writeAll("}}\n\n");
 }
