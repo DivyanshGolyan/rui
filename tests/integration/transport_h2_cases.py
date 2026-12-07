@@ -146,7 +146,7 @@ def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None):
             store,
             f"https://localhost:{endpoint.server_address[1]}/responses",
             "--set", "network.caFile=" + str(ca_file),
-            active_capacity=capacity,
+            call_ceiling=capacity,
         ),
         required_fields=READY_TRANSPORT,
         observations="transport",
@@ -283,7 +283,7 @@ def held_population(root):
     host = None
     try:
         host = dispatch.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
-                                   active_capacity=capacity, observations="transport")
+                                   call_ceiling=capacity, observations="transport")
         socket_path = host.rui_ready_fields["socket"]
         requests = HostRequests(host, socket_path, store)
         idle_fds = []
@@ -384,7 +384,7 @@ def held_streams(root, endpoint, after_progress=False):
     host = dispatch.start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
-        "--test-phase-trace", active_capacity=100, observations="interrupt",
+        "--test-phase-trace", call_ceiling=100, observations="interrupt",
     )
     diagnostics = HostDiagnostics(host)
     sessions = []
@@ -464,7 +464,7 @@ def write_failure_isolated(root, endpoint):
     host = dispatch.start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
-        "--fault", "response-write-once", active_capacity=20,
+        "--fault", "response-write-once", call_ceiling=20,
     )
     outcomes = []
     sessions = []
@@ -553,7 +553,7 @@ def flow_while_execution_held(root, endpoint):
     host = dispatch.start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
-        "--test-phase-trace", active_capacity=2, pause=gate,
+        "--test-phase-trace", call_ceiling=2, pause=gate,
     )
     try:
         diagnostics = HostDiagnostics(host)
@@ -624,7 +624,7 @@ def isolated_bad_header(root, endpoint):
     store = root / "sibling-header-store"
     host = dispatch.start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
-        "--set", "network.caFile=" + str(str(root / "cert.pem")), active_capacity=2,
+        "--set", "network.caFile=" + str(str(root / "cert.pem")), call_ceiling=2,
     )
     try:
         sessions = []
@@ -660,7 +660,7 @@ def isolated_terminal_stream(root, endpoint, mode):
     options = ("--test-request-scratch-limit", str(32 * 1024)) if mode == "capture" else ()
     host = dispatch.start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
-        "--set", "network.caFile=" + str(str(root / "cert.pem")), *options, active_capacity=2,
+        "--set", "network.caFile=" + str(str(root / "cert.pem")), *options, call_ceiling=2,
     )
     try:
         sessions = {}
@@ -729,7 +729,7 @@ def connection_failure(root, endpoint):
     host = dispatch.start_host(
         store, f"https://localhost:{endpoint.server_address[1]}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
-        "--test-retry-waits-ms", "100,60000,60000", "--test-phase-trace", active_capacity=2,
+        "--test-retry-waits-ms", "100,60000,60000", "--test-phase-trace", call_ceiling=2,
     )
     diagnostics = None
     observed = {}

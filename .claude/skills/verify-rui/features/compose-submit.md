@@ -11,9 +11,11 @@ The frame states and the journey below own each sub-feature.
 
 ## Driving it with verify-rui
 
-Frame states: `chat-draft-kept`, `chat-draft-multiline`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
+Frame states: `chat-draft-kept`, `chat-draft-multiline`, `chat-draft-images`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
 
 Run `$V frames FULLSHA --only chat-draft-kept,chat-draft-multiline` to check a draft and caret after leaving and reopening, and a wrapped multiline draft.
+
+Run `$V frames FULLSHA --only chat-draft-images --sizes 140x40,46x30` for pasted images. The state's `clipboard_image` puts a fake `wl-paste` holding the one-pixel fixture PNG on PATH, so Ctrl-V attaches an image without a desktop; it proves the composer's labels and the limit notice, not a real clipboard.
 
 Run `$V frames FULLSHA --only send-optimistic-night,send-failed-night,send-optimistic-day,send-failed-day --sizes 140x40,46x30` for optimistic sending and attached failure. The frames runner suspends only the identity-checked owned Host and resumes it in `finally`, even on error. A provider hold cannot substitute for the admission hold. PNG rendering runs after cell captures.
 

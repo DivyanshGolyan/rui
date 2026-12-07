@@ -40,7 +40,7 @@ class HostSettingsLocalityTest(unittest.TestCase):
                      'const x = .{ .bearer_token = source };',
                      'const credential_file = source;',
                      'const x = "{\\"timeoutMs\\":42}";',
-                     'const x = parsed.get("activeCapacity");'):
+                     'const x = parsed.get("callTimeoutMs");'):
             with self.subTest(code=code):
                 self.assertTrue(self.check(code))
 

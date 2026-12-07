@@ -1800,11 +1800,11 @@ test "Host start private file origin refuses literal secrets and assignments ove
     try std.testing.expectEqual(start_report.StartError.settings_invalid, failure.code);
     try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "providers.openai.key") != null);
     try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "never-print-this") == null);
-    try private.writeFile(init.io, .{ .sub_path = "host.json", .data = "{\"providers\":{},\"tools\":{\"bash\":{\"timeoutMs\":17}},\"execution\":{\"activeCapacity\":3},\"interface\":{\"lifetime\":\"stdin\"}}" });
-    const parsed = try parseForTest(arena.allocator(), &.{ "--settings", path, "--set", "tools.bash.timeoutMs=99", "--set", "execution.activeCapacity=4", "--set", "providers.codex={}" });
+    try private.writeFile(init.io, .{ .sub_path = "host.json", .data = "{\"providers\":{},\"tools\":{\"bash\":{\"timeoutMs\":17}},\"execution\":{\"backgroundAfterMs\":3},\"interface\":{\"lifetime\":\"stdin\"}}" });
+    const parsed = try parseForTest(arena.allocator(), &.{ "--settings", path, "--set", "tools.bash.timeoutMs=99", "--set", "execution.backgroundAfterMs=4", "--set", "providers.codex={}" });
     try fillAt(init, &parsed, try testHostDir(&tmp, &host_root), settings, &failure);
     try std.testing.expectEqual(@as(u64, 99), settings.tools.bash.timeout_ms.value);
-    try std.testing.expectEqual(@as(usize, 4), settings.execution.active_capacity.value);
+    try std.testing.expectEqual(@as(u64, 4), settings.execution.background_after_ms.value);
     try std.testing.expectEqual(hs.Interface.Lifetime.stdin, settings.interface.lifetime.value);
     try std.testing.expect(settings.providers.entries.codex != null);
     try private.setFilePermissions(init.io, "host.json", .fromMode(0o644), .{});
@@ -2212,7 +2212,7 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     try std.testing.expectEqual(.committed, std.meta.activeTag(added));
     const duplicate = try editSavedConnection(init, dir, beta, add, &failure);
     try std.testing.expectEqual(added.committed.expected.entry, duplicate.conflict.?);
-    try savedEdit(init, dir, "execution.activeCapacity", "7", &failure);
+    try savedEdit(init, dir, "execution.backgroundAfterMs", "7", &failure);
     _ = try moveSavedConnection(init, dir, "beta", .up, &failure);
     const patch: ConnectionChange = .{ .edit = .{ .expected = alpha_revision, .patch = .{ .label = "Alpha renamed" } } };
     const edited = try editSavedConnection(init, dir, alpha, patch, &failure);
@@ -2231,7 +2231,7 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     settings.* = .{};
     defer settings.deinit();
     const doc = try saved(init, arena.allocator(), dir, settings, &failure);
-    try std.testing.expectEqual(@as(usize, 7), settings.execution.active_capacity.value);
+    try std.testing.expectEqual(@as(u64, 7), settings.execution.background_after_ms.value);
     var expected = (try parse(arena.allocator(), raw_alpha, &failure)).array.items[0];
     try put(arena.allocator(), &expected, "label", .{ .string = "Alpha renamed" });
     try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[1]);
@@ -2365,7 +2365,7 @@ test "named settings publication serializes simultaneous CLI and entry edits" {
             var failure: start_report.Failure = undefined;
             self.result = switch (self.job) {
                 .cli => run_cli: {
-                    savedEdit(self.init, self.dir, "execution.activeCapacity", "3", &failure) catch |err| break :run_cli err;
+                    savedEdit(self.init, self.dir, "execution.backgroundAfterMs", "3", &failure) catch |err| break :run_cli err;
                     break :run_cli .unchanged;
                 },
                 .change => |change| editSavedConnection(self.init, self.dir, served_connection.Name.parse("alpha").?, change, &failure),
@@ -2420,7 +2420,7 @@ test "named settings publication serializes simultaneous CLI and entry edits" {
     settings.* = .{};
     defer settings.deinit();
     _ = try saved(init, arena.allocator(), dir, settings, &failure);
-    try std.testing.expectEqual(@as(usize, 3), settings.execution.active_capacity.value);
+    try std.testing.expectEqual(@as(u64, 3), settings.execution.background_after_ms.value);
 }
 
 test "named settings keeps private key generations across uncertain publication and removal" {
@@ -2761,27 +2761,6 @@ test "Host start refused JSON input allocations erase secret bytes before releas
     try std.testing.expect(!observer.stale);
 }
 
-pub fn restartKeeps(path: []const u8) bool {
-    const capacity = hs.path("execution.activeCapacity");
-    return std.mem.eql(u8, path, capacity) or
-        (path.len < capacity.len and std.mem.startsWith(u8, capacity, path) and capacity[path.len] == '.');
-}
-
-test "restart keeps a saved edit only where it reaches the pinned capacity" {
-    for ([_]struct { []const u8, bool }{
-        .{ hs.path("execution.activeCapacity"), true },
-        .{ "execution", true },
-        .{ hs.path("execution.backgroundAfterMs"), false },
-        .{ "execution.active", false },
-        .{ "exec", false },
-        .{ "providers", false },
-    }) |case| try std.testing.expectEqual(case[1], restartKeeps(case[0]));
-}
-
-pub fn capacityAssignment(value: usize, buffer: []u8) ![]const u8 {
-    return std.fmt.bufPrint(buffer, hs.path("execution.activeCapacity") ++ "={d}", .{value});
-}
-
 test "Host start unset retains exact provider sets and selected Store arms" {
     const gpa = std.testing.allocator;
     var environment: std.process.Environ.Map = .init(gpa);
@@ -2825,12 +2804,8 @@ extern "c" fn rui_launch_detached_reported(executable: [*:0]const u8, argv: [*:n
 pub const Progress = struct { context: *anyopaque, report: *const fn (*anyopaque, []const u8) void };
 pub const Spawn = struct { dir: []const u8, settings_file: ?[]const u8 = null, assignments: []const []const u8 = &.{}, frozen: ?[]const u8 = null };
 
-pub fn restartSources(allocator: std.mem.Allocator, sources: Spawn, active_capacity: usize) !Spawn {
-    const assignments = try allocator.alloc([]const u8, sources.assignments.len + 1);
-    @memcpy(assignments[0..sources.assignments.len], sources.assignments);
-    var buffer: [128]u8 = undefined;
-    assignments[assignments.len - 1] = try allocator.dupe(u8, try capacityAssignment(active_capacity, &buffer));
-    return .{ .dir = sources.dir, .settings_file = sources.settings_file, .assignments = assignments };
+pub fn restartSources(allocator: std.mem.Allocator, sources: Spawn) !Spawn {
+    return .{ .dir = sources.dir, .settings_file = sources.settings_file, .assignments = try allocator.dupe([]const u8, sources.assignments) };
 }
 
 pub const Ops = struct {
@@ -3735,7 +3710,7 @@ test "Host start detached launches rebase typed paths and refuse paths with no b
     defer host.close(init.io);
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = root[0..try host.realPath(init.io, &root)];
-    try here_dir.writeFile(init.io, .{ .sub_path = "plain.json", .data = "{\"execution\":{\"activeCapacity\":3}}" });
+    try here_dir.writeFile(init.io, .{ .sub_path = "plain.json", .data = "{\"execution\":{\"backgroundAfterMs\":3}}" });
     try here_dir.setFilePermissions(init.io, "plain.json", .fromMode(0o600), .{});
     try here_dir.writeFile(init.io, .{ .sub_path = "bash.json", .data = "{\"path\":\"/bin/bash\"}" });
     for ([_]Spawn{
@@ -3843,7 +3818,7 @@ test "Host start unsaved placement is refused but saved placement and other over
     try tmp.dir.setFilePermissions(init.io, "placement.json", .fromMode(0o600), .{});
     try std.testing.expectError(error.SettingsInvalid, checkStart(init, .{ .dir = dir, .settings_file = file }, &failure));
     try savedEdit(init, dir, "interface.dir", interface, &failure);
-    try checkStart(init, .{ .dir = dir, .assignments = &.{"execution.activeCapacity=3"} }, &failure);
+    try checkStart(init, .{ .dir = dir, .assignments = &.{"execution.backgroundAfterMs=3"} }, &failure);
 }
 
 fn connectionOpenAi(settings: *const hs.Settings) *const served_connection.Connection {
@@ -4021,7 +3996,7 @@ test "Host start guided connection isolates two Stores preserves providers and f
     try provider_login.key(init, "global-key-kept");
     var failure: start_report.Failure = undefined;
     try savedEdit(init, first_dir, "providers", "{\"codex\":{},\"chatgpt\":{}}", &failure);
-    try savedEdit(init, first_dir, "execution.activeCapacity", "7", &failure);
+    try savedEdit(init, first_dir, "execution.backgroundAfterMs", "7", &failure);
     const Gate = struct {
         fn yes() bool {
             return true;
@@ -4054,7 +4029,7 @@ test "Host start guided connection isolates two Stores preserves providers and f
     const parsed = try parseForTest(a, &.{});
     try fillAt(init, &parsed, first_dir, settings, &failure);
     try std.testing.expect(settings.providers.entries.codex != null and settings.providers.entries.chatgpt != null);
-    try std.testing.expectEqual(@as(usize, 7), settings.execution.active_capacity.value);
+    try std.testing.expectEqual(@as(u64, 7), settings.execution.background_after_ms.value);
     try std.testing.expect(connectionOpenAi(settings).credential == .key);
     try std.testing.expectEqualStrings(first.saved.key_file.slice(), connectionOpenAi(settings).credential.key.source.file);
     try std.testing.expect((try confirmConnection(init, first_dir, &first.saved)) == .saved);
@@ -4172,7 +4147,7 @@ test "Host start guided connection distinguishes key sync settings sync and reta
         const init = initForTest(&arena, &environment);
         const dir = try std.fs.path.join(arena.allocator(), &.{ home, "host" });
         var failure: start_report.Failure = undefined;
-        try savedEdit(init, dir, "execution.activeCapacity", "7", &failure);
+        try savedEdit(init, dir, "execution.backgroundAfterMs", "7", &failure);
         const saved_path = try savedPath(init, arena.allocator(), dir);
         var before: [hs.max_document_bytes + 1]u8 = undefined;
         const old = try arena.allocator().dupe(u8, (try credentials.readPrivate(saved_path, &before)).?);
@@ -4380,7 +4355,7 @@ test "Host start guided reuse admits equivalent automatic omitted endpoint and d
         try provider_login.key(init, "global-source-key");
         const dir = try std.fs.path.join(arena.allocator(), &.{ home, "host" });
         var failure: start_report.Failure = undefined;
-        try savedEdit(init, dir, if (source == .automatic) "execution.activeCapacity" else "providers", if (source == .automatic) "7" else "{\"openai\":{}}", &failure);
+        try savedEdit(init, dir, if (source == .automatic) "execution.backgroundAfterMs" else "providers", if (source == .automatic) "7" else "{\"openai\":{}}", &failure);
         const admitted = try inspectConnection(init, dir);
         try std.testing.expect(admitted.reusable());
         try std.testing.expectEqualStrings(providers.endpoint(.openai), admitted.endpoint.slice());
@@ -4471,13 +4446,14 @@ test "Host detached check shares source admission then resolves and seals withou
     defer gpa.destroy(settings);
     const cases = [_]struct { args: []const []const u8, foreground: bool = true, detached: bool = true }{
         .{ .args = &.{} },
-        .{ .args = &.{ "--set", "execution.activeCapacity=3" } },
+        .{ .args = &.{ "--set", "execution.backgroundAfterMs=3" } },
         .{ .args = &.{ "--set", "interface.lifetime=stdin" }, .detached = false },
         .{ .args = &.{ "--set", "tools.bash.path=relative/bash" }, .detached = false },
         .{ .args = &.{ "--set", "tools.bash.path=relative/bash", "--set", "tools.bash.path=/bin/bash" } },
         .{ .args = &.{ "--set", "interface.dir=/tmp/unsaved-check-interface" }, .detached = false },
-        .{ .args = &.{ "--set", "execution.activeCapacity=0" } },
-        .{ .args = &.{ "--set", "execution.activeCapacity=-1" }, .foreground = false, .detached = false },
+        .{ .args = &.{ "--set", "execution.paused=true" } },
+        .{ .args = &.{ "--set", "execution.backgroundAfterMs=0" }, .foreground = false, .detached = false },
+        .{ .args = &.{ "--set", "execution.backgroundAfterMs=-1" }, .foreground = false, .detached = false },
         .{ .args = &.{ "--set", "providers.codex.credentialFile=/tmp/check-credential", "--set", "providers.codex.endpoint=https://example.com/responses" }, .foreground = false, .detached = false },
         .{ .args = &.{ "--set", "providers.openai.key=env:CHECK_ABSENT_KEY" }, .foreground = false, .detached = false },
     };
@@ -4530,7 +4506,7 @@ test "Host restart sources preserve current release provider semantics" {
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = root[0..try host.realPath(init.io, &root)];
     const without = try std.fmt.allocPrint(arena.allocator(), "{s}/without.json", .{dir});
-    try host.writeFile(init.io, .{ .sub_path = "without.json", .data = "{\"execution\":{\"activeCapacity\":2}}" });
+    try host.writeFile(init.io, .{ .sub_path = "without.json", .data = "{\"execution\":{\"backgroundAfterMs\":2}}" });
     for ([_][]const u8{"without.json"}) |name| try host.setFilePermissions(init.io, name, .fromMode(0o600), .{});
     const Served = struct { codex: bool = false, openai: bool = false, chatgpt: bool = false };
     const Case = struct { argv: []const []const u8, served: Served };
@@ -4540,7 +4516,7 @@ test "Host restart sources preserve current release provider semantics" {
         .{ .argv = &.{ "rui", "host", "serve", "--store", dir, "--set", "providers.chatgpt={}" }, .served = .{ .chatgpt = true } },
     }) |case| {
         const running = try @import("serve_grammar.zig").runningSources(arena.allocator(), case.argv);
-        const request = try restartSources(arena.allocator(), .{ .dir = dir, .settings_file = running.settings_file, .assignments = running.assignments }, 7);
+        const request = try restartSources(arena.allocator(), .{ .dir = dir, .settings_file = running.settings_file, .assignments = running.assignments });
         var args: std.ArrayList([]const u8) = .empty;
         defer args.deinit(gpa);
         try args.appendSlice(gpa, &.{ "--store", request.dir });
@@ -4554,7 +4530,6 @@ test "Host restart sources preserve current release provider semantics" {
         defer settings.deinit();
         var failure: @import("start_report.zig").Failure = undefined;
         try fillAt(init, &parsed, dir, settings, &failure);
-        try std.testing.expectEqual(@as(usize, 7), settings.execution.active_capacity.value);
         const entries = settings.providers.entries;
         try std.testing.expectEqual(case.served, Served{ .codex = entries.codex != null, .openai = entries.openai != null, .chatgpt = entries.chatgpt != null });
     }

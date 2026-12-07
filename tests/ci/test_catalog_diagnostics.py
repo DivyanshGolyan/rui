@@ -50,7 +50,7 @@ class CatalogDiagnosticsTest(unittest.TestCase):
             if kind == "model_list":
                 return {"connections": connections if connections is not None else
                         ([] if case == "proxy" else [{"connection": "codex"}])}
-            return {"active_capacity": capacity if capacity is not None else store.name[-1]}
+            return {"active_capacity": capacity if capacity is not None else "1"}
 
         endpoint = Mock(server_port=1234, requests=[{}] * requests)
         thread = Mock()
