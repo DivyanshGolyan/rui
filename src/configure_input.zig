@@ -44,6 +44,7 @@ pub const ConfigureInput = struct {
     output_reservation: OptionalPolicy = .{},
     reasoning_effort: OptionalPolicy = .{},
     label: OptionalPolicy = .{},
+    compaction_instructions: OptionalFile = .{},
     preferences: Preferences = .{},
 
     pub const Preferences = struct {
