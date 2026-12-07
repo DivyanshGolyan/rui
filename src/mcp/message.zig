@@ -13,6 +13,9 @@ pub const Caller = struct {
     parent_session_id: ?[]const u8,
     root_session_id: []const u8,
     turn_id: []const u8,
+    /// The Session's app metadata in force when the calling Operation was admitted (#1654): a validated flat JSON
+    /// object, written unchanged under `dev.rui/sessionMetadata`.
+    metadata: ?[]const u8 = null,
 };
 
 /// The per-request capabilities Rui declares: none, or the tasks extension, which lets a
@@ -125,6 +128,10 @@ pub const Call = struct {
         try document.writeString(writer, caller.root_session_id);
         try writer.writeAll(",\"dev.rui/turnId\":");
         try document.writeString(writer, caller.turn_id);
+        if (caller.metadata) |metadata| {
+            try writer.writeAll(",\"dev.rui/sessionMetadata\":");
+            try writer.writeAll(metadata);
+        }
         try writer.writeAll("},\"name\":");
         try document.writeString(writer, self.name);
         try writer.writeAll(",\"arguments\":");
@@ -212,4 +219,9 @@ test "MCP message bodies preserve request bytes independently of transport" {
     try call.write(&writer);
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{" ++ tasks_meta ++ ",\"dev.rui/sessionId\":\"child\",\"dev.rui/parentSessionId\":\"parent\",\"dev.rui/rootSessionId\":\"root\",\"dev.rui/turnId\":\"turn\"},\"name\":\"execute_sql\",\"arguments\":{\"q\":\"select \\\"1\\\"\"}}}", writer.buffered());
     try std.testing.expectEqual(writer.buffered().len, call.length());
+    writer = .fixed(&buf);
+    const tagged: Call = .{ .client = client, .id = 10, .name = "map", .arguments = "{}", .caller = .{ .session_id = "root", .parent_session_id = null, .root_session_id = "root", .turn_id = "turn", .metadata = "{\"drift/map\":\"1234\"}" } };
+    try tagged.write(&writer);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{" ++ tasks_meta ++ ",\"dev.rui/sessionId\":\"root\",\"dev.rui/rootSessionId\":\"root\",\"dev.rui/turnId\":\"turn\",\"dev.rui/sessionMetadata\":{\"drift/map\":\"1234\"}},\"name\":\"map\",\"arguments\":{}}}", writer.buffered());
+    try std.testing.expectEqual(writer.buffered().len, tagged.length());
 }

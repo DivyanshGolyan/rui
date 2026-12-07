@@ -272,7 +272,7 @@ pub const Ingress = struct {
 
     fn takeConfiguration(self: *Ingress, configuration: *Configuration) usize {
         var moved: usize = 0;
-        for ([_]*ContentField{ &configuration.instructions, &configuration.output_schema, &configuration.compaction_instructions, &configuration.app_tools }) |field| {
+        for ([_]*ContentField{ &configuration.instructions, &configuration.output_schema, &configuration.compaction_instructions, &configuration.metadata, &configuration.app_tools }) |field| {
             if (field.state != .value) continue;
             self.take(field);
             moved += 1;

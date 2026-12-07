@@ -43,6 +43,7 @@ pub const Rejection = enum {
     app_tool_host_clash,
     invalid_app_tool_policy,
     app_tools_on_child,
+    invalid_metadata,
     connection_unserved,
 };
 

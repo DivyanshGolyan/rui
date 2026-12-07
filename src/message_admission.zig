@@ -42,6 +42,7 @@ pub const Rejection = enum {
     app_tool_built_in_clash,
     invalid_app_tool_policy,
     app_tools_on_child,
+    invalid_metadata,
     skill_file_unavailable,
     skill_file_too_large,
     skill_text_invalid,

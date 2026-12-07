@@ -1,6 +1,7 @@
 const std = @import("std");
 const required_settings = @import("required_settings.zig");
 const session_settings = @import("session_settings.zig");
+const session_metadata = @import("session_metadata.zig");
 const TerminalText = @import("TerminalText.zig");
 const cli_value = @import("cli_value.zig");
 const utf8_validation = @import("utf8_validation.zig");
@@ -105,6 +106,7 @@ pub const Code = enum {
     app_tool_host_clash,
     invalid_app_tool_policy,
     app_tools_on_child,
+    invalid_metadata,
     parent_provider_forbidden,
     parent_workspace_forbidden,
     tools_not_in_parent,
@@ -370,6 +372,7 @@ pub const Input = enum {
     key,
     app_tools,
     compaction_instructions,
+    metadata,
 
     fn spelling(self: Input) ?[]const u8 {
         inline for (session_settings.entries) |entry| {
@@ -492,6 +495,7 @@ pub fn facts(code: Code) Facts {
         .app_tool_host_clash => .{ .act = .fix, .input = .app_tools, .accepted = .{ .grammar = "a name that no tool the Host offers has" }, .says = "An app tool has the name of a tool this Host offers.", .next = "Rename the app tool, or remove the MCP server that offers it." },
         .invalid_app_tool_policy => .{ .act = .fix, .input = .app_tools, .accepted = .{ .grammar = "replay safe or unsafe, restart_limit 0 to 16, wait_ms 1000 to 3600000" }, .says = "An app tool's replay, restart limit or wait is out of range.", .next = "Use an accepted replay, restart limit and wait." },
         .app_tools_on_child => .{ .act = .fix, .input = .app_tools, .accepted = .{ .grammar = "appTools only on a Session that is its own lane root" }, .says = "A child Session cannot declare app tools; its lane root declares them.", .next = "Declare the app tools on the lane root." },
+        .invalid_metadata => .{ .act = .fix, .input = .metadata, .accepted = .{ .grammar = "a JSON object of at most " ++ std.fmt.comptimePrint("{d}", .{session_metadata.max_bytes}) ++ " bytes whose values are strings" }, .says = "The Session metadata is not a flat object of strings within the size limit.", .next = "Fix the metadata, or omit it." },
         .invalid_output_schema => .{ .act = .fix, .input = .output_schema, .accepted = .{ .grammar = "a file containing valid JSON for the provider's output schema" }, .says = "The output schema is not valid JSON.", .next = "Fix the JSON in --output-schema FILE, or omit the schema." },
         .invalid_compaction_trigger => .{ .act = .fix, .input = .compaction_trigger, .accepted = .{ .grammar = "default or a decimal from 1 to " ++ std.fmt.comptimePrint("{d}", .{std.math.maxInt(i64)}) }, .says = "The compaction trigger is not a positive token count.", .next = "Use --compaction-trigger default or a positive decimal in the accepted range." },
         .compact_at_too_large => .{ .act = .fix, .input = .compaction_trigger, .accepted = .{ .grammar = "a token count no larger than the model's context window" }, .says = "The compaction trigger is larger than the model's context window.", .next = "Use --compaction-trigger default, or a smaller token count." },

@@ -3914,6 +3914,7 @@ test "Session settings preserve omitted and nullable wire states for every field
         .{ "reasoning_effort", "effort", true },
         .{ "label", "label", true },
         .{ "compaction_instructions", "compactionInstructions", true },
+        .{ "metadata", "metadata", true },
     }) |case| {
         inline for (.{ false, true }) |is_null| {
             const member = if (is_null) "\"" ++ case[1] ++ "\":null" else "";

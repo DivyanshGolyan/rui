@@ -993,6 +993,7 @@ pub const Current = struct {
         reasoning_effort_override: ?JsonEnum(protocol.ReasoningEffort),
         label: ?JsonString(protocol.max_label_bytes),
         compaction_instructions: ?JsonAvailableContent = null,
+        metadata: ?JsonAvailableContent = null,
         created_at: Id,
 
         pub fn jsonStringify(self: Settings, jw: anytype) !void {
