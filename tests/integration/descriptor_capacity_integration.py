@@ -724,7 +724,7 @@ def main():
                 assert os.environ.get(name, "1") == "1", (name, os.environ.get(name))
         prove_accept_pressure(state)
         fixed_host = os_semantics.HOST_FIXED_DESCRIPTORS
-        execution = 5 + 10
+        execution = 6 + 10  # one running Bash (pipes, captures, exit watch) beside a spawning one
         clients = 100 * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3
         fixed = fixed_host + clients + execution + 0 + 2 + LINE_DESCRIPTORS
         one_call = 5 + 5
@@ -840,7 +840,7 @@ def main():
             required_fields={"descriptor_limit": "1024"},
         )
         requirement = int(documented_fields["descriptor_requirement"])
-        assert requirement <= 1024 < requirement + 5, documented_fields
+        assert requirement <= 1024 < requirement + 6, documented_fields  # one more running Bash costs 6
         assert int(documented_fields["active_capacity"]) >= 1, documented_fields
         stop_process(documented)
         documented = None
