@@ -742,11 +742,13 @@ pub const DeliverAgentMessage = struct {
             .failed => |failed| failed.skill,
             .bound => null,
         } else null;
-        t.delivered = t.receiver != null and t.receiver.?.archive_state != .archiving and t.saved == null and unreadable == null;
+        t.delivered = t.receiver != null and t.receiver.?.archive_state != .archiving and !t.receiver.?.importing and t.saved == null and unreadable == null;
         t.result = if (t.receiver == null)
             std.fmt.bufPrint(&t.result_buffer, "No Session {s} in this Store; nothing was sent.", .{target}) catch unreachable
         else if (t.receiver.?.archive_state == .archiving)
             "Rui could not send this Message: the Session is archiving. Nothing was sent."
+        else if (t.receiver.?.importing)
+            "Rui could not send this Message: the Session is importing an earlier conversation. Nothing was sent."
         else if (t.saved != null)
             "Rui could not send this Message: its command key is already taken. Nothing was sent."
         else if (unreadable) |failure|

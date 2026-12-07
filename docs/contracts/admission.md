@@ -20,7 +20,7 @@ Possessing or guessing a Session ID grants no access.
 A Skills reload carrying a preset is refused `preset_on_update` before the Store answers `settings_on_reload`, which still refuses one carrying a setting.
 A connection switch exists so a person can move a chat to another account (#2362).
 To use another wire format, create a new Session: V1 has no fork or cross-provider handoff.
-A fresh Session can import another harness's conversation; until the import is sealed it refuses Messages with `session_importing`.
+A fresh Session can import another harness's conversation; until the import is sealed it refuses Messages and new agents under it with `session_importing`, and other agents' messages to it fail.
 `parent` is a Session ID relation, never a revisioned setting (D178).
 Message admission validates the command and immutable content without provider I/O; acceptance guarantees valid canonical Conversation input if later selected.
 No separate creation, reservation, attachment or must-be-new operation is selected.

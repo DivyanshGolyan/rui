@@ -4,6 +4,9 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const history_import = @import("../domain/history_import.zig");
 const store_testing = @import("../testing.zig");
+const fixtures = @import("../tests.zig");
+const wire_request = @import("../../wire_request.zig");
+const command_domain = @import("../domain/command.zig");
 
 const pi_durable_release = "1.6.0";
 const source: history_import.Source = .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/conversation-1" };
@@ -53,7 +56,7 @@ test "an import binds one fresh Session per source, resumes there and seals once
     try store_testing.forEachEngine(importBindsOneFreshSessionPerSource);
 }
 
-test "a Session that has taken input refuses an import" {
+test "a Session that has taken input or has an agent refuses an import" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -62,6 +65,11 @@ test "a Session that has taken input refuses an import" {
     const session = try configure(&storage, "import-used");
     try store_testing.submitTestMessage(&storage, &tmp, "import-used", "import-used-message", session.slice(), "hello");
     try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .session_not_fresh }, try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+
+    const parent = try configure(&storage, "import-parent");
+    var child = try childCommand("import-parent-child", parent.slice());
+    try std.testing.expect(try storage.configure(&child, .{}) == .accepted);
+    try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .session_not_fresh }, try storage.beginHistoryImport(parent.slice(), source, 1, .{}));
 }
 
 fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !void {
@@ -82,8 +90,44 @@ fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !voi
     try std.testing.expect(refused == .rejected);
     try std.testing.expectEqual(protocol.MessageRejection.session_importing, refused.rejected.code);
 
+    // No agent starts under it, since its ending would be input.
+    var early_child = try childCommand("import-busy-child", session.slice());
+    try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, (try storage.configure(&early_child, .{})).rejected.code);
+
+    // Another Session's agent cannot message it either.
+    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+    var sender_config = try store_testing.completeConfiguration("import-busy-sender", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+    sender_config.configuration.tools = try .of(&.{"message_agent"});
+    const sender = (try storage.configure(&sender_config, .{})).accepted.session;
+    try store_testing.submitTestMessage(&storage, &tmp, "import-busy-sender-input", "import-busy-sender-input", sender.slice(), "send");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    var decoded_buffer: [96]u8 = undefined;
+    const decoded = try std.fmt.bufPrint(&decoded_buffer, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{session.slice()});
+    var encoded_buffer: [128]u8 = undefined;
+    const encoded = try std.fmt.bufPrint(&encoded_buffer, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"hello\\\"}}", .{session.slice()});
+    const calls = [_]fixtures.TestingCall{
+        .{ .item_id = "import-one", .name = "message_agent", .encoded_call_id = "import-one", .decoded_call_id = "import-one", .encoded_arguments = encoded, .decoded_arguments = decoded },
+        .{ .item_id = "import-two", .name = "message_agent", .encoded_call_id = "import-two", .decoded_call_id = "import-two", .encoded_arguments = encoded, .decoded_arguments = decoded },
+    };
+    try fixtures.settleCallsForTesting(&storage, &tmp, model, "import-busy-calls", &calls);
+    const blocked = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedCoreWork).action;
+    try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(blocked.binding, session.slice(), "blocked", .{}));
+
     try std.testing.expect(try storage.sealHistoryImport(import.import_id, 0, .{}) == .sealed);
+    const fresh = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedCoreWork).action;
+    try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(fresh.binding, session.slice(), "fresh", .{}));
     try store_testing.submitTestMessage(&storage, &tmp, "import-busy-later", "import-busy-later", session.slice(), "hello");
+    var later_child = try childCommand("import-busy-later-child", session.slice());
+    try std.testing.expect(try storage.configure(&later_child, .{}) == .accepted);
+}
+
+fn childCommand(key: []const u8, parent: []const u8) !wire_request.ConfigureCommand {
+    var command: wire_request.ConfigureCommand = .{};
+    try command.key.set(key);
+    command.configuration = try fixtures.testingAgentSpec(&.{}, "ask");
+    command.configuration.parent.state = .value;
+    try command.configuration.parent.value.set(parent);
+    return command;
 }
 
 test "a Session refuses Messages while its import runs and takes them once it is sealed" {
