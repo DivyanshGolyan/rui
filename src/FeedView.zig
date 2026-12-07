@@ -1154,7 +1154,7 @@ test "retry frame paints the largest escaped stored failure report with its hint
         pub fn excluding(_: *@This(), _: u64) void {}
     };
     var sink: Sink = .{};
-    _ = try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, true, "", .{ .viewport = .unicode }, .none);
+    _ = try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, true, "", .{ .viewport = .unicode }, .none, false);
     try sink.doc.prepare();
     try std.testing.expectEqual(message.len / 2, std.mem.count(u8, sink.doc.text(), "\\u0085"));
     const window = try testWindow();

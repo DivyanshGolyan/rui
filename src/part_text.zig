@@ -5,7 +5,9 @@ const byte_size = @import("byte_size.zig");
 
 pub const separator = "\n";
 pub const first_image = "[Image 1]";
-pub const Labels = enum { compact, detailed };
+/// `.hidden` writes and counts no image part at all (no label, no bytes, no separator);
+/// the reader picks it when the image is drawn outside the text, as a tile.
+pub const Labels = enum { compact, detailed, hidden };
 
 pub const max_placeholder_bytes = "[image ".len + 10 + ": ".len + "JPEG".len + " ".len + 10 + "x".len + 10 + ", ".len + 24 + "]".len;
 
@@ -14,6 +16,7 @@ pub fn placeholder(number: u32, image: input_parts.Image, bytes: u64, out: *[max
 }
 
 pub fn displayPlaceholder(labels: Labels, number: u32, image: input_parts.Image, bytes: u64, out: *[max_placeholder_bytes]u8) []const u8 {
+    if (labels == .hidden) return out[0..0];
     if (labels == .compact) {
         if (number == 1) return first_image;
         return std.fmt.bufPrint(out, "[Image {d}]", .{number}) catch unreachable;
@@ -37,6 +40,7 @@ pub fn displayLength(source: anytype, labels: Labels) !u64 {
     var images: u32 = 0;
     var first = true;
     while (try source.next()) |part| {
+        if (labels == .hidden and part.kind == .image) continue;
         if (!first) total = try std.math.add(u64, total, separator.len);
         first = false;
         var buffer: [max_placeholder_bytes]u8 = undefined;
@@ -60,6 +64,7 @@ pub fn streamDisplay(source: anytype, labels: Labels, range: ?Range, sink: anyty
     var first = true;
     while (offset < end or range == null) {
         const part = try source.next() orelse break;
+        if (labels == .hidden and part.kind == .image) continue;
         if (!first) {
             try feedOverlap(sink, separator, offset, start, end);
             offset += separator.len;
@@ -158,6 +163,34 @@ const Collect = struct {
         return self.buffer[0..self.len];
     }
 };
+
+test "hidden labels write and count no image part" {
+    const png = imagePart(0, .png, 2, 3, "shot.png", 1000);
+    const jpeg = imagePart(0, .jpeg, 5, 7, null, 9950);
+    const Case = struct { parts: []const content_value.Part, texts: []const []const u8, display: []const u8 };
+    const cases = [_]Case{
+        .{ .parts = &.{ textPart(0, "ab"), withOrdinal(png, 1), textPart(2, "cd") }, .texts = &.{ "ab", "", "cd" }, .display = "ab\ncd" },
+        .{ .parts = &.{ withOrdinal(png, 0), withOrdinal(jpeg, 1) }, .texts = &.{ "", "" }, .display = "" },
+        .{ .parts = &.{ withOrdinal(png, 0), textPart(1, "cd"), withOrdinal(jpeg, 2) }, .texts = &.{ "", "cd", "" }, .display = "cd" },
+        .{ .parts = &.{ textPart(0, "ab"), withOrdinal(png, 1) }, .texts = &.{ "ab", "" }, .display = "ab" },
+    };
+    for (cases) |case| {
+        var source: Fixture = .{ .parts = case.parts, .texts = case.texts };
+        try std.testing.expectEqual(@as(u64, case.display.len), try displayLength(&source, .hidden));
+        source.restart();
+        var whole: Collect = .{};
+        _ = try streamDisplay(&source, .hidden, null, &whole);
+        try std.testing.expectEqualStrings(case.display, whole.slice());
+        for (0..case.display.len + 1) |start| for (0..case.display.len - start + 1) |count| {
+            source.restart();
+            var ranged: Collect = .{};
+            _ = try streamDisplay(&source, .hidden, .{ .start = start, .length = count }, &ranged);
+            try std.testing.expectEqualStrings(case.display[start..][0..count], ranged.slice());
+        };
+    }
+    var out: [max_placeholder_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("", displayPlaceholder(.hidden, 1, png.kind.image, 1000, &out));
+}
 
 test "SUI-59 parts display layout" {
     const long_name = comptime blk: {
