@@ -2427,7 +2427,12 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
     }
     const ticket = slot.bash_preparing.awaiting_sync;
     if (ticket != 0) {
-        if (!run.shared.store.durable(ticket)) return false;
+        if (!run.shared.store.durable(ticket)) {
+            // A failed sync fences the Store, and that ticket never lands.
+            if (!run.shared.store.isFenced()) return false;
+            run.shared.lifecycle.fenceDispatch("Bash dispatch handoff", error.StoreFenced);
+            return true;
+        }
         startDurableBash(run, slot, &workspace.bash_prepared, ticket);
         return true;
     }
@@ -3109,13 +3114,20 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     var walk = run.slots.each(.provider);
     while (walk.next()) |slot| {
         const ticket = slot.provider.awaiting_sync;
-        if (ticket == 0 or !run.shared.store.durable(ticket)) continue;
+        if (ticket == 0) continue;
+        const durable = run.shared.store.durable(ticket);
+        // A failed sync fences the Store, and that ticket never lands.
+        if (!durable and run.shared.store.isFenced()) run.shared.lifecycle.fenceDispatch("dispatch handoff", error.StoreFenced);
+        const allowed = run.shared.lifecycle.launchAllowed();
+        if (!durable and allowed) continue;
         slot.provider.awaiting_sync = 0;
-        if (!run.shared.lifecycle.launchAllowed()) {
+        launched = true;
+        if (allowed) {
+            handOffRequest(run, reactor.?, slot, ticket);
+        } else {
             slot.provider.transfer.deinit();
             finishCustodyNow(run, slot);
-        } else handOffRequest(run, reactor.?, slot, ticket);
-        launched = true;
+        }
     }
     return launched;
 }

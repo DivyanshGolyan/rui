@@ -10,10 +10,12 @@ pub const Ticket = u64;
 
 pub const Landed = struct {
     context: *anyopaque,
-    /// Runs before any waiter for `generation` wakes, on whichever thread synced; `helper` says it was the helper thread.
-    durable: *const fn (context: *anyopaque, generation: u64, helper: bool) void,
+    /// Runs before any waiter for `generation` wakes, on whichever thread synced.
+    durable: *const fn (context: *anyopaque, generation: u64) void,
     /// Runs once, before any waiter wakes; no later ticket lands.
     failed: *const fn (context: *anyopaque, err: anyerror) void,
+    /// Runs on the helper thread after its sync landed or failed, once `durable` answers for it.
+    woken: *const fn (context: *anyopaque) void,
 };
 
 pub const Syncer = struct {
@@ -53,7 +55,7 @@ pub const Syncer = struct {
             self.fail(err);
             return null;
         };
-        self.land(ticket, generation, false);
+        self.land(ticket, generation);
         if (engine.walForSyncing()) |wal| self.start(wal) catch {
             _ = std.c.close(wal);
         };
@@ -122,10 +124,11 @@ pub const Syncer = struct {
             self.mutex.unlock(self.io);
             const synced = if (builtin.is_test and self.testing_fault.load(.acquire)) error.SyncFailed else os.syncData(self.wal);
             if (synced) {
-                self.land(ticket, generation, true);
+                self.land(ticket, generation);
             } else |err| {
                 self.fail(err);
             }
+            self.landed.woken(self.landed.context);
             self.hold();
         }
         self.mutex.unlock(self.io);
@@ -136,8 +139,8 @@ pub const Syncer = struct {
         self.mutex.lockUncancelable(self.io);
     }
 
-    fn land(self: *Syncer, ticket: Ticket, generation: u64, helper: bool) void {
-        self.landed.durable(self.landed.context, generation, helper);
+    fn land(self: *Syncer, ticket: Ticket, generation: u64) void {
+        self.landed.durable(self.landed.context, generation);
         self.hold();
         defer self.mutex.unlock(self.io);
         if (ticket > self.done.raw) self.done.store(ticket, .release);
@@ -157,12 +160,16 @@ const Recorder = struct {
     generations: std.atomic.Value(u64) = .init(0),
     landings: std.atomic.Value(u32) = .init(0),
     failures: std.atomic.Value(u32) = .init(0),
+    /// When set, each wake records whether this ticket already answered durable.
+    watched: ?struct { syncer: *Syncer, ticket: Ticket } = null,
+    woke_durable: std.atomic.Value(bool) = .init(false),
+    wakes: std.atomic.Value(u32) = .init(0),
 
     fn landed(self: *Recorder) Landed {
-        return .{ .context = self, .durable = durable, .failed = failed };
+        return .{ .context = self, .durable = durable, .failed = failed, .woken = woken };
     }
 
-    fn durable(context: *anyopaque, generation: u64, _: bool) void {
+    fn durable(context: *anyopaque, generation: u64) void {
         const self: *Recorder = @ptrCast(@alignCast(context));
         self.generations.store(generation, .release);
         _ = self.landings.fetchAdd(1, .acq_rel);
@@ -171,6 +178,12 @@ const Recorder = struct {
     fn failed(context: *anyopaque, _: anyerror) void {
         const self: *Recorder = @ptrCast(@alignCast(context));
         _ = self.failures.fetchAdd(1, .acq_rel);
+    }
+
+    fn woken(context: *anyopaque) void {
+        const self: *Recorder = @ptrCast(@alignCast(context));
+        if (self.watched) |watched| self.woke_durable.store(watched.syncer.durable(watched.ticket), .release);
+        _ = self.wakes.fetchAdd(1, .acq_rel);
     }
 };
 
@@ -191,6 +204,21 @@ test "a ticket lands after its sync and publishes the generation it was asked fo
     try std.testing.expect(syncer.wait(ticket));
     try std.testing.expect(syncer.durable(ticket));
     try std.testing.expectEqual(@as(u64, 7), recorder.generations.load(.acquire));
+}
+
+test "the helper thread wakes its owner only once the ticket answers durable" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var recorder: Recorder = .{};
+    var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    const ticket: Ticket = 1;
+    recorder.watched = .{ .syncer = &syncer, .ticket = ticket };
+    try syncer.start(try tempWal(&tmp));
+    defer syncer.stop();
+    try std.testing.expectEqual(ticket, syncer.ask(0, 3));
+    try std.testing.expect(syncer.wait(ticket));
+    while (recorder.wakes.load(.acquire) == 0) std.Thread.yield() catch {};
+    try std.testing.expect(recorder.woke_durable.load(.acquire));
 }
 
 test "requests made before a sync starts share it" {
@@ -248,7 +276,7 @@ test "a ticket landed inline before the thread starts is durable" {
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
     const ticket = syncer.ask(0, 4);
     try std.testing.expect(!syncer.durable(ticket));
-    syncer.land(ticket, 4, false);
+    syncer.land(ticket, 4);
     try std.testing.expect(syncer.wait(ticket));
     try std.testing.expectEqual(@as(u64, 4), recorder.generations.load(.acquire));
 }

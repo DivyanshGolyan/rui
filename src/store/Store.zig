@@ -209,7 +209,7 @@ pub const Store = struct {
         opening = &self.engine;
         self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
         const owned = @as(*OutOfLine, @fieldParentPtr("ring", changes));
-        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed });
+        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
         errdefer owned.syncer.stop();
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
@@ -603,7 +603,7 @@ pub const Store = struct {
         return &owned.syncer;
     }
 
-    fn landedDurable(context: *anyopaque, generation: u64, helper: bool) void {
+    fn landedDurable(context: *anyopaque, generation: u64) void {
         const self: *Store = @ptrCast(@alignCast(context));
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         // Serialize publication with a new line choosing its starting cursor and joining the waker.
@@ -611,10 +611,14 @@ pub const Store = struct {
         const moved = generation > owned.settled_generation.raw;
         if (moved) owned.settled_generation.store(generation, .release);
         self.unlockChanges();
-        // A launch waiting on a ticket learns from the dispatch wake that the helper thread landed it.
-        if (helper) if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
         if (!moved) return;
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
+    }
+
+    /// A launch parked on a ticket learns from the dispatch wake that the helper thread landed or failed it.
+    fn landedWoken(context: *anyopaque) void {
+        const self: *Store = @ptrCast(@alignCast(context));
+        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
     fn landedFailed(context: *anyopaque, err: anyerror) void {
