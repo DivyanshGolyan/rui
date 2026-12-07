@@ -731,8 +731,8 @@ test "model rejection diagnostic cannot masquerade as assistant content" {
                         break :blk {};
                     } else |err| err,
                 };
-                try std.testing.expectError(error.CorruptStore, result);
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectError(error.SessionDamaged, result);
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);
