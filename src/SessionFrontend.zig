@@ -208,7 +208,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
-        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
+        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .tiles = self.tilesAllowed(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
     };
 
     const job = &self.job;
@@ -441,6 +441,14 @@ pub const AppHooks = struct {
 
 fn viewCaps(self: *const Self) Caps {
     return self.app_hooks.caps.*;
+}
+
+/// The terminal can place images when it answers kitty graphics and reports a cell size, the facts the composer's tiles need.
+fn tilesAllowed(self: *const Self) bool {
+    const vx = &self.screen.vx;
+    if (!vx.caps.kitty_graphics) return false;
+    if (vx.screen.width == 0 or vx.screen.height == 0) return false;
+    return vx.screen.width_pix / vx.screen.width != 0 and vx.screen.height_pix / vx.screen.height != 0;
 }
 
 /// Drops any pointer selection; true when one was dropped.
@@ -4736,6 +4744,38 @@ test "App Session request overflow opens in place with Ctrl-O or a continuation 
             }
         }
     }
+}
+
+test "a read asks for history tiles only when the terminal places images at a known cell size" {
+    const screen = try std.testing.allocator.create(Screen);
+    defer std.testing.allocator.destroy(screen);
+    var environment = try std.testing.environ.createMap(std.testing.allocator);
+    defer environment.deinit();
+    try screen.init(std.testing.io, &environment, false);
+    defer screen.deinit();
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
+    var caps: Caps = .{};
+    self.app_hooks.caps = &caps;
+    self.init.io = std.testing.io;
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
+    self.submission = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = &self.input, .environment = .empty };
+
+    screen.vx.screen.width = 80;
+    screen.vx.screen.height = 24;
+    screen.vx.screen.width_pix = 800;
+    screen.vx.screen.height_pix = 480;
+    screen.vx.caps.kitty_graphics = false;
+    try std.testing.expect(!self.tilesAllowed());
+    screen.vx.caps.kitty_graphics = true;
+    try std.testing.expect(self.tilesAllowed());
+    try std.testing.expect(self.freeze(.message).request.tiles);
+    screen.vx.screen.width_pix = 0;
+    try std.testing.expect(!self.tilesAllowed());
+    screen.vx.screen.width_pix = 79;
+    try std.testing.expect(!self.tilesAllowed());
+    screen.vx.screen.width_pix = 800;
+    screen.vx.screen.height = 0;
+    try std.testing.expect(!self.tilesAllowed());
 }
 
 test "App Session draws with the width method its Overview currently reports, not the one it attached with" {
