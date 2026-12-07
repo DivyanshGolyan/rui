@@ -102,6 +102,8 @@ pub const Store = struct {
     selector: Bounded(store_path.max_bytes),
     fenced: std.atomic.Value(bool) = .init(false),
     commit_generation: std.atomic.Value(u64) = .init(0),
+    /// Moves whenever a transaction writes an app call's wait, so the Host rereads the next deadline only then.
+    app_call_waits: std.atomic.Value(u64) = .init(1),
     touched: change_ring.Touched = .{},
     changes: *change_ring.Ring,
     instance: [16]u8 = undefined,
@@ -1595,11 +1597,11 @@ pub const Store = struct {
 
     /// A count that moves whenever app call waits may have changed; see `nextAppCallDue`.
     pub fn appCallWaits(self: *const Store) u64 {
-        return self.identities().app_call_waits;
+        return self.app_call_waits.load(.acquire);
     }
 
-    pub fn noteAppCallWaits(self: *const Store) void {
-        self.identities().app_call_waits +%= 1;
+    pub fn noteAppCallWaits(self: *Store) void {
+        _ = self.app_call_waits.fetchAdd(1, .release);
     }
 
     /// When the earliest app call wait ends, in Unix milliseconds; null when no call waits. One indexed read.
@@ -2689,8 +2691,6 @@ const HostValues = struct {
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
     admitted_len: u8 = 0,
     survey: Survey = .{},
-    /// Moves whenever a transaction writes an app call's wait, so the Host rereads the next deadline only then.
-    app_call_waits: u64 = 1,
     /// The newest recorded generation through which every open Turn's continuation marker read clean; null before the first full check.
     idle_checked: ?u64 = null,
     /// Room for the Sessions an idle check reads; more than this many changed Sessions fall back to every open Turn.
