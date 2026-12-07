@@ -5,6 +5,7 @@ const connection = @import("connection.zig");
 pub const Id = change_ring.Id;
 pub const max_providers = connection.max_served;
 pub const Providers = std.bit_set.StaticBitSet(max_providers);
+pub const Bucket = std.math.IntFittingRange(0, max_providers - 1);
 pub const Lane = enum(u2) { core, local, mcp, bash };
 pub const Lanes = std.EnumSet(Lane);
 pub const Action = struct { key: u64, gone: bool };
@@ -15,7 +16,7 @@ const lane_count = std.enums.values(Lane).len;
 
 pub const Readiness = struct {
     /// Served position of the Session's provider; null when unserved: its model keys are never picked.
-    provider: ?u8,
+    provider: ?Bucket,
     message: ?u64 = null,
     open_turn_message: ?u64 = null,
     continuation: ?u64 = null,
@@ -209,7 +210,6 @@ const Targets = struct {
 fn targetsOf(set: *ReadySet, row: *const Readiness, slot: u32) Targets {
     var targets: Targets = .{};
     if (row.provider) |provider| {
-        std.debug.assert(provider < max_providers);
         for (std.enums.values(ModelKind)) |kind| {
             if (modelKey(row, kind)) |key| targets.add(&set.models[@backingInt(kind)][provider], .{ .key = key, .slot = slot });
         }
@@ -331,7 +331,7 @@ fn randomKey(rng: *SplitMix, percent: u64) ?u64 {
 fn randomRow(rng: *SplitMix) ?Readiness {
     if (rng.chance(10)) return null;
     if (rng.chance(8)) return .{ .provider = 3 };
-    const provider: ?u8 = if (rng.chance(15)) null else @intCast(rng.below(max_providers));
+    const provider: ?Bucket = if (rng.chance(15)) null else @intCast(rng.below(max_providers));
     var row: Readiness = .{ .provider = provider };
     row.message = randomKey(rng, 35);
     row.open_turn_message = randomKey(rng, 20);
