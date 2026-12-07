@@ -337,11 +337,10 @@ def tool_digest(zig, root=ROOT):
         return None
 
 
-def collect(zig, root=ROOT):
+def collect(zig, root=ROOT, targets=TARGETS):
     with tempfile.TemporaryDirectory(prefix="rsql-table-") as prefix:
-        command = [zig, "build", "ci-build", "-Dpr-ci=true", "-Drsql-collect=true", f"-Dci-targets={TARGETS}",
+        command = [zig, "build", "ci-build", "-Dpr-ci=true", "-Drsql-collect=true", f"-Dci-targets={targets}",
                    "-Dci-part=all", "--prefix", prefix, "--summary", "all"]
-        # A collect build of several targets can exhaust a hosted runner's memory; the caller caps parallel jobs.
         if jobs := os.environ.get("RSQL_ZIG_JOBS"):
             command.append(f"-j{jobs}")
         kind = "explicit-path" if os.path.dirname(zig) else "path-candidate"
@@ -372,14 +371,35 @@ def collect(zig, root=ROOT):
     return records
 
 
+def formatted(zig, records):
+    text, count, fixtures = render(records)
+    return subprocess.run([zig, "fmt", "--stdin"], input=text, capture_output=True, text=True, check=True).stdout, count, fixtures
+
+
+def staged(zig):
+    """Collects one target at a time, serving each later compile the entries the earlier ones rendered.
+
+    When the checker key moves, no entry holds and every statement renders at comptime; one collect
+    build of all targets then ran a hosted runner out of memory (12-07, 16 GB). Staging restores the
+    table afterwards, so `check` still compares against what is checked in."""
+    original = TABLE.read_text()
+    records = set()
+    try:
+        for target in STATEMENT_TABLE_TARGETS:
+            records |= collect(zig, targets=target)
+            TABLE.write_text(formatted(zig, records)[0])
+    finally:
+        TABLE.write_text(original)
+    return records
+
+
 def main(argv):
     zig = "zig"
     if len(argv) == 3 and argv[1] == "--zig":
         argv, zig = argv[:1], argv[2]
     if argv not in (["generate"], ["check"]):
         raise SystemExit(__doc__)
-    text, count, fixtures = render(collect(zig))
-    text = subprocess.run([zig, "fmt", "--stdin"], input=text, capture_output=True, text=True, check=True).stdout
+    text, count, fixtures = formatted(zig, staged(zig))
     if argv == ["generate"]:
         TABLE.write_text(text)
         print(f"{TABLE.relative_to(ROOT)}: {count} statements, {fixtures} fixture texts")
