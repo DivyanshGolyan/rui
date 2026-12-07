@@ -61,6 +61,14 @@ const open_readiness = rsql.Read(.{
     .compound = true,
 });
 
+/// Sessions owed a stop by a parent and not yet stopped: their work ended in a commit that touched only the parent.
+const owed_children = rsql.Read(.{
+    .sql = "SELECT child_ref FROM session_stop_owed WHERE settled=0",
+    .Args = struct {},
+    .Row = struct { child_ref: Bounded(session_id.bytes) },
+    .cardinality = .each,
+});
+
 pub const failures = .{
     .{ session_readiness, error.TurnReadFailed },
     .{ open_readiness, error.TurnReadFailed },
@@ -221,17 +229,35 @@ pub const Ready = struct {
     };
 };
 
-/// Test oracle: a set rebuilt from the Store this commit answers what the full survey statements answered, and the
-/// set kept from touched Sessions holds every key and bit the rebuilt set holds. The kept set may hold more: a
-/// commit that ends work in a Session it does not touch (a parent's stop owed to its children) leaves that entry
-/// for admission to drop.
+/// Test oracle: a set rebuilt from the Store this round answers what the full survey statements answered, and the
+/// set kept from touched Sessions equals it, except that a Session owed a stop by its parent may keep work the
+/// parent's commit ended without touching it; admission drops that entry.
 pub const Oracle = if (@import("builtin").is_test) struct {
     fresh: ready_set.ReadySet = .empty,
     filling: Ready.Filling = undefined,
+    owed: Owed = .{},
+
+    const Owed = struct {
+        ids: [64]change_ring.Id = undefined,
+        len: usize = 0,
+
+        pub fn visit(owed: *Owed, row: *const owed_children.Row) bool {
+            const bytes = row.child_ref.slice();
+            if (bytes.len != change_ring.id_bytes or owed.len == owed.ids.len) return true;
+            owed.ids[owed.len] = bytes[0..change_ring.id_bytes].*;
+            owed.len += 1;
+            return true;
+        }
+    };
 
     pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served) void {
         oracle.filling = .{ .set = &oracle.fresh, .served = served };
         reader.readEach(open_readiness, .{}, std.math.maxInt(u64), &oracle.filling);
+        reader.readEach(owed_children, .{}, std.math.maxInt(u64), &oracle.owed);
+    }
+
+    fn expectKept(oracle: *const Oracle, kept: *const ready_set.ReadySet) !void {
+        try std.testing.expect(kept.matches(&oracle.fresh, oracle.owed.ids[0..oracle.owed.len]));
     }
 
     pub fn deinit(oracle: *Oracle) void {
@@ -258,7 +284,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         if (declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined().?.key);
         try std.testing.expectEqual(survey.retry != null, fresh.retrying());
         if (survey.retry) |found| try std.testing.expectEqual(found.waiting, fresh.retryWaiting());
-        try std.testing.expect(kept.covers(fresh));
+        try oracle.expectKept(kept);
     }
 
     /// The survey's answer alone, where its rows are not kept: what each kind's pick says there is work for.
@@ -277,7 +303,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         if (fresh.pickDeclined() != null) try std.testing.expect(work.core);
         try std.testing.expectEqual(work.retry, fresh.retrying());
         try std.testing.expectEqual(work.retry_waiting, fresh.retrying() and fresh.retryWaiting());
-        try std.testing.expect(kept.covers(fresh));
+        try oracle.expectKept(kept);
     }
 
     fn expectPick(pick: ?ready_set.Pick, expected: ?struct { change_ring.Id, u64 }) !void {

@@ -150,11 +150,19 @@ pub const ReadySet = struct {
         return set.sessions.len;
     }
 
-    /// Whether `kept` holds every key and bit `fresh` holds, for the same provider: it may hold more.
-    pub fn covers(kept: *const ReadySet, fresh: *const ReadySet) bool {
+    /// Whether `kept` equals `fresh`, except that a Session in `stale` may hold more in `kept` than in `fresh`:
+    /// work a commit that did not touch it ended.
+    pub fn matches(kept: *const ReadySet, fresh: *const ReadySet, stale: []const Id) bool {
+        for (kept.sessions.slice()) |entry| {
+            if (fresh.rowOf(entry.session) == null and !contains(stale, entry.session)) return false;
+        }
         for (fresh.sessions.slice()) |entry| {
             const want = &fresh.slots.items[entry.slot].row;
             const have = kept.rowOf(entry.session) orelse return false;
+            if (!contains(stale, entry.session)) {
+                if (!std.meta.eql(have.*, want.*)) return false;
+                continue;
+            }
             if (have.provider != want.provider) return false;
             if (!keyCovered(have.message, want.message) or !keyCovered(have.open_turn_message, want.open_turn_message)) return false;
             if (!keyCovered(have.continuation, want.continuation) or !keyCovered(have.declined, want.declined)) return false;
@@ -211,6 +219,11 @@ pub const ReadySet = struct {
         set.retry_waiting_count -= @intFromBool(row.retry_waiting);
     }
 };
+
+fn contains(ids: []const Id, id: Id) bool {
+    for (ids) |each| if (std.mem.eql(u8, &each, &id)) return true;
+    return false;
+}
 
 fn keyCovered(have: ?u64, want: ?u64) bool {
     return want == null or have == want;
