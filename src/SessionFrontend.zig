@@ -1327,7 +1327,7 @@ fn pasteLocalImage(self: *Self) !void {
 fn attachImage(self: *Self, bytes: []u8) void {
     const retained = if (self.app_hooks.drafts) |drafts| drafts.imageBytes() else 0;
     const parked = if (self.app_hooks.parked_image_bytes) |count| count(self.app_hooks.context) else 0;
-    if (bytes.len > Input.image_budget -| (retained + parked + self.input.submittedImageBytes())) {
+    if (bytes.len > Input.image_budget -| (retained + parked + self.input.heldImageBytes())) {
         std.heap.page_allocator.free(bytes);
         self.notice.update(.{ .post = Say.attention("Clipboard image exceeds the draft storage limit") });
         return;

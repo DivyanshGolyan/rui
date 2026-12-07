@@ -318,9 +318,27 @@ pub fn draftEmpty(self: *const Self) bool {
     return self.images().len == 0 and self.composition().bytes.len == 0;
 }
 
-pub fn submittedImageBytes(self: *const Self) usize {
-    const bank = self.submitted orelse return 0;
-    return self.attachments[bank.bank].byteCount();
+/// The image bytes this composer holds: the draft being typed and a submitted Message not yet released.
+pub fn heldImageBytes(self: *const Self) usize {
+    return self.attachments[0].byteCount() + self.attachments[1].byteCount();
+}
+
+test "held image bytes count the typed draft's images and a submitted Message's" {
+    const self = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(self);
+    self.init();
+    defer self.deinit();
+    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+    const image = try Image.validate(png);
+    for (1..max_images + 1) |count| {
+        try self.addImage(try image.clone());
+        try std.testing.expectEqual(count * png.len, self.heldImageBytes());
+    }
+    const ticket = self.submitText("caption");
+    try self.addImage(try image.clone());
+    try std.testing.expectEqual((max_images + 1) * png.len, self.heldImageBytes());
+    try self.release(ticket);
+    try std.testing.expectEqual(png.len, self.heldImageBytes());
 }
 
 pub fn deinit(self: *Self) void {
