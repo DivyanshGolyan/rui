@@ -10,6 +10,7 @@ const command_domain = @import("../domain/command.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const tool_record = @import("../../tool_record.zig");
 const import_open = @import("../domain/import_open.zig");
+const model_settlement = @import("../domain/model_settlement.zig");
 
 const pi_durable_release = "1.6.0";
 const source: history_import.Source = .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/conversation-1" };
@@ -385,4 +386,78 @@ fn assistantItemsContinueOnlyContinuableTurns(case: *store_testing.Case) !void {
 
 test "an imported assistant item continues an open Turn only where a live Operation could" {
     try store_testing.forEachEngine(assistantItemsContinueOnlyContinuableTurns);
+}
+
+fn importedItem(session: []const u8, import_id: u64, ordinal: u64, dropped_reasoning: u64) model_settlement.ImportedItem {
+    return .{ .session = session, .step = .{ .import_id = import_id, .ordinal = ordinal }, .dropped_reasoning = dropped_reasoning };
+}
+
+fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const tools = try importedSet(&storage);
+    var key: [history_import.Step.max_key_bytes]u8 = undefined;
+
+    // An answer completes its Turn, which names the import, and counts the item.
+    const answered = try configure(&storage, "import-settle-answer");
+    const quiet = try begun(try storage.beginHistoryImport(answered.slice(), .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/answer" }, 1, .{}));
+    const asked: history_import.Step = .{ .import_id = quiet.import_id, .ordinal = 0 };
+    var question = try importedMessage(&tmp, "import-settle-0", asked.key(&key), answered.slice(), "hello");
+    defer question.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&question, asked, .{}) == .accepted);
+    const answer = (try storage.openImportedOperation(answered.slice(), .{ .import_id = quiet.import_id, .ordinal = 1 }, tools, .{})).opened;
+    try store_testing.settleImportedAnswerForTesting(&storage, &tmp, answer, "import-settle-answer", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(answered.slice(), quiet.import_id, 1, 2));
+    try std.testing.expect(try store_testing.turnEndedForTesting(&storage, answer.turn_id, "completed"));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{quiet.import_id}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT dropped_reasoning FROM history_import WHERE import_id=?1", .{quiet.import_id}));
+    try std.testing.expectEqual(quiet.import_id, try store_testing.queryU64(&storage, "SELECT import_id FROM history_import_turn WHERE turn_id=?1", .{answer.turn_id}));
+    // Settled once: the same item again finds no Operation in flight.
+    try std.testing.expectError(error.StaleAttemptBinding, store_testing.settleImportedAnswerForTesting(&storage, &tmp, answer, "import-settle-again", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(answered.slice(), quiet.import_id, 1, 0)));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{quiet.import_id}));
+
+    // Calls to imported tools are recorded as authorized Actions that nothing runs or asks about.
+    const session = try configure(&storage, "import-settle-calls");
+    const import = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+    const first: history_import.Step = .{ .import_id = import.import_id, .ordinal = 0 };
+    var request = try importedMessage(&tmp, "import-calls-0", first.key(&key), session.slice(), "read it");
+    defer request.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&request, first, .{}) == .accepted);
+    const opened = (try storage.openImportedOperation(session.slice(), .{ .import_id = import.import_id, .ordinal = 1 }, tools, .{})).opened;
+    // Even where the Session asks before every call.
+    try store_testing.exec(&storage, "UPDATE session SET permission_mode=0 WHERE session_ref=?1", .{session.slice()});
+    const calls = [_]fixtures.TestingCall{.{
+        .item_id = "item-1",
+        .name = "read_file",
+        .encoded_call_id = "call-1",
+        .decoded_call_id = "call-1",
+        .encoded_arguments = "{\\\"path\\\":\\\"notes.md\\\"}",
+        .decoded_arguments = "{\"path\":\"notes.md\"}",
+    }};
+    // Only as the import's next item, in its own Session.
+    try std.testing.expectError(error.StaleAttemptBinding, fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls-late", &calls, importedItem(session.slice(), import.import_id, 2, 0)));
+    try std.testing.expectError(error.StaleAttemptBinding, fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls-elsewhere", &calls, importedItem(answered.slice(), import.import_id, 1, 0)));
+    try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
+    try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls", &calls, importedItem(session.slice(), import.import_id, 1, 0));
+    try std.testing.expectEqual(@as(u64, 2), try landedCount(&storage, session.slice()));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code IS NULL", .{opened.operation_id}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND authorized=1", .{opened.operation_id}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE target_ref=?1", .{session.slice()}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM app_call", .{}));
+    try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
+    try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
+    // Its call reads back with a line: the tool's name.
+    const page = try store_core.activityPageForTesting(&storage, .{ .session = session });
+    const lines = page.aggregates.?.call_activity;
+    try std.testing.expectEqual(@as(usize, 1), lines.count);
+    try std.testing.expectEqualStrings("read_file", lines.entries[0].presentation.line.?.words.slice());
+    // Its calls have no results yet, so no further Operation continues the Turn.
+    try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(session.slice(), .{ .import_id = import.import_id, .ordinal = 2 }, tools, .{}));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "an imported assistant item settles once, as the next item, and its calls never run" {
+    try store_testing.forEachEngine(assistantItemsSettleOnceCounted);
 }

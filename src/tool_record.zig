@@ -780,6 +780,8 @@ pub const Offered = struct {
     rui: []const u8 = "",
     mcp: []const u8 = "",
     apps: []const u8 = "",
+    /// Names an imported history's calls used; only an imported Operation's set holds them.
+    imported: []const u8 = "",
     historical_digests: []const [32]u8 = &.{},
     withdrawn: []const bool = &.{},
 
@@ -790,6 +792,7 @@ pub const Offered = struct {
         }
         if (member(self.mcp, name)) |saved| return .{ .name = saved, .owner = .mcp };
         if (member(self.apps, name)) |saved| return .{ .name = saved, .owner = .app };
+        if (member(self.imported, name)) |saved| return .{ .name = saved, .owner = .imported };
         return null;
     }
 

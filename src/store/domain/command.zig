@@ -627,7 +627,7 @@ pub const SubmitMessage = struct {
         t.answer = .{ .accepted = true };
         try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
         const admission_id = try sourced_input.queue(r, &t.head, .{ .person = command.key.slice() }, text_id);
-        if (t.input.import_step) |own| own.queueAdvance(r, t.head);
+        if (t.input.import_step) |own| own.queueAdvance(r, t.head, 0);
         t.later = .{ .skills = .of(admission_id, &t.head, &message.bound) };
         t.admission_id = admission_id;
         return t.saveSkills(r);
