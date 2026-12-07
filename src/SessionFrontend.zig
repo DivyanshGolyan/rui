@@ -114,8 +114,11 @@ app_body: AppScreen.Content = undefined,
 app_input: InputArea = undefined,
 /// The draft images' thumbnails the composer draws this frame.
 thumbnails_shown: composer_thumbnails.Shown = @splat(null),
-/// The place of the draft image opened big, while one is.
-viewing: ?usize = null,
+/// The images this frame's thumbnails were reconciled for: the draft's images, then the history images the feed showed.
+held_thumbnails: [composer_thumbnails.max_tiles]feed_window.Image = undefined,
+held_thumbnail_count: usize = 0,
+/// The image opened big, while one is: a draft image by its place, or a sent message's image by the tile it was clicked from.
+viewing: ?Viewing = null,
 image_view: @import("ImageViewer.zig") = .{},
 app_screen: AppScreen.Session = undefined,
 app_preview: DocumentView = undefined,
@@ -373,13 +376,24 @@ pub const Lender = struct {
     };
 };
 
+/// What the viewer shows: a draft image by its place in the draft, or a sent message's image by its feed tile.
+const Viewing = union(enum) { draft: usize, history: FeedView.Opened };
+
+/// The draft place the viewer shows, or null when it shows none or a sent message's image.
+fn draftAt(viewing: ?Viewing) ?usize {
+    return switch (viewing orelse return null) {
+        .draft => |at| at,
+        .history => null,
+    };
+}
+
 pub const Outcome = departure.Outcome;
 
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []const u8, directory: []const u8, files: Files, command: Command, requests: Requests, status: Status, screen: *Screen, interrupted: *client.Cancellation, lender: Lender) void {
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender, .colour = screen.colour };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .destination = if (session.len == 0) .prospective else .{ .existing = session }, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -434,8 +448,10 @@ pub const AppHooks = struct {
     keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, []const Input.Image) anyerror!void = null,
     /// Keeps a pasted image's bytes in the draft image store, named by its digest.
     keep_image: ?*const fn (*anyopaque, Input.Image, []const u8) anyerror!void = null,
-    /// Brings the terminal's thumbnails in line with the draft's images and returns them in order.
-    thumbnails: ?*const fn (*anyopaque, []const Input.Image) composer_thumbnails.Shown = null,
+    /// Brings the terminal's thumbnails in line with the held images and returns the draft's, in order.
+    thumbnails: ?*const fn (*anyopaque, []const feed_window.Image) composer_thumbnails.Shown = null,
+    /// The thumbnail the terminal holds for a history image by its digest, as the last reconcile left it.
+    thumbnail_at: ?*const fn (*anyopaque, [32]u8) ?vaxis.Image = null,
     notice: ?Say = null,
 };
 
@@ -1123,7 +1139,7 @@ pub fn keyOwner(self: *Self) Root.Keys {
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
-    if (image_viewer.shown(self.viewing, self.input.images().len)) |at| return self.viewerKey(ctx, event, at);
+    if (self.keptViewing()) |viewing| return self.viewerKey(ctx, event, viewing);
     const quote_held = self.app_content.cancelQuote();
     if (quote_held) ctx.redraw = true;
     const input: session_keys.Input = .{
@@ -1326,7 +1342,7 @@ fn pasteLocalImage(self: *Self) !void {
 fn attachImage(self: *Self, bytes: []u8) !void {
     defer std.heap.page_allocator.free(bytes);
     // A paste never opens the viewer: a place left from images since removed is gone before the count grows again.
-    self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
+    self.viewing = self.keptViewing();
     const attachment = Input.Image.validate(bytes) catch {
         self.notice.update(.{ .post = Say.attention("Clipboard image is invalid or too large") });
         return;
@@ -1420,42 +1436,112 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     ctx.consumeAndRedraw();
 }
 
-/// A click on a tile's image opens it big.
+/// Brings the terminal's thumbnails in line with the held images: the draft's, then the history images the last feed draw
+/// showed that the draft does not hold. Reads the last draw's images, so a draw that shows new ones calls this again.
+fn reconcileThumbnails(self: *Self) void {
+    var count: usize = 0;
+    for (self.input.images()) |image| {
+        if (count == self.held_thumbnails.len) break;
+        self.held_thumbnails[count] = .{ .digest = image.digest(), .media = image.identity.kind.image.media };
+        count += 1;
+    }
+    for (self.app_content.tileImages()) |image| {
+        if (count == self.held_thumbnails.len) break;
+        if (heldIndex(self.held_thumbnails[0..count], image.digest) != null) continue;
+        self.held_thumbnails[count] = image;
+        count += 1;
+    }
+    self.held_thumbnail_count = count;
+    self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.held_thumbnails[0..count]) else @splat(null);
+}
+
+/// Whether the last feed draw showed a history image this frame's reconcile did not hold, while one more could be held.
+fn drawnUnheld(self: *const Self) bool {
+    if (self.held_thumbnail_count == composer_thumbnails.max_tiles) return false;
+    for (self.app_content.tileImages()) |image| {
+        if (heldIndex(self.held_thumbnails[0..self.held_thumbnail_count], image.digest) == null) return true;
+    }
+    return false;
+}
+
+fn heldIndex(held: []const feed_window.Image, digest: [32]u8) ?usize {
+    for (held, 0..) |image, index| if (std.mem.eql(u8, &image.digest, &digest)) return index;
+    return null;
+}
+
+/// The thumbnail the terminal holds for a history image, found by its digest; the feed draws it.
+fn thumbnailAt(raw: *anyopaque, digest: [32]u8) ?vaxis.Image {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const at = self.app_hooks.thumbnail_at orelse return null;
+    return at(self.app_hooks.context, digest);
+}
+
+/// A click on a draft thumbnail opens that draft image big.
 fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.viewing = index;
+    self.viewing = .{ .draft = index };
     ctx.consumeAndRedraw();
 }
 
-/// The opened image over the whole screen, while the draft still holds it.
+/// A click on a sent message's image tile opens that image big; the feed names it by digest, place and total.
+fn appImage(raw: *anyopaque, ctx: *vxfw.EventContext, opened: FeedView.Opened) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.viewing = .{ .history = opened };
+    ctx.consumeAndRedraw();
+}
+
+/// What the viewer shows now: a draft place while the draft still holds it, and a sent message's image until it closes.
+fn keptViewing(self: *Self) ?Viewing {
+    const viewing = self.viewing orelse return null;
+    return switch (viewing) {
+        .draft => |at| if (image_viewer.shown(at, self.input.images().len)) |kept| .{ .draft = kept } else null,
+        .history => viewing,
+    };
+}
+
+/// The opened image over the whole screen, while the draft still holds it or the feed still has it.
 fn imageCover(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const held = self.input.images().len;
-    const at = image_viewer.shown(self.viewing, held) orelse return null;
-    self.image_view.present(.{ .image = if (at < self.thumbnails_shown.len) self.thumbnails_shown[at] else null, .at = at, .count = held, .caps = self.app_hooks.caps.* });
+    const viewing = self.keptViewing() orelse return null;
+    switch (viewing) {
+        .draft => |at| {
+            const held = self.input.images().len;
+            self.image_view.present(.{ .image = if (at < self.thumbnails_shown.len) self.thumbnails_shown[at] else null, .at = at, .count = held, .caps = self.app_hooks.caps.* });
+        },
+        .history => |opened| self.image_view.present(.{ .image = thumbnailAt(self, opened.digest), .at = opened.at, .count = opened.count, .caps = self.app_hooks.caps.*, .keys = .history }),
+    }
     return self.image_view.widget();
 }
 
-/// While an image is open its keys move between the held images, remove the shown one or close; every other key waits.
-fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: usize) void {
+/// While a draft image is open its keys move between the held images, remove the shown one or close; every other key waits.
+/// A sent message's image takes only escape, which closes it.
+fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, viewing: Viewing) void {
     ctx.consumeEvent();
     const press = switch (event) {
         .key_press => |press| press,
         else => return,
     };
-    const key: image_viewer.Key = switch (press.codepoint) {
-        vaxis.Key.left => .previous,
-        vaxis.Key.right => .next,
-        vaxis.Key.backspace, vaxis.Key.delete => .remove,
-        vaxis.Key.escape => .close,
-        else => return,
-    };
-    const outcome = image_viewer.step(at, self.input.images().len, key);
-    if (outcome.removed) |index| {
-        self.notice.update(.withdraw);
-        self.input.dropImage(index);
+    switch (viewing) {
+        .draft => |at| {
+            const key: image_viewer.Key = switch (press.codepoint) {
+                vaxis.Key.left => .previous,
+                vaxis.Key.right => .next,
+                vaxis.Key.backspace, vaxis.Key.delete => .remove,
+                vaxis.Key.escape => .close,
+                else => return,
+            };
+            const outcome = image_viewer.step(at, self.input.images().len, key);
+            if (outcome.removed) |index| {
+                self.notice.update(.withdraw);
+                self.input.dropImage(index);
+            }
+            self.viewing = if (outcome.shown) |shown| .{ .draft = shown } else null;
+        },
+        .history => {
+            if (press.codepoint != vaxis.Key.escape) return;
+            self.viewing = null;
+        },
     }
-    self.viewing = outcome.shown;
     ctx.redraw = true;
 }
 
@@ -1573,9 +1659,9 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const keyboard = self.app_hooks.root.input.draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());
     self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
-    self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
+    self.reconcileThumbnails();
     // A place the draft no longer holds closes the viewer for good, so a later paste cannot reopen it without a click.
-    self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
+    self.viewing = self.keptViewing();
     self.app_input.composer.present(.{
         .caps = caps,
         .images = self.input.images().len,
@@ -1605,6 +1691,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     } else null;
     self.app_content.present(.{
         .caps = caps,
+        .thumbnails = .{ .userdata = self, .at = thumbnailAt },
         .welcome = (self.prospective != null or (self.line.empty() and self.line.firstMessage() == null)) and self.submission.messageText() == null,
         .message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null,
         .tail = chrome.activityWidget(),
@@ -1658,6 +1745,10 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
     var surface = try self.app_screen.widget().draw(ctx);
+    if (self.drawnUnheld()) {
+        self.reconcileThumbnails();
+        surface = try self.app_screen.widget().draw(ctx);
+    }
     if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible() or browsing)) {
         if (self.heldOriginal()) |original| if (session_notice.key(original) != null) {
             chrome_view.notice_priority = .recovery;
@@ -2270,7 +2361,7 @@ test "a draft holding fewer, as many or more images than get thumbnails draws, a
         _ = try held.shown();
         try imageOpened(&held.self, &ctx, count - 1);
         try std.testing.expect((try rowWith(held, "Image")) != null);
-        try std.testing.expectEqual(@as(?usize, count - 1), held.self.viewing);
+        try std.testing.expectEqual(@as(?usize, count - 1), draftAt(held.self.viewing));
     }
 }
 
@@ -2284,23 +2375,44 @@ test "an opened draft image takes the viewer's keys, and a place left by removal
     try imageOpened(&held.self, &ctx, 1);
     // Right moves on and stops at the end; typing waits; backspace removes the shown image and shows the one before it.
     try held.keys("\x1b[C\x1b[Cx");
-    try std.testing.expectEqual(@as(?usize, 2), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, 2), draftAt(held.self.viewing));
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
     try held.keys("\x7f");
     try std.testing.expectEqual(2, held.self.input.images().len);
-    try std.testing.expectEqual(@as(?usize, 1), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, 1), draftAt(held.self.viewing));
     try held.keys("\x1b");
-    try std.testing.expectEqual(@as(?usize, null), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, null), draftAt(held.self.viewing));
     try held.keys("y");
     try std.testing.expectEqualStrings("y", held.self.input.composition().bytes);
     // Removing the images from their tiles while a place is stored, then pasting again, leaves the viewer closed.
-    held.self.viewing = 1;
+    held.self.viewing = .{ .draft = 1 };
     try imageRemoved(&held.self, &ctx, 1);
     try imageRemoved(&held.self, &ctx, 0);
     for (0..2) |_| try held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
-    try std.testing.expectEqual(@as(?usize, null), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, null), draftAt(held.self.viewing));
     try held.keys("z");
     try std.testing.expectEqualStrings("yz", held.self.input.composition().bytes);
+}
+
+test "a sent message's image opens over the screen with esc alone, and only escape closes it" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    var ctx = held.context();
+    const digest: [32]u8 = @splat(7);
+    try appImage(&held.self, &ctx, .{ .digest = digest, .at = 1, .count = 2 });
+    // The viewer is Root's cover, so the frame is read through Root.
+    const cover = try held.shownThroughRoot();
+    try std.testing.expect(std.mem.indexOf(u8, cover, "Image 2 of 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cover, "esc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cover, "⌫") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cover, "← →") == null);
+    // Arrows and typing wait while it is open; the draft is untouched.
+    try held.keys("\x1b[Dx");
+    try std.testing.expect(held.self.viewing != null and held.self.viewing.? == .history);
+    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?Viewing, null), held.self.viewing);
 }
 
 test "Root paste delivery keeps a pending recall from replacing the pasted draft" {

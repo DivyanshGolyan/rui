@@ -59,8 +59,21 @@ size: vxfw.Size = .{},
 handler: ?Handler = null,
 selection: ?Selection = null,
 retry_press: ?struct { cell: Cell, offer: u64 } = null,
+tile_press: ?struct { cell: Cell, opened: Opened } = null,
 reveal: Reveal.State = .{},
 drawn: Drawn = .{},
+/// The images whose tiles the last draw showed. A present keeps them, so the composer's thumbnails can be reconciled before the next draw.
+tile_images: TileImages = .{},
+
+/// The most images whose tiles one draw keeps; the composer holds at most this many thumbnails in all, so no more are needed.
+pub const max_tile_images = 32;
+/// Each drawn tile's image, and where its cells are and which image of its message it is, in the same order.
+const TileImages = struct {
+    items: [max_tile_images]resident.Image = undefined,
+    tiles: [max_tile_images]Tile = undefined,
+    len: usize = 0,
+};
+const Tile = struct { row: i32, col: i32, size: vxfw.Size, at: usize, count: usize };
 
 pub const Handler = struct {
     userdata: *anyopaque,
@@ -71,11 +84,14 @@ pub const Handler = struct {
     on_click: ?*const fn (*anyopaque, *vxfw.EventContext, resident.Point) anyerror!void = null,
     on_fold: ?*const fn (*anyopaque, *vxfw.EventContext, resident.FoldHit) anyerror!void = null,
     on_retry: ?*const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void = null,
+    on_image: ?*const fn (*anyopaque, *vxfw.EventContext, Opened) anyerror!void = null,
     quote: ?struct {
         begin: *const fn (*anyopaque) ?SessionInput.Insertion,
         insert: *const fn (*anyopaque, *vxfw.EventContext, SessionInput.Insertion, []const u8) anyerror!void,
     } = null,
 };
+/// The history image a click on its tile opens: its digest, and its place among the message's `count` images.
+pub const Opened = struct { digest: [32]u8, at: usize, count: usize };
 pub const Openable = union(enum) { message: View.Collapsed, session: [6]u8, tool: resident.Key, fold: resident.FoldHit };
 const Cell = struct { row: i32, col: i32 };
 const Spot = struct { start: resident.Point, end: resident.Point };
@@ -408,6 +424,27 @@ pub const Thumbnails = struct {
     at: *const fn (*anyopaque, [32]u8) ?vaxis.Image,
 };
 
+/// The images whose tiles the last draw showed, in draw order. A present does not clear them: they stay until the next draw.
+pub fn tileImages(self: *const Self) []const resident.Image {
+    return self.tile_images.items[0..self.tile_images.len];
+}
+
+fn keepTileImage(self: *Self, image: resident.Image, tile: Tile) void {
+    if (self.tile_images.len == max_tile_images) return;
+    self.tile_images.items[self.tile_images.len] = image;
+    self.tile_images.tiles[self.tile_images.len] = tile;
+    self.tile_images.len += 1;
+}
+
+/// The history image whose drawn tile covers `at`, from the last draw.
+fn tileAt(self: *const Self, at: Cell) ?Opened {
+    for (self.tile_images.tiles[0..self.tile_images.len], self.tile_images.items[0..self.tile_images.len]) |tile, image| {
+        const inside = at.row >= tile.row and at.row < tile.row + tile.size.height and at.col >= tile.col and at.col < tile.col + tile.size.width;
+        if (inside) return .{ .digest = image.digest, .at = tile.at, .count = tile.count };
+    }
+    return null;
+}
+
 /// The images a sent message's row shows, found by its first line's offset.
 fn imagesAt(self: *const Self, offset: usize) ?resident.Images {
     for (self.window.entries[0..self.window.count]) |entry| {
@@ -429,6 +466,7 @@ fn bandOnScreen(band: []const ?viewport.Position, offset: usize) bool {
 /// Draws each sent message's image tiles over its history band, one sub-surface per tile, when the whole band is on screen.
 /// A band cut by the top or bottom edge stays blank; a tile whose thumbnail is not yet known leaves its columns blank.
 fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.mem.Allocator.Error!void {
+    self.tile_images.len = 0;
     const thumbnails = self.props.thumbnails orelse return;
     const cell = ctx.cell_size;
     if (cell.width == 0 or cell.height == 0 or self.size.width == 0 or self.size.height == 0) return;
@@ -448,13 +486,14 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
         for (held, 0..) |image, index| widths[index] = image_tiles.tileSize(image.media.width, image.media.height, cell).width;
         const shown = image_tiles.tilesShown(widths[0..held.len], images.total, text.width);
         var column: u16 = text.x;
-        for (held[0..shown]) |image| {
+        for (held[0..shown], 0..) |image, index| {
             const size = image_tiles.tileSize(image.media.width, image.media.height, cell);
             defer column += size.width + image_tiles.tile_gap;
+            self.keepTileImage(image, .{ .row = @intCast(r), .col = column, .size = size, .at = index, .count = images.total });
             const thumbnail = thumbnails.at(thumbnails.userdata, image.digest) orelse continue;
             const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
             placement.* = .{ .img_id = thumbnail.id, .options = .{ .size = .{ .cols = size.width, .rows = size.height } } };
-            const tile = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
+            const tile = try vxfw.Surface.init(ctx.cell_arena, tileWidget(self), size);
             @memset(tile.buffer, .{ .style = self.look.style });
             tile.writeCell(0, 0, .{ .image = placement, .style = self.look.style });
             try tiles.append(ctx.arena, .{ .origin = .{ .row = @intCast(r), .col = column }, .surface = tile, .z_index = 1 });
@@ -475,6 +514,18 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     @memcpy(merged[0..surface.children.len], surface.children);
     @memcpy(merged[surface.children.len..], tiles.items);
     surface.children = merged;
+}
+
+/// A tile's widget has no event handler, so a click on a tile reaches the feed once, at the feed's cell, not again at the tile's.
+fn tileWidget(self: *Self) vxfw.Widget {
+    return .{ .userdata = self, .drawFn = drawTile };
+}
+
+/// Tiles are drawn once by `drawnTiles`; this only answers for a surface whose draw is asked again, with a blank one.
+fn drawTile(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const size: vxfw.Size = .{ .width = ctx.max.width orelse 0, .height = ctx.max.height orelse 0 };
+    return vxfw.Surface.init(ctx.cell_arena, tileWidget(self), size);
 }
 
 fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void {
@@ -589,6 +640,22 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
         return;
     };
     if (value.type == .press) _ = self.cancelQuote();
+    if (self.tile_press) |pressed| switch (value.type) {
+        .drag => {
+            self.tile_press = null;
+            ctx.consumeEvent();
+            return;
+        },
+        .release => {
+            self.tile_press = null;
+            ctx.consumeEvent();
+            if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return;
+            if (handler.on_image) |open| try open(handler.userdata, ctx, pressed.opened);
+            return;
+        },
+        .press => self.tile_press = null,
+        .motion => {},
+    };
     if (self.retry_press) |pressed| switch (value.type) {
         .drag => {
             self.retry_press = null;
@@ -626,6 +693,12 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 }
                 purpose = .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
             }
+            if (purpose == .copy and handler.on_image != null) if (self.tileAt(at)) |opened| {
+                self.reveal.interrupt();
+                self.tile_press = .{ .cell = at, .opened = opened };
+                ctx.consumeEvent();
+                return;
+            };
             if (purpose == .copy and handler.on_retry != null) if (self.retryAt(at)) |hit| {
                 self.reveal.interrupt();
                 if (hit == .link) self.retry_press = .{ .cell = at, .offer = hit.link };
@@ -2804,6 +2877,120 @@ test "tiles past the room show whole tiles and a +N in the row beside them" {
     try std.testing.expectEqualStrings("+", testCell(frame, 2, 66));
     try std.testing.expectEqualStrings("2", testCell(frame, 2, 67));
     try std.testing.expectEqualStrings(" ", testCell(frame, 2, 65));
+}
+
+test "a draw keeps the images whose tiles it showed until the next draw, and a draw without thumbnails keeps none" {
+    // The same six-image message as the test above: four tiles fit, so the four images they show are the ones kept, in order.
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
+    try document.prepare();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var images: resident.Images = .{};
+    for (0..6) |index| images.add(.{ .digest = @splat(@intCast(index + 1)), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    images.total = 6;
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document), .images = images }});
+    var anchor: Feed = .{};
+    var none: u8 = 0;
+    var view: Self = .{ .window = window, .anchor = &anchor };
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .none }, .thumbnails = .{ .userdata = &none, .at = TestThumbnails.at } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
+    const kept = view.tileImages();
+    try std.testing.expectEqual(@as(usize, 4), kept.len);
+    for (kept, 1..5) |image, digest| try std.testing.expectEqual(@as(u8, @intCast(digest)), image.digest[0]);
+
+    // A present takes no new draw, so the images stay; the next draw without a thumbnail hook shows none and keeps none.
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .none } });
+    try std.testing.expectEqual(@as(usize, 4), view.tileImages().len);
+    _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
+    try std.testing.expectEqual(@as(usize, 0), view.tileImages().len);
+}
+
+/// Records each tile the feed opens: its digest's first byte, its place in the message, and the message's image count.
+const TileClicks = struct {
+    count: usize = 0,
+    first: u8 = 0,
+    at: usize = 0,
+    total: usize = 0,
+    fn open(raw: *anyopaque, _: *vxfw.EventContext, opened: Opened) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.count += 1;
+        self.first = opened.digest[0];
+        self.at = opened.at;
+        self.total = opened.count;
+    }
+    fn handler(self: *@This()) Handler {
+        return .{ .userdata = self, .on_image = open, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll };
+    }
+};
+
+test "a click on a drawn tile opens its image once, on release on the same cell, and a drag or a miss opens nothing" {
+    // The six-image message at 80x8: tiles at columns 22, 33, 44 and 55 on row 1, and "+2" at column 66 beside them.
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
+    try document.prepare();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var images: resident.Images = .{};
+    for (0..6) |index| images.add(.{ .digest = @splat(@intCast(index + 1)), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    images.total = 6;
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document), .images = images }});
+    var anchor: Feed = .{};
+    var clicks: TileClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    var none: u8 = 0;
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .none }, .thumbnails = .{ .userdata = &none, .at = TestThumbnails.at } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(std.testing.allocator);
+
+    // Press and release on the third tile's cells open its image, the third of six.
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+    try std.testing.expectEqual(@as(u8, 3), clicks.first);
+    try std.testing.expectEqual(@as(usize, 2), clicks.at);
+    try std.testing.expectEqual(@as(usize, 6), clicks.total);
+
+    // A press that drags off its cell opens nothing, and so does a release off the tile it pressed.
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 23 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .drag);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .release);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 23 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+
+    // The "+2" text beside the tiles is not a tile, so a press there opens nothing.
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+}
+
+test "a drawn tile is a child with no event handler, so a click reaches the feed once" {
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
+    try document.prepare();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var images: resident.Images = .{};
+    images.add(.{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    images.total = 1;
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document), .images = images }});
+    var anchor: Feed = .{};
+    var none: u8 = 0;
+    var view: Self = .{ .window = window, .anchor = &anchor };
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .none }, .thumbnails = .{ .userdata = &none, .at = TestThumbnails.at } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const frame = try testFrameCell(&view, arena.allocator(), 80, 7, .{ .width = 10, .height = 20 });
+    try std.testing.expectEqual(@as(usize, 1), frame.children.len);
+    const tile_widget = frame.children[0].surface.widget;
+    try std.testing.expect(tile_widget.eventHandler == null);
+    try std.testing.expect(tile_widget.captureHandler == null);
 }
 
 fn activityGap() !void {

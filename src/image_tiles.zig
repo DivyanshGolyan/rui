@@ -1,6 +1,13 @@
 //! Sizes shared by the composer thumbnails and the history tiles, so the draft and a sent message draw their images alike.
 const std = @import("std");
 const vxfw = @import("vaxis").vxfw;
+const input_media = @import("input_media.zig");
+
+/// An image a feed row or the draft holds: its digest names the bytes in the draft image store, and its media sizes the tile.
+pub const Held = struct {
+    digest: [32]u8,
+    media: input_media.Metadata,
+};
 
 /// Rows a tile takes: its thumbnail, so the composer and history agree on how tall a tile is.
 pub const thumbnail_rows: u16 = 3;

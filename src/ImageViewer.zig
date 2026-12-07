@@ -10,12 +10,16 @@ const image_tiles = @import("image_tiles.zig");
 const image_viewer = @import("image_viewer.zig");
 const Self = @This();
 
+/// Which keys the viewer takes: a draft image's move, remove and close, or a sent message's image, which only closes.
+pub const Keys = enum { draft, history };
+
 pub const Props = struct {
     /// The shown image as the terminal holds it; null when the terminal has none for it, so its label stands in.
     image: ?vaxis.Image,
     at: usize,
     count: usize,
     caps: Caps,
+    keys: Keys = .draft,
 };
 
 props: Props = .{ .image = null, .at = 0, .count = 1, .caps = .{} },
@@ -54,10 +58,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const arrows = if (self.props.caps.unicode) "← →" else "< >";
     const remove = if (self.props.caps.unicode) "⌫ remove" else "backspace remove";
     const dot = if (self.props.caps.unicode) " · " else " - ";
-    const leave = if (self.props.count > 1)
-        try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}{s}esc", .{ arrows, dot, remove, dot })
-    else
-        try std.fmt.allocPrint(ctx.arena, "{s}{s}esc", .{ remove, dot });
+    const leave = switch (self.props.keys) {
+        .history => "esc",
+        .draft => if (self.props.count > 1)
+            try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}{s}esc", .{ arrows, dot, remove, dot })
+        else
+            try std.fmt.allocPrint(ctx.arena, "{s}{s}esc", .{ remove, dot }),
+    };
     return Dialog.lay(ctx, self.widget(), look, content, size, .{ .title = title, .leave = leave });
 }
 
@@ -123,4 +130,26 @@ test "the viewer's box names the image and its keys, and shows the label when th
     var last: std.ArrayList(u8) = .empty;
     for (0..bottom.size.width) |col| try last.appendSlice(allocator, bottom.readCell(@intCast(col), bottom.size.height - 1).char.grapheme);
     try std.testing.expect(std.mem.indexOf(u8, last.items, "← →") == null and std.mem.indexOf(u8, last.items, "⌫ remove · esc") != null);
+}
+
+test "a sent message's image has no remove and no arrows in its keys, only esc" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var viewer: Self = .{};
+    for ([_]bool{ true, false }) |unicode| {
+        viewer.present(.{ .image = .init(3, 1920, 1080), .at = 1, .count = 3, .caps = .{ .unicode = unicode }, .keys = .history });
+        const layer = try viewer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 100, .height = 30 }, .cell_size = .{ .width = 10, .height = 20 } });
+        const box = layer.children[1].surface;
+        var title: std.ArrayList(u8) = .empty;
+        var keys: std.ArrayList(u8) = .empty;
+        for (0..box.size.width) |col| try title.appendSlice(allocator, box.readCell(@intCast(col), 0).char.grapheme);
+        for (0..box.size.width) |col| try keys.appendSlice(allocator, box.readCell(@intCast(col), box.size.height - 1).char.grapheme);
+        try std.testing.expect(std.mem.indexOf(u8, title.items, "Image 2 of 3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "esc") != null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "remove") == null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "⌫") == null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "backspace") == null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "<") == null and std.mem.indexOf(u8, keys.items, "←") == null);
+    }
 }

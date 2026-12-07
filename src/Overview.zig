@@ -1098,10 +1098,16 @@ fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation,
     self.prospect = .{ .creation = creation.*, .input = retained };
 }
 
-fn showThumbnails(raw: *anyopaque, held: []const @import("SessionInput.zig").Image) @import("composer_thumbnails.zig").Shown {
+fn showThumbnails(raw: *anyopaque, held: []const @import("composer_thumbnails.zig").Held) @import("composer_thumbnails.zig").Shown {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.sweepDroppedImages();
     return self.thumbnails.reconcile(self.init.gpa, held, self.attention, StoredImages{ .overview = self });
+}
+
+/// A history image's thumbnail by its digest, as the last reconcile left it.
+fn historyThumbnail(raw: *anyopaque, digest: [32]u8) ?@import("vaxis").Image {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return self.thumbnails.lookup(digest);
 }
 
 /// Reads a held image's bytes from its file in the draft image store.
@@ -1210,7 +1216,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
         self.follow.return_to = null;
