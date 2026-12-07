@@ -32,7 +32,7 @@ const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
-test "a missing action row fences history, missing call outcome rows and a private result read as a damaged Session in inspection, and a deleted result reads whole" {
+test "a missing action row answers SessionDamaged in history without fencing, missing call outcome rows and a private result read as a damaged Session in inspection, and a deleted result reads whole" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { action, call, result_private, result_deleted }{ .action, .call, .result_private, .result_deleted };
@@ -104,12 +104,13 @@ test "a missing action row fences history, missing call outcome rows and a priva
                     var position: u64 = 0;
                     while (true) {
                         const entry = view.nextEntry(position) catch |err| {
-                            try std.testing.expectEqual(error.CorruptStore, err);
+                            // History preparation reads answer SessionDamaged and leave the Store open (#3221).
+                            try std.testing.expectEqual(error.SessionDamaged, err);
                             break;
                         } orelse return error.MissingCorruptionFailure;
                         position = entry.position;
                     }
-                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expect(!storage.isFenced());
                 } else {
                     // Inspection of one Session answers SessionDamaged and leaves the Store open (#3221).
                     try std.testing.expectError(
@@ -158,8 +159,9 @@ test "historical tool-result EOF revalidates complete canonical coverage" {
             }
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call WHERE call_ordinal=1", .{});
             try std.testing.expect((try view.nextToolResult()) != null);
-            try std.testing.expectError(error.CorruptStore, view.nextToolResult());
-            try std.testing.expect(storage.isFenced());
+            // The tool-result EOF revalidation is a history read: its damage answers SessionDamaged without fencing (#3221).
+            try std.testing.expectError(error.SessionDamaged, view.nextToolResult());
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -392,7 +394,9 @@ test "the tool-group scan refuses a source with a call past its call items or on
                     } else {
                         try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 });
                     }
-                    try std.testing.expectError(error.CorruptStore, walk(&storage, binding));
+                    // The scan's page reads are history reads: damage answers SessionDamaged without fencing (#3221).
+                    try std.testing.expectError(error.SessionDamaged, walk(&storage, binding));
+                    try std.testing.expect(!storage.isFenced());
                 }
             }
         }
@@ -1068,7 +1072,7 @@ test "historical compound detection ignores Messages beyond the frozen cutoff" {
     }.run);
 }
 
-test "historical compound action-final provenance fences a Message that differs from its Resolution" {
+test "historical compound action-final provenance answers SessionDamaged for a Message that differs from its Resolution" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1108,13 +1112,14 @@ test "historical compound action-final provenance fences a Message that differs 
             var position: u64 = 0;
             while (true) {
                 const entry = view.nextEntry(position) catch |err| {
-                    try std.testing.expectEqual(error.CorruptStore, err);
+                    // A history read's provenance damage answers SessionDamaged and leaves the Store open (#3221).
+                    try std.testing.expectEqual(error.SessionDamaged, err);
                     break;
                 } orelse return error.MissingCorruptionFailure;
                 position = entry.position;
                 if (entry.kind == .tool_results) while (try view.nextToolResult()) |_| {};
             }
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -1261,7 +1266,7 @@ test "a Turn runs without a tool call's name, id, arguments and result a databas
     }.run);
 }
 
-test "a Turn runs without the output text and bags a database team deleted, and a private row still fences" {
+test "a Turn runs without the output text and bags a database team deleted, and a private row answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]bool{ false, true }) |private| {
@@ -1295,8 +1300,9 @@ test "a Turn runs without the output text and bags a database team deleted, and 
                 var rendered: [256]u8 = undefined;
                 try std.testing.expectEqualStrings("question", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
                 if (private) {
-                    try std.testing.expectError(error.CorruptStore, renderEach(&view, &cursor, &rendered));
-                    try std.testing.expect(storage.isFenced());
+                    // History preparation answers SessionDamaged and leaves the Store open (#3221).
+                    try std.testing.expectError(error.SessionDamaged, renderEach(&view, &cursor, &rendered));
+                    try std.testing.expect(!storage.isFenced());
                     continue;
                 }
                 try std.testing.expectEqualStrings("reasoning{\"id\":\"r0\",\"encrypted_content\":\"opaque\"}|summary.summary_text=", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
@@ -1313,7 +1319,7 @@ test "a Turn runs without the output text and bags a database team deleted, and 
     }.run);
 }
 
-test "a Session whose Message, answer, tool result, background receipt, rejection, call field or instructions a database team deleted admits its next request without them, and a private one fences" {
+test "a Session whose Message, answer, tool result, background receipt, rejection, call field or instructions a database team deleted admits its next request without them, and a private one answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
         /// `background` is the receipt a backgrounded Action's call answers with until it resolves.
         const Target = enum { message, answer, result, background, rejection, name, call_id, arguments, instructions };
@@ -1407,8 +1413,9 @@ test "a Session whose Message, answer, tool result, background receipt, rejectio
                 },
                 .private => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
-                    try std.testing.expectError(error.CorruptStore, admitAndRender(&storage, &rendered));
-                    try std.testing.expect(storage.isFenced());
+                    // The private row is met by the request's history preparation, which answers SessionDamaged without fencing (#3221).
+                    try std.testing.expectError(error.SessionDamaged, admitAndRender(&storage, &rendered));
+                    try std.testing.expect(!storage.isFenced());
                 },
             }
         }
