@@ -736,6 +736,8 @@ test "runner action seam covers selection admission input settlement stop and re
                     configure.configuration.tools = try .of(&.{tool});
                     configure.configuration.permission_mode.state = .value;
                     try configure.configuration.permission_mode.value.set("bypass");
+                    configure.configuration.metadata = try shared_fixtures.testingBytesContent(&tmp, "seam-metadata", "{\"drift/map\":\"1234\"}");
+                    defer configure.removeTemporaryContent(std.testing.io) catch unreachable;
                     const configured = try storage.configure(&configure, .{});
                     try std.testing.expect(configured == .accepted);
                     const session = configured.accepted.session;
@@ -744,6 +746,13 @@ test "runner action seam covers selection admission input settlement stop and re
                     try settleCallsForTesting(&storage, &tmp, model, "seam-calls", &.{
                         .{ .item_id = "seam-item", .name = tool, .encoded_call_id = "seam-call", .decoded_call_id = "seam-call", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments },
                     });
+                    // A change after the Operation was admitted reaches later calls, not this one (#1654).
+                    var moved: wire_request.ConfigureCommand = .{};
+                    try moved.key.set("seam-metadata-moved");
+                    try moved.session.set(session.slice());
+                    moved.configuration.metadata = try shared_fixtures.testingBytesContent(&tmp, "seam-metadata-moved", "{\"drift/map\":\"5678\"}");
+                    defer moved.removeTemporaryContent(std.testing.io) catch unreachable;
+                    try std.testing.expect(try storage.configure(&moved, .{}) == .accepted);
                     const selection_rounds = storage.testing_content_work.rounds;
                     const selected = (try storage.nextAction(runner, .{ .free_credit = .one, .mcp_open = true })).?;
                     if (runner == .bash) try std.testing.expectEqual(selection_rounds + 1, storage.testing_content_work.rounds);
@@ -816,6 +825,7 @@ test "runner action seam covers selection admission input settlement stop and re
                             try std.testing.expectEqualStrings("fetch_page", input.runner.mcp.name.slice());
                             try std.testing.expectEqualStrings("docs", input.runner.mcp.server.slice());
                             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"type\":\"object\"}"), &input.runner.mcp.input_schema.digest);
+                            try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"drift/map\":\"1234\"}"), &input.runner.mcp.metadata.?.digest);
                         }
                         if (scenario == 0) {
                             try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(binding, .succeeded, expected_text, .{})).outcome);

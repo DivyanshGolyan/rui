@@ -48,7 +48,7 @@ function report(work: CurrentReport["work"], parent: string | null = null): Curr
 		session: {
 			reference: "abc123", parent, workspace: "/work", connection: "openai", model: "model-a", revision: "1",
 			tools: ["bash"], loaded_tools: ["bash"], app_tools: [], permission_mode: "ask", label: "Review", created_at: "1",
-			instructions: { type: "text", bytes: "0", sha256: "0".repeat(64) }, output_schema: null, compaction_instructions: null,
+			instructions: { type: "text", bytes: "0", sha256: "0".repeat(64) }, output_schema: null, compaction_instructions: null, metadata: null,
 			compaction_trigger: "100000", context_estimate: null, output_reservation: "0",
 			compaction_trigger_override: null, output_reservation_override: null,
 			reasoning_effort: "high", reasoning_effort_override: null,

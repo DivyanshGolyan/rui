@@ -178,6 +178,7 @@ fn ConfigurationOf(comptime Custody: type) type {
         label: OptionalBounded(max_label_bytes) = .{},
         app_tools: ContentField = .{},
         compaction_instructions: ContentField = .{},
+        metadata: ContentField = .{},
         parent: OptionalBounded(6) = .{},
         preferences: ?Preferences = null,
 
@@ -211,6 +212,9 @@ fn ConfigurationOf(comptime Custody: type) type {
                 cleanup_error = err;
             };
             self.compaction_instructions.removeTemporaryContent(io) catch |err| {
+                cleanup_error = err;
+            };
+            self.metadata.removeTemporaryContent(io) catch |err| {
                 cleanup_error = err;
             };
             if (cleanup_error) |err| return err;

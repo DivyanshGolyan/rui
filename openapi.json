@@ -3030,7 +3030,8 @@
                           "label",
                           "reasoning_effort_refused",
                           "app_tools",
-                          "compaction_instructions"
+                          "compaction_instructions",
+                          "metadata"
                         ]
                       },
                       "report": {
@@ -3996,6 +3997,12 @@
               "null"
             ]
           },
+          "metadata": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "preferences": {
             "type": "object",
             "properties": {
@@ -4560,6 +4567,17 @@
               }
             ]
           },
+          "metadata": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parent": {
             "type": "string",
             "maxLength": 6,
@@ -5053,6 +5071,7 @@
                       "app_tool_host_clash",
                       "invalid_app_tool_policy",
                       "app_tools_on_child",
+                      "invalid_metadata",
                       "connection_unserved"
                     ]
                   },
@@ -8116,6 +8135,7 @@
                       "app_tool_built_in_clash",
                       "invalid_app_tool_policy",
                       "app_tools_on_child",
+                      "invalid_metadata",
                       "skill_file_unavailable",
                       "skill_file_too_large",
                       "skill_text_invalid"
@@ -8278,6 +8298,7 @@
                       "app_tool_built_in_clash",
                       "invalid_app_tool_policy",
                       "app_tools_on_child",
+                      "invalid_metadata",
                       "skill_file_unavailable",
                       "skill_file_too_large",
                       "skill_text_invalid"
@@ -16708,6 +16729,16 @@
               }
             ]
           },
+          "metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AvailableContent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "created_at": {
             "$ref": "#/components/schemas/Decimal"
           }
@@ -16734,6 +16765,7 @@
           "output_schema",
           "label",
           "compaction_instructions",
+          "metadata",
           "created_at"
         ],
         "additionalProperties": false
