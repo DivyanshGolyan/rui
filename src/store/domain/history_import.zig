@@ -7,7 +7,6 @@
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const transition = @import("../transition.zig");
-const store_core = @import("../Store.zig");
 
 const limits = @import("../../history_import_limits.zig");
 
@@ -103,7 +102,7 @@ pub const Begin = struct {
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { session: []const u8, source: Source, transcript_version: u32 };
     pub const Result = BeginAnswer;
-    pub const Ordinary = store_core.Ordinary.none;
+    pub const Ordinary = error{};
     pub const Guards = Ordinary;
     pub const Declined = error{};
 
@@ -168,7 +167,7 @@ pub const Seal = struct {
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { import_id: u64, items: u64 };
     pub const Result = SealAnswer;
-    pub const Ordinary = store_core.Ordinary.none;
+    pub const Ordinary = error{};
     pub const Guards = Ordinary;
     pub const Declined = error{};
 
