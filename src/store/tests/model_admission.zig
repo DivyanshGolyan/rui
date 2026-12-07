@@ -271,6 +271,10 @@ test "production turn preserves skipped continuation preference through actual S
                     return self.slot_changes;
                 }
                 pub fn reconcileControls(_: *@This()) void {}
+                pub fn advanceDurableLaunches(_: *@This()) bool {
+                    return false;
+                }
+
                 pub fn advanceBashPreparation(_: *@This()) bool {
                     return false;
                 }

@@ -401,6 +401,8 @@ const ProviderSlot = struct {
     /// The connection's own rules for reading a refused request; they live as long as the run's settings.
     refusals: []const connection.RefusalRule = &.{},
     transfer: provider.Transfer = undefined,
+    /// Nonzero while the request waits for this ticket's sync before it is handed to the transport.
+    awaiting_sync: store_module.Ticket = 0,
 };
 
 fn transferFailureCode(rejection: providers.Credential.Rejection, failure: execution.TransferFailure, buffer: *[96]u8) []const u8 {
@@ -1186,6 +1188,10 @@ const NativeTurn = struct {
         stopSupersededBash(self.run, &self.workspace.bash_preparation);
     }
 
+    pub noinline fn advanceDurableLaunches(self: *NativeTurn) bool {
+        return callAdvanceDurableLaunches(self.run, self.reactor);
+    }
+
     pub noinline fn advanceBashPreparation(self: *NativeTurn) bool {
         return callAdvanceBashPreparation(self.run, self.workspace);
     }
@@ -1673,6 +1679,7 @@ fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingS
 const callServiceOneCompletion = serviceOneCompletion;
 const callAdvanceBashPreparation = advanceBashPreparation;
 const callAdvanceModelPreparation = advanceModelPreparation;
+const callAdvanceDurableLaunches = advanceDurableLaunches;
 const callAdvanceRetainedCleanup = advanceRetainedCleanup;
 
 fn serviceOneCompletion(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace) bool {
@@ -3055,8 +3062,43 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
+    const ticket = run.shared.store.durableTicket() catch |err| {
+        active.transfer.deinit();
+        stderr.print("rui: provider launch failed for operation {d}: {s}\n", .{ binding.operation_id, @errorName(err) });
+        run.shared.lifecycle.fenceDispatch("dispatch handoff", err);
+        finishCustodyNow(run, slot);
+        return;
+    };
+    if (!run.shared.store.durable(ticket)) {
+        active.awaiting_sync = ticket;
+        return;
+    }
+    handOffRequest(run, reactor, slot, ticket);
+}
+
+/// Launches each request whose commits are now durable; the rest keep waiting while the loop serves others.
+fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
+    var launched = false;
+    var walk = run.slots.each(.provider);
+    while (walk.next()) |slot| {
+        const ticket = slot.provider.awaiting_sync;
+        if (ticket == 0 or !run.shared.store.durable(ticket)) continue;
+        slot.provider.awaiting_sync = 0;
+        if (!run.shared.lifecycle.launchAllowed()) {
+            slot.provider.transfer.deinit();
+            finishCustodyNow(run, slot);
+        } else handOffRequest(run, reactor.?, slot, ticket);
+        launched = true;
+    }
+    return launched;
+}
+
+fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) void {
+    const active = &slot.provider;
+    const binding = active.owner.binding;
     run.shared.store.withDispatchHandoff(
         binding,
+        ticket,
         .{ .shared = run.shared, .reactor = reactor, .transfer = &active.transfer },
         struct {
             fn handoff(context: anytype) !void {

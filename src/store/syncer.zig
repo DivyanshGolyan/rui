@@ -10,8 +10,8 @@ pub const Ticket = u64;
 
 pub const Landed = struct {
     context: *anyopaque,
-    /// Runs before any waiter for `generation` wakes, on whichever thread synced.
-    durable: *const fn (context: *anyopaque, generation: u64) void,
+    /// Runs before any waiter for `generation` wakes, on whichever thread synced; `helper` says it was the helper thread.
+    durable: *const fn (context: *anyopaque, generation: u64, helper: bool) void,
     /// Runs once, before any waiter wakes; no later ticket lands.
     failed: *const fn (context: *anyopaque, err: anyerror) void,
 };
@@ -53,7 +53,7 @@ pub const Syncer = struct {
             self.fail(err);
             return null;
         };
-        self.land(ticket, generation);
+        self.land(ticket, generation, false);
         if (engine.walForSyncing()) |wal| self.start(wal) catch {
             _ = std.c.close(wal);
         };
@@ -122,7 +122,7 @@ pub const Syncer = struct {
             self.mutex.unlock(self.io);
             const synced = if (builtin.is_test and self.testing_fault.load(.acquire)) error.SyncFailed else os.syncData(self.wal);
             if (synced) {
-                self.land(ticket, generation);
+                self.land(ticket, generation, true);
             } else |err| {
                 self.fail(err);
             }
@@ -136,8 +136,8 @@ pub const Syncer = struct {
         self.mutex.lockUncancelable(self.io);
     }
 
-    fn land(self: *Syncer, ticket: Ticket, generation: u64) void {
-        self.landed.durable(self.landed.context, generation);
+    fn land(self: *Syncer, ticket: Ticket, generation: u64, helper: bool) void {
+        self.landed.durable(self.landed.context, generation, helper);
         self.hold();
         defer self.mutex.unlock(self.io);
         if (ticket > self.done.raw) self.done.store(ticket, .release);
@@ -162,7 +162,7 @@ const Recorder = struct {
         return .{ .context = self, .durable = durable, .failed = failed };
     }
 
-    fn durable(context: *anyopaque, generation: u64) void {
+    fn durable(context: *anyopaque, generation: u64, _: bool) void {
         const self: *Recorder = @ptrCast(@alignCast(context));
         self.generations.store(generation, .release);
         _ = self.landings.fetchAdd(1, .acq_rel);
@@ -248,7 +248,7 @@ test "a ticket landed inline before the thread starts is durable" {
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
     const ticket = syncer.ask(0, 4);
     try std.testing.expect(!syncer.durable(ticket));
-    syncer.land(ticket, 4);
+    syncer.land(ticket, 4, false);
     try std.testing.expect(syncer.wait(ticket));
     try std.testing.expectEqual(@as(u64, 4), recorder.generations.load(.acquire));
 }

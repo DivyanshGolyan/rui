@@ -631,7 +631,7 @@ test "Attempt checks keep main cost and prefix seals include one frontier reconc
         work[1] = statementWorkSince(storage.sqliteDatabase());
         _ = try storage.modelOperationKind(attempt.binding);
         work[2] = statementWorkSince(storage.sqliteDatabase());
-        try storage.withDispatchHandoff(attempt.binding, {}, TestingAttempt.handoff);
+        try storage.withDispatchHandoff(attempt.binding, try storage.durableTicket(), {}, TestingAttempt.handoff);
         work[3] = statementWorkSince(storage.sqliteDatabase());
         _ = try storage.openContent(attempt.content);
         work[4] = statementWorkSince(storage.sqliteDatabase());
