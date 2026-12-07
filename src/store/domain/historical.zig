@@ -2548,13 +2548,15 @@ fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata
 }
 
 const resolved_operation = rsql.Read(.{
-    .sql = "SELECT o.turn_id,o.attempt_ordinal FROM model_operation o WHERE o.operation_id=?1 AND o.session_ref=?2 AND o.resolution_code IS NOT NULL",
+    // A latency or a provider's model evidence shows the last attempt went out; one resolved before sending, or whose timings a restart lost, is not shown.
+    .sql = "SELECT o.turn_id,o.attempt_ordinal FROM model_operation o WHERE o.operation_id=?1 AND o.session_ref=?2 AND o.resolution_code IS NOT NULL " ++
+        "AND (o.latency_ms IS NOT NULL OR o.model_evidence IS NOT NULL)",
     .Args = struct { operation: u64, session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, attempt_ordinal: rsql.Positive },
     .cardinality = .optional,
 });
 
-/// The binding that replays the request Session `session_ref`'s resolved Operation `operation_id` sent last.
+/// The binding that replays the request Session `session_ref`'s resolved Operation `operation_id` sent on its last attempt.
 pub fn replayBinding(a: anytype, session_ref: []const u8, operation_id: u64) !AttemptBinding {
     var found: resolved_operation.Result = undefined;
     a.read(resolved_operation, .{ .operation = operation_id, .session = session_ref }, &found);

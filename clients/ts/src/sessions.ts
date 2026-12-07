@@ -283,7 +283,7 @@ export class Session {
 
 	/**
 	 * The JSON body a finished model call sent to its provider on its last attempt, rebuilt byte for byte.
-	 * `operation` is a `model_call` entry's `operation`. Rejects with `OperationNotFound` for another Session's or an unfinished call.
+	 * `operation` is a `model_call` entry's `operation`. Rejects with `OperationNotFound` for another Session's call, an unfinished one, or one the Host cannot show was sent (it failed before sending, or a restart lost its timing).
 	 */
 	readModelRequest(operation: string): Promise<Buffer> {
 		return this.#link.exchange("/v1/model-request", (store) => JSON.stringify({

@@ -3234,6 +3234,12 @@ test "a replay rebuilds each resolved Operation's request byte for byte after th
     var unmade = second;
     unmade.attempt_ordinal += 1;
     try std.testing.expectError(error.StaleAttemptBinding, replayForTesting(&setup, unmade, 5));
+    try std.testing.expectEqual(second, try setup.storage.replayBinding(session.slice(), second.operation_id));
+    try std.testing.expectError(error.ContentNotFound, setup.storage.replayBinding("other0", second.operation_id));
+    try std.testing.expectError(error.ContentNotFound, setup.storage.replayBinding(session.slice(), third.operation_id));
+    // Resolved before anything was sent: no latency and no model evidence.
+    try setup.storage.settleModelAttemptFailure(third, .{ .uncorrelated = "request_preparation_failed" }, .ordinary, .{});
+    try std.testing.expectError(error.ContentNotFound, setup.storage.replayBinding(session.slice(), third.operation_id));
 }
 
 fn replayForTesting(setup: *PreparationTestSetup, binding: store.AttemptBinding, reader: u64) ![]u8 {

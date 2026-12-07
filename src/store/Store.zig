@@ -1276,7 +1276,8 @@ pub const Store = struct {
         return self.actionContent(session_ref, action_id, .arguments);
     }
 
-    /// Names the request a resolved model Operation of `session_ref` sent last, for `RequestPage.openReplay`; another Session's or an unresolved Operation is not found.
+    /// Names the request a resolved model Operation of `session_ref` sent on its last attempt, for `RequestPage.openReplay`.
+    /// Another Session's Operation, an unresolved one, or one not known to have sent its last attempt is not found.
     pub fn replayBinding(self: *Store, session_ref: []const u8, operation_id: u64) !AttemptBinding {
         return self.queue().run(replayBindingHeld, .{ self, session_ref, operation_id });
     }
