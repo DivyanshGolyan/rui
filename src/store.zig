@@ -55,6 +55,7 @@ pub const application_id = store_schema.application_id;
 pub const AttemptBinding = store_core.AttemptBinding;
 pub const ActionExecutionInput = action_domain.ActionExecutionInput;
 pub const ReadyAction = action_domain.ReadyAction;
+pub const unavailable_arguments_text = action_domain.unavailable_arguments_text;
 pub const CommandObservation = command_domain.CommandObservation;
 pub const Observed = store_core.Observed;
 pub const ConfigureReply = configuration_domain.ConfigureReply;

@@ -16288,6 +16288,65 @@
               "latest_value"
             ],
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "tool": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "unavailable"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
+              },
+              "presentation": {
+                "$ref": "#/components/schemas/ToolPresentation"
+              },
+              "attempted_at": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Decimal"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "background_at": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "values": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "latest_value": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/domainreportCurrentJsonBackgroundValue"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "action",
+              "tool",
+              "presentation",
+              "attempted_at",
+              "background_at",
+              "values",
+              "latest_value"
+            ],
+            "additionalProperties": false
           }
         ]
       },
@@ -16793,6 +16852,65 @@
               "authorization",
               "call_id",
               "server",
+              "arguments",
+              "presentation"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "parent_operation": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "call_ordinal": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "tool": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "const": "unavailable"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "additionalProperties": false
+              },
+              "permission_revision": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "authorization": {
+                "type": "string",
+                "enum": [
+                  "core",
+                  "pending",
+                  "bypass",
+                  "allow_once"
+                ]
+              },
+              "call_id": {
+                "$ref": "#/components/schemas/AvailableContent"
+              },
+              "arguments": {
+                "$ref": "#/components/schemas/AvailableContent"
+              },
+              "presentation": {
+                "$ref": "#/components/schemas/ToolPresentation"
+              }
+            },
+            "required": [
+              "action",
+              "parent_operation",
+              "call_ordinal",
+              "tool",
+              "permission_revision",
+              "authorization",
+              "call_id",
               "arguments",
               "presentation"
             ],

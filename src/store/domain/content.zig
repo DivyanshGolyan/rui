@@ -58,10 +58,12 @@ pub const Field = union(enum) {
             alias ++ ".private AS " ++ alias ++ "_private," ++ alias ++ ".form AS " ++ alias ++ "_form";
     }
 
-    /// Text its writer certified as public bytes, such as a tool call's name, call id, arguments and
-    /// rejection: a report reads thousands, so it selects no `_private` or `_form` and decodes as public bytes.
+    /// Text its writer stored as bytes, such as a tool call's name, call id, arguments and rejection: a
+    /// report reads thousands, so it selects no `_form` and decodes as bytes. It still selects `_private`,
+    /// since no other read of a report certifies a call outside the active Turn, and a private row fences.
     pub fn textColumns(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
-        return reference ++ " AS " ++ alias ++ "_ref," ++ alias ++ ".byte_length AS " ++ alias ++ "_length," ++ alias ++ ".digest AS " ++ alias ++ "_digest";
+        return reference ++ " AS " ++ alias ++ "_ref," ++ alias ++ ".byte_length AS " ++ alias ++ "_length," ++ alias ++ ".digest AS " ++ alias ++ "_digest," ++
+            alias ++ ".private AS " ++ alias ++ "_private";
     }
 
     /// The content `content_id` names, from its `content_field` read.
@@ -86,11 +88,11 @@ pub const Field = union(enum) {
             .pointer => |pointer| pointer.child,
             else => @TypeOf(row),
         };
-        const text = !@hasField(Row, alias ++ "_private");
+        const text = !@hasField(Row, alias ++ "_form");
         return .{ .present = .{ .content_id = content_id, .metadata = .{
             .byte_length = length,
             .digest = @field(row, alias ++ "_digest") orelse return error.CorruptStore,
-            .private = if (text) false else @field(row, alias ++ "_private") orelse return error.CorruptStore,
+            .private = @field(row, alias ++ "_private") orelse return error.CorruptStore,
             .form = if (text) @backingInt(parts.Form.bytes) else @field(row, alias ++ "_form") orelse return error.CorruptStore,
         } } };
     }
