@@ -3,8 +3,14 @@ const Translator = @import("translate_c").Translator;
 const darwin = @import("darwin.zig");
 
 pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool) void {
+    configureOptions(b, compile, enabled, "");
+}
+
+/// `reach_prefix` is empty except in a fixture reach build (src/fixture_reach.zig).
+fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool, reach_prefix: []const u8) void {
     const options = b.addOptions();
     options.addOption(bool, "test_pauses", enabled);
+    options.addOption([]const u8, "fixture_reach_prefix", reach_prefix);
     const statements = rsqlTable(b);
     options.addOption([]const u8, "rsql_inputs", statements.inputs);
     options.addOption(bool, "rsql_collect", statements.collect);
@@ -180,7 +186,7 @@ fn addActorObject(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?Pinn
             .optimize = .ReleaseSafe,
         }),
     });
-    configureRui(b, object, target, pinned, .{ .version = "unreleased", .revision = "linked", .linkage = linkage }, false, .ReleaseSafe);
+    configureRui(b, object, target, pinned, .{ .version = "unreleased", .revision = "linked", .linkage = linkage }, false, .ReleaseSafe, "");
     return withX86Backend(object, fast_backend);
 }
 
@@ -267,7 +273,25 @@ fn addRuiWithIdentity(
             .optimize = optimize,
         }),
     });
-    configureRui(b, executable, target, pinned_transport, identity, test_pauses, sqlite_optimize);
+    configureRui(b, executable, target, pinned_transport, identity, test_pauses, sqlite_optimize, "");
+    return executable;
+}
+
+/// The fixture reach build: LLVM edge counters in every function, and each process writes the edges it
+/// took to `directory/<name>-<pid>.pcs` (src/fixture_reach.zig). Fixtures run it under `-Dfixture-reach`;
+/// it is never shipped.
+pub fn addReachRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, directory: []const u8, test_pauses: bool) *std.Build.Step.Compile {
+    const executable = b.addExecutable(.{
+        .name = name,
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .fuzz = true,
+        }),
+    });
+    configureRui(b, executable, target, pinned_transport, buildIdentity(b), test_pauses, .ReleaseSafe, b.fmt("{s}/{s}-", .{ directory, name }));
     return executable;
 }
 
@@ -279,8 +303,9 @@ fn configureRui(
     identity: BuildIdentity,
     test_pauses: bool,
     sqlite_optimize: std.builtin.OptimizeMode,
+    reach_prefix: []const u8,
 ) void {
-    configurePauses(b, executable, test_pauses);
+    configureOptions(b, executable, test_pauses, reach_prefix);
     executable.root_module.link_libc = true;
     const link_native = identity.linkage == .direct or identity.linkage == .pr_core;
     configureSqlite(b, executable, sqlite_optimize, link_native);
@@ -678,21 +703,25 @@ fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile, optimize: st
     if (link_native) module.linkLibrary(componentLibrary(b, module.resolved_target.?, optimize, .sqlite));
 }
 
+/// A fixture reach build (`-ffuzz`) maps each edge counter to the Zig pc table by index; clang keeps C
+/// pc tables in another section, so instrumenting these C files would shift every later index.
+const native_c_flags: []const []const u8 = &.{ "-std=c11", "-fno-sanitize-coverage=inline-8bit-counters,pc-table,trace-cmp" };
+
 fn configureBashPlatform(b: *std.Build, compile: *std.Build.Step.Compile) void {
     compile.root_module.addCSourceFile(.{
         .file = b.path("src/bash_platform.c"),
-        .flags = &.{"-std=c11"},
+        .flags = native_c_flags,
     });
 }
 
 fn configureHostLaunch(b: *std.Build, compile: *std.Build.Step.Compile) void {
     compile.root_module.addCSourceFile(.{
         .file = b.path("src/host_launch.c"),
-        .flags = &.{"-std=c11"},
+        .flags = native_c_flags,
     });
     compile.root_module.addCSourceFile(.{
         .file = b.path("src/host_identity.c"),
-        .flags = &.{"-std=c11"},
+        .flags = native_c_flags,
     });
 }
 

@@ -58,6 +58,7 @@ const protocol = @import("protocol.zig");
 const signal_stack = @import("signal_stack.zig");
 const product_defaults = @import("product_defaults.zig");
 const test_poll = @import("test_poll");
+const fixture_reach = @import("fixture_reach.zig");
 
 pub const std_options = @import("runtime_options.zig").options;
 
@@ -70,8 +71,11 @@ test "detached launcher reports exec failure before claiming Host readiness" {
 }
 
 pub fn main(init: std.process.Init) !void {
+    fixture_reach.start();
+    defer fixture_reach.finish();
     run(init) catch |err| {
         settleFailure(.of(err));
+        fixture_reach.finish();
         std.process.exit(@backingInt(exit_status));
     };
 }
