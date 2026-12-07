@@ -397,7 +397,14 @@ def _owned(path, pattern, name):
 WIRE_VERSION = hashlib.sha256((pathlib.Path(__file__).parents[2] / "openapi.json").read_bytes()).hexdigest()[:8]
 
 
-STORE_SCHEMA = int(_owned("src/store/schema.zig", r"^pub const schema_version: u32 = (\d+);$", "schema_version"))
+def _store_format():
+    """The baseline plus one per migration step; each step starts a line at four spaces (as install.sh counts)."""
+    source = (pathlib.Path(__file__).parents[2] / "src/store/migrations.zig").read_text()
+    return int(_owned("src/store/migrations.zig", r"^pub const baseline: u32 = (\d+);$", "baseline")) + len(
+        re.findall(r"^    \.\{", source, re.MULTILINE))
+
+
+STORE_SCHEMA = _store_format()
 
 
 NGHTTP2_VERSION = _owned("src/http/http.zig", r'^pub const nghttp2_version = "([^"]+)";$', "nghttp2_version")

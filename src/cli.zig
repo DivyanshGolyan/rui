@@ -2490,6 +2490,31 @@ fn admitModel(model: []const u8) error{InvalidModel}!void {
     return error.InvalidModel;
 }
 
+/// Every content setting reads its file from its own option, so an accepted option cannot be dropped.
+fn readContentFiles(parsed: *const cli_args.Parsed, input: *configure_input.ConfigureInput) void {
+    inline for (@import("session_settings.zig").entries) |entry| {
+        if (comptime entry.kind == .content and entry.cli != null)
+            if (parsed.get(entry.cli.?.name)) |path| {
+                @field(input, entry.field) = .{ .state = .value, .path = path };
+            };
+    }
+}
+
+test "configure reads every content setting's file from its option" {
+    const session_settings = @import("session_settings.zig");
+    inline for (session_settings.entries) |entry| {
+        if (comptime entry.kind != .content or entry.cli == null) continue;
+        var storage: [1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&storage);
+        var refusal: cli_args.Refusal = undefined;
+        const parsed = try cli_args.Command.session_configure.definition().parse(&.{ "--" ++ entry.cli.?.name, "-" }, fixed.allocator(), &refusal);
+        var input: configure_input.ConfigureInput = .{ .store = "", .session = .create };
+        readContentFiles(&parsed, &input);
+        try std.testing.expectEqual(.value, @field(input, entry.field).state);
+        try std.testing.expectEqualStrings("-", @field(input, entry.field).path);
+    }
+}
+
 fn configure(init: std.process.Init, requester: client.Requests, parsed: *const cli_args.Parsed, live: ?LiveAddress, start: bool, observed: ?*@import("configure_outcome.zig").Outcome) !bool {
     const io = init.io;
     const named = if (live) |address| address.session else parsed.get("session");
@@ -2508,11 +2533,10 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
         input.model = .{ .present = true, .value = model };
     }
     if (parsed.get("workspace")) |workspace| input.workspace = .{ .present = true, .value = workspace };
-    if (parsed.get("instructions")) |path| input.instructions = .{ .state = .value, .path = path };
+    readContentFiles(parsed, &input);
     input.tools = if (parsed.get("tools")) |text| .{ .cli = text } else null;
     input.loaded_tools = if (parsed.get("loaded-tools")) |text| .{ .cli = text } else null;
     if (parsed.get("permission-mode")) |mode| input.permission_mode = .{ .present = true, .value = mode };
-    if (parsed.get("output-schema")) |path| input.output_schema = .{ .state = .value, .path = path };
     if (parsed.has("text-output")) input.output_schema = .{ .state = .explicit_null };
     if (parsed.get("compaction-trigger")) |text| input.compaction_trigger = configure_input.policy(text);
     if (parsed.get("output-reservation")) |text| input.output_reservation = configure_input.policy(text);

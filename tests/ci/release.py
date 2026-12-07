@@ -15,10 +15,9 @@ from typing import NamedTuple
 
 from git_command import git
 import release_publication as publication
-from release_numbers import digest_rows, drifted_row_fix
+from release_numbers import format_source, migration_steps, schema_version
 
 TAG = re.compile(r"v0\.([0-9]+)\.([0-9]+)")
-SCHEMA = re.compile(r"^pub const schema_version: u32 = ([0-9]+);$", re.MULTILINE)
 PUBLISH = re.compile(r"^@PUBLISH@\n", re.MULTILINE)
 PLATFORMS = ("darwin-arm64", "linux-x86_64", "linux-arm64")
 
@@ -94,15 +93,11 @@ def plan(sha):
     for tag, (_, _, commit) in releases.items():
         if commit != sha and contains(commit, sha):
             raise SystemExit(f"{sha} would rewind pending release {tag} at {commit}")
-    path = "src/store/schema.zig" if git("ls-tree", "--name-only", sha, "--", "src/store/schema.zig") else "src/store.zig"
-    match = SCHEMA.search(git("show", f"{sha}:{path}"))
-    if not match:
-        raise SystemExit(f"{path} has no schema_version declaration")
-    schema = int(match[1])
+    schema = store_format(sha)
     if releases and schema < max(minor for minor, _, _ in releases.values()):
         raise SystemExit(f"{sha} would release a lower schema and rewind the release channel")
     published = {tag: releases[tag] for tag, record in records.items() if not record["draft"]}
-    refuse_drifted_schema(sha, path, schema, published)
+    refuse_drifted_steps(sha, published)
     reserved = [tag for tag, (_, _, commit) in releases.items() if commit == sha]
     if reserved:
         if len(reserved) != 1:
@@ -139,19 +134,26 @@ def publish(version, sha, directory, notes):
     publication.repair_stable(sha)
 
 
-def refuse_drifted_schema(sha, path, schema, releases):
-    shipped = [tag for tag, (minor, _, _) in releases.items() if minor == schema]
-    if not shipped:
+def store_format(sha):
+    try:
+        return schema_version(format_source(Path.cwd(), sha))
+    except AssertionError as error:
+        raise SystemExit(str(error)) from None
+
+
+def refuse_drifted_steps(sha, releases):
+    """A Store that a release migrated must migrate the same way in every later release: refuse `sha` when it
+    changes the text of a migration step the newest published release shipped."""
+    if not releases:
         return
-    last = max(shipped, key=lambda tag: releases[tag][1])
-    released_sha = releases[last][2]
-    if not git("ls-tree", "--name-only", released_sha, "--", path):
-        return
-    released = digest_rows(git("show", f"{released_sha}:{path}")).get(schema)
-    current = digest_rows(git("show", f"{sha}:{path}")).get(schema)
-    if released is not None and current is not None and released != current:
-        raise SystemExit(f"{sha} would ship {last}'s schema with another bootstrap; "
-                         + drifted_row_fix(schema, released, current))
+    last = max(releases, key=lambda tag: releases[tag][:2])
+    released_schema, _, released_sha = releases[last]
+    shipped = migration_steps(format_source(Path.cwd(), released_sha))
+    current = migration_steps(format_source(Path.cwd(), sha))
+    edited = sorted(start for start in shipped if start < released_schema and current.get(start) != shipped[start])
+    if edited:
+        raise SystemExit(f"{sha} changes the migration steps from {edited} that {last} shipped: restore them, "
+                         "and put the change in a new step")
 
 
 class DownloadPolicy(NamedTuple):

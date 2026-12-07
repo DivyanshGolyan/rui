@@ -368,7 +368,7 @@ const OversizedItem = struct {
                     var buffer: [16]u8 = undefined;
                     const own = text(index, &buffer);
                     try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part p JOIN content c ON c.content_id=p.text_content_id JOIN content b ON b.content_id=p.extras_content_id " ++
-                        "WHERE p.operation_id=?1 AND p.item_ordinal=?2 AND p.part_ordinal=?3 AND p.part_kind=3 AND p.text_length IS NULL AND c.digest=?4 AND c.byte_length=?5 AND c.private=1 AND b.byte_length=0 AND b.private=1", .{ operation, ordinal, index, store_testing.Blob{ .bytes = &protocol.contentDigest(own) }, own.len }));
+                        "WHERE p.operation_id=?1 AND p.item_ordinal=?2 AND p.part_ordinal=?3 AND p.part_kind=3 AND p.text_length IS NULL AND c.digest=?4 AND c.byte_length=?5 AND c.private=0 AND b.byte_length=0 AND b.private=1", .{ operation, ordinal, index, store_testing.Blob{ .bytes = &protocol.contentDigest(own) }, own.len }));
                 },
                 .message => |message| for (0..message.parts) |index| {
                     var buffer: [16]u8 = undefined;
@@ -471,9 +471,9 @@ test "an item with more content than a batch holds saves each part's own text, a
                 const text = OversizedItem.text(index, &buffer);
                 const digest = protocol.contentDigest(text);
                 try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part p JOIN content c ON c.content_id=p.text_content_id " ++
-                    "WHERE p.operation_id=?1 AND p.item_ordinal=0 AND p.part_ordinal=?2 AND p.part_kind=3 AND p.text_length IS NULL AND c.digest=?3 AND c.byte_length=?4 AND c.private=1", .{ operation, index, store_testing.Blob{ .bytes = &digest }, text.len }));
+                    "WHERE p.operation_id=?1 AND p.item_ordinal=0 AND p.part_ordinal=?2 AND p.part_kind=3 AND p.text_length IS NULL AND c.digest=?3 AND c.byte_length=?4 AND c.private=0", .{ operation, index, store_testing.Blob{ .bytes = &digest }, text.len }));
                 var reader: ContentReader = undefined;
-                reader.open(try content_domain.openContentIdentity(&storage, .{ .digest = digest, .length = text.len }, true));
+                reader.open(try content_domain.openContentIdentity(&storage, .{ .digest = digest, .length = text.len }, false));
                 defer reader.close();
                 var bytes: [16]u8 = undefined;
                 try std.testing.expectEqualStrings(text, bytes[0..try reader.read(0, &bytes)]);

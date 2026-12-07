@@ -13,7 +13,7 @@ A Store schema edit compiles every unit partition on the PR tier ([enforced by t
 
 The [previous installed-release upgrade](../../.github/workflows/previous-release-upgrade.yml) runs on both systems in every promotion. Its fixture is a pinned v0.88.0 Host on wire 22, so the check also gates observation of a Host on another wire. Fixtures with unconfirmed release stay private on the runner at the path the job log records.
 
-For a Store format change, run `python3 tests/ci/schema_number.py --check` and `python3 tests/ci/schema_rules.py check`, exercise the affected migrations with `-Dtest-filter`, and confirm the new step fails when its statements are removed. Existing main digest rows and steps stay unchanged. A skipped MySQL witness is not proof; run it against a configured server.
+For a Store format change, append one step at the end of `src/store/migrations.zig`, run `python3 tests/ci/schema_rules.py check`, exercise the affected migrations with `-Dtest-filter`, and confirm the new step fails when its statements are removed. Steps already on main stay unchanged. A skipped MySQL witness is not proof; run it against a configured server.
 
 The documentation lane skips heavyweight policy, product builds and suites.
 Reference and consistency checks remain reviewed evidence, not automated link validation.

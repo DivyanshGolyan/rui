@@ -433,7 +433,7 @@ pub fn build(b: *std.Build) void {
     host_status_step.dependOn(&host_status_integration.step);
 
     var upgrade_identity = product.buildIdentity(b);
-    upgrade_identity.version = b.fmt("0.{d}.10000", .{product.schemaVersion(b)});
+    upgrade_identity.version = b.fmt("0.{d}.10000", .{product.schema_version});
     const upgrade_release = if (pr_actor_core) |core|
         product.linkPrActor(b, core, "rui-upgrade-release-fixture", upgrade_identity)
     else

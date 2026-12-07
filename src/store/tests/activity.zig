@@ -664,7 +664,7 @@ test "every activity row is dated by the fact that owns it" {
                     .turn_ended => 107,
                     .stop => 108,
                     .approval_requested => 104,
-                    .hosted_call, .received, .session_changed, .compacted, .instruction, .skill, .agents_md => unreachable,
+                    .hosted_call, .received, .session_changed, .compacted, .instruction, .skill, .agents_md, .reasoning => unreachable,
                 };
                 try std.testing.expectEqual(expected, item.at);
                 seen.insert(item.value);
@@ -2169,6 +2169,69 @@ test "Activity full page keeps call approval and model decoder scratch disjoint"
             try std.testing.expectEqualStrings(calls[ordinal].name, tool.?.slice());
             if (ordinal % 2 == 0) try std.testing.expectEqualStrings("docs", server.?.slice()) else try std.testing.expect(server == null);
             try expectActivityArguments(storage, session, item, calls[ordinal].decoded_arguments);
+        }
+    }.run);
+}
+
+test "each readable reasoning part is its own row in operation order, encrypted reasoning has none, and deleted text reads unavailable" {
+    try store_testing.forEachEngine(struct {
+        fn readText(storage: *Store, session: anytype, item: protocol.ActivityItem, out: []u8) ![]const u8 {
+            var reader: content_domain.ContentReader = undefined;
+            reader.open(try storage.openActivityContent(&.{ .session = session, .position = item.position, .ordinal = item.ordinal }));
+            defer reader.close();
+            return out[0..try reader.read(0, out)];
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "reasoning-rows");
+            try submitTestMessage(&storage, &tmp, "reasoning-rows-input", "reasoning-rows-input", session.slice(), "question");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const items = [_][]const u8{
+                "{\"type\":\"reasoning\",\"id\":\"r0\",\"summary\":[],\"encrypted_content\":\"sealed\"}",
+                "{\"type\":\"reasoning\",\"id\":\"r1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"first\"},{\"type\":\"summary_text\",\"text\":\"second\"}],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"deep\"}],\"encrypted_content\":\"opaque\"}",
+                "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}",
+            };
+            try settleItemsForTesting(&storage, &tmp, binding, &items, "answer");
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.reasoning) };
+            try request.session.set(session.slice());
+            const page = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 3), page.count);
+            const parts = [_]protocol.ActivityItem.ReasoningPart{ .summary, .summary, .text };
+            const texts = [_][]const u8{ "first", "second", "deep" };
+            for (0..page.count) |index| {
+                const item = page.items[index];
+                try std.testing.expectEqual(page.items[0].position, item.position);
+                try std.testing.expectEqual(@as(u64, index), item.ordinal);
+                try std.testing.expectEqual(binding.operation_id, item.value.reasoning.operation);
+                try std.testing.expectEqual(parts[index], item.value.reasoning.part);
+                const identity = item.value.reasoning.content.value.identity();
+                try std.testing.expectEqual(@as(u64, texts[index].len), identity.length);
+                try std.testing.expectEqualSlices(u8, &protocol.contentDigest(texts[index]), &identity.digest);
+                var buffer: [16]u8 = undefined;
+                try std.testing.expectEqualStrings(texts[index], try readText(&storage, session, item, &buffer));
+            }
+            var everything: protocol.ActivityPage = .{ .kinds = .full };
+            try everything.session.set(session.slice());
+            const all = try store_core.activityPageForTesting(&storage, everything);
+            var reasoning: usize = 0;
+            for (all.items[0..all.count]) |item| reasoning += @intFromBool(item.value == .reasoning);
+            try std.testing.expectEqual(@as(usize, 3), reasoning);
+
+            // A Store written before #1656 holds reasoning text private, and private content is never shown.
+            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT text_content_id FROM model_output_part WHERE part_kind=4)", .{});
+            try std.testing.expectEqual(@as(usize, 2), (try store_core.activityPageForTesting(&storage, request)).count);
+            try store_testing.exec(&storage, "UPDATE content SET private=0 WHERE content_id=(SELECT text_content_id FROM model_output_part WHERE part_kind=4)", .{});
+
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT text_content_id FROM model_output_part WHERE text_content_id IS NOT NULL)", .{});
+            const gone = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 3), gone.count);
+            for (gone.items[0..gone.count]) |item| try std.testing.expect(item.value.reasoning.content == .unavailable);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
