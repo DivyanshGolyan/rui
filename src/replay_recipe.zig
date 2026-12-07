@@ -1,19 +1,15 @@
 const std = @import("std");
 const replay_binding = @import("replay_binding.zig");
 
-/// Who wrote a Compaction Base: the provider's opaque compaction item, or the Host's summary request, whose
-/// accepted output is an ordinary message.
-pub const Writer = enum {
-    provider,
-    host,
+pub const Writer = @import("turn_policy.zig").Writer;
 
-    fn item(writer: Writer) replay_binding.Kind {
-        return switch (writer) {
-            .provider => .compaction,
-            .host => .message,
-        };
-    }
-};
+/// The output item that carries a base, which decides when it replays.
+fn baseItem(writer: Writer) replay_binding.Kind {
+    return switch (writer) {
+        .provider => .compaction,
+        .host => .message,
+    };
+}
 
 pub const Base = struct {
     position: u64,
@@ -28,7 +24,7 @@ pub const Recipe = struct {
 
     pub fn select(request: replay_binding.Binding, candidate: ?Base, own_floor: u64) Recipe {
         const base = candidate orelse return .{ .floor = own_floor };
-        if (replay_binding.decide(base.writer.item(), base.binding, request, .selected_base) == .omit) return .{ .floor = own_floor };
+        if (replay_binding.decide(baseItem(base.writer), base.binding, request, .selected_base) == .omit) return .{ .floor = own_floor };
         return .{ .frontier = base.position, .floor = @max(own_floor, base.floor) };
     }
 
