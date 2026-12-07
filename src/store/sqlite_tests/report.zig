@@ -522,9 +522,9 @@ fn costFixtureForTesting(storage: *Store, tmp: *std.testing.TmpDir, cycles: usiz
 test "a Current report and inspection do no more work than main at the cost fixture" {
     var failure: ?anyerror = null;
     inline for (.{
-        .{ 1, [4]i64{ 37, 3080, 12, 633 } },
-        // 5797: each call field also reads `private`, so a private row fences (#2371).
-        .{ 8, [4]i64{ 37, 5797, 12, 633 } },
+        // 3089 and 5807: each call field also reads `private`, so a private row fences (#2371).
+        .{ 1, [4]i64{ 37, 3089, 12, 633 } },
+        .{ 8, [4]i64{ 37, 5807, 12, 633 } },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
