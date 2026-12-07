@@ -72,9 +72,13 @@ pub fn openPart(a: anytype, session: []const u8, owner: content_value.Owner, ord
     a.read(part_row, .{ .content_id = value.content_id, .ordinal = ordinal }, &selected);
     try access.runAs(a, error.CorruptStore);
     const row = selected orelse return error.ContentNotFound;
-    if (row.private or try input_parts.Form.decode(row.form) != .bytes) return error.CorruptStore;
-    if (start > row.byte_length) return error.RangeOutOfBounds;
-    return .{ .store = a.store, .content_id = @intCast(row.part_content_id.get()), .reference = .{ .length = row.byte_length, .digest = row.digest } };
+    const part = switch (try content.Field.of(row, "part")) {
+        .present => |present| present,
+        .unavailable => return error.ContentNotFound,
+    };
+    if (part.metadata.private or try input_parts.Form.decode(part.metadata.form) != .bytes) return error.CorruptStore;
+    if (start > part.metadata.byte_length) return error.RangeOutOfBounds;
+    return .{ .store = a.store, .content_id = @intCast(part.content_id), .reference = .{ .length = part.metadata.byte_length, .digest = part.metadata.digest } };
 }
 
 fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content.Value {
@@ -85,10 +89,13 @@ fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content
             a.read(message, .{ .session = session, .admission = admission }, &row);
             try access.runAs(a, error.CorruptStore);
             const found = row orelse return error.ContentNotFound;
-            if (!found.consistent or (found.private orelse return error.CorruptStore)) return error.CorruptStore;
-            break :blk try content.Value.of(found.content_id.get(), found.form orelse return error.CorruptStore, found.byte_length orelse return error.CorruptStore, found.digest orelse return error.CorruptStore);
+            if (!found.consistent) return error.CorruptStore;
+            break :blk switch (try content.Field.of(found, "message")) {
+                .present => |present| if (present.metadata.private) return error.CorruptStore else try present.value(),
+                .unavailable => return error.ContentNotFound,
+            };
         },
-        // A Resolution a database team deleted (#2371) has no parts to open.
+        // A message or Resolution a database team deleted (#2371) has no parts to open.
         .action => |action| try (try action_read.readPublicResolution(a, session, action)).value() orelse return error.ContentNotFound,
     };
     if (value.reference == .bytes) return error.ContentIsText;
@@ -96,22 +103,22 @@ fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content
 }
 
 const message = rsql.Read(.{
-    .sql = "SELECT m.content_id,c.byte_length,c.digest,c.private,c.form,CASE WHEN " ++
+    .sql = "SELECT " ++ content.Field.columns("message", "m.content_id") ++ ",CASE WHEN " ++
         rules.render(sourced_input.consistent("m", "command")) ++
         " AND (admitted.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
         "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=admitted.turn_id AND e.content_id=m.content_id))) " ++
-        "THEN 1 ELSE 0 END AS consistent FROM message_admission m JOIN session_admission admitted ON admitted.admission_id=m.admission_id LEFT JOIN content c ON c.content_id=m.content_id " ++
-        "LEFT JOIN core_command command ON command.command_key=admitted.command_key LEFT JOIN turn t ON t.turn_id=admitted.turn_id " ++
+        "THEN 1 ELSE 0 END AS consistent FROM message_admission m JOIN session_admission admitted ON admitted.admission_id=m.admission_id " ++
+        content.Field.join("message", "m.content_id") ++ "LEFT JOIN core_command command ON command.command_key=admitted.command_key LEFT JOIN turn t ON t.turn_id=admitted.turn_id " ++
         "WHERE m.admission_id=?2 AND (m.session_ref=?1 OR m.sender_session_ref=?1)",
     .Args = struct { session: []const u8, admission: u64 },
-    .Row = struct { content_id: rsql.Positive, byte_length: ?u64, digest: ?[32]u8, private: ?bool, form: ?u8, consistent: bool },
+    .Row = struct { message_ref: rsql.Positive, message_length: ?u64, message_digest: ?[32]u8, message_private: ?bool, message_form: ?u8, consistent: bool },
     .cardinality = .optional,
 });
 
 const part_row = rsql.Read(.{
-    .sql = "SELECT cp.part_content_id,p.byte_length,p.digest,p.private,p.form FROM content_part cp " ++
-        "JOIN content p ON p.content_id=cp.part_content_id WHERE cp.content_id=?1 AND cp.ordinal=?2",
+    .sql = "SELECT " ++ content.Field.columns("part", "cp.part_content_id") ++ " FROM content_part cp " ++
+        content.Field.join("part", "cp.part_content_id") ++ "WHERE cp.content_id=?1 AND cp.ordinal=?2",
     .Args = struct { content_id: u64, ordinal: u32 },
-    .Row = struct { part_content_id: rsql.Positive, byte_length: u64, digest: [32]u8, private: bool, form: u8 },
+    .Row = struct { part_ref: rsql.Positive, part_length: ?u64, part_digest: ?[32]u8, part_private: ?bool, part_form: ?u8 },
     .cardinality = .optional,
 });

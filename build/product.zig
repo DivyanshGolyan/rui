@@ -43,16 +43,6 @@ fn wireVersion(b: *std.Build) []const u8 {
     return wire_version.?;
 }
 
-/// The files whose contents tests/ci/rsql_table.py fingerprints into the table's `inputs` line, which
-/// policy still requires current. The build serves entries by their keys (rsqlKeys), not by this list.
-pub const rsql_table_inputs = [_][]const u8{
-    "src/store/rsql.zig",          "src/store/schema.zig",        "src/store/migrations.zig", "src/provider_name.zig", "src/change_ring.zig",
-    "src/session_settings.zig",    "src/store_path.zig",          "src/store_id.zig",         "src/tool_name.zig",     "src/bounded.zig",
-    "src/tool_record.zig",         "src/prefix_seal.zig",         "src/retry_policy.zig",     "src/turn_policy.zig",   "src/store/domain/model_admission.zig",
-    "src/store/sqlite.zig",        "src/store/mysql_literal.zig", "src/outcome_code.zig",     "src/store/catalog.zig", "src/store/rules/rule.zig",
-    "src/store/corpus_schema.zig",
-};
-
 /// The statement table's keys. `checker` digests the code the comptime statement check runs: rsql.zig,
 /// schema.zig and every file they import outside tests, less catalog.zig's `tables` and `indexes` values
 /// (each table a statement reads keys that statement itself, through rsql.tableDigest) and migrations.zig

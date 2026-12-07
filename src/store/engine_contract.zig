@@ -1645,6 +1645,10 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     meter.start();
     const saved = (try replies.keep(storage.readHostToolSetSet())).?;
     try meter.stop(.readHostToolSetSet);
+    meter.start();
+    const by_digest = (try replies.keep(storage.readToolSetHead(tool_set_domain.toolSetDigest(&tool_defs.built_in_tool_set)))).?;
+    try meter.stop(.readToolSetHead);
+    try std.testing.expectEqual(saved.tool_set_id, by_digest.tool_set_id);
     var rows: [tool_defs.built_in_tool_set.records.len]tool_set_domain.host_tool_records.Row = undefined;
     meter.start();
     try std.testing.expectEqual(rows.len, try replies.keep(storage.readHostToolSetRecords(saved.tool_set_id.get(), 0, &rows)));
@@ -2388,8 +2392,8 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     const rows = try replies.keep(store_core.activityPageForTesting(storage, activity));
     try meter.stop(.activityPage);
     meter.start();
-    _ = try replies.keep(storage.openActivityContent(&.{ .session = session, .position = rows.items[0].position }));
-    try meter.stop(.openActivityContent);
+    _ = try replies.keep(storage.openActivityBody(&.{ .session = session, .position = rows.items[0].position }));
+    try meter.stop(.openActivityBody);
     meter.start();
     std.testing.allocator.free(try replies.keep(testingSessionReport(storage, tmp, session.slice(), 1024 * 1024)));
     try meter.stop(.readSessionReport);

@@ -187,10 +187,15 @@ def terminal_stall_evidence(master):
         return "terminal stall: no foreground process"
     try:
         result = subprocess.run(os_semantics.thread_waits_command(pid), capture_output=True, text=True, timeout=30)
-        report = result.stdout + result.stderr
+        report = thread_waits(result.stdout, result.stderr)
     except (OSError, subprocess.SubprocessError) as error:
         report = repr(error)
-    return f"terminal stall: foreground process {pid}\n{report[-20000:]}"
+    return f"terminal stall: foreground process {pid}\n{report}"
+
+
+def thread_waits(stdout, stderr):
+    """The stacks lead the report; macOS sample then lists every loaded image, which says nothing about the wait."""
+    return (stdout.partition("\nBinary Images:")[0] + stderr)[:20000]
 
 
 def keyed_frame(master, keys, accept, timeout=15, *, chat=None):

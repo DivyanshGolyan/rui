@@ -181,6 +181,28 @@ test "earlier Action settlement remains authoritative after Session stop" {
     }.run);
 }
 
+test "the offered-owner SQL agrees with Owner.offered over every owner" {
+    try store_testing.forEachEngine(struct {
+        const records = @import("../../tool_record.zig");
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            inline for (comptime std.enums.values(records.Owner)) |owner| {
+                const expected: bool = switch (owner) {
+                    .rui, .provider, .mcp, .app => true,
+                    .imported => false,
+                };
+                try std.testing.expectEqual(expected, owner.offered());
+                const probe = comptime "SELECT CASE WHEN " ++ records.sql.offered("'" ++ @tagName(owner) ++ "'") ++ " THEN 1 ELSE 0 END";
+                try std.testing.expectEqual(@as(u64, @intFromBool(expected)), try store_testing.queryU64(&storage, probe, .{}));
+            }
+        }
+    }.run);
+}
+
 test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name" {
     try store_testing.forEachEngine(struct {
         const records = @import("../../tool_record.zig");
@@ -202,6 +224,7 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
                 .mcp => .mcp,
                 .provider => .provider,
                 .app => .app,
+                .imported => .imported,
                 .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github_pr")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "timer")) .timer else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
             };
         }
