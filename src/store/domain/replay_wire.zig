@@ -3,7 +3,6 @@ const std = @import("std");
 const provider_name = @import("../../provider_name.zig");
 const codecs = @import("../../codecs.zig");
 const replay_binding = @import("../../replay_binding.zig");
-const configuration_domain = @import("configuration.zig");
 
 pub fn wireOf(provider: connection.Name, codec: provider_name.Codec) replay_binding.Wire {
     return .{ .connection = provider, .dialect = codecs.dialect(codec) };
@@ -46,19 +45,4 @@ fn dialectSql(comptime codec: []const u8) []const u8 {
 pub fn sameBindingSql(comptime left: Side, comptime right: Side) []const u8 {
     return "(" ++ left.provider ++ "=" ++ right.provider ++ " AND " ++ dialectSql(left.codec) ++ "=" ++ dialectSql(right.codec) ++
         " AND " ++ left.model ++ "=" ++ right.model ++ ")";
-}
-
-/// Whether the compaction Operation `base` was written by the Host: its settings revision had compaction instructions.
-pub fn hostWrittenSql(comptime base: []const u8) []const u8 {
-    return "(" ++ configuration_domain.compactionInstructionsSql(base ++ ".session_ref", base ++ ".settings_revision") ++ " IS NOT NULL)";
-}
-
-/// Whether the base Operation `base`, whose binding is `producer`, replays into `request`: a Host summary replays on any binding.
-pub fn baseReplaysSql(comptime base: []const u8, comptime producer: Side, comptime request: Side) []const u8 {
-    return "(" ++ hostWrittenSql(base) ++ " OR " ++ sameBindingSql(producer, request) ++ ")";
-}
-
-/// The item kind that carries the base `base`: a Host summary is a message (2), a provider's compaction its own item (4).
-pub fn baseItemKindSql(comptime base: []const u8) []const u8 {
-    return "CASE WHEN " ++ hostWrittenSql(base) ++ " THEN 2 ELSE 4 END";
 }

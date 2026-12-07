@@ -1,3 +1,4 @@
+const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
 const std = @import("std");
 const replay_binding = @import("../../replay_binding.zig");
@@ -78,7 +79,7 @@ const floor_facts = rsql.Read(.{
     .sql = "SELECT current.session_ref,current.admission_position,current.history_floor,current.history_level,base.history_floor AS base_floor,coalesce(base.admission_position,0) AS frontier," ++
         "coalesce((SELECT min(first.session_position) FROM conversation_entry first @index(conversation_entry_history) " ++
         "WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) AS first_message," ++
-        "current.output_reservation,current.context_window," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ replay_wire.hostWrittenSql("base") ++ " AS base_host FROM model_operation current " ++
+        "current.output_reservation,current.context_window," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWrittenSql("base") ++ " AS base_host FROM model_operation current " ++
         "JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "LEFT JOIN model_operation base ON base.operation_id=(SELECT selected.operation_id " ++
         "FROM model_operation selected @index(model_operation_compaction_bases) WHERE selected.session_ref=current.session_ref AND selected.purpose=1 " ++
@@ -156,7 +157,7 @@ const result_parts = rsql.Read(.{
 });
 
 const base_floor_read = rsql.Read(.{
-    .sql = "SELECT base.history_floor," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.hostWrittenSql("base") ++ " AS host FROM model_operation base @index(model_operation_compaction_bases) " ++
+    .sql = "SELECT base.history_floor," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWrittenSql("base") ++ " AS host FROM model_operation base @index(model_operation_compaction_bases) " ++
         "JOIN session_revision r ON r.session_ref=base.session_ref AND r.revision=base.settings_revision " ++
         "WHERE base.session_ref=?1 AND base.purpose=1 AND " ++
         store_schema.resolutionIs("base.resolution_code", .compacted) ++ " AND base.admission_position<?2 ORDER BY base.admission_position DESC LIMIT 1",
