@@ -22,7 +22,7 @@ pub const Outcome = union(enum) {
     terminate,
 };
 
-const AdmissionKey = struct { generation: u64, slot_changes: u64, paused: bool, capacity: DispatchCapacity };
+const AdmissionKey = struct { generation: u64, pacing: u64, slot_changes: u64, paused: bool, capacity: DispatchCapacity };
 
 pub const Work = struct {
     core: bool = true,
@@ -34,9 +34,9 @@ pub const Work = struct {
     retry_waiting: bool = false,
 };
 
-const WorkKey = struct { generation: u64, paused: bool, capacity: DispatchCapacity };
+const WorkKey = struct { generation: u64, pacing: u64, paused: bool, capacity: DispatchCapacity };
 
-const RetryKey = struct { generation: u64, slot_changes: u64 };
+const RetryKey = struct { generation: u64, pacing: u64 = 0, slot_changes: u64 };
 
 pub const ScheduledRetry = union(enum) {
     unknown,
@@ -86,7 +86,7 @@ test "a retry outlook is none without retry work, unknown until a pass read it, 
     };
     for (cases) |case| {
         var state: State = .{};
-        if (case.work) |retry| state.work = .{ .key = .{ .generation = 1, .paused = false, .capacity = undefined }, .found = .{ .retry = retry } };
+        if (case.work) |retry| state.work = .{ .key = .{ .generation = 1, .pacing = 0, .paused = false, .capacity = undefined }, .found = .{ .retry = retry } };
         if (case.read) state.idle_retry = key;
         state.next_retry_unix_ms = case.due;
         try std.testing.expectEqual(case.want, state.retryOutlook(case.now));
@@ -123,13 +123,14 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
     }
     const admission_key: AdmissionKey = .{
         .generation = context.commitGeneration(),
+        .pacing = context.releasePauses(),
         .slot_changes = context.slotChanges(),
         .paused = context.turnsPaused(),
         .capacity = context.dispatchCapacity(),
     };
-    const retry_key: RetryKey = .{ .generation = admission_key.generation, .slot_changes = admission_key.slot_changes };
+    const retry_key: RetryKey = .{ .generation = admission_key.generation, .pacing = admission_key.pacing, .slot_changes = admission_key.slot_changes };
     const scanned = if (state.idle_admission) |previous| std.meta.eql(previous, admission_key) else false;
-    const work_key: WorkKey = .{ .generation = admission_key.generation, .paused = admission_key.paused, .capacity = admission_key.capacity.workInput() };
+    const work_key: WorkKey = .{ .generation = admission_key.generation, .pacing = admission_key.pacing, .paused = admission_key.paused, .capacity = admission_key.capacity.workInput() };
     const core_due = if (state.idle_core) |kept| !std.meta.eql(kept, work_key) else true;
     const work_stands = if (state.work) |kept| std.meta.eql(kept.key, work_key) else false;
     if (!work_stands and (core_due or !scanned)) {
@@ -305,6 +306,7 @@ const Recording = struct {
     hint: bool = false,
     generation: u64 = 0,
     generation_advance: u64 = 1,
+    pacing: u64 = 0,
     fenced: bool = false,
     provider: bool = true,
     free: usize = 1,
@@ -391,6 +393,10 @@ const Recording = struct {
         const value = self.hint;
         self.hint = false;
         return value;
+    }
+
+    fn releasePauses(self: *Recording) u64 {
+        return self.pacing;
     }
 
     fn commitGeneration(self: *Recording) u64 {
@@ -972,6 +978,24 @@ test "a pause or resume reruns the message scan with no commit" {
     _ = run(&state, &context);
     _ = run(&state, &context);
     try std.testing.expectEqual(@as(usize, 3), context.count(.admit_new));
+}
+
+test "a rate-limit pause that starts, lifts or ends reruns the work read and every model scan with no commit" {
+    var context = Recording{ .provider = true, .free = 1, .generation_advance = 0 };
+    var state: State = .{};
+    _ = run(&state, &context);
+    _ = run(&state, &context);
+    const scans = context.work_scans;
+    const messages = context.count(.admit_new);
+    const continuations = context.count(.admit_continuation);
+    for (0..3) |change| {
+        context.pacing += 1;
+        _ = run(&state, &context);
+        _ = run(&state, &context);
+        try std.testing.expectEqual(scans + change + 1, context.work_scans);
+        try std.testing.expectEqual(messages + change + 1, context.count(.admit_new));
+        try std.testing.expectEqual(continuations + change + 1, context.count(.admit_continuation));
+    }
 }
 
 test "the message scan and its cache key use one pause snapshot" {

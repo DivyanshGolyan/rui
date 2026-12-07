@@ -2,6 +2,8 @@ const std = @import("std");
 const policy = @import("session_consent.zig");
 const Self = @This();
 
+/// The action a read prepared, shown once the reader is free and nothing holds the chat.
+prepared: ?u64 = null,
 request: ?u64 = null,
 drawn: ?u64 = null,
 highlight: policy.Choice = .allow_once,
@@ -47,11 +49,22 @@ pub fn route(self: *Self, key: RowKey) Route {
     return step.route;
 }
 
-pub const Event = union(enum) { adopt: u64, withdraw };
+/// `prepared` is a read's action to show next, and `held` drops it while an upgrade or the Host
+/// holds the chat. `adopt` shows an action, which the card then decides.
+pub const Event = union(enum) { prepared: ?u64, held, adopt: u64, withdraw };
 
 pub fn apply(self: *Self, event: Event) void {
     switch (event) {
+        .prepared => |action| {
+            self.prepared = action;
+            return;
+        },
+        .held => {
+            self.prepared = null;
+            return;
+        },
         .adopt => |action| {
+            self.prepared = null;
             if (self.request == action) return;
             self.request = action;
         },
@@ -68,6 +81,16 @@ pub fn adopt(self: *Self, action: u64) void {
 
 pub fn withdraw(self: *Self) void {
     self.apply(.withdraw);
+}
+
+/// Whether a read prepared an action the card has not shown yet.
+pub fn preparing(self: *const Self) bool {
+    return self.prepared != null;
+}
+
+/// The prepared action to show, once the reader is free.
+pub fn ready(self: *const Self) ?u64 {
+    return self.prepared;
 }
 
 pub fn draw(self: *Self) bool {
@@ -228,5 +251,38 @@ test "SUI-202 adopt and withdraw reset the card through one table" {
                 try std.testing.expectEqual(null, consent.handle(.enter, false));
             }
         }
+    }
+}
+
+test "a prepared action waits for the card, a hold drops it, and showing it leaves the card as it was" {
+    const Step = enum { prepared, prepared_none, held, adopt_it, adopt_other, withdraw };
+    const Case = struct { steps: []const Step, ready: ?u64, request: ?u64, highlight: policy.Choice = .allow_once };
+    const cases = [_]Case{
+        .{ .steps = &.{}, .ready = null, .request = 17, .highlight = .deny },
+        .{ .steps = &.{.prepared}, .ready = 29, .request = 17, .highlight = .deny },
+        .{ .steps = &.{ .prepared, .prepared_none }, .ready = null, .request = 17, .highlight = .deny },
+        .{ .steps = &.{ .prepared, .held }, .ready = null, .request = 17, .highlight = .deny },
+        .{ .steps = &.{ .prepared, .withdraw }, .ready = 29, .request = null },
+        .{ .steps = &.{ .prepared, .adopt_it }, .ready = null, .request = 29 },
+        .{ .steps = &.{ .prepared, .adopt_other }, .ready = null, .request = 41 },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var consent: Self = .{};
+        consent.adopt(17);
+        _ = consent.draw();
+        _ = consent.handle(.right, false);
+        for (case.steps) |step| consent.apply(switch (step) {
+            .prepared => .{ .prepared = 29 },
+            .prepared_none => .{ .prepared = null },
+            .held => .held,
+            .adopt_it => .{ .adopt = 29 },
+            .adopt_other => .{ .adopt = 41 },
+            .withdraw => .withdraw,
+        });
+        try std.testing.expectEqual(case.ready, consent.ready());
+        try std.testing.expectEqual(case.ready != null, consent.preparing());
+        try std.testing.expectEqual(case.request, consent.request);
+        try std.testing.expectEqual(case.highlight, consent.highlight);
     }
 }

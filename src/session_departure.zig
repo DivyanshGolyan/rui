@@ -94,6 +94,8 @@ pub const Leaving = struct {
     unresolved: bool = false,
     /// An Action's view was open.
     action_view: bool = false,
+    /// The Session's first open Action, which an open view shows.
+    first_action: ?u64 = null,
     /// A read diagnostic is pending or a command is still running, and each prints its own guide.
     guidance: bool = false,
 
@@ -104,6 +106,10 @@ pub const Leaving = struct {
 };
 
 pub const Exit = struct {
+    /// How the Session ends: the failure, or else the outcome it reported.
+    end: anyerror!Outcome,
+    /// The Action whose view was open, which its notice names.
+    action: ?u64,
     failure: ?anyerror,
     recovery_before_notice: bool,
     /// The open Action's notice prints, which needs the terminal restored.
@@ -112,11 +118,14 @@ pub const Exit = struct {
     has_guidance: bool,
 };
 
-pub fn exit(settled: Settled, cause: ?anyerror, leaving: Leaving) Exit {
+pub fn exit(settled: Settled, ended: anyerror!Outcome, leaving: Leaving) Exit {
+    const cause: ?anyerror = if (ended) |_| null else |err| err;
     const failure = settled.failure(.final_exit, cause);
     const recovery = failure != null or leaving.unresolved;
     const restored = if (settled.restored) |_| true else |_| false;
     return .{
+        .end = if (failure) |err| err else ended,
+        .action = if (leaving.action_view) leaving.first_action else null,
         .failure = failure,
         .recovery_before_notice = recovery,
         .failure_notice = leaving.action_view and restored,
@@ -181,7 +190,7 @@ test "departure joined fact matrix preserves precedence and recovery" {
             const facts: Settled = .{ .restored = if (restore_error) |err| err else {}, .reader = row.reader, .admission_error = row.admission };
             try std.testing.expectEqual(if (restore_error != null) restore_error else row.inspection_error, facts.failure(.inspection, null));
             for ([_]bool{ false, true }) |unresolved| {
-                const plan = exit(facts, row.cause, .{ .unresolved = unresolved });
+                const plan = exit(facts, if (row.cause) |err| err else .detached, .{ .unresolved = unresolved });
                 const expected_error: ?anyerror = if (restore_error != null) restore_error else row.exit_error;
                 try std.testing.expectEqual(expected_error, plan.failure);
                 try std.testing.expectEqual(expected_error != null or unresolved, plan.recovery_before_notice);
@@ -251,8 +260,11 @@ test "an Action's notice prints only on a restored terminal, and any guide, reco
     for ([_]?anyerror{ null, error.TerminalRestoreFailed }) |restore_error| for ([_]?anyerror{ null, error.WriteFailed }) |cause| for ([_]bool{ false, true }) |unresolved| for ([_]bool{ false, true }) |action_view| for ([_]bool{ false, true }) |guidance| {
         errdefer std.debug.print("restore={?} cause={?} unresolved={} action={} guidance={}\n", .{ restore_error, cause, unresolved, action_view, guidance });
         const settled: Settled = .{ .restored = if (restore_error) |err| err else {}, .reader = .complete, .admission_error = null };
-        const plan = exit(settled, cause, .{ .unresolved = unresolved, .action_view = action_view, .guidance = guidance });
+        const plan = exit(settled, if (cause) |err| err else .detached, .{ .unresolved = unresolved, .action_view = action_view, .first_action = 9, .guidance = guidance });
         try std.testing.expectEqual(action_view and restore_error == null, plan.failure_notice);
+        try std.testing.expectEqual(if (action_view) @as(?u64, 9) else null, plan.action);
+        const end: anyerror!Outcome = if (plan.failure) |err| err else if (cause) |err| err else .detached;
+        try std.testing.expectEqual(end, plan.end);
         try std.testing.expectEqual(guidance or unresolved or action_view or plan.failure != null, plan.has_guidance);
     };
 }

@@ -60,7 +60,7 @@ pub const ActivityPage = struct {
         const Ref = JsonContentValue;
         const Fact = protocol.ActivityItem;
         const Message = struct { admission: JsonString(20), key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), state: JsonEnum(@FieldType(Fact.Message, "state")), admitted_at: JsonString(20), origin: JsonOrigin, content: JsonAvailableContent };
-        const Call = struct { operation: JsonString(20), turn: JsonString(20), call_ordinal: JsonString(20), action: ?JsonString(20), rejection: ?JsonEnum(protocol.ProposalRejection), fields: [3]Ref, description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
+        const Call = struct { operation: JsonString(20), turn: JsonString(20), call_ordinal: JsonString(20), action: ?JsonString(20), rejection: ?JsonEnum(protocol.ProposalRejection), fields: [3]JsonAvailableContent, description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
         const TurnEnded = struct { session: JsonString(protocol.session_id_bytes), turn: JsonString(20), operation: JsonString(20), ending: JsonEnum(protocol.TurnEnding), code: JsonString(protocol.max_code_bytes), content: ?JsonAvailableContent, report: ?JsonFailureReport };
         const ApprovalRequested = struct { session: JsonString(protocol.session_id_bytes), action: JsonString(20), operation: JsonString(20), call_ordinal: JsonString(20), description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
         const SessionChanged = struct { revision: JsonString(20), field: protocol.SessionField, report: ?JsonFailureReport = null, provider: ?JsonString(@import("connection.zig").max_name_bytes) = null };
@@ -181,10 +181,13 @@ pub const ActivityPage = struct {
                 .call => |call| {
                     var value: Fact.Call = .{ .position = fact.position, .operation = try id(call.operation, false), .turn = try id(call.turn, false), .call_ordinal = try id(call.call_ordinal, true), .action = if (call.action) |action| try id(action, false) else null, .rejection = if (call.rejection) |code| code.value else null, .fields = undefined, .description = if (call.description) |text| text.value else null, .tool = if (call.tool) |text| text.value else null, .server = if (call.server) |text| text.value else null };
                     if ((value.action != null) == (value.rejection != null)) return error.InvalidActivityPage;
-                    for (call.fields, &value.fields) |reference, *field| {
-                        const decoded = try textOf(reference);
-                        field.* = .{ .length = decoded.length, .digest = decoded.digest };
-                    }
+                    for (call.fields, &value.fields) |content, *field| field.* = switch (content.value) {
+                        .value => |found| switch (found) {
+                            .text => |reference| .{ .length = reference.length, .digest = reference.digest },
+                            .parts => return error.InvalidActivityPage,
+                        },
+                        .unavailable => null,
+                    };
                     fact.value = .{ .call = value };
                 },
                 .turn_ended => |ended| {
@@ -965,7 +968,8 @@ pub const CurrentReply = union(enum) {
 pub const Current = struct {
     pub const Id = ReportNumber(false);
     pub const Count = ReportNumber(true);
-    pub const Reference = JsonContentValue;
+    /// Content a report row names, or unavailable once a database team deleted it (#2371).
+    pub const Reference = JsonAvailableContent;
     pub const Settings = struct {
         reference: JsonString(protocol.max_session_bytes),
         parent: ?JsonString(protocol.session_id_bytes),
@@ -1378,7 +1382,7 @@ fn AttentionRows(comptime Item: type, comptime Reference: type, comptime tag: st
                 const row = try std.json.innerParse(@FieldType(Item, @tagName(tag)), allocator, source, options);
                 inline for (comptime std.meta.fieldNames(@TypeOf(row))) |name| {
                     const parts_allowed = tag == .resolved and comptime std.mem.eql(u8, name, "result");
-                    if (@FieldType(@TypeOf(row), name) == Reference and !parts_allowed and @field(row, name).value != .text) return error.InvalidObservation;
+                    if (@FieldType(@TypeOf(row), name) == Reference and !parts_allowed and !@field(row, name).isText()) return error.InvalidObservation;
                 }
                 if ((tag == .resolved or tag == .rejected) and row.code.slice().len == 0) return error.InvalidObservation;
                 if (tag == .unresolved or tag == .background) {
@@ -1393,7 +1397,7 @@ fn AttentionRows(comptime Item: type, comptime Reference: type, comptime tag: st
                 }
                 if (tag == .background) {
                     // Ordinals run 1 to `values`; the latest value is the one with ordinal `values`, and none exists when `values` is 0.
-                    const valid = if (row.latest_value) |latest| latest.ordinal.value == row.values.value and latest.text.value == .text else row.values.value == 0;
+                    const valid = if (row.latest_value) |latest| latest.ordinal.value == row.values.value and latest.text.isText() else row.values.value == 0;
                     if (!valid) return error.InvalidObservation;
                 }
                 if (tag == .resolved or tag == .rejected) {
@@ -4626,6 +4630,36 @@ test "call and approval activity round trip saved inline description tool and se
         defer std.testing.allocator.free(missing);
         try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(missing, .{}));
     }
+}
+
+test "a call's name, call id and arguments each travel as text or as unavailable, and a parts field is refused" {
+    const text: protocol.ProposalFieldReference = .{ .length = 3, .digest = protocol.contentDigest("abc") };
+    for (0..3) |deleted| for ([_]bool{ false, true }) |parts| {
+        errdefer std.debug.print("deleted={d} parts={}\n", .{ deleted, parts });
+        var fields: [3]?protocol.ProposalFieldReference = @splat(text);
+        fields[deleted] = null;
+        var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
+        facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .call = .{ .position = 1, .operation = 2, .turn = 1, .call_ordinal = 0, .action = 3, .rejection = null, .fields = fields } } };
+        try facts.work.workspace.set("/w");
+        var buffer: [activity_reply.max_page_bytes]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try activity_reply.writePage(&writer, &facts);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.buffered(), "{\"type\":\"unavailable\"}"));
+        if (parts) {
+            var parts_buffer: [protocol.ContentValueJson.max_json_bytes]u8 = undefined;
+            var parts_writer = std.Io.Writer.fixed(&parts_buffer);
+            try (protocol.ContentValueJson{ .value = .{ .parts = .{ .identity = .{ .length = text.length, .digest = text.digest }, .owner = .{ .message = 1 } } } }).writeJson(&parts_writer);
+            const malformed = try std.mem.replaceOwned(u8, std.testing.allocator, writer.buffered(), "{\"type\":\"unavailable\"}", parts_writer.buffered());
+            defer std.testing.allocator.free(malformed);
+            try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(malformed, .{}));
+            continue;
+        }
+        const page = try ActivityPage.parse(writer.buffered(), .{});
+        try std.testing.expectEqualDeep(facts.items[0].value, page.facts.items[0].value);
+        const body = page.facts.items[0].body().call;
+        try std.testing.expectEqual(deleted == @backingInt(@import("tool_proposal.zig").Field.name), body.name == null);
+        try std.testing.expectEqual(deleted == @backingInt(@import("tool_proposal.zig").Field.arguments), body.arguments == null);
+    };
 }
 
 test "approval and ending activity require a valid explicit child session" {
