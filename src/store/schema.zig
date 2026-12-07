@@ -2338,7 +2338,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            "DROP TABLE history_import_turn;" ++ std.fmt.comptimePrint("PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ schema_version - 1, schema_version - 1 }));
+            "DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++ std.fmt.comptimePrint("PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ schema_version - 2, schema_version - 2 }));
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000"));
