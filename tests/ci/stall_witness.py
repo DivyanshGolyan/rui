@@ -45,6 +45,7 @@ FSYNC = {"max": 0.0, "slow": 0}
 
 def fsync_probe(log_line):
     handle, name = tempfile.mkstemp(prefix="rui-fsync-probe")
+    pace = threading.Event()
     while True:
         os.lseek(handle, 0, 0)
         os.write(handle, os.urandom(4096))
@@ -55,7 +56,7 @@ def fsync_probe(log_line):
         if took >= 0.5:
             FSYNC["slow"] += 1
             log_line(f"fullfsync took={took:.2f}s")
-        time.sleep(0.25)
+        pace.wait(0.25)
 
 
 def vm():
