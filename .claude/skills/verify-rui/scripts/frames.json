@@ -1881,6 +1881,55 @@
       ]
     },
     {
+      "name": "archive-then-left",
+      "note": "Left from a chat archived while open lands on the first list row, lit, so the list stays reachable from the keyboard",
+      "cast": [
+        {
+          "label": "Archive audit",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Seed history"
+          ]
+        },
+        {
+          "label": "Kept chat",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Other history"
+          ]
+        }
+      ],
+      "open": "Archive audit",
+      "steps": [
+        {
+          "text": "/archive"
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "\u00b7 Archived"
+        },
+        {
+          "keys": [
+            "Left"
+          ]
+        },
+        {
+          "sleep": 0.3
+        }
+      ],
+      "expect": [
+        "Kept chat",
+        "\u00b7 Archived"
+      ],
+      "absent": []
+    },
+    {
       "name": "archive-state",
       "note": "Archive confirmation is one durable left fact; editable model/effort precede the optional name, on the last terminal row",
       "cast": [
