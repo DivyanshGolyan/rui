@@ -3,6 +3,7 @@ const hs = @import("host_settings.zig");
 const relist = @import("mcp/relist.zig");
 const offered = @import("mcp/offered.zig");
 const Listing = @import("mcp/Listing.zig");
+const Transport = @import("mcp/Transport.zig");
 const tools = @import("tools.zig");
 const stderr = @import("stderr.zig");
 const store_module = @import("store.zig");
@@ -140,18 +141,22 @@ pub const Relist = struct {
             _ = self.service(store, server_mcp_settings.nowMs(io), &failure);
             if (failure) |err| return err;
             if (self.firstAttemptsEnded()) break;
-            var fds: [hs.max_mcp_servers * (1 + server_mcp_settings.pollfds_per_child)]std.posix.pollfd = undefined;
+            var fds: [hs.max_mcp_servers * server_mcp_settings.pollfds_per_child]std.posix.pollfd = undefined;
             var polled: usize = 0;
-            for (self.pending[0..self.servers.len], held[0..self.servers.len]) |slot_pending, waiting| if (slot_pending) |pending| if (!waiting) {
-                fds[polled] = .{ .fd = pending.fd(), .events = pending.events(), .revents = 0 };
-                polled += 1;
+            // HTTP listings move on the MCP client's own sockets, which this poll does not see.
+            var http_client: ?*Transport = null;
+            for (self.pending[0..self.servers.len], held[0..self.servers.len], self.servers) |slot_pending, waiting, *server| if (slot_pending) |pending| if (!waiting and pending.overHttp()) {
+                http_client = server.httpTarget().?.transport;
             };
             for (self.servers) |*server| {
                 const child_fds = server.pollfds();
+                if (child_fds[0].fd < 0) continue;
                 @memcpy(fds[polled..][0..child_fds.len], &child_fds);
                 polled += child_fds.len;
             }
-            _ = std.posix.poll(fds[0..polled], 100) catch {};
+            if (polled == 0) {
+                if (http_client) |client| client.wait(100) else _ = std.posix.poll(fds[0..0], 100) catch {};
+            } else _ = std.posix.poll(fds[0..polled], if (http_client != null) 5 else 100) catch {};
         }
         try self.publish(store, saved, held[0..self.servers.len]);
         const now_ms = server_mcp_settings.nowMs(io);
@@ -358,6 +363,9 @@ fn listReply(comptime names: []const []const u8) []const u8 {
 }
 
 test "a re-list of one server decides every server's names from the lists now in force" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const io = std.testing.io;
@@ -378,11 +386,13 @@ test "a re-list of one server decides every server's names from the lists now in
     @memcpy(docs.transport.http.token.bytes[0..6], "secret");
     docs.transport.http.token.len = 6;
     try docs.transport.http.url.set(try std.fmt.bufPrint(&docs_url, "http://127.0.0.1:{d}/mcp", .{docs_script.port}));
+    try docs.attach(&mcp_client);
     var notes: server_mcp_settings.Server = .{ .background_after_ms = null };
     try notes.label.set("notes");
     @memcpy(notes.transport.http.token.bytes[0..6], "secret");
     notes.transport.http.token.len = 6;
     try notes.transport.http.url.set(try std.fmt.bufPrint(&notes_url, "http://127.0.0.1:{d}/mcp", .{notes_script.port}));
+    try notes.attach(&mcp_client);
     var servers = [_]server_mcp_settings.Server{ docs, notes };
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
@@ -424,6 +434,9 @@ test "a re-list of one server decides every server's names from the lists now in
 }
 
 test "re-list folds asks made during a list into one more list" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const first = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}]}}");
@@ -437,6 +450,7 @@ test "re-list folds asks made during a list into one more list" {
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
     try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    try server.attach(&mcp_client);
     var servers = [_]server_mcp_settings.Server{server};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
@@ -460,6 +474,9 @@ test "re-list folds asks made during a list into one more list" {
 }
 
 test "a list in flight keeps its generation: an ask made mid-list waits for the next list" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const poll = @import("test_poll");
@@ -475,6 +492,7 @@ test "a list in flight keeps its generation: an ask made mid-list waits for the 
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
     try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    try server.attach(&mcp_client);
     var servers = [_]server_mcp_settings.Server{server};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
@@ -517,6 +535,9 @@ test "a list in flight keeps its generation: an ask made mid-list waits for the 
 }
 
 test "published status follows each list and keeps its tool count through a failed list" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const alpha = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}]}}");
@@ -532,6 +553,7 @@ test "published status follows each list and keeps its tool count through a fail
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
     try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    try server.attach(&mcp_client);
     var servers = [_]server_mcp_settings.Server{server};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
@@ -581,26 +603,27 @@ fn serviceUntilFinished(owner: *Relist, storage: *store_module.Store, generation
     var attempts: usize = 0;
     while (owner.status(0).finished < generation or owner.listing()) : (attempts += 1) {
         if (attempts == 1000) return error.ListDidNotFinish;
-        if (owner.pending[0]) |pending| {
-            var poll_fd = [_]std.c.pollfd{.{ .fd = pending.fd(), .events = pending.events(), .revents = 0 }};
-            _ = std.c.poll(&poll_fd, 1, 100);
-        }
+        if (owner.pending[0]) |pending| if (pending.overHttp()) owner.servers[0].httpTarget().?.transport.wait(100);
         _ = owner.service(storage, 0, &failure);
     }
     try std.testing.expectEqual(@as(?anyerror, null), failure);
 }
 
-fn oneServer(name: []const u8, port: u16) !server_mcp_settings.Server {
+fn oneServer(mcp_client: *Transport, name: []const u8, port: u16) !server_mcp_settings.Server {
     var server: server_mcp_settings.Server = .{ .background_after_ms = null };
     try server.label.set(name);
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
     var url: [128]u8 = undefined;
     try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{port}));
+    try server.attach(mcp_client);
     return server;
 }
 
 test "EXR-70 a list with a ttlMs re-lists once the clock passes its deadline, not before" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const io = std.testing.io;
@@ -608,7 +631,7 @@ test "EXR-70 a list with a ttlMs re-lists once the clock passes its deadline, no
     var script: Script = .{ .reply = timed, .more = &.{timed} };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -632,6 +655,9 @@ test "EXR-70 a list with a ttlMs re-lists once the clock passes its deadline, no
 }
 
 test "EXR-70 a list without a ttlMs never re-lists by time" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const io = std.testing.io;
@@ -639,7 +665,7 @@ test "EXR-70 a list without a ttlMs never re-lists by time" {
     var script: Script = .{ .reply = untimed };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("notes", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "notes", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -656,6 +682,9 @@ test "EXR-70 a list without a ttlMs never re-lists by time" {
 }
 
 test "EXR-70 startup sets the deadline of a list that lands before the Host serves" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const io = std.testing.io;
@@ -663,7 +692,7 @@ test "EXR-70 startup sets the deadline of a list that lands before the Host serv
     var script: Script = .{ .reply = timed };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -679,6 +708,9 @@ test "EXR-70 startup sets the deadline of a list that lands before the Host serv
 }
 
 test "EXR-70 each ttl cycle of one list draws its own jitter" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const io = std.testing.io;
@@ -686,7 +718,7 @@ test "EXR-70 each ttl cycle of one list draws its own jitter" {
     var script: Script = .{ .reply = timed, .more = &.{ timed, timed } };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -706,6 +738,9 @@ test "EXR-70 each ttl cycle of one list draws its own jitter" {
 }
 
 test "EXR-70 a publish that fails leaves the retry to backoff" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const io = std.testing.io;
@@ -713,7 +748,7 @@ test "EXR-70 a publish that fails leaves the retry to backoff" {
     var script: Script = .{ .reply = timed, .more = &.{timed} };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -735,10 +770,7 @@ test "EXR-70 a publish that fails leaves the retry to backoff" {
     var attempts: usize = 0;
     while (failure == null) : (attempts += 1) {
         if (attempts == 1000) return error.ListDidNotFinish;
-        if (owner.pending[0]) |pending| {
-            var poll_fd = [_]std.c.pollfd{.{ .fd = pending.fd(), .events = pending.events(), .revents = 0 }};
-            _ = std.c.poll(&poll_fd, 1, 100);
-        }
+        if (owner.pending[0]) |pending| if (pending.overHttp()) owner.servers[0].httpTarget().?.transport.wait(100);
         _ = owner.service(&storage, deadline, &failure);
     }
     owner.allocator = std.testing.allocator;
@@ -784,6 +816,9 @@ fn listenUntil(owner: *Relist, storage: *store_module.Store, now_ms: u64, script
 }
 
 test "EXR-88 a pushed list_changed leads to exactly one re-list that lands" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     var listening: Script.Listening = .{};
@@ -797,7 +832,7 @@ test "EXR-88 a pushed list_changed leads to exactly one re-list that lands" {
     };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -816,13 +851,16 @@ test "EXR-88 a pushed list_changed leads to exactly one re-list that lands" {
 }
 
 test "EXR-89 a dropped listen stream reopens after its backoff, and its new acknowledgment asks one re-list" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     var listening: Script.Listening = .{};
     var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{ listReply(&.{"alpha"}), listReply(&.{"alpha"}) }, .listening = &listening };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -850,6 +888,9 @@ test "EXR-89 a dropped listen stream reopens after its backoff, and its new ackn
 }
 
 test "EXR-90 a refusing listen stream is not reopened by time, and a client reload probes it again" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     const cases = [_]Script.Listening.Opening{ .{ .status = 405 }, .{ .acknowledge = .{ .tools = false } } };
@@ -858,7 +899,7 @@ test "EXR-90 a refusing listen stream is not reopened by time, and a client relo
         var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{listReply(&.{"alpha"})}, .listening = &listening };
         try script.start();
         defer script.stop();
-        var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+        var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
         var owner = Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
         var tmp = std.testing.tmpDir(.{});
@@ -881,13 +922,16 @@ test "EXR-90 a refusing listen stream is not reopened by time, and a client relo
 }
 
 test "EXR-91 a held listen stream is not a list in flight, and a dropped one wakes the owner at its reopen time" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     var listening: Script.Listening = .{};
     var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{listReply(&.{"alpha"})}, .listening = &listening };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -907,13 +951,16 @@ test "EXR-91 a held listen stream is not a list in flight, and a dropped one wak
 }
 
 test "EXR-94 a client ask after a stream-driven re-list lists the server again, and its generation finishes" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     var listening: Script.Listening = .{};
     var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{ listReply(&.{"alpha"}), listReply(&.{ "alpha", "beta" }) }, .listening = &listening };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -932,6 +979,9 @@ test "EXR-94 a client ask after a stream-driven re-list lists the server again, 
 }
 
 test "EXR-90 a list that recovers probes a refusing stream again, once" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     var listening: Script.Listening = .{ .opening = .{ .status = 405 } };
@@ -939,7 +989,7 @@ test "EXR-90 a list that recovers probes a refusing stream again, once" {
     var script: Script = .{ .reply = failing, .more = &.{ listReply(&.{"alpha"}), listReply(&.{"alpha"}) }, .listening = &listening };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -960,6 +1010,9 @@ test "EXR-90 a list that recovers probes a refusing stream again, once" {
 }
 
 test "EXR-88 two notices that arrive while a list is in flight fold into one more list" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const store_module_testing = @import("store.zig").testing;
     var listening: Script.Listening = .{};
@@ -975,7 +1028,7 @@ test "EXR-88 two notices that arrive while a list is in flight fold into one mor
     };
     try script.start();
     defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer("docs", script.port)};
+    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
     var owner = Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});

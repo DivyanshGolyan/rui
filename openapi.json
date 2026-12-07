@@ -6095,7 +6095,7 @@
                     ],
                     "x-rui-kind": "bytes",
                     "x-rui-native-path-limit": true,
-                    "description": "Trust only this PEM file; absent uses system trust. Applies to every provider."
+                    "description": "Trust only this PEM file; absent uses system trust. Applies to every provider and MCP server."
                   },
                   {
                     "type": "null"
@@ -6188,8 +6188,8 @@
                           "type": "string",
                           "maxLength": 2048,
                           "x-maxBytes": 2048,
-                          "format": "loopback_http",
-                          "description": "Plain HTTP to a loopback literal."
+                          "format": "https_endpoint",
+                          "description": "HTTPS, or plain HTTP to a loopback host."
                         },
                         {
                           "type": "null"

@@ -716,6 +716,7 @@ pub const TestingWalSyncFault = struct {
     wal: *c.sqlite3_file,
     original: [*c]const c.sqlite3_io_methods,
     methods: c.sqlite3_io_methods,
+    thread_fault: *std.atomic.Value(bool),
 
     pub fn arm(self: *TestingWalSyncFault, storage: *Store) !void {
         var file: ?*c.sqlite3_file = null;
@@ -723,13 +724,16 @@ pub const TestingWalSyncFault = struct {
         try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), result);
         const wal = file orelse return error.MissingTestWal;
         if (wal.pMethods == null) return error.MissingTestWal;
-        self.* = .{ .wal = wal, .original = wal.pMethods, .methods = wal.pMethods.* };
+        self.* = .{ .wal = wal, .original = wal.pMethods, .methods = wal.pMethods.*, .thread_fault = undefined };
         self.methods.xSync = failSync;
         wal.pMethods = &self.methods;
+        self.thread_fault = &storage.syncerForTesting().testing_fault;
+        self.thread_fault.store(true, .release);
     }
 
     pub fn disarm(self: *TestingWalSyncFault) void {
         self.wal.pMethods = self.original;
+        self.thread_fault.store(false, .release);
     }
 
     fn failSync(_: [*c]c.sqlite3_file, _: c_int) callconv(.c) c_int {

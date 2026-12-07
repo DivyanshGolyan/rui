@@ -824,8 +824,15 @@ test "runner action seam covers selection admission input settlement stop and re
                             try std.testing.expectEqualStrings(session.slice(), input.runner.mcp.root.slice());
                             try std.testing.expectEqualStrings("fetch_page", input.runner.mcp.name.slice());
                             try std.testing.expectEqualStrings("docs", input.runner.mcp.server.slice());
-                            try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"type\":\"object\"}"), &input.runner.mcp.input_schema.digest);
+                            try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"type\":\"object\"}"), &input.runner.mcp.input_schema.?.digest);
                             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"drift/map\":\"1234\"}"), &input.runner.mcp.metadata.?.digest);
+                            // A schema a database team deleted (#2371) still reaches the runner, as no schema.
+                            const schema = input.runner.mcp.input_schema.?.digest;
+                            if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=(SELECT content_id FROM content WHERE digest=?1)", .{store_testing.Blob{ .bytes = &schema }});
+                            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE digest=?1", .{store_testing.Blob{ .bytes = &schema }});
+                            try storage.readActionExecutionInput(runner, binding, &input);
+                            try std.testing.expectEqual(null, input.runner.mcp.input_schema);
+                            try std.testing.expectEqualStrings("fetch_page", input.runner.mcp.name.slice());
                         }
                         if (scenario == 0) {
                             try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(binding, .succeeded, expected_text, .{})).outcome);

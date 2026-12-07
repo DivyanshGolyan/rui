@@ -7,11 +7,11 @@ const vxfw = vaxis.vxfw;
 pub const Key = enum { previous, next, remove, close };
 
 /// What a key leaves: the place now shown, or the viewer closed; `removed` names the place the draft must drop first.
-pub const Outcome = struct { removed: ?u8 = null, shown: ?u8 };
+pub const Outcome = struct { removed: ?usize = null, shown: ?usize };
 
 /// The outcome of `key` while the viewer shows place `at` of `count` held images. Arrows stop at the ends; removing
 /// shows the image that took the removed one's place, or the one before it at the end, and closes on the last.
-pub fn step(at: u8, count: u8, key: Key) Outcome {
+pub fn step(at: usize, count: usize, key: Key) Outcome {
     std.debug.assert(at < count);
     return switch (key) {
         .previous => .{ .shown = at -| 1 },
@@ -22,7 +22,7 @@ pub fn step(at: u8, count: u8, key: Key) Outcome {
 }
 
 /// The place the viewer shows while the draft holds `count` images: none once its place is gone.
-pub fn shown(viewing: ?u8, count: usize) ?u8 {
+pub fn shown(viewing: ?usize, count: usize) ?usize {
     const at = viewing orelse return null;
     return if (at < count) at else null;
 }
@@ -44,7 +44,7 @@ pub fn fitted(image: vaxis.Image, cell: vxfw.Size, slot: vxfw.Size) vxfw.Size {
 }
 
 test "the viewer's keys move between held images, stop at the ends, remove in place and close on the last" {
-    const Case = struct { at: u8, count: u8, key: Key, outcome: Outcome };
+    const Case = struct { at: usize, count: usize, key: Key, outcome: Outcome };
     const cases = [_]Case{
         .{ .at = 0, .count = 3, .key = .previous, .outcome = .{ .shown = 0 } },
         .{ .at = 2, .count = 3, .key = .previous, .outcome = .{ .shown = 1 } },
@@ -57,7 +57,7 @@ test "the viewer's keys move between held images, stop at the ends, remove in pl
         .{ .at = 1, .count = 3, .key = .close, .outcome = .{ .shown = null } },
     };
     for (cases) |case| try std.testing.expectEqual(case.outcome, step(case.at, case.count, case.key));
-    try std.testing.expectEqual(@as(?u8, null), shown(null, 3));
-    try std.testing.expectEqual(@as(?u8, 2), shown(2, 3));
-    try std.testing.expectEqual(@as(?u8, null), shown(3, 3));
+    try std.testing.expectEqual(@as(?usize, null), shown(null, 3));
+    try std.testing.expectEqual(@as(?usize, 2), shown(2, 3));
+    try std.testing.expectEqual(@as(?usize, null), shown(3, 3));
 }

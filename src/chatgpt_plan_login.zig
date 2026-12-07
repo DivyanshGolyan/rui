@@ -1,4 +1,5 @@
 const std = @import("std");
+const authorize_core = @import("oauth/authorize.zig");
 const wire = @import("chatgpt_plan_wire.zig");
 const policy = @import("codex_credential_policy.zig");
 const credentials = @import("codex_credentials.zig");
@@ -65,13 +66,13 @@ const Room = struct {
     response: codex_auth.Response = undefined,
     scratch: wire.Scratch = undefined,
     connections: [max_connections]Connection = undefined,
-    paste: [wire.max_request_line_bytes]u8 = undefined,
+    paste: [authorize_core.max_request_line_bytes]u8 = undefined,
     paste_len: usize = 0,
 };
 
 const Connection = struct {
     stream: ?std.Io.net.Stream = null,
-    bytes: [wire.max_request_line_bytes]u8 = undefined,
+    bytes: [authorize_core.max_request_line_bytes]u8 = undefined,
     len: usize = 0,
 
     fn close(self: *Connection, io: std.Io) void {
@@ -126,7 +127,7 @@ pub fn login(io: std.Io, options: Options, display: anytype, paste: Paste, cance
 
     const arrived = try waitForCallback(io, room, if (listener) |*server| server else null, paste, cancelled, display, wait_ns);
     const browser: ?*Connection = if (arrived) |index| &room.connections[index] else null;
-    errdefer if (browser) |connection| connection.answer(io, wire.page_failed);
+    errdefer if (browser) |connection| connection.answer(io, authorize_core.page_failed);
     const grant = switch (room.callback) {
         .granted => |*grant| grant,
         .refused => |*code| return fail(display, .{ .refused = code.slice() }),
@@ -146,7 +147,7 @@ pub fn login(io: std.Io, options: Options, display: anytype, paste: Paste, cance
     wire.loginRecord(&room.attempt, grant, status, room.response.bytes[0..room.response.len], codex_auth.nowSeconds(io), record, &room.scratch) catch |err|
         return fail(display, .{ .exchange = exchangeFailure(err) });
     try publish(context, record);
-    if (browser) |connection| connection.answer(io, wire.page_signed_in);
+    if (browser) |connection| connection.answer(io, authorize_core.page_signed_in);
 }
 
 fn fail(display: anytype, failure: Failure) anyerror {
@@ -238,15 +239,15 @@ fn waitForCallback(io: std.Io, room: *Room, listener: ?*std.Io.net.Server, paste
                         continue;
                     }
                     connection.len += read;
-                    const target = wire.requestTarget(connection.bytes[0..connection.len]) catch {
-                        connection.answer(io, wire.page_not_found);
+                    const target = authorize_core.requestTarget(connection.bytes[0..connection.len]) catch {
+                        connection.answer(io, authorize_core.page_not_found);
                         continue;
                     } orelse continue;
                     if (deliver(room, target)) |delivered| {
                         if (delivered) return index;
-                        connection.answer(io, wire.page_not_found);
+                        connection.answer(io, authorize_core.page_not_found);
                     } else |err| {
-                        connection.answer(io, wire.page_failed);
+                        connection.answer(io, authorize_core.page_failed);
                         return fail(display, .{ .callback = callbackFailure(err) });
                     }
                 },
