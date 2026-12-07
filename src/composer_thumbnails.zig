@@ -14,7 +14,7 @@ pub const Shown = [Input.max_images]?vaxis.Image;
 entries: [Input.max_images]?Entry = @splat(null),
 
 /// Brings `terminal`'s thumbnails in line with `held` and returns them. `terminal` has
-/// `upload(gpa, png, width, height) !?vaxis.Image` and `forget(id)`.
+/// `upload(gpa, digest, width, height) !?vaxis.Image`, which reads the image by its digest, and `forget(id)`.
 pub fn reconcile(self: *Self, gpa: std.mem.Allocator, held: []const Input.Image, terminal: anytype) Shown {
     std.debug.assert(held.len <= Input.max_images);
     for (&self.entries) |*slot| if (slot.*) |entry| {
@@ -31,7 +31,7 @@ pub fn reconcile(self: *Self, gpa: std.mem.Allocator, held: []const Input.Image,
         const media = image.identity.kind.image.media;
         if (media.format != .png or media.width > std.math.maxInt(u16) or media.height > std.math.maxInt(u16)) continue;
         // A terminal without graphics answers null at no cost, so it is asked again; a failed send is remembered and not retried.
-        const sent: ?vaxis.Image = if (terminal.upload(gpa, image.bytes, @intCast(media.width), @intCast(media.height))) |answer|
+        const sent: ?vaxis.Image = if (terminal.upload(gpa, image.digest(), @intCast(media.width), @intCast(media.height))) |answer|
             answer orelse continue
         else |err| failed: {
             std.log.warn("sending an image thumbnail to the terminal: {}", .{err});
@@ -64,7 +64,7 @@ const FakeTerminal = struct {
     uploads: u32 = 0,
     forgotten: std.ArrayList(u32) = .empty,
 
-    pub fn upload(self: *FakeTerminal, _: std.mem.Allocator, _: []const u8, width: u16, height: u16) !?vaxis.Image {
+    pub fn upload(self: *FakeTerminal, _: std.mem.Allocator, _: [32]u8, width: u16, height: u16) !?vaxis.Image {
         if (!self.graphics) return null;
         self.uploads += 1;
         if (self.fail) return error.WriteFailed;
@@ -78,7 +78,7 @@ const FakeTerminal = struct {
 };
 
 fn testImage(bytes: []const u8, format: @import("input_media.zig").Format, seed: u8) Input.Image {
-    return .{ .bytes = bytes, .identity = .{ .length = bytes.len, .digest = @splat(seed), .kind = .{ .image = .{ .media = .{ .format = format, .width = 3, .height = 2 } } } } };
+    return .{ .identity = .{ .length = bytes.len, .digest = @splat(seed), .kind = .{ .image = .{ .media = .{ .format = format, .width = 3, .height = 2 } } } } };
 }
 
 test "composer thumbnails upload each held PNG once, skip JPEG and plain terminals, and forget what is no longer held" {

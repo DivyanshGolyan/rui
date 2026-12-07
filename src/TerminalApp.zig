@@ -89,6 +89,11 @@ pub const Attention = struct {
         try self.vx.copyToSystemClipboard(self.out, bytes, gpa);
     }
 
+    /// Whether the terminal answered the graphics query, so an upload can draw.
+    pub fn showsImages(self: *const Attention) bool {
+        return self.vx.caps.kitty_graphics;
+    }
+
     /// Sends a PNG to the terminal's image store (kitty graphics), or returns null when the terminal did not answer the graphics query.
     pub fn upload(self: *Attention, gpa: std.mem.Allocator, png: []const u8, width: u16, height: u16) !?vaxis.Image {
         if (!self.vx.caps.kitty_graphics) return null;

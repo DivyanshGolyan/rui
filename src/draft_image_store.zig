@@ -171,7 +171,8 @@ fn validOwner(name: []const u8) bool {
     return true;
 }
 
-fn fileName(digest: Digest) [digest_hex_len]u8 {
+/// The name of the file holding the image with `digest`.
+pub fn fileName(digest: Digest) [digest_hex_len]u8 {
     return std.fmt.bytesToHex(digest, .lower);
 }
 
