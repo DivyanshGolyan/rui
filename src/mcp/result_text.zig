@@ -93,11 +93,17 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                 } else try out.print("Outcome unknown: MCP server {s} kept this call as a task that Rui did not follow. The call may or may not have run; it was not retried.", .{name});
                 return code;
             },
-            .task_lost => |failure| {
-                try out.print("Outcome unknown: MCP server {s} no longer reports the task running this call (error {d}: ", .{ name, failure.code });
-                try document.writeDecoded(out, failure.message);
-                try out.writeAll("). The call may or may not have run; it was not retried.");
-                return code;
+            .task_lost => |lost| switch (lost) {
+                .rpc_error => |failure| {
+                    try out.print("Outcome unknown: MCP server {s} no longer reports the task running this call (error {d}: ", .{ name, failure.code });
+                    try document.writeDecoded(out, failure.message);
+                    try out.writeAll("). The call may or may not have run; it was not retried.");
+                    return code;
+                },
+                .unreadable => |failure| {
+                    try out.print("Outcome unknown: MCP server {s} answered HTTP {d} without the state of the task running this call. The call may or may not have run; it was not retried.\n{s}", .{ name, failure.status, failure.body });
+                    return code;
+                },
             },
             .refused => |failure| {
                 if (code == .indeterminate) {
@@ -171,7 +177,8 @@ test "result_text classification covers every ending and certainty boundary" {
         .{ .ending = .{ .outcome = .{ .result = .{ .is_error = true, .content = "[]", .structured = null } } }, .code = .failed, .contains = "tool reported an error" },
         .{ .ending = .{ .outcome = .{ .task = .{ .id = "t", .status = .working, .ttl_ms = null, .poll_interval_ms = null } } }, .code = .indeterminate, .contains = "kept this call as a task that Rui did not follow" },
         .{ .ending = .{ .outcome = .{ .task = .{ .id = "t", .status = .cancelled, .ttl_ms = null, .poll_interval_ms = null } } }, .code = .cancelled, .contains = "MCP server test cancelled the task" },
-        .{ .ending = .{ .outcome = .{ .task_lost = .{ .code = -32602, .message = "unknown\\ntask", .data = null } } }, .code = .indeterminate, .contains = "no longer reports the task running this call (error -32602: unknown\ntask)" },
+        .{ .ending = .{ .outcome = .{ .task_lost = .{ .rpc_error = .{ .code = -32602, .message = "unknown\\ntask", .data = null } } } }, .code = .indeterminate, .contains = "no longer reports the task running this call (error -32602: unknown\ntask)" },
+        .{ .ending = .{ .outcome = .{ .task_lost = .{ .unreadable = .{ .status = 404, .body = "gone" } } } }, .code = .indeterminate, .contains = "answered HTTP 404 without the state of the task" },
     };
     for (cases) |case| {
         var buffer: [1024]u8 = undefined;
