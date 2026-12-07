@@ -638,6 +638,9 @@ jobs:
           RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts"
           printf 'RUI_FAILURE_ARTIFACTS=%s\n' "$RUI_FAILURE_ARTIFACTS" >> "$GITHUB_ENV"
           zig fmt --check --ast-check build.zig build src tests/ci/deep_modules
+      # Configure-time only (seconds): a PR edits build/link_table.json only when a target's packages change.
+      - name: Check build/link_table.json matches the build graph (fix with zig build link-table)
+        run: zig build link-table-check
       # Only a ready PR that changes a Store migration step or Zig code with a MySQL leg (ci_plan
       # pr_mysql_migration) starts MySQL 8.4;
       # the steps match the split job's MySQL start, wait and verification in linux_suites.
