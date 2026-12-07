@@ -46,10 +46,19 @@ pub const Record = struct {
 
 pub const Error = error{ InvalidRecord, UnsupportedVersion, RecordTooLarge, GenerationExhausted, SignedOut, RefreshRequiresSignIn, Superseded };
 
-/// What happened to a record; `apply` is the one place its state changes.
-pub const Event = enum { refresh_claimed, refreshed, signed_in, signed_out };
+/// What happened to a record; `apply` is the one place its state and tokens change.
+pub const Event = union(enum) {
+    /// This Host is about to send the refresh token.
+    refresh_claimed,
+    /// The claimed refresh is known never to have reached the server (it failed
+    /// before sending, or was cancelled first), so the refresh token is unspent.
+    refresh_rolled_back,
+    refreshed: grant.Tokens,
+    signed_in: grant.Tokens,
+    signed_out,
+};
 
-fn next(state: State, event: Event) Error!State {
+fn next(state: State, event: std.meta.Tag(Event)) Error!State {
     return switch (event) {
         .refresh_claimed => switch (state) {
             .ready => .refresh_pending,
@@ -58,7 +67,7 @@ fn next(state: State, event: Event) Error!State {
             .refresh_pending => error.RefreshRequiresSignIn,
             .signed_out => error.SignedOut,
         },
-        .refreshed => switch (state) {
+        .refresh_rolled_back, .refreshed => switch (state) {
             .refresh_pending => .ready,
             .ready, .signed_out => error.Superseded,
         },
@@ -68,28 +77,53 @@ fn next(state: State, event: Event) Error!State {
 }
 
 /// Moves `record` on by `event` if it is still `expected_generation`, raising the
-/// generation, so a writer holding an older read is refused.
-pub fn apply(record: *Record, expected_generation: u64, event: Event) Error!void {
+/// generation, so a writer holding an older read is refused. All or nothing: a
+/// refused event leaves every field as it was.
+pub fn apply(record: *Record, expected_generation: u64, event: Event, now_seconds: i64) Error!void {
     if (record.generation != expected_generation) return error.Superseded;
-    record.state = try next(record.state, event);
-    record.generation = std.math.add(u64, record.generation, 1) catch return error.GenerationExhausted;
-    if (event == .signed_out) {
+    const state = try next(record.state, event);
+    const generation = std.math.add(u64, record.generation, 1) catch return error.GenerationExhausted;
+    switch (event) {
+        .refreshed, .signed_in => |tokens| try fits(tokens),
+        else => {},
+    }
+    record.state = state;
+    record.generation = generation;
+    switch (event) {
+        .refreshed, .signed_in => |tokens| take(record, tokens, now_seconds),
         // The client stays, so signing in again needs no new registration.
-        std.crypto.secureZero(u8, std.mem.asBytes(&record.access_token));
-        std.crypto.secureZero(u8, std.mem.asBytes(&record.refresh_token));
-        record.access_token.len = 0;
-        record.refresh_token.len = 0;
-        record.expires_at = 0;
+        .signed_out => {
+            std.crypto.secureZero(u8, std.mem.asBytes(&record.access_token));
+            std.crypto.secureZero(u8, std.mem.asBytes(&record.refresh_token));
+            record.access_token.len = 0;
+            record.refresh_token.len = 0;
+            record.expires_at = 0;
+        },
+        .refresh_claimed, .refresh_rolled_back => {},
     }
 }
 
-/// Puts new tokens into `record` (a sign-in or a refresh answer). A refresh that
-/// returns no refresh token keeps the old one (RFC 6749 §6); one that returns no
-/// scope keeps the scope asked for.
-pub fn take(record: *Record, tokens: grant.Tokens, now_seconds: i64) error{InvalidRecord}!void {
-    record.access_token.set(tokens.access_token) catch return error.InvalidRecord;
-    if (tokens.refresh_token) |token| record.refresh_token.set(token) catch return error.InvalidRecord;
-    if (tokens.scope) |scope| record.scope.set(scope) catch return error.InvalidRecord;
+/// Whether `take` can store every token as `encode` will write it.
+fn fits(tokens: grant.Tokens) Error!void {
+    if (tokens.access_token.len > max_token_bytes) return error.InvalidRecord;
+    try printable(tokens.access_token, .required);
+    if (tokens.refresh_token) |token| {
+        if (token.len > max_token_bytes) return error.InvalidRecord;
+        try printable(token, .optional);
+    }
+    if (tokens.scope) |scope| {
+        if (scope.len > max_scope_bytes) return error.InvalidRecord;
+        try scopeText(scope);
+    }
+}
+
+/// Puts tokens `fits` accepted into `record`. A refresh that returns no refresh
+/// token keeps the old one (RFC 6749 §6); one that returns no scope keeps the
+/// scope asked for.
+fn take(record: *Record, tokens: grant.Tokens, now_seconds: i64) void {
+    record.access_token.set(tokens.access_token) catch unreachable;
+    if (tokens.refresh_token) |token| record.refresh_token.set(token) catch unreachable;
+    if (tokens.scope) |scope| record.scope.set(scope) catch unreachable;
     record.expires_at = if (tokens.expires_in) |seconds| now_seconds +| @as(i64, @intCast(@min(seconds, std.math.maxInt(i32)))) else 0;
 }
 
@@ -207,10 +241,26 @@ test "a record reads back exactly as written, and nothing else reads" {
     }
 }
 
-test "a record's state moves only by its table, and every move needs the generation read" {
-    const all_states = std.enums.values(State);
-    const all_events = std.enums.values(Event);
-    for (all_states) |state| for (all_events) |event| {
+const test_tokens: grant.Tokens = .{ .access_token = "access.two", .refresh_token = "refresh-two", .expires_in = 60, .scope = null };
+
+fn testEvent(tag: std.meta.Tag(Event)) Event {
+    return switch (tag) {
+        .refresh_claimed => .refresh_claimed,
+        .refresh_rolled_back => .refresh_rolled_back,
+        .refreshed => .{ .refreshed = test_tokens },
+        .signed_in => .{ .signed_in = test_tokens },
+        .signed_out => .signed_out,
+    };
+}
+
+fn expectUnchanged(before: *const Record, after: *const Record) !void {
+    var a: [max_file_bytes]u8 = undefined;
+    var b: [max_file_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(try encode(before, &a), try encode(after, &b));
+}
+
+test "a record's state moves only by its table, every move needs the generation read, and a refused move changes nothing" {
+    for (std.enums.values(State)) |state| for (std.enums.values(std.meta.Tag(Event))) |tag| {
         var record = try testRecord();
         record.state = state;
         if (state == .signed_out) {
@@ -218,40 +268,64 @@ test "a record's state moves only by its table, and every move needs the generat
             record.refresh_token.len = 0;
             record.expires_at = 0;
         }
-        const want: Error!State = switch (event) {
+        const before = record;
+        const event = testEvent(tag);
+        const want: Error!State = switch (tag) {
             .refresh_claimed => switch (state) {
                 .ready => .refresh_pending,
                 .refresh_pending => error.RefreshRequiresSignIn,
                 .signed_out => error.SignedOut,
             },
-            .refreshed => if (state == .refresh_pending) .ready else error.Superseded,
+            .refresh_rolled_back, .refreshed => if (state == .refresh_pending) .ready else error.Superseded,
             .signed_in => .ready,
             .signed_out => .signed_out,
         };
-        try std.testing.expectError(error.Superseded, apply(&record, 0, event));
+        try std.testing.expectError(error.Superseded, apply(&record, 0, event, 1_000));
+        try expectUnchanged(&before, &record);
         if (want) |state_after| {
-            try apply(&record, 1, event);
+            try apply(&record, 1, event, 1_000);
             try std.testing.expectEqual(state_after, record.state);
             try std.testing.expectEqual(@as(u64, 2), record.generation);
-            if (event == .signed_out) {
-                try std.testing.expect(record.access_token.len == 0 and record.refresh_token.len == 0);
-                try std.testing.expectEqualStrings("https://ruicode.com/oauth/client.json", record.client_id.slice());
+            try std.testing.expectEqualStrings("https://ruicode.com/oauth/client.json", record.client_id.slice());
+            switch (tag) {
+                .signed_out => try std.testing.expect(record.access_token.len == 0 and record.refresh_token.len == 0),
+                .refreshed, .signed_in => try std.testing.expectEqualStrings("access.two", record.access_token.slice()),
+                .refresh_claimed, .refresh_rolled_back => try std.testing.expectEqualStrings(before.access_token.slice(), record.access_token.slice()),
             }
         } else |err| {
-            try std.testing.expectError(err, apply(&record, 1, event));
-            try std.testing.expectEqual(@as(u64, 1), record.generation);
+            try std.testing.expectError(err, apply(&record, 1, event, 1_000));
+            try expectUnchanged(&before, &record);
         }
     };
 }
 
+test "tokens the file cannot hold are refused whole" {
+    var long: [max_token_bytes + 1]u8 = @splat('a');
+    const Case = grant.Tokens;
+    for ([_]Case{
+        .{ .access_token = "", .refresh_token = null, .expires_in = null, .scope = null },
+        .{ .access_token = &long, .refresh_token = null, .expires_in = null, .scope = null },
+        .{ .access_token = "access.two", .refresh_token = &long, .expires_in = null, .scope = null },
+        .{ .access_token = "access.two", .refresh_token = "a\nb", .expires_in = null, .scope = null },
+        .{ .access_token = "access.two", .refresh_token = null, .expires_in = null, .scope = long[0 .. max_scope_bytes + 1] },
+        .{ .access_token = "access.two", .refresh_token = null, .expires_in = null, .scope = "a\nb" },
+    }) |tokens| {
+        var record = try testRecord();
+        record.state = .refresh_pending;
+        const before = record;
+        try std.testing.expectError(error.InvalidRecord, apply(&record, 1, .{ .refreshed = tokens }, 1_000));
+        try expectUnchanged(&before, &record);
+    }
+}
+
 test "new tokens replace the old, keeping a refresh token and scope the answer left out" {
     var record = try testRecord();
-    try take(&record, .{ .access_token = "access.two", .refresh_token = null, .expires_in = 3600, .scope = null }, 1_000);
+    try apply(&record, 1, .{ .signed_in = .{ .access_token = "access.two", .refresh_token = null, .expires_in = 3600, .scope = null } }, 1_000);
     try std.testing.expectEqualStrings("access.two", record.access_token.slice());
     try std.testing.expectEqualStrings("refresh-one", record.refresh_token.slice());
     try std.testing.expectEqualStrings("files:read files:write", record.scope.slice());
     try std.testing.expectEqual(@as(i64, 4_600), record.expires_at);
-    try take(&record, .{ .access_token = "access.three", .refresh_token = "refresh-two", .expires_in = null, .scope = "files:read" }, 2_000);
+    try apply(&record, 2, .{ .signed_in = .{ .access_token = "access.three", .refresh_token = "refresh-two", .expires_in = null, .scope = "files:read" } }, 2_000);
     try std.testing.expectEqualStrings("refresh-two", record.refresh_token.slice());
     try std.testing.expectEqualStrings("files:read", record.scope.slice());
     try std.testing.expectEqual(@as(i64, 0), record.expires_at);
