@@ -32,6 +32,13 @@ AVAILABLE = set(build_files.steps())
 
 
 class PrepushTest(unittest.TestCase):
+    def test_policy_tests_run_as_the_fixture_user_under_root(self):
+        plain = prepush.policy_unittest(euid=1000)
+        self.assertEqual(plain[2:], [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests/ci"])
+        wrapped = prepush.policy_unittest(euid=0)
+        self.assertEqual(wrapped[1:5], [prepush.FIXTURE_LANE, "--ref", "HEAD", "--"])
+        self.assertEqual(wrapped[-6:], ["-B", "-m", "unittest", "discover", "-s", "tests/ci"])
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

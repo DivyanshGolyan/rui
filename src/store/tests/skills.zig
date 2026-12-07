@@ -121,8 +121,12 @@ test "skills start_agent imports six distinct contents atomically and retries af
     }.run);
 }
 
-test "skills catalog provenance fences readSkills history and full reports" {
+test "skills catalog provenance fences readSkills history and full reports, and a catalog or instruction a database team deleted reads as empty or unavailable" {
     try store_testing.forEachEngine(struct {
+        const skills = @import("../../skills.zig");
+        const Corruption = enum { detached, private_metadata, private_instruction, deleted_metadata, deleted_instruction };
+        const Consumer = enum { skills, history, full_report, reload };
+
         fn scan(storage: *Store, binding: AttemptBinding) !void {
             var view: TestingPage = undefined;
             view.open(storage, binding);
@@ -132,37 +136,78 @@ test "skills catalog provenance fences readSkills history and full reports" {
         }
 
         fn run(case: *store_testing.Case) !void {
-            const Corruption = enum { detached, private_metadata, private_instruction };
-            const Consumer = enum { skills, history, full_report };
-            for ([_]Corruption{ .detached, .private_metadata, .private_instruction }) |corruption| {
-                for ([_]Consumer{ .skills, .history, .full_report }) |consumer| {
-                    var tmp = std.testing.tmpDir(.{});
-                    defer tmp.cleanup();
-                    var storage: Store = undefined;
-                    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                    defer storage.close() catch unreachable;
-                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                    var create = try completeConfiguration("skills-certificate", "", workspace, "model-a");
-                    const session = (try storage.configureWithInitialSkills(&create, null, &skills_fixture_initial, .{})).accepted.session;
-                    try submitTestMessage(&storage, &tmp, "skills-certificate-input", "skills-certificate-input", session.slice(), "Read the catalog");
-                    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                    switch (corruption) {
-                        .detached => try store_testing.exec(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1 AND source_catalog_position IS NOT NULL", .{session.slice()}),
-                        .private_metadata => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT catalog_content_id FROM session_skill_catalog WHERE session_ref=?1)", .{session.slice()}),
-                        .private_instruction => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND source_catalog_position IS NOT NULL)", .{session.slice()}),
-                    }
-                    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-                    defer arena.deinit();
+            for (std.enums.values(Corruption)) |corruption| for (std.enums.values(Consumer)) |consumer| damaged(case, corruption, consumer) catch |err| {
+                std.debug.print("{s} catalog read by {s}\n", .{ @tagName(corruption), @tagName(consumer) });
+                return err;
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, corruption: Corruption, consumer: Consumer) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var create = try completeConfiguration("skills-certificate", "", workspace, "model-a");
+            const session = (try storage.configureWithInitialSkills(&create, null, &skills_fixture_initial, .{})).accepted.session;
+            try submitTestMessage(&storage, &tmp, "skills-certificate-input", "skills-certificate-input", session.slice(), "Read the catalog");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var before_buffer: [1024]u8 = undefined;
+            const before = try shared_fixtures.renderTestingRequest(&storage, binding, &before_buffer);
+            const metadata = "(SELECT catalog_content_id FROM session_skill_catalog WHERE session_ref=?1)";
+            const instruction = "(SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND source_catalog_position IS NOT NULL)";
+            switch (corruption) {
+                .detached => try store_testing.exec(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1 AND source_catalog_position IS NOT NULL", .{session.slice()}),
+                .private_metadata => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=" ++ metadata, .{session.slice()}),
+                .private_instruction => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=" ++ instruction, .{session.slice()}),
+                .deleted_metadata => try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=" ++ metadata, .{session.slice()}),
+                .deleted_instruction => try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=" ++ instruction, .{session.slice()}),
+            }
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            switch (corruption) {
+                .detached, .private_metadata, .private_instruction => {
                     switch (consumer) {
                         .skills => try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice())),
                         .history => try std.testing.expectError(error.CorruptStore, scan(&storage, binding)),
                         .full_report => try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full)),
+                        .reload => try std.testing.expect(try reload(&storage, &arena, session) != .accepted),
                     }
                     try std.testing.expect(storage.isFenced());
                     try std.testing.expectError(error.StoreFenced, storage.readSkills(arena.allocator(), session.slice()));
-                }
+                },
+                // A database team may delete either row (#2371): a deleted catalog reads as empty, so a reload offers
+                // every skill again, and a deleted instruction reaches the model as its "" stand-in.
+                .deleted_metadata, .deleted_instruction => {
+                    const metadata_gone = corruption == .deleted_metadata;
+                    switch (consumer) {
+                        .skills => try std.testing.expectEqual(@as(usize, if (metadata_gone) 0 else 1), (try storage.readSkills(arena.allocator(), session.slice())).catalog.entries.len),
+                        .history => {
+                            const expected = if (metadata_gone) before else try std.mem.replaceOwned(u8, arena.allocator(), before, skills_fixture_initial.ready.instruction.?, "");
+                            try std.testing.expect(metadata_gone or !std.mem.eql(u8, expected, before));
+                            var after: [1024]u8 = undefined;
+                            try std.testing.expectEqualStrings(expected, try shared_fixtures.renderTestingRequest(&storage, binding, &after));
+                        },
+                        .full_report => std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full)),
+                        .reload => {
+                            try std.testing.expect(try reload(&storage, &arena, session) == .accepted);
+                            try std.testing.expectEqual(@as(u64, if (metadata_gone) 2 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog WHERE session_ref=?1", .{session.slice()}));
+                            try std.testing.expectEqual(@as(usize, 1), (try storage.readSkills(arena.allocator(), session.slice())).catalog.entries.len);
+                        },
+                    }
+                    try std.testing.expect(!storage.isFenced());
+                },
             }
+        }
+
+        /// Reloads the same catalog the Session was created with.
+        fn reload(storage: *Store, arena: *std.heap.ArenaAllocator, session: anytype) !configuration_domain.ConfigureReply {
+            var command: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
+            try command.key.set("skills-certificate-reload");
+            const same: skills_fixture_domain.Capture = .{ .reload = .{ .catalog = try skills.decodeCatalog(arena.allocator(), skills_fixture_initial.ready.encoded) } };
+            return storage.configureWithCapturedSkills(&command, null, null, &same, std.testing.allocator, .{});
         }
     }.run);
 }

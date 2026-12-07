@@ -73,6 +73,40 @@ class FunctionsTest(unittest.TestCase):
                 self.assertEqual(missing, [])
 
 
+class ChangedFunctionsTest(unittest.TestCase):
+    def edit(self, old, new):
+        return fixture_reach.changed_functions(SOURCE, SOURCE.replace(old, new, 1))
+
+    def test_a_body_edit_names_its_function(self):
+        self.assertEqual(self.edit("self.count += 1;", "self.count += 2;"), {"Outer.bump"})
+        self.assertEqual(self.edit("            return @tagName(self);", "            return \"a\";"), {"Outer.Inner.name"})
+
+    def test_a_signature_edit_names_its_function(self):
+        self.assertEqual(self.edit("    second: u32,\n", "    second: u64,\n"), {"split"})
+
+    def test_an_edit_outside_every_function_reaches_the_whole_file(self):
+        self.assertEqual(self.edit("count: u32 = 0,", "count: u32 = 1,"), {fixture_reach.OUTSIDE})
+
+    def test_comments_blank_lines_and_new_functions_change_nothing(self):
+        self.assertEqual(self.edit("fn split(", "// adds two\nfn split("), set())
+        self.assertEqual(self.edit("fn split(", "fn added() void {\n    _ = 0;\n}\n\nfn split("), set())
+
+    def test_a_deleted_function_names_itself(self):
+        self.assertEqual(self.edit("    fn empty(_: *Outer) void {}\n", ""), {"Outer.empty"})
+
+
+class ReachedByTest(unittest.TestCase):
+    REACH = {"fixtures": {"a": {"src/x.zig": ["Outer.bump"]}, "b": {"src/x.zig": ["split"]}, "c": {"src/y.zig": ["split"]}}}
+
+    def test_only_fixtures_that_ran_the_edited_function_are_selected(self):
+        after = SOURCE.replace("self.count += 1;", "self.count += 2;")
+        self.assertEqual(fixture_reach.reached_by(["src/x.zig"], {"src/x.zig": (SOURCE, after)}, self.REACH), {"a"})
+
+    def test_an_edit_outside_functions_selects_every_fixture_that_ran_the_file(self):
+        after = SOURCE.replace("count: u32 = 0,", "count: u32 = 1,")
+        self.assertEqual(fixture_reach.reached_by(["src/x.zig"], {"src/x.zig": (SOURCE, after)}, self.REACH), {"a", "b"})
+
+
 class RecordingsTest(unittest.TestCase):
     def test_recordings_group_by_the_binary_that_wrote_them(self):
         with tempfile.TemporaryDirectory() as directory:

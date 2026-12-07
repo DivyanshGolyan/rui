@@ -140,7 +140,7 @@ def case(binary, client, probe, mode):
             return original_popen(*args, **kwargs)
         with patch.object(host_process.subprocess, "Popen", popen):
             process, _ = host_process.start_ready_process(
-                [binary, "host", "serve", "--store", store, "--set", 'execution.activeCapacity=1', "--test-phase-trace"],
+                [binary, "host", "serve", "--store", store, "--test-call-ceiling", "1", "--test-phase-trace"],
                 required_fields={"execution": "unavailable"}, observations="list")
         diagnostics = host_process.HostDiagnostics(process)
         worker = None
@@ -222,7 +222,7 @@ def charge_negative(binary, client):
         store = pathlib.Path(directory) / "store"
         store.mkdir(mode=0o700)
         process, _ = host_process.start_ready_process(
-            [binary, "host", "serve", "--store", store, "--set", 'execution.activeCapacity=1', "--test-phase-trace"],
+            [binary, "host", "serve", "--store", store, "--test-call-ceiling", "1", "--test-phase-trace"],
             required_fields={"execution": "unavailable"}, observations="list")
         diagnostics = host_process.HostDiagnostics(process)
         try:

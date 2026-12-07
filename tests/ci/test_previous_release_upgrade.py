@@ -251,7 +251,7 @@ class RunningUpgradeTest(unittest.TestCase):
                          output="/store: restarted on 0.88.0\n", retired=True,
                          capacity="1", paused=False, bash=True, providers=None):
         binary = Path("/candidate/bin/rui")
-        previous = {"store": "/store", "instance": "previous-instance", "active_capacity": "1", "paused": False,
+        previous = {"store": "/store", "instance": "previous-instance", "paused": False,
                     "capabilities": {"bash": True, "providers": {"codex": "endpoint", "openai": "unserved"}}}
         dialect = Mock()
         dialect.host_status.return_value = status, json.dumps({
@@ -296,7 +296,7 @@ class RunningUpgradeTest(unittest.TestCase):
 
     def test_rejects_changed_serving_facts(self):
         for changes in (
-            {"capacity": "2"}, {"paused": True}, {"bash": False},
+            {"capacity": "0"}, {"paused": True}, {"bash": False},
             {"providers": {"codex": "unserved", "openai": "unserved", "chatgpt": "unserved"}},
             {"providers": {"codex": "endpoint", "openai": "key_file", "chatgpt": "unserved"}},
             {"providers": {"codex": "endpoint", "openai": "unserved", "chatgpt": "endpoint"}},
@@ -314,15 +314,16 @@ class RunningUpgradeTest(unittest.TestCase):
         self.assertEqual(args, ["/previous/bin/rui", "host", "serve", "--store", "/store",
                                "--active-capacity", "1", "--provider-endpoint", "http://127.0.0.1/responses"])
 
-    def test_candidate_host_uses_generic_settings_without_hidden_restart_flags(self):
+    def test_candidate_host_uses_call_ceiling_flag_and_generic_settings(self):
         dialect = upgrade.Dialect.__new__(upgrade.Dialect)
         dialect.resource_first = True
         dialect.host_settings = True
+        dialect.newest = True
         dialect.binary = Path("/candidate/bin/rui")
         with patch.object(upgrade.fixture, "RUI", Path("/candidate/bin/rui")):
             args = dialect.host_arguments(Path("/store"), "http://127.0.0.1/responses", retry_waits=False)
         self.assertEqual(args, ["/candidate/bin/rui", "host", "serve", "--store", "/store",
-                               "--set", "execution.activeCapacity=1", "--set", "providers={}",
+                               "--test-call-ceiling", "1", "--set", "providers={}",
                                "--set", "providers.codex.endpoint=http://127.0.0.1/responses",
                                "--set", "providers.codex.unauthenticated=true"])
 

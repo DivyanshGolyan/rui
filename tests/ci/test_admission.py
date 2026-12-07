@@ -1,3 +1,4 @@
+import ast
 from functools import cache
 from itertools import product
 import json
@@ -62,12 +63,26 @@ def documentation_env():
                 LINUX_SPLIT='false', LINUX_MEMORY='false')
 
 
+def local_imports(roots):
+    """The tests/ci modules the roots import, transitively: the plan scripts' own imports decide what a copied
+    tree needs."""
+    found, pending = set(), list(roots)
+    while pending:
+        name = pending.pop()
+        if name in found or not (ROOT / 'tests/ci' / name).is_file():
+            continue
+        found.add(name)
+        for node in ast.walk(ast.parse((ROOT / 'tests/ci' / name).read_text())):
+            modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                       else [node.module] if isinstance(node, ast.ImportFrom) and node.module and not node.level else [])
+            pending.extend(module.split('.')[0] + '.py' for module in modules)
+    return sorted(found)
+
+
 @cache
 def plan_sources():
-    names = ['tests/ci/' + name for name in (
-        'select_tests.py', 'ci_plan.py', 'docs_only.py', 'qualification.py', 'strict_paths.py', 'platform_boundary.py',
-        'import_architecture.py', 'build_files.py', 'release_numbers.py', 'pr_shape.py', 'conflict_alert.py',
-        'screens_comment.py')]
+    names = ['tests/ci/' + name for name in local_imports((
+        'select_tests.py', 'ci_plan.py', 'docs_only.py', 'qualification.py', 'pr_shape.py', 'screens_comment.py'))]
     names += [path.relative_to(ROOT).as_posix() for path in build_files.files()]
     names += ['src/store/schema.zig']
     return {name: (ROOT / name).read_text() for name in names} | {

@@ -3,19 +3,23 @@ const std = @import("std");
 pub const minimum_intake: usize = 10;
 pub const ordinary_exchange_descriptors: usize = @import("protocol.zig").max_request_contents + 2;
 
-/// The most running calls, up to `wanted`, whose descriptors fit under `soft_limit` beside `reserve`, the descriptors the Host holds whatever runs (Store, listener, every client at full intake, lines).
-pub fn fitCalls(wanted: usize, reserve: usize, soft_limit: ?usize) !usize {
-    if (wanted == 0) return 0;
-    const limit = soft_limit orelse return wanted;
+/// The most running calls, at least one, whose descriptors fit under `limit` beside `reserve`, the descriptors the Host holds whatever runs (Store, listener, every client at full intake, lines).
+pub fn fitCalls(reserve: usize, limit: usize) !usize {
     const room = std.math.sub(usize, limit, reserve) catch return error.DescriptorCapacityInsufficient;
-    var fits: usize = 0;
-    var above = wanted + 1;
-    while (above - fits > 1) {
-        const middle = fits + (above - fits) / 2;
-        if (try callDescriptors(middle) <= room) fits = middle else above = middle;
+    if (!callsFit(1, room)) return error.DescriptorCapacityInsufficient;
+    // Every call holds at least five descriptors, so `room` bounds the answer.
+    var low: usize = 1;
+    var high: usize = room;
+    while (low < high) {
+        const middle = low + (high - low + 1) / 2;
+        if (callsFit(middle, room)) low = middle else high = middle - 1;
     }
-    if (fits == 0) return error.DescriptorCapacityInsufficient;
-    return fits;
+    return low;
+}
+
+fn callsFit(calls: usize, room: usize) bool {
+    const descriptors = callDescriptors(calls) catch return false;
+    return descriptors <= room;
 }
 
 /// The descriptors `calls` running calls may hold at once.
@@ -53,7 +57,7 @@ pub const Transport = union(enum) {
 
 pub fn calculate(
     inherited: usize,
-    active_capacity: usize,
+    calls: usize,
     line_capacity: usize,
     ordinary_exchanges: usize,
     control_exchanges: usize,
@@ -76,7 +80,7 @@ pub fn calculate(
     fixed_host = try add(fixed_host, transport_wake);
     const model_list: usize = switch (transport) {
         .none, .requests => 0,
-        .requests_and_model_list => @intFromBool(active_capacity != 0),
+        .requests_and_model_list => 1,
         .listings => |lists| try add(1, lists),
     };
     fixed_host = try add(fixed_host, model_list);
@@ -84,9 +88,9 @@ pub fn calculate(
     const ordinary_clients = try multiply(ordinary_exchanges, ordinary_exchange_descriptors);
     const clients = try add(ordinary_clients, control_exchanges);
 
-    const execution = (try executionPopulation(active_capacity)).maximum;
+    const execution = (try executionPopulation(calls)).maximum;
 
-    const authentication: usize = if (!authentication_configured or active_capacity == 0)
+    const authentication: usize = if (!authentication_configured)
         0
     else switch (os_tag) {
         .linux => 6,
@@ -114,22 +118,14 @@ pub fn calculate(
     };
 }
 
-fn executionPopulation(active_capacity: usize) !ExecutionPopulation {
-    if (active_capacity == 0) return .{
-        .model_full = 0,
-        .bash_full = 0,
-        .model_preparation = 0,
-        .bash_preparation = 0,
-        .cleanup = 0,
-        .bash_spawn = 0,
-        .maximum = 0,
-    };
+fn executionPopulation(calls: usize) !ExecutionPopulation {
+    std.debug.assert(calls != 0);
     const model_slot = try add(1, try add(2, 1));
     const bash_slot = try add(2, 3);
     const occupied_slot = @max(model_slot, bash_slot);
-    const other_slots = try multiply(active_capacity - 1, occupied_slot);
-    const model_full = try multiply(active_capacity, model_slot);
-    const bash_full = try multiply(active_capacity, bash_slot);
+    const other_slots = try multiply(calls - 1, occupied_slot);
+    const model_full = try multiply(calls, model_slot);
+    const bash_full = try multiply(calls, bash_slot);
     const model_preparation = try add(other_slots, 3);
     const bash_preparation = try add(other_slots, 6);
     const cleanup = try add(other_slots, 4);
@@ -191,13 +187,13 @@ test "requirement uses simultaneous owner populations rather than summing exclus
     try std.testing.expectEqual(@as(usize, 140), macos.total);
 }
 
-test "zero execution capacity has no unreachable preparation or spawn population" {
-    const requirement = try calculate(3, 0, 32, 10, 2, .none, true, .linux);
-    try std.testing.expectEqual(@as(usize, 0), requirement.execution);
-    try std.testing.expectEqual(@as(usize, 0), requirement.authentication);
-    try std.testing.expectEqual(@as(usize, 116), requirement.total);
-    const listing = try calculate(3, 0, 32, 10, 2, .requests_and_model_list, true, .linux);
-    try std.testing.expectEqual((try calculate(3, 0, 32, 10, 2, .requests, true, .linux)).fixed_host, listing.fixed_host);
+test "reserve is the same for every call count at least one" {
+    const one = try calculate(3, 1, 32, 10, 2, .requests_and_model_list, true, .linux);
+    const reserve = one.total - try callDescriptors(1);
+    for ([_]usize{ 2, 7, 100 }) |calls| {
+        const requirement = try calculate(3, calls, 32, 10, 2, .requests_and_model_list, true, .linux);
+        try std.testing.expectEqual(reserve, requirement.total - try callDescriptors(calls));
+    }
 }
 
 test "execution population compares exclusive steady and shared transition overlaps" {
@@ -225,26 +221,27 @@ test "finite descriptor limits reject below and accept exact or above" {
     try validate(70, null);
 }
 
-test "running calls shrink to the most whose descriptors fit beside the reserve" {
-    try std.testing.expectEqual(@as(usize, 100), try fitCalls(100, 600, null));
-    try std.testing.expectEqual(@as(usize, 0), try fitCalls(0, 600, 300));
-    try std.testing.expectError(error.DescriptorCapacityInsufficient, fitCalls(100, 600, 300));
-    try std.testing.expectError(error.DescriptorCapacityInsufficient, fitCalls(100, 600, 600 + try callDescriptors(1) - 1));
-    for ([_]usize{ 1, 2, 7, 100 }) |wanted| {
-        for (0..2 * (try callDescriptors(wanted))) |room| {
-            const fitted = fitCalls(wanted, 600, 600 + room) catch {
-                try std.testing.expect(try callDescriptors(1) > room);
-                continue;
-            };
-            try std.testing.expect(fitted <= wanted);
-            try std.testing.expect(try callDescriptors(fitted) <= room);
-            if (fitted < wanted) try std.testing.expect(try callDescriptors(fitted + 1) > room);
-        }
+test "running calls are the most whose descriptors fit beside the reserve" {
+    const one = try callDescriptors(1);
+    try std.testing.expectEqual(@as(usize, 1), try fitCalls(600, 600 + one));
+    try std.testing.expectError(error.DescriptorCapacityInsufficient, fitCalls(600, 600 + one - 1));
+    try std.testing.expectError(error.DescriptorCapacityInsufficient, fitCalls(600, 599));
+    var previous: usize = 0;
+    for (0..2 * (try callDescriptors(100))) |room| {
+        const fitted = fitCalls(600, 600 + room) catch {
+            try std.testing.expect(one > room);
+            continue;
+        };
+        try std.testing.expect(fitted >= previous);
+        previous = fitted;
+        try std.testing.expect(try callDescriptors(fitted) <= room);
+        try std.testing.expect(try callDescriptors(fitted + 1) > room);
     }
+    try std.testing.expect(previous >= 100);
 }
 
-test "catalog discovery reserves its sockets beyond model capacity including zero" {
-    for ([_]usize{ 0, 1, 100 }) |capacity| {
+test "catalog discovery reserves its sockets beyond model capacity" {
+    for ([_]usize{ 1, 100 }) |capacity| {
         for ([_]std.Target.Os.Tag{ .linux, .macos }) |os_tag| {
             const requests = try calculate(3, capacity, 32, 10, 2, .requests, false, os_tag);
             const catalog = try calculate(3, capacity, 32, 10, 2, .{ .listings = 0 }, false, os_tag);
@@ -262,5 +259,5 @@ test "default managed Host budgets all creating-Message contents at a typical Li
     const requirement = try calculate(3, 100, 32, 100, 3, .{ .listings = 0 }, true, .linux);
     try std.testing.expectEqual(@as(usize, 1260), requirement.total);
     const reserve = requirement.total - try callDescriptors(100);
-    try std.testing.expectEqual(@as(usize, 52), try fitCalls(100, reserve, 1024));
+    try std.testing.expectEqual(@as(usize, 52), try fitCalls(reserve, 1024));
 }
