@@ -15,17 +15,23 @@ pub fn hashCode(hash: anytype, source: [:0]const u8) void {
     }
 }
 
-/// Calls `found.add(path)` for each `@import("<path>.zig")` outside `test` blocks, as written.
+/// What a file names outside `test` blocks: a relative `.zig` file, a named module, or an embedded file.
+pub const Input = union(enum) { file: []const u8, module: []const u8, embed: []const u8 };
+
+/// Calls `found.add(input)` for each `@import("...")` and `@embedFile("...")` outside `test` blocks, as written.
 pub fn eachImport(found: anytype, source: [:0]const u8) !void {
     var tokens: Code = .{ .tokenizer = .init(source) };
     while (tokens.next()) |token| {
-        if (token.tag != .builtin or !std.mem.eql(u8, source[token.loc.start..token.loc.end], "@import")) continue;
+        if (token.tag != .builtin) continue;
+        const builtin = source[token.loc.start..token.loc.end];
+        const embed = std.mem.eql(u8, builtin, "@embedFile");
+        if (!embed and !std.mem.eql(u8, builtin, "@import")) continue;
         const open = tokens.next() orelse return;
         if (open.tag != .l_paren) continue;
         const name = tokens.next() orelse return;
         if (name.tag != .string_literal) continue;
         const path = source[name.loc.start + 1 .. name.loc.end - 1];
-        if (std.mem.endsWith(u8, path, ".zig")) try found.add(path);
+        try found.add(if (embed) Input{ .embed = path } else if (std.mem.endsWith(u8, path, ".zig")) Input{ .file = path } else Input{ .module = path });
     }
 }
 
@@ -87,24 +93,32 @@ test "code digest ignores comments, doc comments, formatting and tests, and move
     for (moved) |source| try std.testing.expect(!std.mem.eql(u8, &base, &digestOf(source)));
 }
 
-test "imports outside tests are the relative .zig files the code names" {
+test "imports outside tests are the files, modules and embedded files the code names" {
     const Found = struct {
-        names: std.ArrayList([]const u8) = .empty,
-        pub fn add(found: *@This(), path: []const u8) !void {
-            try found.names.append(std.testing.allocator, path);
+        inputs: std.ArrayList(Input) = .empty,
+        pub fn add(found: *@This(), input: Input) !void {
+            try found.inputs.append(std.testing.allocator, input);
         }
     };
     var found: Found = .{};
-    defer found.names.deinit(std.testing.allocator);
+    defer found.inputs.deinit(std.testing.allocator);
     try eachImport(&found,
         \\const std = @import("std");
         \\const a = @import("a.zig");
         \\// const c = @import("c.zig");
         \\pub const b = @import("../b.zig").B;
-        \\test { _ = @import("only_tests.zig"); }
-        \\const options = @import("build_options");
+        \\const sql = @embedFile("x.sql");
+        \\test { _ = @import("only_tests.zig"); _ = @import("url"); _ = @embedFile("y.sql"); }
+        \\const url = @import("url");
     );
-    try std.testing.expectEqual(@as(usize, 2), found.names.items.len);
-    try std.testing.expectEqualStrings("a.zig", found.names.items[0]);
-    try std.testing.expectEqualStrings("../b.zig", found.names.items[1]);
+    const expected = [_]Input{ .{ .module = "std" }, .{ .file = "a.zig" }, .{ .file = "../b.zig" }, .{ .embed = "x.sql" }, .{ .module = "url" } };
+    try std.testing.expectEqual(expected.len, found.inputs.items.len);
+    for (expected, found.inputs.items) |want, got| {
+        try std.testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+        try std.testing.expectEqualStrings(switch (want) {
+            inline else => |path| path,
+        }, switch (got) {
+            inline else => |path| path,
+        });
+    }
 }

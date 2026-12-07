@@ -49,27 +49,37 @@ fn rsqlKeys(b: *std.Build) RsqlKeys {
     return rsql_keys.?;
 }
 
-/// Digests the code of `roots` and every file they import, leaving out `stops` and what only they import.
+/// Digests the code of `roots` and everything they use outside tests: the `.zig` files they import, the
+/// files they embed and the named modules in `modules`, leaving out `stops` and what only they import.
+/// Any other named module fails the build, so a new input cannot leave the key unchanged.
 fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8) []const u8 {
     const Files = struct {
         b: *std.Build,
         stops: []const []const u8,
         dir: []const u8 = "",
-        paths: std.StringArrayHashMapUnmanaged(void) = .empty,
+        /// Each path, and whether it is Zig code (hashed by token) or bytes (hashed whole).
+        paths: std.StringArrayHashMapUnmanaged(bool) = .empty,
 
-        pub fn add(files: *@This(), relative: []const u8) !void {
-            const path = try std.fs.path.resolveAllocPosix(files.b.allocator, &.{ files.dir, relative });
-            if (!isStop(path, files.stops)) try files.paths.put(files.b.allocator, path, {});
+        pub fn add(files: *@This(), input: code_digest.Input) !void {
+            const path, const code = switch (input) {
+                .file => |relative| .{ try std.fs.path.resolveAllocPosix(files.b.allocator, &.{ files.dir, relative }), true },
+                .embed => |relative| .{ try std.fs.path.resolveAllocPosix(files.b.allocator, &.{ files.dir, relative }), false },
+                .module => |name| for (rsql_key_modules) |module| {
+                    if (std.mem.eql(u8, module[0], name)) break .{ module[1], module[2] };
+                } else std.debug.panic("{s} imports module \"{s}\", which build/product.zig rsql_key_modules does not name", .{ files.dir, name }),
+            };
+            if (path.len != 0 and !isStop(path, files.stops)) try files.paths.put(files.b.allocator, path, code);
         }
     };
     var files: Files = .{ .b = b, .stops = stops };
-    for (roots) |root| files.add(root) catch @panic("OOM");
+    for (roots) |root| files.add(.{ .file = root }) catch @panic("OOM");
     var sources: std.ArrayList([:0]const u8) = .empty;
     while (sources.items.len < files.paths.count()) {
         const path = files.paths.keys()[sources.items.len];
         const source = b.root.root_dir.handle.readFileAllocOptions(b.graph.io, b.pathJoin(&.{ b.root.sub_path, path }), b.allocator, .limited(64 * 1024 * 1024), .of(u8), 0) catch
             std.debug.panic("cannot read statement table key input {s}", .{path});
         sources.append(b.allocator, source) catch @panic("OOM");
+        if (!files.paths.values()[sources.items.len - 1]) continue;
         files.dir = std.fs.path.dirnamePosix(path) orelse "";
         code_digest.eachImport(&files, source) catch @panic("OOM");
     }
@@ -80,11 +90,23 @@ fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8) 
     for (order) |at| {
         hash.update(files.paths.keys()[at]);
         hash.update(&.{0});
-        code_digest.hashCode(&hash, sources.items[at]);
+        if (files.paths.values()[at]) code_digest.hashCode(&hash, sources.items[at]) else hash.update(sources.items[at]);
+        hash.update(&.{0});
     }
     const digest = hash.finalResult();
     return b.fmt("{x}", .{digest[0..16]});
 }
+
+/// The named modules the statement table's key walk may meet: the file that stands for each (empty for the
+/// compiler's own and for build options, whose values never change a statement), and whether that file is Zig code to walk. A dependency's bindings stand as build.zig.zon,
+/// whose hash moves when the dependency does.
+const rsql_key_modules = [_]struct { []const u8, []const u8, bool }{
+    .{ "std", "", false },
+    .{ "builtin", "", false },
+    .{ "build_options", "", false },
+    .{ "url", "src/url.zig", true },
+    .{ "sqlite", "build.zig.zon", false },
+};
 
 fn isStop(path: []const u8, stops: []const []const u8) bool {
     for (stops) |stop| if (std.mem.eql(u8, path, stop)) return true;
