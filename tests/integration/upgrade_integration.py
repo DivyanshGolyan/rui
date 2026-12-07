@@ -166,7 +166,7 @@ class Case:
             (build / "revision").write_text("synthetic-source-revision-marker\n")
         destination = ["--store-hex", os.fsencode(self.store).hex()] if store_hex else ["--store", self.store]
         provider = [] if any(str(value).startswith("providers.") or str(value).startswith("providers=") for value in extra) else ["--set", 'providers={"codex":{}}']
-        defaults = [] if sources_only else ["--test-call-ceiling", "2", *provider]
+        defaults = [] if sources_only else provider
         process, ready = start_ready_process(
             [build / "bin/rui", "host", "serve", *destination, *defaults, *extra], env=self.env, isolate_settings=not sources_only)
         self.hosts.append(process)
