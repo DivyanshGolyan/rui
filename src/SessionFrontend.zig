@@ -155,10 +155,10 @@ inspection: chat_core.Inspecting(Inspection) = .{ .inspected = .requests },
 panel: chat_panel.Panel = .{},
 queue: QueueHorizon = .{},
 live: struct {
-    view: View.Live = .{},
+    calls: protocol.CallActivity = .{},
     work: protocol.SessionWork = .{},
 } = .{},
-new_below: usize = 0,
+unseen: feed_reads.Unseen = .{},
 open_group: @import("activity_group.zig").OpenGroup = .{},
 asks: Asks = .{},
 presence: departure.Presence = .here,
@@ -1547,7 +1547,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const now_ms = self.nowMs();
     const said = self.lender.line(self.lender.context, self.live.work.actions.stop);
     const browsing = screen.view != .feed or !screen.anchor.following();
-    if (screen.anchor.following()) self.new_below = 0;
+    self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
     const chrome = &self.chrome;
     const local_waiting: ?queued_line.Waiting = if (presentation.local) preview: {
         const line = try ctx.arena.create(queued_line.Line);
@@ -1571,7 +1571,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .footer_focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null,
         .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
         .activity = .{
-            .live = self.live.view,
+            .live = View.Live.init(self.live.calls),
             .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
             .queued = self.queue.waiting(presentation.durable),
             .local_queued = local_waiting,
@@ -1585,7 +1585,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .keyboard = keyboard,
         .choice = if (!self.app_info.standaloneOpen()) .closed else if (self.app_info.hasChoice()) .pick else if (self.app_info.standaloneUnconfirmed()) .edit else .retry,
         .browsing = browsing,
-        .new_entries = self.new_below,
+        .new_entries = self.unseen.rows(),
         .needs = send.needs,
         .needs_key = original_presentation.action_words,
         .progress = if (self.upgradePhase() == .reobserving) Say.quiet(session_upgrade.rereading) else send.progress,
@@ -3358,7 +3358,7 @@ fn scroll(self: *Self, down: bool, rows: usize) !void {
         const amount: i32 = @intCast(@min(rows, std.math.maxInt(i32)));
         self.app_content.scroll(if (down) amount else -amount);
         self.reading.fills = self.reading.fills.scrolled(self.feedState(), down);
-        if (screen.anchor.following()) self.new_below = 0;
+        self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
     } else for (0..rows) |_| screen.browse(down, false);
 }
 
@@ -3502,7 +3502,7 @@ fn jumpToEnd(self: *Self) !void {
         .follow => self.screen.anchor.follow(),
         .keep_frame => {},
     }
-    self.new_below = 0;
+    self.unseen.update(.jumped);
     self.reading.fills = .{};
 }
 
@@ -3803,7 +3803,7 @@ fn showStaged(self: *Self) !?Attached {
     const rows = result.shownRows();
     const landing = try FeedPolicy.land(read, page, self.job.request.reveal, .{ .low = window.low, .high = window.high, .provisional = window.firstProvisional() }, rows);
     if (landing == .stale) return null;
-    if (read == .scan and !self.screen.anchor.following()) self.new_below += result.new_rows;
+    if (read == .scan) self.unseen.update(.{ .scanned = .{ .rows = result.new_rows, .following = self.screen.anchor.following() } });
     const stage = switch (landing) {
         .stale, .count_only => return null,
         .stage => |stage| stage,
@@ -3822,7 +3822,7 @@ fn showStaged(self: *Self) !?Attached {
             self.queue.update(.opening);
             window.trim(window.count, 0);
             self.screen.anchor.follow();
-            self.new_below = 0;
+            self.unseen.update(.jumped);
         },
         .replace_from => |key| try window.replaceFrom(key, &.{}),
     }
@@ -4174,7 +4174,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             self.tool_rows = rows.*;
             try self.toolsEvent(.rows);
         }
-        self.live.view = adopted.live;
+        self.live.calls = adopted.calls;
         const cursor = adopted.cursor;
         self.reading.opening.on(.{ .landed = read });
         self.after_upgrade.update(.read_landed);
@@ -8139,9 +8139,9 @@ test "App Session shows one tail row above the input: while the model thinks, ca
     defer fixture.deinit();
     const self = fixture.self;
     const running = [_]View.Live.Entry{ ChromeFixture.call(7, 1, "Read src/overview_view.zig"), ChromeFixture.call(7, 2, "Run zig build test"), ChromeFixture.call(7, 3, "Read docs/using-rui.md") };
-    for (running, 0..) |entry, index| self.live.view.entries[index] = entry;
-    self.live.view.count = running.len;
-    self.live.view.total = 5;
+    for (running, 0..) |entry, index| self.live.calls.entries[index] = entry;
+    self.live.calls.count = running.len;
+    self.live.calls.total = 5;
     self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 - 12 } };
     self.live.work.actions.stop = true;
     const shown = try fixture.rows();
@@ -8155,7 +8155,7 @@ test "App Session shows one tail row above the input: while the model thinks, ca
     var waiting: usize = 0;
     for (shown) |line| waiting += @intFromBool(std.mem.startsWith(u8, line, "◝ Thinking"));
     try std.testing.expectEqual(@as(usize, 1), waiting);
-    self.live.view = .{};
+    self.live.calls = .{};
     self.live.work.state = .{ .idle = .{ .since = 0 } };
     self.live.work.actions.stop = false;
     const idle = try fixture.rows();
@@ -8168,9 +8168,9 @@ test "App Session tail click opens its batch group and a click on the group clos
     defer fixture.deinit();
     const self = fixture.self;
     const calls = [_]View.Live.Entry{ ChromeFixture.call(9, 1, "Grep other"), ChromeFixture.call(7, 2, "Read a.zig"), ChromeFixture.call(7, 3, "Read b.zig") };
-    for (calls, 0..) |entry, index| self.live.view.entries[index] = entry;
-    self.live.view.count = calls.len;
-    self.live.view.total = calls.len;
+    for (calls, 0..) |entry, index| self.live.calls.entries[index] = entry;
+    self.live.calls.count = calls.len;
+    self.live.calls.total = calls.len;
     const Rows = struct {
         fn has(shown: *const [24][]const u8, text: []const u8) bool {
             for (shown) |line| if (std.mem.indexOf(u8, line, text) != null) return true;
@@ -9780,7 +9780,7 @@ fn heldScrollArrivals() !void {
     const feed_height = held.screen.height;
     try fixture.page(.scan, &.{ .{ .key = 116, .text = "new settled row\n" }, .{ .key = 117, .text = "another settled row\n" } }, false, true);
     try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
-    try std.testing.expectEqual(@as(usize, 2), held.self.new_below);
+    try std.testing.expectEqual(@as(usize, 2), held.self.unseen.rows());
     const after = try held.shown();
     try std.testing.expectEqual(feed_height, held.screen.height);
     try std.testing.expectEqualStrings(firstRows(before, feed_height), firstRows(after, feed_height));
@@ -9872,7 +9872,7 @@ fn backwardReplayHandoff() !void {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, held.screen.feed.document.text(), "older answer"));
         try std.testing.expectEqual(@as(usize, 4), held.screen.feed.count);
         try std.testing.expect(held.screen.feed.at_end);
-        try std.testing.expectEqual(@as(usize, 0), held.self.new_below);
+        try std.testing.expectEqual(@as(usize, 0), held.self.unseen.rows());
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "new assistant answer") != null);
     }
 }
@@ -10599,14 +10599,14 @@ fn paginatedReplayCount() !void {
                 try Host.page(self, &listener, .scan, first, last, frozen_end);
                 try std.testing.expectEqualDeep(@as(?feed_window.Key, .{ .position = watermark, .ordinal = std.math.maxInt(u64) }), self.job.request.feed_page.?.novelty_after);
                 expected_new += @intCast(last - @min(last, @max(first - 1, watermark)));
-                try std.testing.expectEqual(expected_new, self.new_below);
+                try std.testing.expectEqual(expected_new, self.unseen.rows());
                 if (last < frozen_end) {
                     try std.testing.expectEqual(frozen_end, self.pace.cycle.catchup.?.end);
                 } else try std.testing.expect(self.pace.cycle.catchup == null);
             }
             watermark = frozen_end;
         }
-        try std.testing.expectEqual(@as(usize, if (growing) 6 else 0), self.new_below);
+        try std.testing.expectEqual(@as(usize, if (growing) 6 else 0), self.unseen.rows());
     }
 }
 
