@@ -58,6 +58,28 @@ pub const Field = union(enum) {
             alias ++ ".private AS " ++ alias ++ "_private," ++ alias ++ ".form AS " ++ alias ++ "_form";
     }
 
+    /// The bytes of the content `join` brought in as `alias`: NULL when a database team deleted it (#2371).
+    pub fn bytes(comptime alias: []const u8) []const u8 {
+        return "@payload(" ++ alias ++ ")";
+    }
+
+    /// The first `count` bytes of `alias`'s content: NULL when it was deleted.
+    pub fn head(comptime alias: []const u8, comptime count: usize) []const u8 {
+        return "substr(" ++ bytes(alias) ++ ",1," ++ std.fmt.comptimePrint("{d}", .{count}) ++ ")";
+    }
+
+    /// `head`, but NULL unless the content is public text.
+    pub fn publicTextHead(comptime alias: []const u8, comptime count: usize) []const u8 {
+        return "CASE WHEN " ++ alias ++ ".private=0 AND " ++ alias ++ ".form=0 THEN " ++ head(alias, count) ++ " END";
+    }
+
+    /// A scalar subquery for the bytes `reference` names when they are at most `max_bytes` long and `condition`
+    /// holds: NULL when a database team deleted them (#2371).
+    pub fn boundedBytes(comptime reference: []const u8, comptime max_bytes: usize, comptime condition: []const u8) []const u8 {
+        return "(SELECT @payload(content) FROM content WHERE content_id=" ++ reference ++ " AND byte_length<=" ++
+            std.fmt.comptimePrint("{d}", .{max_bytes}) ++ " AND " ++ condition ++ ")";
+    }
+
     /// Text its writer stored as bytes, such as a tool call's name, call id, arguments and rejection: a
     /// report reads thousands, so it selects no `_form` and decodes as bytes. It still selects `_private`,
     /// since no other read of a report certifies a call outside the active Turn, and a private row fences.

@@ -137,7 +137,7 @@ const recent_messages = rsql.Read(.{
 });
 
 /// A listed Action's tool name, which a database team may have deleted (#2371).
-const call_name_columns = "@payload(call_name) AS tool_name,call_name.private AS name_private";
+const call_name_columns = content_domain.Field.bytes("call_name") ++ " AS tool_name,call_name.private AS name_private";
 
 /// One branch of the background list (attempted, ready to start, or awaiting permission): unresolved background
 /// Actions found through `index`, a partial index whose rows are only live Actions, so the read costs what is
@@ -145,7 +145,7 @@ const call_name_columns = "@payload(call_name) AS tool_name,call_name.private AS
 fn backgroundBranchSql(comptime index: []const u8) []const u8 {
     return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at," ++ call_name_columns ++ "," ++
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
-        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at," ++ content_domain.Field.columns("value", "latest.content_id") ++ ",substr(@payload(value),1," ++ std.fmt.comptimePrint("{d}", .{latest_head_bytes}) ++ ") AS latest_head " ++
+        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at," ++ content_domain.Field.columns("value", "latest.content_id") ++ "," ++ content_domain.Field.head("value", latest_head_bytes) ++ " AS latest_head " ++
         "FROM action_operation a @index(" ++ index ++ ") " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++

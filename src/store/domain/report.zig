@@ -533,8 +533,7 @@ fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, c
         "CASE WHEN EXISTS(SELECT 1 FROM session_stop WHERE selected_turn_id=" ++ t ++ "turn_id) THEN (" ++
         rules.render(command_domain.pendingAdmissionAfterStop(rules.of(session, .{}))) ++ " OR " ++
         "(" ++ obligation.firstChildSql(session, "") ++ " IS NOT NULL)) ELSE 0 END AS stop_remaining," ++
-        "(SELECT @payload(content) FROM content WHERE content_id=" ++ o ++ "resolution_content_id AND byte_length<=" ++ std.fmt.comptimePrint("{d}", .{Quota.max_bytes}) ++
-        " AND " ++ t ++ "outcome_code NOT IN ('completed','cancelled')) AS diagnostic," ++
+        content_domain.Field.boundedBytes(o ++ "resolution_content_id", Quota.max_bytes, t ++ "outcome_code NOT IN ('completed','cancelled')") ++ " AS diagnostic," ++
         "(SELECT stopped_at FROM session_stop @index(session_stop_turn) WHERE selected_turn_id=" ++ t ++ "turn_id ORDER BY position LIMIT 1) AS stopped_at," ++
         command_domain.retryOfferSql(turn, operation) ++ " AS retry_offer";
 }
