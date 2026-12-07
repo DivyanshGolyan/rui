@@ -86,6 +86,16 @@ function scripted(options: { calls: Call[]; resolved?: Set<string>; argumentsTex
 	};
 }
 
+// Waits for serve's own retry and reopen timers by watching what they lead to, never a fixed sleep.
+async function until(done: () => boolean): Promise<void> {
+	const deadline = Date.now() + 5_000;
+	while (!done()) {
+		assert.ok(Date.now() < deadline, "serve never got there");
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+	await settle();
+}
+
 async function settle(): Promise<void> {
 	for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
 }
@@ -177,8 +187,7 @@ test("a claim whose reply is lost is sent again under the same number, so the ca
 	const server = serveAppTools(host.link, "abc123", [alpha]);
 	await settle();
 	host.hello();
-	await new Promise((resolve) => setTimeout(resolve, 400));
-	await settle();
+	await until(() => host.requests.some((request) => request.path === "/v1/app-call-result"));
 	const claims = host.requests.filter((request) => request.path === "/v1/app-call-claim").map((request) => request.claim);
 	assert.deepEqual(claims, ["1", "1", "2"]);
 	assert.ok(host.requests.some((request) => request.path === "/v1/app-call-result" && request.handle === "h1"));
@@ -209,8 +218,7 @@ test("a call claimed under a line that closed before the reply is not run, and t
 	release!();
 	await settle();
 	assert.deepEqual(runs, [], "the Host cut that call off with its line");
-	await new Promise((resolve) => setTimeout(resolve, 600));
-	assert.equal(host.opens(), 2);
+	await until(() => host.opens() === 2);
 	host.hello(8);
 	await settle();
 	assert.deepEqual(runs, ["1"]);
@@ -223,8 +231,7 @@ test("a call claimed under a line that closed before the reply is not run, and t
 test("a line that ended before serve saw it open is reopened", async () => {
 	const host = scripted({ calls: [], openedClosed: true });
 	const server = serveAppTools(host.link, "abc123", [beta]);
-	await new Promise((resolve) => setTimeout(resolve, 600));
-	assert.equal(host.opens(), 2);
+	await until(() => host.opens() === 2);
 	server.close();
 	await server.done;
 });
