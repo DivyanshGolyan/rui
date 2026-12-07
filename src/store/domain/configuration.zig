@@ -152,7 +152,7 @@ pub const OutputSchemaAction = enum(u2) {
 
 pub const ConfigurationUpdatePlan = union(enum) {
     rejected: configuration_admission.Rejection,
-    update: struct {
+    update: packed struct {
         instructions: ConfigurationContentAction,
         output_schema: OutputSchemaAction,
         compaction_instructions: OutputSchemaAction,

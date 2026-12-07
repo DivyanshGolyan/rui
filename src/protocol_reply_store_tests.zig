@@ -84,6 +84,7 @@ test "Session settings Current report and typed Settings round trip every settin
     command.configuration.instructions = try store.testingBytesContent(&tmp, "settings-instructions", "Every setting instructions.");
     command.configuration.output_schema = try store.testingBytesContent(&tmp, "settings-schema", "{}");
     command.configuration.compaction_instructions = try store.testingBytesContent(&tmp, "settings-compaction", "Keep the ledger.");
+    command.configuration.metadata = try store.testingBytesContent(&tmp, "settings-metadata", "{\"tenant\":\"acme\"}");
     defer command.removeTemporaryContent(io) catch unreachable;
     command.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
     command.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });

@@ -602,9 +602,13 @@ test "creating Message content sealing peaks at six descriptors with its socket"
     var compaction_instructions = ContentField{};
     errdefer compaction_instructions.removeTemporaryContent(io) catch unreachable;
     try captureForTest(&compaction_instructions, options, 5, "\"summary\"");
-    try std.testing.expectEqual(@as(usize, 7), 1 + Probe.maximum_live_files);
+    var metadata = ContentField{};
+    errdefer metadata.removeTemporaryContent(io) catch unreachable;
+    try captureForTest(&metadata, options, 6, "\"metadata\"");
+    try std.testing.expectEqual(@as(usize, 8), 1 + Probe.maximum_live_files);
     try std.testing.expectEqual(@import("descriptor_capacity.zig").ordinary_exchange_descriptors, 1 + Probe.maximum_live_files);
     try std.testing.expectEqual(@as(usize, 0), Probe.directory_opens);
+    try metadata.removeTemporaryContent(io);
     try compaction_instructions.removeTemporaryContent(io);
     try app_tools.removeTemporaryContent(io);
     try text.removeTemporaryContent(io);

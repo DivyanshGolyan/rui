@@ -522,8 +522,8 @@ fn costFixtureForTesting(storage: *Store, tmp: *std.testing.TmpDir, cycles: usiz
 test "a Current report and inspection do no more work than main at the cost fixture" {
     var failure: ?anyerror = null;
     inline for (.{
-        .{ 1, [4]i64{ 37, 3114, 12, 633 } },
-        .{ 8, [4]i64{ 37, 5832, 12, 633 } },
+        .{ 1, [4]i64{ 37, 3125, 12, 633 } },
+        .{ 8, [4]i64{ 37, 5843, 12, 633 } },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
