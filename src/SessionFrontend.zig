@@ -114,7 +114,7 @@ app_input: InputArea = undefined,
 /// The draft images' thumbnails the composer draws this frame.
 thumbnails_shown: composer_thumbnails.Shown = @splat(null),
 /// The place of the draft image opened big, while one is.
-viewing: ?u8 = null,
+viewing: ?usize = null,
 image_view: @import("ImageViewer.zig") = .{},
 app_screen: AppScreen.Session = undefined,
 app_preview: DocumentView = undefined,
@@ -1292,7 +1292,7 @@ fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipbo
     self.notice.update(.withdraw);
     _ = self.app_content.cancelQuote();
     switch (result.outcome) {
-        .image => self.attachImage(result.takeImage().?),
+        .image => try self.attachImage(result.takeImage().?),
         .delegated => try self.pasteLocalImage(),
         .failure => |reason| self.notice.update(.{ .post = switch (reason) {
             .text_too_long => refusedNotice(.paste_overflow),
@@ -1321,11 +1321,11 @@ fn pasteLocalImage(self: *Self) !void {
         self.notice.update(.{ .post = Say.attention("No supported clipboard image") });
         return;
     };
-    self.attachImage(bytes);
+    try self.attachImage(bytes);
 }
 
 /// Keeps a pasted image's bytes in the draft image store and adds the image to the draft; the bytes are freed here.
-fn attachImage(self: *Self, bytes: []u8) void {
+fn attachImage(self: *Self, bytes: []u8) !void {
     defer std.heap.page_allocator.free(bytes);
     // A paste never opens the viewer: a place left from images since removed is gone before the count grows again.
     self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
@@ -1341,7 +1341,10 @@ fn attachImage(self: *Self, bytes: []u8) void {
         self.notice.update(.{ .post = Say.attention("Could not save the clipboard image") });
         return;
     };
-    self.input.addImage(attachment) catch self.notice.update(.{ .post = Say.attention(std.fmt.comptimePrint("A message holds at most {d} images", .{Input.max_images})) });
+    self.input.addImage(attachment) catch |err| switch (err) {
+        error.TooManyImages => self.notice.update(.{ .post = Say.attention(std.fmt.comptimePrint("A message holds at most {d} images", .{Input.max_images})) }),
+        error.OutOfMemory => return err,
+    };
 }
 
 fn toolStopClick(raw: *anyopaque, ctx: *vxfw.EventContext, action: u64) !void {
@@ -1411,7 +1414,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
 }
 
 /// A tile's ✕ removes that image from the draft.
-fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: u8) !void {
+fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.notice.update(.withdraw);
     self.input.dropImage(index);
@@ -1420,7 +1423,7 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: u8) !void {
 }
 
 /// A click on a tile's image opens it big.
-fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: u8) !void {
+fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.viewing = index;
     ctx.consumeAndRedraw();
@@ -1431,12 +1434,12 @@ fn imageCover(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
     const held = self.input.images().len;
     const at = image_viewer.shown(self.viewing, held) orelse return null;
-    self.image_view.present(.{ .image = self.thumbnails_shown[at], .at = at, .count = @intCast(held), .caps = self.app_hooks.caps.* });
+    self.image_view.present(.{ .image = if (at < self.thumbnails_shown.len) self.thumbnails_shown[at] else null, .at = at, .count = held, .caps = self.app_hooks.caps.* });
     return self.image_view.widget();
 }
 
 /// While an image is open its keys move between the held images, remove the shown one or close; every other key waits.
-fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: u8) void {
+fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: usize) void {
     ctx.consumeEvent();
     const press = switch (event) {
         .key_press => |press| press,
@@ -1449,7 +1452,7 @@ fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: u8) vo
         vaxis.Key.escape => .close,
         else => return,
     };
-    const outcome = image_viewer.step(at, @intCast(self.input.images().len), key);
+    const outcome = image_viewer.step(at, self.input.images().len, key);
     if (outcome.removed) |index| {
         self.notice.update(.withdraw);
         self.input.dropImage(index);
@@ -1577,8 +1580,9 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.viewing = image_viewer.shown(self.viewing, self.input.images().len);
     self.app_input.composer.present(.{
         .caps = caps,
-        .images = @intCast(self.input.images().len),
-        .thumbnails = self.thumbnails_shown[0..self.input.images().len],
+        .images = self.input.images().len,
+        // Only the first images get thumbnails; the composer shows the rest as labels.
+        .thumbnails = self.thumbnails_shown[0..@min(self.input.images().len, self.thumbnails_shown.len)],
         .on_images = .{ .userdata = self, .removed = imageRemoved, .opened = imageOpened },
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
@@ -2233,13 +2237,19 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     try std.testing.expect((try rowWith(held, "Could not read the clipboard")) != null);
     try std.testing.expectEqual(protocol.contentDigest(png), held.self.input.images()[0].digest());
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
-    // Each later paste adds the next image up to the limit; one more is refused and the held images stay.
-    for (2..Input.max_images + 2) |number| {
-        held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
-        try std.testing.expectEqual(@min(number, Input.max_images), held.self.input.images().len);
+    // Each later paste adds the next image, past the old limit of five; every one is held in paste order.
+    for (2..8) |number| {
+        try held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+        try std.testing.expectEqual(number, held.self.input.images().len);
     }
-    try std.testing.expect((try rowWith(held, "[Image 1] [Image 2] [Image 3] [Image 4] [Image 5]")) != null);
-    try say_text.expect("! A message holds at most 5 images", held.self.notice.pending().?);
+    try std.testing.expect((try rowWith(held, "[Image 1]")) != null);
+    // Fill the draft to its limit directly; one paste more is refused with the notice naming that limit and the held images stay.
+    const fill = try Input.Image.validate(png);
+    while (held.self.input.images().len < Input.max_images) try held.self.input.addImage(fill);
+    try std.testing.expectError(error.TooManyImages, held.self.input.addImage(fill));
+    try held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+    try std.testing.expectEqual(Input.max_images, held.self.input.images().len);
+    try say_text.expect("! A message holds at most 1499 images", held.self.notice.pending().?);
     // Backspace at the start of the caption drops the newest image only.
     try held.keys("\x1b[H\x7f");
     try std.testing.expectEqual(Input.max_images - 1, held.self.input.images().len);
@@ -2253,31 +2263,47 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     try std.testing.expect(!imagePasteKey(.{ .codepoint = 'v', .text = "v" }));
 }
 
+test "a draft holding fewer, as many or more images than get thumbnails draws, and the viewer opens its last image" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    for ([_]usize{ composer_thumbnails.max_tiles - 1, composer_thumbnails.max_tiles, composer_thumbnails.max_tiles + 1 }) |count| {
+        errdefer std.debug.print("held images={d}\n", .{count});
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        try held.settle();
+        var ctx = held.context();
+        for (0..count) |_| try held.self.input.addImage(image);
+        _ = try held.shown();
+        try imageOpened(&held.self, &ctx, count - 1);
+        try std.testing.expect((try rowWith(held, "Image")) != null);
+        try std.testing.expectEqual(@as(?usize, count - 1), held.self.viewing);
+    }
+}
+
 test "an opened draft image takes the viewer's keys, and a place left by removals elsewhere never reopens it" {
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     const held = try HeldFrontend.create();
     defer held.destroy();
     try held.settle();
     var ctx = held.context();
-    for (0..3) |_| held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+    for (0..3) |_| try held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
     try imageOpened(&held.self, &ctx, 1);
     // Right moves on and stops at the end; typing waits; backspace removes the shown image and shows the one before it.
     try held.keys("\x1b[C\x1b[Cx");
-    try std.testing.expectEqual(@as(?u8, 2), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, 2), held.self.viewing);
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
     try held.keys("\x7f");
     try std.testing.expectEqual(2, held.self.input.images().len);
-    try std.testing.expectEqual(@as(?u8, 1), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, 1), held.self.viewing);
     try held.keys("\x1b");
-    try std.testing.expectEqual(@as(?u8, null), held.self.viewing);
+    try std.testing.expectEqual(@as(?usize, null), held.self.viewing);
     try held.keys("y");
     try std.testing.expectEqualStrings("y", held.self.input.composition().bytes);
     // Removing the images from their tiles while a place is stored, then pasting again, leaves the viewer closed.
     held.self.viewing = 1;
     try imageRemoved(&held.self, &ctx, 1);
     try imageRemoved(&held.self, &ctx, 0);
-    for (0..2) |_| held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
-    try std.testing.expectEqual(@as(?u8, null), held.self.viewing);
+    for (0..2) |_| try held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+    try std.testing.expectEqual(@as(?usize, null), held.self.viewing);
     try held.keys("z");
     try std.testing.expectEqualStrings("yz", held.self.input.composition().bytes);
 }
