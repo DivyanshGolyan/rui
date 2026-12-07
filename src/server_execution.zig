@@ -3538,10 +3538,13 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
     if (comptime test_pause.enabled) run.shared.probes.reach(.host_shutdown_signalled, .{});
     var retained_cleanup_at = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     while (run.slots.occupied != 0) {
+        run.shared.lifecycle.resetDispatchWake();
         var made_progress = advanceBash(run, workspace);
         const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
         made_progress = advanceRetainedCleanup(run, now, &retained_cleanup_at) or made_progress;
-        if (!made_progress) _ = run.shared.io.sleep(.fromMilliseconds(100), .awake) catch {};
+        // A child exit or a group scan answer sets the dispatch wake, so a stopping Bash is not held
+        // for the whole wait.
+        if (!made_progress) awaitDispatchWake(run, 100);
     }
 }
 

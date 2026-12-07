@@ -159,7 +159,7 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
     try std.testing.expectEqual(@as(?bool, false), seen[1]);
 }
 
-test "a full scanner refuses until its answers are taken" {
+test "a full scanner refuses another check" {
     var event: std.Io.Event = .unset;
     var scanner: Scanner = .{ .io = std.testing.io, .wake = &event };
     for (0..capacity) |index| try std.testing.expect(scanner.ask(@intCast(index), .{ .pgid = 1, .leader = 1 }));
