@@ -1,0 +1,407 @@
+//! The Host's ready set: which Sessions have dispatch work, kept from the Sessions each commit touched instead of
+//! scanning every open agent. One per-Session read decides a Session's readiness; the full form over every
+//! Session with open work rebuilds the set when the touched record cannot be trusted.
+const std = @import("std");
+const rsql = @import("../rsql.zig");
+const change_ring = @import("../../change_ring.zig");
+const connection = @import("../../connection.zig");
+const connection_pause = @import("../../connection_pause.zig");
+const provider_route = @import("../../provider_route.zig");
+const ready_set = @import("../../ready_set.zig");
+const Bounded = @import("../../bounded.zig").Bounded;
+const session_id = @import("../../session_id.zig");
+const model_admission = @import("model_admission.zig");
+const action_domain = @import("action.zig");
+const rules = @import("../rules/rule.zig");
+const store_schema = @import("../schema.zig");
+
+fn columnsSql(comptime session: []const u8) []const u8 {
+    return "s.session_ref,s.provider," ++
+        model_admission.readyMessageSql(session) ++ " AS message," ++
+        model_admission.openTurnMessageSql(session) ++ " AS open_turn_message," ++
+        model_admission.readyContinuationSql(session) ++ " AS continuation," ++
+        action_domain.readyDeclineSql(session) ++ " AS declined," ++
+        action_domain.readyCallSql(session, .core) ++ " AS core," ++
+        action_domain.readyCallSql(session, .local) ++ " AS local," ++
+        action_domain.readyCallSql(session, .mcp) ++ " AS mcp," ++
+        action_domain.readyCallSql(session, .bash) ++ " AS bash," ++
+        model_admission.retryingSql(session) ++ " AS retrying," ++
+        model_admission.retryWaitingSql(session) ++ " AS retry_waiting";
+}
+
+const Row = struct {
+    session_ref: Bounded(session_id.bytes),
+    provider: connection.Name,
+    message: ?rsql.Positive,
+    open_turn_message: ?rsql.Positive,
+    continuation: ?rsql.Positive,
+    declined: ?rsql.Positive,
+    core: ?rsql.Positive,
+    local: ?rsql.Positive,
+    mcp: ?rsql.Positive,
+    bash: ?rsql.Positive,
+    retrying: bool,
+    retry_waiting: bool,
+};
+
+const session_readiness = rsql.Read(.{
+    .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = Row,
+    .cardinality = .optional,
+});
+
+/// Every Session that can have dispatch work: one with an open Turn, a queued input or an unresolved Action.
+const open_readiness = rsql.Read(.{
+    .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref IN (" ++
+        "SELECT session_ref FROM turn WHERE outcome_code IS NULL UNION " ++
+        "SELECT session_ref FROM session_admission WHERE turn_id IS NULL UNION " ++
+        "SELECT session_ref FROM action_operation WHERE resolution_code IS NULL)",
+    .Args = struct {},
+    .Row = Row,
+    .cardinality = .each,
+    .compound = true,
+});
+
+/// Whether any open Turn waits to retry its Operation, and whether one such retry is scheduled: what the survey read
+/// before the ready set answered it, kept for the test oracle.
+const retrying_attempt = rsql.Read(.{
+    .sql = "SELECT 1 AS retrying,EXISTS(SELECT 1 FROM model_operation waiting @index(model_operation_retry_due) " ++
+        "JOIN turn waiting_turn ON waiting_turn.operation_id=waiting.operation_id AND waiting_turn.outcome_code IS NULL " ++
+        "WHERE waiting.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0) AS waiting " ++
+        "FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
+        "WHERE active.outcome_code IS NULL AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL LIMIT 1",
+    .Args = struct {},
+    .Row = struct { retrying: u64, waiting: bool },
+    .cardinality = .optional,
+});
+
+/// Sessions owed a stop by a parent and not yet stopped: their work ended in a commit that touched only the parent.
+const owed_children = rsql.Read(.{
+    .sql = "SELECT child_ref FROM session_stop_owed WHERE settled=0",
+    .Args = struct {},
+    .Row = struct { child_ref: Bounded(session_id.bytes) },
+    .cardinality = .each,
+});
+
+pub const failures = .{
+    .{ session_readiness, error.TurnReadFailed },
+    .{ open_readiness, error.TurnReadFailed },
+};
+
+fn idOf(row: *const Row) ?change_ring.Id {
+    const bytes = row.session_ref.slice();
+    if (bytes.len != change_ring.id_bytes) return null;
+    return bytes[0..change_ring.id_bytes].*;
+}
+
+fn key(value: ?rsql.Positive) ?u64 {
+    return if (value) |positive| positive.get() else null;
+}
+
+fn call(value: ?rsql.Positive) ?ready_set.Action {
+    const packed_call = key(value) orelse return null;
+    return .{ .key = packed_call >> 1, .gone = packed_call & 1 == 1 };
+}
+
+fn bucketOf(served: *const provider_route.Served, name: []const u8) ?ready_set.Bucket {
+    for (served.items(), 0..) |entry, position| if (std.mem.eql(u8, entry.name.slice(), name)) return @intCast(position);
+    return null;
+}
+
+fn readinessOf(row: *const Row, served: *const provider_route.Served) ready_set.Readiness {
+    var out: ready_set.Readiness = .{
+        .provider = bucketOf(served, row.provider.slice()),
+        .message = key(row.message),
+        .open_turn_message = key(row.open_turn_message),
+        .continuation = key(row.continuation),
+        .declined = key(row.declined),
+        .retrying = row.retrying,
+        .retry_waiting = row.retry_waiting,
+    };
+    out.actions.set(.core, call(row.core));
+    out.actions.set(.local, call(row.local));
+    out.actions.set(.mcp, call(row.mcp));
+    out.actions.set(.bash, call(row.bash));
+    return out;
+}
+
+/// The providers model admission may send to now: served, routed and not paused.
+pub fn admitted(gate: connection_pause.Gate) ready_set.Providers {
+    var out: ready_set.Providers = .empty;
+    for (gate.served.items(), 0..) |entry, position| if (gate.admits(entry.name.slice())) out.set(position);
+    return out;
+}
+
+/// The lanes a call may start in now, from the loop's capacity.
+pub fn openLanes(capacity: action_domain.Capacity) ready_set.Lanes {
+    const work = capacity.workInput();
+    var out: ready_set.Lanes = .empty;
+    if (!work.hasCredit()) return out;
+    out.insert(.core);
+    out.insert(.local);
+    if (work.mcp_open) out.insert(.mcp);
+    if (work.bash_open) out.insert(.bash);
+    return out;
+}
+
+/// The ready set and the record of which commits it has applied.
+pub const Ready = struct {
+    set: ready_set.ReadySet = .empty,
+    /// The newest recorded generation whose touched Sessions the set has applied; null until a rebuild.
+    through: ?u64 = null,
+    reading: Reading = .{},
+    rebuilds: u64 = 0,
+
+    const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
+
+    /// Where reads queued with a survey or a commit's tail land, applied by `settle` once they ran.
+    const Reading = struct {
+        sessions: [scope_room]change_ring.Id = undefined,
+        rows: [scope_room]session_readiness.Result = undefined,
+        filling: Filling = undefined,
+    };
+
+    /// What a queue call read, handed back to `settle`: the first `len` Sessions of the read room, or every Session
+    /// with open work; `through` is the newest recorded generation the reads cover.
+    pub const Queued = union(enum) {
+        sessions: struct { len: usize, through: u64 },
+        everything: u64,
+    };
+
+    pub const scope_room = 256;
+
+    pub fn deinit(ready: *Ready) void {
+        ready.set.deinit(allocator);
+        ready.* = .{};
+    }
+
+    pub fn trusted(ready: *const Ready) bool {
+        return ready.through != null;
+    }
+
+    /// Forgets the set: the next survey rebuilds it from the Store.
+    pub fn distrust(ready: *Ready) void {
+        ready.through = null;
+    }
+
+    /// Queues what brings the set up to the newest commit `changes` recorded: a read of each Session recorded since
+    /// the set last applied, and of `touched` when a commit's tail reads its own Sessions. When those cannot be told
+    /// (the set is not trusted, the ring forgot, or they overflow the read room), a survey rebuilds the set and a
+    /// commit's tail forgets it, for the next survey to rebuild.
+    pub fn catchUp(ready: *Ready, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?Queued {
+        if (ready.scope(changes, touched)) |sessions| return ready.queue(reader, sessions, changes.newest);
+        if (touched != null) {
+            ready.distrust();
+            return null;
+        }
+        return ready.queueRebuild(reader, served, changes.newest);
+    }
+
+    fn scope(ready: *Ready, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
+        const since = ready.through orelse return null;
+        if (!changes.covers(since)) return null;
+        var sessions: model_admission.IdleScope.Collector = .{ .room = &ready.reading.sessions };
+        var newer = changes.newer(since);
+        while (newer.next()) |visit| if (!sessions.add(&visit.session)) return null;
+        if (touched) |commit| {
+            if (commit.everything) return null;
+            for (commit.entries[0..commit.count]) |*entry| if (!sessions.add(&entry.session)) return null;
+        }
+        return sessions.room[0..sessions.len];
+    }
+
+    fn queue(ready: *Ready, reader: anytype, scope_sessions: []const change_ring.Id, through: u64) Queued {
+        std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &ready.reading.sessions));
+        for (ready.reading.sessions[0..scope_sessions.len], ready.reading.rows[0..scope_sessions.len]) |*id, *row| reader.read(session_readiness, .{ .session = id }, row);
+        return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
+    }
+
+    /// Queues a read of one Session the set holds stale work for, to apply without moving `through`.
+    pub fn queueStale(ready: *Ready, reader: anytype, session: change_ring.Id) Queued {
+        ready.reading.sessions[0] = session;
+        return ready.queue(reader, ready.reading.sessions[0..1], ready.through.?);
+    }
+
+    /// The Session whose continuation admission should take next, by the providers `gate` admits, and whether an
+    /// open Turn waits to retry. Only meaningful while the set is trusted.
+    pub fn answers(ready: *const Ready, gate: connection_pause.Gate) Answers {
+        return .{
+            .continuation = if (ready.set.pickModel(.continuation, admitted(gate))) |pick| pick.session else null,
+            .retry = ready.set.retrying(),
+            .retry_waiting = ready.set.retryWaiting(),
+        };
+    }
+
+    pub const Answers = struct {
+        continuation: ?change_ring.Id,
+        retry: bool,
+        retry_waiting: bool,
+
+        pub fn kept(found_now: Answers) model_admission.Kept {
+            return .{ .continuation = found_now.continuation != null, .retry = found_now.retry, .retry_waiting = found_now.retry_waiting };
+        }
+    };
+
+    /// Queues a read of every Session with open work into an emptied set; `through` is the newest recorded generation it covers.
+    fn queueRebuild(ready: *Ready, reader: anytype, served: *const provider_route.Served, through: u64) Queued {
+        ready.set.clear();
+        ready.through = null;
+        ready.reading.filling = .{ .set = &ready.set, .served = served };
+        reader.readEach(open_readiness, .{}, std.math.maxInt(u64), &ready.reading.filling);
+        return .{ .everything = through };
+    }
+
+    /// Applies what the queued reads found, once they ran and any commit they rode with landed. A Session that has
+    /// no row any more leaves the set.
+    pub fn settle(ready: *Ready, queued: ?Queued, served: *const provider_route.Served) void {
+        const reading = &ready.reading;
+        switch (queued orelse return) {
+            .sessions => |read| {
+                for (reading.sessions[0..read.len], reading.rows[0..read.len]) |id, *row| {
+                    const readiness: ?ready_set.Readiness = if (row.*) |*found| readinessOf(found, served) else null;
+                    ready.set.apply(allocator, id, readiness) catch return ready.distrust();
+                }
+                ready.through = read.through;
+            },
+            .everything => |through| {
+                if (reading.filling.failed) return;
+                ready.through = through;
+                ready.rebuilds += 1;
+            },
+        }
+    }
+
+    const Filling = struct {
+        set: *ready_set.ReadySet,
+        served: *const provider_route.Served,
+        failed: bool = false,
+
+        pub fn visit(filling: *Filling, row: *const Row) bool {
+            const id = idOf(row) orelse return true;
+            filling.set.apply(allocator, id, readinessOf(row, filling.served)) catch {
+                filling.failed = true;
+                return false;
+            };
+            return true;
+        }
+    };
+};
+
+/// Test builds: a test's raw SQL between entries stands for a database team's hand edit, which no commit recorded and
+/// the ready set sees only when it is next rebuilt.
+pub const HandEdits = if (@import("builtin").is_test) struct {
+    /// The engine's change count when the Store last left an entry.
+    seen: i64 = 0,
+
+    pub fn left(edits: *HandEdits, total: i64) void {
+        edits.seen = total;
+    }
+
+    /// Forgets the set when rows changed since the Store last left an entry.
+    pub fn entering(edits: *const HandEdits, total: i64, ready: *Ready) void {
+        if (total != edits.seen) ready.distrust();
+    }
+} else struct {};
+
+/// Test oracle: a set rebuilt from the Store this round answers what the full survey statements answered, and the
+/// set kept from touched Sessions equals it, except that a Session owed a stop by its parent may keep work the
+/// parent's commit ended without touching it; admission drops that entry.
+pub const Oracle = if (@import("builtin").is_test) struct {
+    fresh: ready_set.ReadySet = .empty,
+    filling: Ready.Filling = undefined,
+    owed: Owed = .{},
+    continuation: model_admission.tool_continuation_selection.Result = null,
+    retry: retrying_attempt.Result = null,
+
+    const Owed = struct {
+        ids: [64]change_ring.Id = undefined,
+        len: usize = 0,
+
+        pub fn visit(owed: *Owed, row: *const owed_children.Row) bool {
+            const bytes = row.child_ref.slice();
+            if (bytes.len != change_ring.id_bytes or owed.len == owed.ids.len) return true;
+            owed.ids[owed.len] = bytes[0..change_ring.id_bytes].*;
+            owed.len += 1;
+            return true;
+        }
+    };
+
+    pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served) void {
+        oracle.filling = .{ .set = &oracle.fresh, .served = served };
+        reader.readEach(open_readiness, .{}, std.math.maxInt(u64), &oracle.filling);
+        reader.readEach(owed_children, .{}, std.math.maxInt(u64), &oracle.owed);
+        reader.read(model_admission.tool_continuation_selection, .{}, &oracle.continuation);
+        reader.read(retrying_attempt, .{}, &oracle.retry);
+    }
+
+    /// The survey's retry answer is what the full retry read finds.
+    fn expectRetry(oracle: *const Oracle, retry: bool, retry_waiting: bool) !void {
+        try std.testing.expectEqual(oracle.retry != null, retry);
+        try std.testing.expectEqual(if (oracle.retry) |found| found.waiting else false, retry_waiting);
+        try std.testing.expectEqual(oracle.fresh.retrying(), retry);
+    }
+
+    /// The full continuation selection agrees with the fresh set, and the survey's answer is the kept set's.
+    fn expectContinuation(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
+        const fresh = oracle.fresh.pickModel(.continuation, providers);
+        try std.testing.expectEqual(oracle.continuation != null, fresh != null);
+        if (oracle.continuation) |found| try std.testing.expectEqualSlices(u8, &found.session.ref, &fresh.?.session);
+        try std.testing.expectEqual(kept.pickModel(.continuation, providers) != null, answered);
+    }
+
+    fn expectKept(oracle: *const Oracle, kept: *const ready_set.ReadySet) !void {
+        try std.testing.expect(kept.matches(&oracle.fresh, oracle.owed.ids[0..oracle.owed.len]));
+    }
+
+    pub fn deinit(oracle: *Oracle) void {
+        oracle.fresh.deinit(Ready.allocator);
+    }
+
+    pub fn expect(oracle: *const Oracle, ready: *const Ready, survey: *const model_admission.DispatchSurvey, answered: model_admission.Kept, gate: connection_pause.Gate, paused: bool, capacity: action_domain.Capacity) !void {
+        const fresh = &oracle.fresh;
+        try std.testing.expect(!oracle.filling.failed);
+        const providers = admitted(gate);
+        try expectPick(fresh.pickModel(if (paused) .open_turn_message else .message, providers), if (survey.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
+        try oracle.expectContinuation(&ready.set, providers, answered.continuation);
+        const ready_call = survey.actions.selection.ready;
+        const picked = fresh.pickAction(openLanes(capacity));
+        try std.testing.expectEqual(ready_call != null, picked != null);
+        if (ready_call) |found| {
+            try std.testing.expectEqual(found.action_id.get(), picked.?.key);
+            try std.testing.expectEqualSlices(u8, &found.session.ref, &picked.?.session);
+            try std.testing.expectEqual(found.arguments_gone, picked.?.gone);
+        }
+        const declined = survey.actions.selection.declined;
+        try std.testing.expectEqual(declined != null, fresh.pickDeclined() != null);
+        if (declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined().?.key);
+        try oracle.expectRetry(answered.retry, answered.retry and answered.retry_waiting);
+        try oracle.expectKept(&ready.set);
+    }
+
+    /// The survey's answer alone, where its rows are not kept: what each kind's pick says there is work for.
+    pub fn expectWork(oracle: *const Oracle, ready: *const Ready, work: model_admission.DispatchWork, gate: connection_pause.Gate, paused: bool, capacity: action_domain.Capacity) !void {
+        const fresh = &oracle.fresh;
+        try std.testing.expect(!oracle.filling.failed);
+        const providers = admitted(gate);
+        try std.testing.expectEqual(work.message, fresh.pickModel(if (paused) .open_turn_message else .message, providers) != null);
+        try oracle.expectContinuation(&ready.set, providers, work.tool_continuation);
+        if (fresh.pickAction(openLanes(capacity))) |ready_call| {
+            const core = ready_call.gone or ready_call.lane == .core;
+            try std.testing.expectEqual(!core and ready_call.lane == .bash, work.bash);
+            try std.testing.expectEqual(!core and (ready_call.lane == .local or ready_call.lane == .mcp), work.mcp);
+            if (core) try std.testing.expect(work.core);
+        } else try std.testing.expect(!work.bash and !work.mcp);
+        if (fresh.pickDeclined() != null) try std.testing.expect(work.core);
+        try oracle.expectRetry(work.retry, work.retry_waiting);
+        try std.testing.expectEqual(work.retry_waiting, fresh.retrying() and fresh.retryWaiting());
+        try oracle.expectKept(&ready.set);
+    }
+
+    fn expectPick(pick: ?ready_set.Pick, expected: ?struct { change_ring.Id, u64 }) !void {
+        try std.testing.expectEqual(expected != null, pick != null);
+        const want = expected orelse return;
+        try std.testing.expectEqualSlices(u8, &want[0], &pick.?.session);
+        try std.testing.expectEqual(want[1], pick.?.key);
+    }
+} else struct {};

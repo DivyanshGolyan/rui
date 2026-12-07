@@ -38,24 +38,7 @@ const context_row = account_row + 1;
 const row_count = copy_row + 1;
 
 pub const SaveState = enum { idle, pending, saved, failed, unconfirmed };
-pub const Edit = union(enum) {
-    effort: ?catalog.ReasoningEffort,
-    permission: @FieldType(status.Session, "permission"),
-    tools: @import("configuration_admission.zig").ToolEdit,
-    model: []const u8,
-    label: []const u8,
-
-    pub fn copiedInto(self: Edit, buffer: []u8) error{ValueTooLong}!Edit {
-        switch (self) {
-            inline .label, .model => |text, tag| {
-                if (text.len > buffer.len) return error.ValueTooLong;
-                @memcpy(buffer[0..text.len], text);
-                return @unionInit(Edit, @tagName(tag), buffer[0..text.len]);
-            },
-            else => return self,
-        }
-    }
-};
+pub const Edit = @import("pending_command.zig").Edit;
 
 pub const DraftEdit = union(enum) {
     connection: connection.Name,
@@ -129,7 +112,8 @@ rename_bytes: [status.max_label_bytes]u8 = undefined,
 rename_editor: Editor = .initLocked(&.{}, .line_refusals_release),
 pasting: bool = false,
 
-pub fn clearUnconfirmed(self: *Self, original: @import("configure_outcome.zig").Original) void {
+pub fn clearUnconfirmed(self: *Self, resolved: @import("configure_outcome.zig").Resolved) void {
+    const original = resolved.original;
     for (&self.unconfirmed_keys, &self.failures) |*saved, *failure| {
         if (saved.*) |value| if (std.mem.eql(u8, &value.key, &original.key) and value.store.eql(original.store.slice())) {
             saved.* = null;
@@ -2055,7 +2039,7 @@ test "SUI-136 field notices clear only for the observed Configure key" {
     page.failures[2] = " · not confirmed · /requests";
     page.failures[0] = " · not confirmed · /requests";
     page.failures[1] = " · not confirmed · /requests";
-    page.clearUnconfirmed(original_a);
+    page.clearUnconfirmed(.{ .original = original_a, .accepted = false });
     try std.testing.expect(page.failures[0] == null and page.unconfirmed_keys[0] == null);
     try std.testing.expectEqual(b, page.unconfirmed_keys[1].?.key);
     try std.testing.expectEqualStrings(" · not confirmed · /requests", page.failures[1].?);

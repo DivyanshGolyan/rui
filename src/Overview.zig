@@ -2535,8 +2535,7 @@ fn upgradeValue(raw: *anyopaque) session_upgrade.Upgrade {
 
 fn conversationLine(raw: *anyopaque, can_stop: bool) SessionFrontend.Lender.Said {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const said = view.conversation(&self.state, self.opened, can_stop);
-    return .{ .notice = said.notice, .stoppable = said.stoppable, .stopping = said.stopping };
+    return view.conversation(&self.state, self.opened, can_stop);
 }
 
 fn departureText(self: *const Self, out: *std.Io.Writer) void {
@@ -4952,15 +4951,15 @@ test "Host recovery availability is independent of admission pause for the whole
         try std.testing.expectEqual(reachable, frontend.reader.thread != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};
-        frontend.input.queueCommand("/requests");
+        frontend.pending.queueCommand("/requests");
         frontend.pace.update(.hold);
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(reachable, frontend.inspection.running());
-        try std.testing.expectEqual(!reachable, frontend.input.queuedCommand() != null);
+        try std.testing.expectEqual(!reachable, frontend.pending.command() != null);
         frontend.reader.cancel();
         frontend.reader.join() catch {};
         frontend.inspection.busy = false;
-        _ = frontend.input.takeCommand();
+        _ = frontend.pending.takeCommand();
         frontend.app_consent.apply(.withdraw);
         frontend.app_input.permission = null;
         rig.screen.withdrawAction();
@@ -6161,14 +6160,14 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     const backend = overview.settingsBackend();
     for ([_]bool{ false, true }) |typed| for ([_]bool{ false, true }) |queued| for ([_]bool{ false, true }) |running| {
         if (!typed and !queued and !running) continue;
-        if (typed) frontend.info_edit = .{ .permission = .ask };
-        if (queued) frontend.input.queueCommand("/requests");
+        if (typed) try frontend.pending.queueEdit(.{ .permission = .ask });
+        if (queued) frontend.pending.queueCommand("/requests");
         frontend.inspection.busy = running;
         try std.testing.expectError(error.UpgradeUnavailable, backend.upgrade(backend.context));
         try std.testing.expect(!overview.state.upgrading());
-        if (typed) try std.testing.expectEqual(@as(@FieldType(@import("status_page.zig").Session, "permission"), .ask), frontend.info_edit.?.permission);
-        if (queued) try std.testing.expectEqualStrings("/requests", frontend.input.takeCommand().?);
-        frontend.info_edit = null;
+        if (typed) try std.testing.expectEqual(@as(@FieldType(@import("status_page.zig").Session, "permission"), .ask), frontend.pending.edit().?.permission);
+        if (queued) try std.testing.expectEqualStrings("/requests", frontend.pending.takeCommand().?);
+        _ = frontend.pending.takeEdit();
         frontend.inspection.busy = false;
     };
     try frontend.reader.start(std.testing.io, frontend, Worker.read);
@@ -9445,8 +9444,8 @@ const EmptySessionOwner = struct {
         defer shown.deinit();
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "gpt-5.5") != null);
         try std.testing.expect(try self.rig.press("\r") == null);
-        try std.testing.expect(self.frontend().info_edit != null);
-        try std.testing.expectEqualStrings("gpt-5.5", self.frontend().info_edit.?.model);
+        try std.testing.expect(self.frontend().pending.edit() != null);
+        try std.testing.expectEqualStrings("gpt-5.5", self.frontend().pending.edit().?.model);
         self.frontend().pace.update(.hold);
         try self.tick();
         try self.joinRead();
@@ -9461,7 +9460,7 @@ const EmptySessionOwner = struct {
         try std.testing.expect(self.frontend().app_info.standaloneField() == .effort);
         try std.testing.expect(self.frontend().app_info.panel.choice != null);
         try std.testing.expect(try self.rig.press("\x1b[A\r") == null);
-        try std.testing.expectEqual(@import("chat_info.zig").Edit{ .effort = .medium }, self.frontend().info_edit.?);
+        try std.testing.expectEqual(@import("chat_info.zig").Edit{ .effort = .medium }, self.frontend().pending.edit().?);
         self.frontend().pace.update(.hold);
         try self.tick();
         try self.joinRead();

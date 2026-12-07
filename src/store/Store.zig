@@ -40,6 +40,7 @@ const model_catalog = @import("../model_catalog.zig");
 const tool_record = @import("../tool_record.zig");
 const historical_domain = @import("domain/historical.zig");
 const model_admission_domain = @import("domain/model_admission.zig");
+const readiness_domain = @import("domain/readiness.zig");
 const model_settlement_domain = @import("domain/model_settlement.zig");
 const action_read_domain = @import("domain/action_read.zig");
 const reads_domain = @import("domain/reads.zig");
@@ -97,6 +98,9 @@ const SupersedingControl = action_domain.SupersedingControl;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
 const Syncer = @import("syncer.zig").Syncer;
+pub const Ticket = @import("syncer.zig").Ticket;
+/// Whether an effect waiting on a ticket may start, must wait, or never will.
+pub const TicketState = enum { durable, pending, lost };
 
 pub const Observed = command_reply.Observed;
 
@@ -208,7 +212,7 @@ pub const Store = struct {
         opening = &self.engine;
         self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
         const owned = @as(*OutOfLine, @fieldParentPtr("ring", changes));
-        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed });
+        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
         errdefer owned.syncer.stop();
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
@@ -506,6 +510,7 @@ pub const Store = struct {
         self.queue().closing();
         self.syncer().stop();
         const closed = self.engine.close();
+        self.identities().ready.deinit();
         destroyRing(self.changes);
         try closed;
         self.* = undefined;
@@ -566,13 +571,13 @@ pub const Store = struct {
         return owned.settled_generation.load(.acquire);
     }
 
-    /// The execution loop calls this before waiting. One settle covers the commits of the turn.
-    pub fn settleForLines(self: *Store) error{StoreFenced}!void {
+    /// The execution loop calls this before waiting. One sync covers the commits of the turn;
+    /// the loop does not wait for it, and lines hear the commits once it lands.
+    pub fn requestSyncForLines(self: *Store) error{StoreFenced}!void {
         const subscriber = self.commitSubscriber().load(.acquire) orelse return;
         const has_lines = subscriber.has_lines orelse return;
         if (!has_lines(subscriber.context) or self.settledGeneration() == self.commitGeneration()) return;
-        try self.queue().callHeld(settle, .{self});
-        self.queue().release();
+        _ = try self.durableTicket();
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
@@ -588,7 +593,7 @@ pub const Store = struct {
 
     /// Asks for every commit so far to become durable, and answers the ticket to wait on.
     /// Null when a sync failed; the Store is fenced then.
-    fn requestDurable(self: *Store) ?@import("syncer.zig").Ticket {
+    fn requestDurable(self: *Store) ?Ticket {
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
@@ -612,6 +617,12 @@ pub const Store = struct {
         self.unlockChanges();
         if (!moved) return;
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
+    }
+
+    /// A launch parked on a ticket learns from the dispatch wake that the helper thread landed or failed it.
+    fn landedWoken(context: *anyopaque) void {
+        const self: *Store = @ptrCast(@alignCast(context));
+        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
     fn landedFailed(context: *anyopaque, err: anyerror) void {
@@ -1116,7 +1127,7 @@ pub const Store = struct {
         out.* = .{ .full = .{ .token = null } };
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finish(Ordinary.none, command_domain.observeCommand(&access, key, &out.full.observation));
+        try entry.finishSessionRead(Ordinary.none, command_domain.observeCommand(&access, key, &out.full.observation));
         const observation = &out.full.observation;
         if (observation.status != .absent and session_id.valid(observation.target.slice())) {
             out.full.token = .{ .instance = self.instance, .generation = generation, .session = observation.target.slice()[0..session_id.bytes].* };
@@ -1132,7 +1143,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.result, command_domain.commandResult(&access, key));
+        return entry.finishSessionRead(Ordinary.result, command_domain.commandResult(&access, key));
     }
 
     pub fn inspectSession(self: *Store, session_ref: []const u8, out: *SessionObservation) !void {
@@ -1144,7 +1155,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, reads_domain.inspectSession(&access, session_ref, out));
+        return entry.finishSessionRead(Ordinary.none, reads_domain.inspectSession(&access, session_ref, out));
     }
 
     const ActivityAnswer = union(enum) {
@@ -1172,7 +1183,7 @@ pub const Store = struct {
         if (self.unchangedSessionHeld(activitySince(request), generation)) |token| return .{ .not_modified = token };
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finish(Ordinary.page, reads_domain.activityPage(&access, request, out));
+        try entry.finishSessionRead(Ordinary.page, reads_domain.activityPage(&access, request, out));
         if (request.direction == .forward and request.end == null and !out.more and
             out.work.work.state != .retrying and out.work.work.state != .pending) out.token = .{
             .instance = self.instance,
@@ -1226,7 +1237,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.page, reads_domain.searchActivity(&access, request, out));
+        return entry.finishSessionRead(Ordinary.page, reads_domain.searchActivity(&access, request, out));
     }
 
     pub fn openActivityBody(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
@@ -1239,7 +1250,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.activity_content, reads_domain.openActivityBody(&access, request));
+        return entry.finishSessionRead(Ordinary.activity_content, reads_domain.openActivityBody(&access, request));
     }
 
     /// A row's stored content; a model call's row has a tool set instead (`openActivityBody`) and none.
@@ -1264,7 +1275,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.content, reads_domain.activityTool(&access, request));
+        return entry.finishSessionRead(Ordinary.content, reads_domain.activityTool(&access, request));
     }
 
     pub fn failedResponseBinding(self: *Store, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
@@ -1321,6 +1332,8 @@ pub const Store = struct {
                         token.* = .{ .instance = self.instance, .generation = generation, .session = session_ref[0..session_id.bytes].* };
                         return false;
                     }
+                    // Damage in one Session's report is that Session's (#3221), as in `finishSessionRead`.
+                    if (err == error.CorruptStore) return error.SessionDamaged;
                 }
                 try entry.finishCapture(watched.failed, result);
                 return true;
@@ -1376,7 +1389,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.action_read, action_read_domain.actionRead(&access, request, out));
+        return entry.finishSessionRead(Ordinary.action_read, action_read_domain.actionRead(&access, request, out));
     }
 
     pub fn actionArguments(self: *Store, session_ref: []const u8, action_id: u64) !ContentReference {
@@ -1397,7 +1410,7 @@ pub const Store = struct {
         if (action_id == 0 or action_id > std.math.maxInt(i64)) return error.ActionNotFound;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.action_content, action_domain.actionContent(&access, session_ref, action_id, field));
+        return entry.finishSessionRead(Ordinary.action_content, action_domain.actionContent(&access, session_ref, action_id, field));
     }
 
     pub fn admitNextModelAttempt(self: *Store, faults: Faults) !?AttemptAdmission {
@@ -1457,13 +1470,8 @@ pub const Store = struct {
         const entry = try enter(self, .none);
         defer entry.release();
         const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
-        const first = admitModelAttemptOnce(&entry, admission_kind, .weighed, faults, starting, preparation);
-        const due = if (first) |_| false else |err| err == error.CompactionDue;
-        if (due and preparation.phase == .candidate) {
-            preparation.phase = .weighing;
-            return null;
-        }
-        const outcome = if (due) admitModelAttemptOnce(&entry, admission_kind, .over, faults, starting, preparation) else first;
+        const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation);
+        if (preparation.phase == .weighing) return null;
         return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, if (preparation.pending()) outcome else idleUnlessAdmitted(&entry, outcome)) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
@@ -1479,6 +1487,54 @@ pub const Store = struct {
         };
     }
 
+    /// Admits a continuation from the Session the ready set picks, while it is trusted, and every other kind from
+    /// the Store. A pick whose Session's work ended without a commit touching it (a parent's stop owed to it) is read
+    /// again, applied, and the next pick taken; a second miss in one call forgets the set and reads the Store.
+    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+        const store = entry.store;
+        const ready = &store.identities().ready;
+        var refreshed = false;
+        while (true) {
+            const picked: ?change_ring.Id = if (admission_kind == .tool_continuation and ready.trusted())
+                ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses())).continuation orelse {
+                    preparation.deinit();
+                    return null;
+                }
+            else
+                null;
+            var missed = false;
+            const first = admitModelAttemptOnce(entry, admission_kind, .weighed, faults, starting, preparation, if (picked) |*id| id else null, &missed);
+            const due = if (first) |_| false else |err| err == error.CompactionDue;
+            if (due and preparation.phase == .candidate) {
+                preparation.phase = .weighing;
+                return null;
+            }
+            const outcome = if (due) admitModelAttemptOnce(entry, admission_kind, .over, faults, starting, preparation, if (picked) |*id| id else null, &missed) else first;
+            const stale = picked orelse return outcome;
+            if (!missed) return outcome;
+            if (refreshed) {
+                ready.distrust();
+                continue;
+            }
+            try refreshStale(entry, stale);
+            refreshed = true;
+        }
+    }
+
+    /// Reads one Session's readiness again and applies it, without moving the record of applied commits.
+    fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {
+        const store = entry.store;
+        const ready = &store.identities().ready;
+        var access: ReadAccess = .open(entry);
+        defer access.deinit();
+        const queued = ready.queueStale(&access, session);
+        store_access.runNamed(&access, .{}, error.TurnReadFailed) catch |err| {
+            ready.distrust();
+            return err;
+        };
+        ready.settle(queued, store.servedSet());
+    }
+
     noinline fn idleUnlessAdmitted(entry: *const Entry, outcome: anytype) !?AttemptAdmission {
         if (try outcome) |selected| return selected;
         var checks: model_admission_domain.CheckIdle = .{};
@@ -1486,7 +1542,7 @@ pub const Store = struct {
         return null;
     }
 
-    noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
         const Admit = model_admission_domain.AdmitModel;
         var admission: Admit = .{ .input = .{
             .entry = entry,
@@ -1496,7 +1552,9 @@ pub const Store = struct {
             .faults = faults,
             .start = starting,
             .scratch = entry.store.reportScratch(Admit.Scratch),
+            .picked = picked,
         } };
+        defer missed.* = admission.missed;
         return transition.run(entry, Admit, &admission, faults);
     }
 
@@ -1588,24 +1646,25 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null });
         defer self.queue().release();
         try handoff(context);
     }
 
-    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding });
+    /// With a ticket, launches an Action whose commits that ticket made durable; without one, syncs first.
+    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, context: anytype, comptime handoff: anytype) !void {
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket });
         defer self.queue().release();
         try handoff(context, watch);
     }
 
-    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding) !attempt.MessageCutoff {
+    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding));
-        try self.settle();
+        if (ticket == null or !self.durable(ticket.?)) try self.settle();
         return watch;
     }
 
@@ -1835,9 +1894,43 @@ pub const Store = struct {
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
         var through: u64 = undefined;
-        const surveyed = try entry.finish(Ordinary.none, model_admission_domain.dispatchWork(&access, paused, capacity, self.idleScope(&through)));
+        const ready = &self.identities().ready;
+        const queued = self.catchUpReady(&access, false);
+        var oracle: readiness_domain.Oracle = .{};
+        defer if (@import("builtin").is_test) oracle.deinit();
+        if (@import("builtin").is_test) oracle.queue(&access, self.servedSet());
+        var reads: model_admission_domain.DispatchSurvey = .{};
+        reads.queue(&access, paused, capacity, self.idleScope(&through));
+        const surveyed = entry.finish(Ordinary.none, self.concludeSurvey(&access, &reads, queued)) catch |err| {
+            ready.distrust();
+            return err;
+        };
         if (surveyed.clean) self.identities().idle_checked = through;
+        if (@import("builtin").is_test) if (ready.trusted())
+            oracle.expectWork(ready, surveyed.work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
         return surveyed.work;
+    }
+
+    /// Runs a survey's reads, applies its ready reads, and answers what it found.
+    fn concludeSurvey(self: *Store, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: ?readiness_domain.Ready.Queued) !model_admission_domain.Surveyed {
+        try model_admission_domain.DispatchSurvey.run(access);
+        self.identities().ready.settle(queued, self.servedSet());
+        return survey.conclude(access, self.readyKept());
+    }
+
+    /// What the ready set answers for a survey, or `unknown` while it is not trusted, so admission reads the Store.
+    fn readyKept(self: *Store) model_admission_domain.Kept {
+        const ready = &self.identities().ready;
+        if (!ready.trusted()) return .unknown;
+        return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses())).kept();
+    }
+
+    /// Queues what brings the ready set up to the newest recorded commit, with this commit's touched Sessions when
+    /// `touching` (a commit's tail).
+    fn catchUpReady(self: *Store, reader: anytype, touching: bool) ?readiness_domain.Ready.Queued {
+        self.lockChanges();
+        defer self.unlockChanges();
+        return self.identities().ready.catchUp(reader, self.servedSet(), self.changes, if (touching) &self.touched else null);
     }
 
     /// The open Turns a survey's idle check reads: those of the Sessions recorded since the last clean check, and the
@@ -2057,7 +2150,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.public_parts, @import("domain/public_parts.zig").step(&access, reader));
+        return entry.finishSessionRead(Ordinary.public_parts, @import("domain/public_parts.zig").step(&access, reader));
     }
 
     pub fn openPublicPart(self: *Store, session: []const u8, owner: @import("../content_value.zig").Owner, part: u32, start: u64) !ContentLocation {
@@ -2069,7 +2162,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.public_part, @import("domain/public_parts.zig").openPart(&access, session, owner, part, start));
+        return entry.finishSessionRead(Ordinary.public_part, @import("domain/public_parts.zig").openPart(&access, session, owner, part, start));
     }
 
     pub fn modelOperationKind(self: *Store, binding: AttemptBinding) !ModelOperationKind {
@@ -2105,22 +2198,46 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, model_settlement_domain.operationSupersededByControl(&access, binding));
     }
 
+    /// Launches a model request whose commits `ticket` made durable. Later commits need not be:
+    /// validation reads them only for what stops the launch.
     pub fn withDispatchHandoff(
         self: *Store,
         binding: AttemptBinding,
+        ticket: Ticket,
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        try self.queue().callHeld(withDispatchHandoffHeld, .{ self, binding });
+        try self.queue().callHeld(withDispatchHandoffHeld, .{ self, binding, ticket });
         defer self.queue().release();
         try handoff(context);
     }
 
-    fn withDispatchHandoffHeld(self: *Store, binding: AttemptBinding) !void {
+    fn withDispatchHandoffHeld(self: *Store, binding: AttemptBinding, ticket: Ticket) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
-        try self.settle();
+        if (!self.durable(ticket)) try self.settle();
+    }
+
+    /// Asks for every commit so far to become durable. An effect built from those commits
+    /// starts once `durable(ticket)`; the execution loop is woken when a ticket lands.
+    pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
+        return self.queue().run(durableTicketHeld, .{self});
+    }
+
+    fn durableTicketHeld(self: *Store) error{StoreFenced}!Ticket {
+        if (self.isFenced()) return error.StoreFenced;
+        return self.requestDurable() orelse error.StoreFenced;
+    }
+
+    pub fn durable(self: *Store, ticket: Ticket) bool {
+        return self.syncer().durable(ticket);
+    }
+
+    /// A fenced Store lands no more tickets.
+    pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
+        if (self.durable(ticket)) return .durable;
+        return if (self.isFenced()) .lost else .pending;
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {
@@ -2533,6 +2650,25 @@ pub const Entry = struct {
         };
     }
 
+    /// Ends a read of one Session. Damage it finds is that Session's (#3221): the read answers SessionDamaged
+    /// and leaves the Store unfenced, so every other Session goes on. Writes still fence on CorruptStore.
+    pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
+        const Result = @TypeOf(result);
+        const names = @typeInfo(@typeInfo(Result).error_union.error_set).error_set.error_names;
+        const damage = comptime if (names) |listed| for (listed) |name| {
+            if (std.mem.eql(u8, name, "CorruptStore")) break true;
+        } else false else true;
+        if (result) |value| return value else |err| {
+            if (damage and err == error.CorruptStore) return error.SessionDamaged;
+            return self.finish(Expected, @as(Result, err));
+        }
+    }
+
+    fn SessionRead(comptime Result: type) type {
+        const info = @typeInfo(Result).error_union;
+        return (info.error_set || error{SessionDamaged})!info.payload;
+    }
+
     fn finishCapture(self: Entry, ordinary: bool, result: anytype) @TypeOf(result) {
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
@@ -2554,6 +2690,7 @@ pub const Entry = struct {
             store.recordCommit(generation, &store.touched);
         }
         self.trace.mark(.complete);
+        if (@import("builtin").is_test) store.identities().hand_edits.left(store.engine.totalChanges());
         if (@import("builtin").is_test) if (self.borrowed) store.queue().giveBack();
     }
 
@@ -2584,6 +2721,7 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
     } else std.debug.assert(self.queue().owned());
     self.touched = .{};
     if (@import("builtin").is_test) clearTouchOracleForTesting(self);
+    if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
     const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
@@ -2685,19 +2823,32 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     var survey: model_admission_domain.DispatchSurvey = .{};
     var through: u64 = undefined;
     if (surveyed) survey.queue(&reads, kept.asked == .paused, kept.capacity, self.idleScope(&through));
+    const ready = &self.identities().ready;
+    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
+    var oracle: readiness_domain.Oracle = .{};
+    defer if (@import("builtin").is_test) oracle.deinit();
+    if (@import("builtin").is_test) if (surveyed and ready.trusted()) oracle.queue(&reads, self.servedSet());
     if (reads.failure != null) {
+        ready.distrust();
         self.engine.dropTail();
         return writer.passCommit(null);
     }
     writer.passCommit(reads.asTail());
-    if (writer.failure != null) return;
+    if (writer.failure != null) return ready.distrust();
     if (reads.failure) |err| {
+        ready.distrust();
         @as(anyerror!void, fence(self, err)) catch {};
         return;
     }
     if (follow) |after| after.followed();
     if (!surveyed) return;
-    const work = survey.work() catch |err| {
+    if (ready.trusted()) ready.settle(queued, self.servedSet());
+    const answered = self.readyKept();
+    if (ready.trusted()) {
+        if (@import("builtin").is_test)
+            oracle.expect(ready, &survey, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.asked == .paused, kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+    }
+    const work = survey.work(answered) catch |err| {
         @as(anyerror!void, fence(self, err)) catch {};
         return;
     };
@@ -2912,6 +3063,8 @@ const HostValues = struct {
     idle_checked: ?u64 = null,
     /// Room for the Sessions an idle check reads; more than this many changed Sessions fall back to every open Turn.
     idle_sessions: [256]change_ring.Id = undefined,
+    ready: readiness_domain.Ready = .{},
+    hand_edits: readiness_domain.HandEdits = .{},
 };
 
 const Survey = packed struct(u16) {

@@ -1928,10 +1928,10 @@ noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.I
         try name.set(tool.name);
         return name;
     };
-    if (facts.tool) |*tool| if (tool.runner() == .mcp) {
+    if (facts.tool) |*tool| if (tool.runner().takesForeignArguments()) {
         var fallback: tool_record.Description = .{ .len = 0 };
         try fallback.set(tool.name);
-        if (facts.invalid_mcp_arguments) return fallback;
+        if (facts.invalid_json_arguments) return fallback;
         var source: output_format.JsonStringSource = .{
             .encoded = .{ .io = io, .file = file, .position = arguments.start, .end = try arguments.end() },
         };

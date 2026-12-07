@@ -130,18 +130,67 @@ const runnable_selection = RunnableSelection(runnable_eligibility_sql);
 const open_turn_selection = RunnableSelection(queued_input_sql ++ " AND " ++ open_turn_takes_input_sql);
 pub const runnable_selection_sql = runnable_selection.sql;
 
+/// The oldest message the Session `session` would admit, by any provider gate: its key in the ready set.
+pub fn readyMessageSql(comptime session: []const u8) []const u8 {
+    return oldestInputSql(session, runnable_eligibility_sql);
+}
+
+/// The same, among messages an open Turn takes, which admission may take while Turns are paused.
+pub fn openTurnMessageSql(comptime session: []const u8) []const u8 {
+    return oldestInputSql(session, queued_input_sql ++ " AND " ++ open_turn_takes_input_sql);
+}
+
+fn oldestInputSql(comptime session: []const u8, comptime eligibility: []const u8) []const u8 {
+    return "(SELECT min(m.admission_id) FROM session_admission m WHERE m.session_ref=" ++ session ++ " AND NOT " ++
+        history_import_domain.importingSql(session) ++ " AND " ++ eligibility ++ ")";
+}
+
+/// The Session's open Turn that continues after its tool results, keyed by its Operation as the selection orders it.
+pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
+    return "(SELECT min(active.operation_id) FROM turn active WHERE active.session_ref=" ++ session ++ " AND " ++ continuation_ready_sql ++
+        " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
+}
+
+const continuation_ready_sql = "active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id" ++
+    " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
+    " AND NOT EXISTS(SELECT 1 FROM session_admission m " ++
+    "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
+
+/// Whether the Session's open Turn waits to retry its current Operation, and whether that retry is scheduled.
+pub fn retryingSql(comptime session: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
+        "WHERE active.session_ref=" ++ session ++ " AND active.outcome_code IS NULL AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL)";
+}
+
+pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM turn waiting_turn JOIN model_operation waiting ON waiting.operation_id=waiting_turn.operation_id " ++
+        "WHERE waiting_turn.session_ref=" ++ session ++ " AND waiting_turn.outcome_code IS NULL AND waiting.resolution_code IS NULL AND " ++
+        rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0)";
+}
+
+fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []const u8 {
+    return "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,0 AS selected,0 AS session_retry,0 AS skills,active.turn_id " ++
+        "FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref " ++
+        "WHERE " ++ where ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1";
+}
+
+/// The oldest continuation of every Session: the admission path when the ready set is not trusted.
 pub const tool_continuation_selection = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,0 AS selected,0 AS session_retry,0 AS skills,active.turn_id " ++
-        "FROM turn active @index(turn_tool_continuation) JOIN session s ON s.session_ref=active.session_ref " ++
-        "WHERE active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id AND " ++ admitsSql("active.session_ref", "s.provider") ++
-        " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
-        " AND NOT EXISTS(SELECT 1 FROM session_admission m " ++
-        "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++
-        ") ORDER BY active.operation_id LIMIT 1",
+    .sql = toolContinuationSql("turn active @index(turn_tool_continuation)", ""),
     .Args = struct {},
     .Row = Selection,
     .cardinality = .optional,
 });
+
+/// The continuation of the Session the ready set picked, if it is still ready.
+const tool_continuation_selection_in = rsql.Read(.{
+    .sql = toolContinuationSql("turn active", "active.session_ref=?1 AND "),
+    .Args = PickedSession,
+    .Row = Selection,
+    .cardinality = .optional,
+});
+
+const PickedSession = struct { session: []const u8 };
 
 // Rows per read; AdmitRetry reads further pages until it has scanned one row more than the calls the Host may run.
 pub const retry_admission_page_rows: usize = 101;
@@ -612,21 +661,22 @@ const SelectedRow = struct {
     usage_base_host: bool,
 };
 
-fn SelectedContext(comptime candidate_sql: []const u8) type {
+fn SelectedContext(comptime candidate_sql: []const u8, comptime Args: type) type {
     return rsql.Read(.{
         .sql = "WITH admission_selection AS (" ++ candidate_sql ++ ")," ++
             contextCtesSql("SELECT s.session_ref,s.next_position AS boundary,s.provider,s.model,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec FROM session s JOIN admission_selection chosen ON chosen.session_ref=s.session_ref") ++
             " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++ context_columns_sql ++
             " FROM context_session context CROSS JOIN measured JOIN session s ON s.session_ref=context.session_ref" ++ factsJoinsSql("context.session_ref"),
-        .Args = struct {},
+        .Args = Args,
         .Row = SelectedRow,
         .cardinality = .optional,
     });
 }
-const selected_context = SelectedContext(runnableCandidateSql(runnable_eligibility_sql));
+const selected_context = SelectedContext(runnableCandidateSql(runnable_eligibility_sql), struct {});
 pub const selected_context_sql = selected_context.sql;
-const open_turn_context = SelectedContext(runnableCandidateSql(queued_input_sql ++ " AND " ++ open_turn_takes_input_sql));
-const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql);
+const open_turn_context = SelectedContext(runnableCandidateSql(queued_input_sql ++ " AND " ++ open_turn_takes_input_sql), struct {});
+const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql, struct {});
+const tool_continuation_context_in = SelectedContext(tool_continuation_selection_in.made_from.sql, PickedSession);
 
 const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM session_admission m @index(session_admission_session_pending) " ++
     "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>coalesce(" ++ rules.render(@import("command.zig").newestStopCutoff(rules.of("?1", .{}))) ++ ",0) ORDER BY m.admission_id LIMIT 1) ";
@@ -1205,19 +1255,25 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     return .{ .binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
 
-fn queueSelection(reader: anytype, kind: ModelAdmissionKind, found: *runnable_selection.Result) void {
+fn queueSelection(reader: anytype, kind: ModelAdmissionKind, picked: ?*const change_ring.Id, found: *runnable_selection.Result) void {
     switch (kind) {
         .message => reader.read(runnable_selection, .{}, found),
         .open_turn_message => reader.read(open_turn_selection, .{}, found),
-        .tool_continuation => reader.read(tool_continuation_selection, .{}, found),
+        .tool_continuation => if (picked) |session|
+            reader.read(tool_continuation_selection_in, .{ .session = session }, found)
+        else
+            reader.read(tool_continuation_selection, .{}, found),
     }
 }
 
-fn queueSelectedContext(reader: anytype, kind: ModelAdmissionKind, row: *SelectedRow, found: *store_access.Found) void {
+fn queueSelectedContext(reader: anytype, kind: ModelAdmissionKind, picked: ?*const change_ring.Id, row: *SelectedRow, found: *store_access.Found) void {
     switch (kind) {
         .message => reader.readInto(selected_context, .{}, row, found),
         .open_turn_message => reader.readInto(open_turn_context, .{}, row, found),
-        .tool_continuation => reader.readInto(tool_continuation_context, .{}, row, found),
+        .tool_continuation => if (picked) |session|
+            reader.readInto(tool_continuation_context_in, .{ .session = session }, row, found)
+        else
+            reader.readInto(tool_continuation_context, .{}, row, found),
     }
 }
 
@@ -1306,6 +1362,7 @@ pub const AdmitModel = struct {
             .{ selected_context, error.SessionReadFailed },
             .{ open_turn_context, error.SessionReadFailed },
             .{ tool_continuation_context, error.SessionReadFailed },
+            .{ tool_continuation_context_in, error.SessionReadFailed },
         } },
         .floor_facts = .{ .branch, error.CorruptStore },
         .floor_page = .{ .paged, error.CorruptStore },
@@ -1326,6 +1383,8 @@ pub const AdmitModel = struct {
         faults: Faults,
         start: ?Starting,
         scratch: *Scratch,
+        /// The Session the ready set picked for a continuation; null reads every Session's.
+        picked: ?*const change_ring.Id = null,
     };
     pub const Result = ?AttemptAdmission;
     pub const Ordinary = store_core.Ordinary.none;
@@ -1356,6 +1415,8 @@ pub const AdmitModel = struct {
     offer: u64 = 0,
     binding: AttemptBinding = undefined,
     opened: bool = false,
+    /// The selection found nothing: a picked Session's readiness was stale.
+    missed: bool = false,
 
     const Admitting = struct {
         session: rsql.SessionHead,
@@ -1377,8 +1438,8 @@ pub const AdmitModel = struct {
     pub fn step(t: *AdmitModel, r: *transition.Round(AdmitModel), ran: ?rounds.At) !transition.Next(AdmitModel) {
         const at = ran orelse {
             t.input.scratch.read = .{ .facts = undefined };
-            queueSelection(r, t.input.kind, &t.found);
-            queueSelectedContext(r, t.input.kind, &t.input.scratch.read.facts, &t.facts_found);
+            queueSelection(r, t.input.kind, t.input.picked, &t.found);
+            queueSelectedContext(r, t.input.kind, t.input.picked, &t.input.scratch.read.facts, &t.facts_found);
             return .{ .round = .select };
         };
         switch (at) {
@@ -1413,6 +1474,9 @@ pub const AdmitModel = struct {
 
     fn decide(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
         const selection = if (t.found) |*value| value else {
+            t.missed = true;
+            // A picked Session's miss is the set's stale entry, not an empty Store: the next pick may use what is prepared.
+            if (t.input.picked != null) return .{ .done = null };
             t.input.preparation.deinit();
             return .{ .done = null };
         };
@@ -1604,70 +1668,70 @@ pub const DispatchWork = struct {
     pub const unknown: DispatchWork = .{ .core = true, .mcp = true, .bash = true, .message = true, .tool_continuation = true, .retry = true, .retry_waiting = true };
 };
 
+/// What the ready set answers for a survey: whether a continuation is ready, whether an open Turn waits to retry
+/// its Operation, and whether one such retry is scheduled.
+pub const Kept = struct {
+    continuation: bool,
+    retry: bool,
+    retry_waiting: bool,
+
+    /// While the set is not trusted: admission then reads the Store.
+    pub const unknown: Kept = .{ .continuation = true, .retry = true, .retry_waiting = true };
+};
+
 pub const DispatchSurvey = struct {
     actions: action_domain.WorkProbe = .{},
     message: runnable_selection.Result = undefined,
-    continuation: runnable_selection.Result = undefined,
     idle: IdleChecks = .{},
-    retry: retrying_attempt.Result = undefined,
 
     pub const named = .{.{ blocked_operation, error.CallReadFailed }};
 
     pub fn queue(survey: *DispatchSurvey, reader: anytype, paused: bool, capacity: action_domain.Capacity, scope: IdleScope) void {
         survey.actions.queue(reader, capacity);
-        queueSelection(reader, if (paused) .open_turn_message else .message, &survey.message);
-        queueSelection(reader, .tool_continuation, &survey.continuation);
+        queueSelection(reader, if (paused) .open_turn_message else .message, null, &survey.message);
         survey.idle.queue(reader, scope);
-        reader.read(retrying_attempt, .{}, &survey.retry);
     }
 
-    fn unsettled(survey: *DispatchSurvey) error{CorruptStore}!bool {
+    /// `kept` is what the ready set answers; the survey reads none of it itself.
+    fn unsettled(survey: *DispatchSurvey, kept: Kept) error{CorruptStore}!bool {
         try survey.idle.finish();
-        if (survey.message != null and survey.continuation != null) return false;
+        if (survey.message != null and kept.continuation) return false;
         return !try survey.idle.settled();
     }
 
-    pub fn work(survey: *DispatchSurvey) error{CorruptStore}!?DispatchWork {
-        if (try survey.unsettled()) return null;
-        return survey.found();
+    pub fn work(survey: *DispatchSurvey, kept: Kept) error{CorruptStore}!?DispatchWork {
+        if (try survey.unsettled(kept)) return null;
+        return survey.found(kept);
     }
 
-    fn found(survey: *const DispatchSurvey) DispatchWork {
+    /// Runs the queued reads.
+    pub fn run(reader: anytype) !void {
+        try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
+    }
+
+    /// The work the survey found once its reads ran, validating every blocked tool call when its whole idle check
+    /// was unsettled.
+    pub fn conclude(survey: *DispatchSurvey, reader: anytype, kept: Kept) !Surveyed {
+        const whole_validated = try survey.unsettled(kept) and survey.idle.scope == .all;
+        if (whole_validated) try validateBlockedToolCalls(reader, &survey.idle.scope);
+        return .{ .work = survey.found(kept), .clean = survey.idle.clean(whole_validated) };
+    }
+
+    fn found(survey: *const DispatchSurvey, kept: Kept) DispatchWork {
         return .{
             .core = survey.actions.core(),
             .mcp = survey.actions.mcp(),
             .bash = survey.actions.bash(),
             .message = survey.message != null,
-            .tool_continuation = survey.continuation != null,
-            .retry = survey.retry != null,
-            .retry_waiting = if (survey.retry) |retry| retry.waiting else false,
+            .tool_continuation = kept.continuation,
+            .retry = kept.retry,
+            .retry_waiting = kept.retry and kept.retry_waiting,
         };
     }
 };
 
 /// The work a survey found, and whether its idle check read its whole scope clean.
 pub const Surveyed = struct { work: DispatchWork, clean: bool };
-
-pub fn dispatchWork(reader: anytype, paused: bool, capacity: action_domain.Capacity, scope: IdleScope) !Surveyed {
-    var survey: DispatchSurvey = .{};
-    survey.queue(reader, paused, capacity, scope);
-    try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
-    const unsettled = try survey.unsettled();
-    const whole_validated = unsettled and survey.idle.scope == .all;
-    if (whole_validated) try validateBlockedToolCalls(reader, &survey.idle.scope);
-    return .{ .work = survey.found(), .clean = survey.idle.clean(whole_validated) };
-}
-
-const retrying_attempt = rsql.Read(.{
-    .sql = "SELECT 1 AS retrying,EXISTS(SELECT 1 FROM model_operation waiting @index(model_operation_retry_due) " ++
-        "JOIN turn waiting_turn ON waiting_turn.operation_id=waiting.operation_id AND waiting_turn.outcome_code IS NULL " ++
-        "WHERE waiting.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0) AS waiting " ++
-        "FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
-        "WHERE active.outcome_code IS NULL AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL LIMIT 1",
-    .Args = struct {},
-    .Row = struct { retrying: u64, waiting: bool },
-    .cardinality = .optional,
-});
 
 const due_retries = rsql.Read(.{
     .sql = retry_admission_select_text,
