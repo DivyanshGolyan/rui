@@ -162,29 +162,29 @@ test "requirement uses simultaneous owner populations rather than summing exclus
     const linux = try calculate(3, 2, 32, 10, 2, .requests, false, .linux);
     try std.testing.expectEqual(@as(usize, 3), linux.inherited);
     try std.testing.expectEqual(@as(usize, 8), linux.fixed_host);
-    try std.testing.expectEqual(@as(usize, 62), linux.clients);
+    try std.testing.expectEqual(@as(usize, 72), linux.clients);
     try std.testing.expectEqual(@as(usize, 15), linux.execution);
     try std.testing.expectEqual(@as(usize, 0), linux.authentication);
     try std.testing.expectEqual(@as(usize, 2), linux.self_wake);
     try std.testing.expectEqual(@as(usize, 32), linux.lines);
-    try std.testing.expectEqual(@as(usize, 122), linux.total);
+    try std.testing.expectEqual(@as(usize, 132), linux.total);
 
     const managed = try calculate(3, 2, 32, 10, 2, .requests, true, .linux);
     try std.testing.expectEqual(@as(usize, 6), managed.authentication);
-    try std.testing.expectEqual(@as(usize, 128), managed.total);
+    try std.testing.expectEqual(@as(usize, 138), managed.total);
 
     const listing = try calculate(3, 2, 32, 10, 2, .requests_and_model_list, false, .linux);
     try std.testing.expectEqual(@as(usize, 9), listing.fixed_host);
-    try std.testing.expectEqual(@as(usize, 123), listing.total);
+    try std.testing.expectEqual(@as(usize, 133), listing.total);
 
     const without_transport = try calculate(3, 2, 32, 10, 2, .none, false, .linux);
     try std.testing.expectEqual(@as(usize, 7), without_transport.fixed_host);
-    try std.testing.expectEqual(@as(usize, 121), without_transport.total);
+    try std.testing.expectEqual(@as(usize, 131), without_transport.total);
 
     const macos = try calculate(3, 2, 32, 10, 2, .requests, true, .macos);
     try std.testing.expectEqual(@as(usize, 9), macos.fixed_host);
     try std.testing.expectEqual(@as(usize, 7), macos.authentication);
-    try std.testing.expectEqual(@as(usize, 130), macos.total);
+    try std.testing.expectEqual(@as(usize, 140), macos.total);
 }
 
 test "reserve is the same for every call count at least one" {
@@ -257,7 +257,7 @@ test "catalog discovery reserves its sockets beyond model capacity" {
 
 test "default managed Host budgets all creating-Message contents at a typical Linux limit" {
     const requirement = try calculate(3, 100, 32, 100, 3, .{ .listings = 0 }, true, .linux);
-    try std.testing.expectEqual(@as(usize, 1160), requirement.total);
+    try std.testing.expectEqual(@as(usize, 1260), requirement.total);
     const reserve = requirement.total - try callDescriptors(100);
-    try std.testing.expectEqual(@as(usize, 72), try fitCalls(reserve, 1024));
+    try std.testing.expectEqual(@as(usize, 52), try fitCalls(reserve, 1024));
 }
