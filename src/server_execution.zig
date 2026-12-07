@@ -3147,7 +3147,7 @@ fn launchPreparedRequest(
 
 /// Launches each request whose commits are now durable; the rest keep waiting while the loop serves others.
 fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
-    var launched = false;
+    var moved = false;
     var walk = run.slots.each(.provider);
     while (walk.next()) |slot| {
         const ticket = slot.provider.awaiting_sync;
@@ -3155,7 +3155,7 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
         const next = parkedLaunch(run, ticket, "dispatch handoff");
         if (next == .wait) continue;
         slot.provider.awaiting_sync = 0;
-        launched = true;
+        moved = true;
         if (next == .launch) {
             handOffRequest(run, reactor.?, slot, ticket);
         } else {
@@ -3163,7 +3163,7 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
             finishCustodyNow(run, slot);
         }
     }
-    return launched;
+    return moved;
 }
 
 fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) void {
