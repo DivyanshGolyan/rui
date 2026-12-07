@@ -125,7 +125,7 @@ filtered runs retain ReleaseSafe, and filtered reproduction includes DWARF.
 The ReleaseSafe product actors still run the native process and release suites.
 Stack trace/codegen probes, logic tests and the deadline witness keep their
 existing modes and symbols.
-Each Mac root reserves 3 GiB in Zig's scheduler. The existing separate macOS
+The existing separate macOS
 unit producer and all PR/stable/qualification target names remain unchanged.
 Artifact receipts validate both independently named executables.
 
