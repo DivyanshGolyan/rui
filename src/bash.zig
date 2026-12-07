@@ -91,6 +91,8 @@ extern fn rui_bash_groups_alone(pgids: [*]const c_int, leaders: [*]const c_int, 
 /// Group checks one loop pass hands to a single `groupsAlone` call.
 pub const group_check_batch = 64;
 
+pub const GroupCheckState = enum { none, owed, asked };
+
 pub const GroupCheck = struct {
     pgid: std.process.Child.Id,
     leader: std.process.Child.Id,
@@ -499,9 +501,10 @@ pub const Execution = struct {
     read_fault_used: bool = false,
     service_fault_used: bool = false,
     reported_cutoff: bool = false,
-    /// Set when observeLeader sees an exited leader whose group still needs a check. The next
-    /// pass answers it with `answerGroupCheck`, and reapLeader waits for that answer.
-    group_check_owed: bool = false,
+    /// `owed` once observeLeader sees an exited leader whose group still needs a check; `asked`
+    /// once the check is handed to a scanner on another thread. reapLeader waits for the answer
+    /// (`answerGroupCheck`), so the unreaped leader keeps the group id from being reused meanwhile.
+    group_check: GroupCheckState = .none,
     stdin_capture: ?OwnedFile = null,
     /// The Session the command runs for, whose AGENTS.md captures its places extend.
     session: protocol.Bounded(protocol.max_session_bytes) = .{},
@@ -581,8 +584,8 @@ pub const Execution = struct {
             self.requestInfrastructureShutdown(now);
         }
         var made_progress = false;
-        // A check still owed here was not answered by a pass's shared batch (a caller that services
-        // this Execution alone), so it answers its own and never waits on someone else to reap.
+        // A check still owed here was neither asked of a scanner nor answered by a pass's shared
+        // batch (a caller that services this Execution alone), so it answers its own.
         if (self.owedGroupCheck()) |check| {
             var alone: [1]bool = undefined;
             groupsAlone(&.{check}, &alone);
@@ -830,28 +833,40 @@ pub const Execution = struct {
             },
         };
         self.sendSignal(self.lifecycle.apply(.{ .leader = .{ .term = term, .at = now } }).signal);
-        if (source == .live and self.lifecycle.view().awaits_group) self.group_check_owed = true;
+        if (source == .live and self.lifecycle.view().awaits_group) self.group_check = .owed;
         return true;
     }
 
-    /// The group check this Execution is waiting on, for the pass's shared batch.
+    /// The group check this Execution is waiting on and nobody has been asked yet.
     pub fn owedGroupCheck(self: *const Execution) ?GroupCheck {
-        if (!self.group_check_owed) return null;
+        if (self.group_check != .owed) return null;
+        return .{ .pgid = self.pgid, .leader = self.leader.? };
+    }
+
+    /// Records that the owed check went to a scanner, so this Execution stops answering it itself.
+    pub fn askedGroupCheck(self: *Execution) void {
+        std.debug.assert(self.group_check == .owed);
+        self.group_check = .asked;
+    }
+
+    /// The check a scanner is answering, if this Execution still waits for it.
+    pub fn awaitedGroupCheck(self: *const Execution) ?GroupCheck {
+        if (self.group_check != .asked) return null;
         return .{ .pgid = self.pgid, .leader = self.leader.? };
     }
 
     /// Takes the batch's answer. An alone group ends the grace as `group_only_leader` does, unless
     /// the lifecycle has moved on since the check was owed. Returns true when a signal was applied.
     pub fn answerGroupCheck(self: *Execution, alone: bool) bool {
-        std.debug.assert(self.group_check_owed);
-        self.group_check_owed = false;
+        std.debug.assert(self.group_check != .none);
+        self.group_check = .none;
         if (!alone or !self.lifecycle.view().awaits_group) return false;
         self.sendSignal(self.lifecycle.apply(.group_only_leader).signal);
         return true;
     }
 
     fn reapLeader(self: *Execution, scratch: Scratch, now: std.Io.Clock.Timestamp) !bool {
-        if (self.lifecycle.view().phase != .reaping or self.group_check_owed) return false;
+        if (self.lifecycle.view().phase != .reaping or self.group_check != .none) return false;
         if (self.lifecycleFaultActive(scratch, .reap)) return error.InjectedBashReapFailure;
         var observation: BashObservation = undefined;
         const result = if (self.lifecycleFaultActive(scratch, .reap_watchdog))

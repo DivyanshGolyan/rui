@@ -63,6 +63,7 @@ const search_sessions = @import("search_sessions_tool.zig");
 const session_skills = @import("session_skills.zig");
 const agents_md = @import("agents_md.zig");
 const bash_paths = @import("bash_paths.zig");
+const bash_group_scan = @import("bash_group_scan.zig");
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
 const AuthWorker = struct {
     io: std.Io,
@@ -172,6 +173,8 @@ const Run = struct {
     /// Readiness of running Bash commands' pipes and exit watches. Without it every command
     /// is serviced every pass.
     bash_ready: ?bash.ReadySet = null,
+    /// Answers group checks on its own thread. Without it each pass scans for its own checks.
+    bash_groups: ?*bash_group_scan.Scanner = null,
     /// What each running Bash command names, by custody token, from launch to settlement.
     bash_places: []bash_paths.Places = &.{},
     /// Each running call's slot, at its custody token's index.
@@ -992,6 +995,12 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     };
     if (reactor != null) run.scratch_budget = budget;
     defer run.scratch_budget = null;
+    const group_scan = startBashGroupScan(&run, child_wake.event);
+    defer if (group_scan) |thread| {
+        run.bash_groups.?.stop(thread);
+        run.shared.allocator.destroy(run.bash_groups.?);
+        run.bash_groups = null;
+    };
     var mcp_calls: server_mcp.Calls = .{};
     var github_pr_watches: server_github_pr_watch.Calls = .{ .environment = run.shared.github_environment };
     github_pr_watches.useFixtureOrigin(run.shared.probes.githubFixtureOrigin());
@@ -1966,9 +1975,9 @@ fn bashScratch(run: *Run) bash.Scratch {
 /// its exit watch readable: with hundreds of commands running, polling each one's descriptors
 /// every pass was a tenth of the loop. Every other Bash is serviced every pass.
 fn advanceBash(run: *Run, workspace: *Workspace) bool {
+    var made_progress = takeBashGroupAnswers(run);
     const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     var checks: BashGroupChecks = .{};
-    var made_progress = false;
     var walk = run.slots.each(.bash);
     while (walk.next()) |slot| {
         if (slot.bash.execution.quiet(now)) continue;
@@ -1996,11 +2005,44 @@ fn advanceBash(run: *Run, workspace: *Workspace) bool {
     return checks.answer() or made_progress;
 }
 
-/// Services `slot` and gathers the group check its service left owed, for the pass's shared scan.
+/// Starts the group check thread. A Host that cannot start it scans on the loop, as before.
+fn startBashGroupScan(run: *Run, wake: *std.Io.Event) ?std.Thread {
+    const scanner = run.shared.allocator.create(bash_group_scan.Scanner) catch return null;
+    scanner.* = .{ .io = run.shared.io, .wake = wake };
+    const thread = signal_stack.spawn(.{}, bash_group_scan.Scanner.run, .{scanner}) catch {
+        run.shared.allocator.destroy(scanner);
+        return null;
+    };
+    run.bash_groups = scanner;
+    return thread;
+}
+
+/// Applies the scanner's finished answers. An answer whose slot no longer awaits that same
+/// check is dropped: its command was answered another way.
+fn takeBashGroupAnswers(run: *Run) bool {
+    const scanner = run.bash_groups orelse return false;
+    var into: [bash_group_scan.capacity]bash_group_scan.Answer = undefined;
+    var made_progress = false;
+    for (scanner.take(&into)) |answer| {
+        const slot = run.slots.at(answer.token);
+        if (slot.* != .bash) continue;
+        const awaited = slot.bash.execution.awaitedGroupCheck() orelse continue;
+        if (!std.meta.eql(awaited, answer.check)) continue;
+        made_progress = slot.bash.execution.answerGroupCheck(answer.alone) or made_progress;
+    }
+    return made_progress;
+}
+
+/// Services `slot` and hands the group check its service left owed to the scanner thread, or to
+/// the pass's shared scan when there is no scanner or it is full.
 fn serviceBashGathering(run: *Run, slot: *ExecutionSlot, workspace: *Workspace, checks: *BashGroupChecks) bool {
     var made_progress = serviceBash(run, slot, workspace);
     if (slot.* != .bash) return made_progress;
     const check = slot.bash.execution.owedGroupCheck() orelse return made_progress;
+    if (run.bash_groups) |scanner| if (scanner.ask(@intCast(slotToken(slot).?.index), check)) {
+        slot.bash.execution.askedGroupCheck();
+        return made_progress;
+    };
     if (checks.len == checks.checks.len) made_progress = checks.answer() or made_progress;
     checks.add(slot, check);
     return made_progress;
