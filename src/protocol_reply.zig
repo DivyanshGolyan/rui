@@ -69,9 +69,10 @@ pub const ActivityPage = struct {
         const Instruction = struct { turn: ?JsonString(20), revision: ?JsonString(20), content: JsonAvailableContent };
         const Skill = struct { admission: JsonString(20), turn: JsonString(20), ordinal: JsonString(20), name: JsonString(skill_reference.max_name_bytes), content: JsonAvailableContent };
         const AgentsMd = struct { turn: JsonString(20), content: JsonAvailableContent };
+        const Reasoning = struct { operation: JsonString(20), part: JsonEnum(Fact.ReasoningPart), content: JsonAvailableContent };
         const ModelCall = struct { operation: JsonString(20), model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20) };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
-        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd } };
+        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
@@ -108,7 +109,7 @@ pub const ActivityPage = struct {
             if (fact.position > page.facts.end or (position != 0 and !(if (cursor.direction == .forward) after else before)) or
                 (switch (item.value) {
                     .approval_requested => fact.ordinal > 1,
-                    .session_changed => false,
+                    .session_changed, .reasoning => false,
                     else => (item.value == .tool_result) != (fact.ordinal != 0),
                 }) or !cursor.kinds.contains(std.meta.stringToEnum(protocol.ActivityItem.Kind, @tagName(item.value)).?)) return error.InvalidActivityPage;
             switch (item.value) {
@@ -144,6 +145,10 @@ pub const ActivityPage = struct {
                 .agents_md => |agents_md| {
                     if (!agents_md.content.isText()) return error.InvalidActivityPage;
                     fact.value = .{ .agents_md = .{ .turn = try id(agents_md.turn, false), .content = agents_md.content.value } };
+                },
+                .reasoning => |reasoning| {
+                    if (!reasoning.content.isText()) return error.InvalidActivityPage;
+                    fact.value = .{ .reasoning = .{ .operation = try id(reasoning.operation, false), .part = reasoning.part.value, .content = reasoning.content.value } };
                 },
                 .compacted => |compacted| fact.value = .{ .compacted = .{ .operation = try id(compacted.operation, false), .dropped = try id(compacted.dropped, true) } },
                 .model_call => |call| {
@@ -677,7 +682,7 @@ test "Host information requires complete current-wire facts" {
         defer std.testing.allocator.free(bad);
         try std.testing.expectError(case.failure, parseHostInfo(bad, "/one"));
     }
-    for ([_][]const u8{ "8", protocol.next_wire_version, "09", "unknown", "" }) |wire| {
+    for ([_][]const u8{ "8", protocol.other_wire_version, "09", "unknown", "" }) |wire| {
         const version = try std.fmt.allocPrint(std.testing.allocator, "\"version\":\"{s}\"", .{wire});
         defer std.testing.allocator.free(version);
         const bad = try std.mem.replaceOwned(u8, std.testing.allocator, current_host_info, "\"version\":\"" ++ protocol.wire_version ++ "\"", version);
@@ -710,12 +715,11 @@ test "Host unavailable replies require a known complete error" {
     }) |body| try std.testing.expect(validHostUnavailable(body));
     for ([_][]const u8{
         "{}",
-        "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"dispatch_fenced\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"unknown\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\",\"code\":\"ordinary_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.previous_wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\"}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"discovery_capacity_exhausted\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted_other\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"nested\":{\"code\":\"discovery_capacity_exhausted\"}}",
@@ -992,6 +996,7 @@ pub const Current = struct {
         reasoning_effort: ?JsonEnum(protocol.ReasoningEffort),
         reasoning_effort_override: ?JsonEnum(protocol.ReasoningEffort),
         label: ?JsonString(protocol.max_label_bytes),
+        compaction_instructions: ?JsonAvailableContent = null,
         created_at: Id,
 
         pub fn jsonStringify(self: Settings, jw: anytype) !void {
@@ -2889,7 +2894,7 @@ test "an assistant row's answer travels as text or as unavailable, and a parts a
     }
 }
 
-test "a tool result, instruction, skill or AGENTS.md row's content travels as its value or as unavailable, and only a tool result carries parts" {
+test "a tool result, instruction, skill, AGENTS.md or reasoning row's content travels as its value or as unavailable, and only a tool result carries parts" {
     const reference: content_value.Reference = .{ .length = 3, .digest = protocol.contentDigest("abc") };
     var skill: protocol.ActivityItem.Skill = .{ .admission = 4, .turn = 2, .ordinal = 1, .name = .{}, .content = undefined };
     try skill.name.set("release-notes");
@@ -2901,6 +2906,7 @@ test "a tool result, instruction, skill or AGENTS.md row's content travels as it
             .{ .instruction = .{ .turn = 2, .revision = 3, .content = content } },
             .{ .skill = skill },
             .{ .agents_md = .{ .turn = 2, .content = content } },
+            .{ .reasoning = .{ .operation = 3, .part = .text, .content = content } },
         }) |value| {
             errdefer std.debug.print("{s} with {s} content\n", .{ @tagName(value), @tagName(content) });
             var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
@@ -3261,7 +3267,7 @@ test "canonical failure classifier validates complete string-only error envelope
 test "canonical failure classifier uses only authoritative invocation envelope" {
     for ([_][]const u8{
         "{\"code\":\"canonical_store_failure\"}",
-        "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"message_reply\",\"code\":\"canonical_store_failure\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"vers\\u0069on\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"ty\\u0070e\":\"message_reply\",\"code\":\"canonical_store_failure\"}",
@@ -3514,7 +3520,7 @@ fn listValidationCase1() !void {
     defer tmp.cleanup();
     const row = "{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"workspace\":\"/other\",\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}";
     inline for (.{
-        "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[]}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}false",
@@ -4105,7 +4111,7 @@ test "keyed observation rejects malformed consequential fields before outcome in
         try std.testing.expectError(error.InvalidResponse, CommandObservation.parse(.{ .status = 200, .body = prefix ++ ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1762329000\"},\"first_action\":\"" ++ id ++ "\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}}" }, "k"));
     inline for (.{ "", ",\"state\":\"queued\"", ",\"state\":\"waiting_for_permission\"", ",\"state\":null", ",\"state\":1", ",\"state\":\"invented\"", ",\"state\":\"processing\"", ",\"state\":\"completed\"", ",\"state\":\"rejected\"" }) |state|
         try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ testing_observation_message ++ state ++ testing_observation_input ++ testing_observation_queue ++ "}}" }, "k"));
-    inline for (.{ "{}", "[]", "{\"version\":\"" ++ protocol.next_wire_version ++ "\"}", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"wrong\"}" }) |body|
+    inline for (.{ "{}", "[]", "{\"version\":\"" ++ protocol.other_wire_version ++ "\"}", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"wrong\"}" }) |body|
         try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = body }, "k"));
     var oversized: [protocol.command_observation_reply.max_bytes + 1]u8 = undefined;
     try std.testing.expectError(error.ResponseTooLarge, CommandObservation.parse(.{ .status = 200, .body = &oversized }, "k"));
@@ -4454,7 +4460,7 @@ test "Current facts retain settings selected empty key and ten recent bindings" 
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"reasoning_effort\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"reasoning_effort_override\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"selected_message\":\"\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"label\":\"Review PR 412\",\"created_at\":\"1792925000\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"label\":\"Review PR 412\",\"compaction_instructions\":null,\"created_at\":\"1792925000\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"peers\":{\"from_person_at\":\"1792925300\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"parent\":\"p33rs1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":null,\"content\":" ++ reference ++ "}") != null);
@@ -4608,6 +4614,7 @@ test "Current reads every field and list the Host writes and writes each back un
         .instructions = text,
         .output_schema = text,
         .label = "label",
+        .compaction_instructions = text,
         .created_at = 1,
         .archive_state = .active,
         .pending_messages = 0,

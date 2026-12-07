@@ -2,6 +2,7 @@ const std = @import("std");
 const codec_abi = @import("codec_abi.zig");
 const Codec = @import("provider_name.zig").Codec;
 const json = @import("codecs/json.zig");
+const import_transcript = @import("import_transcript.zig");
 const messages = @import("codecs/messages.zig");
 const responses = @import("codecs/responses.zig");
 
@@ -36,6 +37,7 @@ const Messages = struct {
     pub const initial = messages.initial;
     pub const declaresTools = messages.declaresTools;
     pub const effortChangeRefused = messages.effortChangeRefused;
+    pub const frameImport = messages.frameImport;
 };
 
 fn Responses(comptime version: responses.Version) type {
@@ -57,6 +59,7 @@ fn Responses(comptime version: responses.Version) type {
         pub const hostedCall = responses.hostedCall;
         pub const nextHostedTarget = responses.nextHostedTarget;
         pub const finish = responses.finish;
+        pub const frameImport = responses.frameImport;
         pub const compacts = true;
 
         pub fn initial(starting_effort: ?codec_abi.Effort) responses.Carry {
@@ -88,6 +91,13 @@ pub fn declaresTools(codec: Codec) bool {
 pub fn compacts(codec: Codec) bool {
     return switch (codec) {
         inline else => |tag| module(tag).compacts,
+    };
+}
+
+/// Writes one imported assistant item as the response stream `codec` would have received.
+pub fn frameImport(codec: Codec, arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
+    return switch (codec) {
+        inline else => |tag| module(tag).frameImport(arena, writer, model, replies),
     };
 }
 

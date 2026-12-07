@@ -139,6 +139,7 @@ pub const read_failures = .{
     .{ session_change, error.ActivityReadFailed },
     .{ compaction_row, error.ActivityReadFailed },
     .{ model_call_row, error.ActivityReadFailed },
+    .{ reasoning_part, error.ActivityReadFailed },
     .{ peer_label, error.SessionReadFailed },
     .{ proposal_row, error.StatementFailed },
     .{ call_activity, error.CallReadFailed },
@@ -232,7 +233,10 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
         "SELECT session_position AS position,0 AS ordinal,10 AS kind,NULL AS id FROM model_output_item @index(model_output_hosted_history) " ++
             "WHERE session_ref=?1 AND item_kind=5 AND " ++ on(10) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT approval_position,1,12,action_id FROM action_operation @index(action_operation_approval) " ++
-            "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++ order,
+            "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++
+            " UNION ALL SELECT item.session_position,part.part_ordinal,19,item.operation_id FROM model_output_item item @index(model_output_reasoning_history) " ++
+            "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
+            "WHERE item.session_ref=?1 AND item.item_kind=1 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND " ++ on(19) ++ " AND " ++ range("item.session_position", "part.part_ordinal") ++ order,
         "SELECT position,ordinal,13 AS kind,revision AS id FROM session_change WHERE session_ref=?1 AND " ++ on(13) ++ " AND " ++ range("position", "ordinal") ++
             " UNION ALL SELECT session_position,0,14,operation_id FROM model_output_item @index(model_output_compaction_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
@@ -243,7 +247,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
     };
 }
 
-const all_activity_kinds = std.fmt.comptimePrint("{d}", .{(@as(u64, 1) << 19) - 2});
+const all_activity_kinds = std.fmt.comptimePrint("{d}", .{(@as(u64, 1) << 20) - 2});
 
 fn activityKindCode(kind: activity_facts.Item.Kind) u5 {
     return switch (kind) {
@@ -263,6 +267,7 @@ fn activityKindCode(kind: activity_facts.Item.Kind) u5 {
         .instruction => 16,
         .skill => 17,
         .agents_md => 18,
+        .reasoning => 19,
     };
 }
 
@@ -378,7 +383,7 @@ pub fn inspectSession(a: *ReadAccess, session_ref: []const u8, observation: *Ses
         return;
     }
     try configuration_domain.checkSaved(&current);
-    const policy = model_capability.compactionPolicy(current.model.slice(), codecs.compacts(current.codec), current.compaction_trigger, current.output_reservation);
+    const policy = model_capability.compactionPolicy(current.model.slice(), configuration_domain.compacts(&current), current.compaction_trigger, current.output_reservation);
     observation.* = .{
         .found = true,
         .revision = current.revision,
@@ -1332,6 +1337,20 @@ const compaction_row = rsql.Read(.{
     .cardinality = .one,
 });
 
+/// A Store written before #1656 holds reasoning text private, and private content is never shown; deleted text still has its row.
+const reasoning_public = content_domain.Field.notPrivate("part.text_content_id");
+
+/// A readable reasoning part: summary text (3) or reasoning text (4). Encrypted reasoning lives only in the extras bag and has no row.
+const reasoning_part = rsql.Read(.{
+    .sql = "SELECT part.part_kind,part.text_content_id AS content_id,op.resolved_at FROM model_output_item item " ++
+        "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
+        "JOIN model_operation op ON op.operation_id=item.operation_id " ++
+        "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.operation_id=?3 AND item.item_kind=1 AND part.part_ordinal=?4 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND op.resolution_code IS NOT NULL",
+    .Args = struct { session: []const u8, position: u64, operation: u64, ordinal: u64 },
+    .Row = struct { part_kind: u8, content_id: rsql.Positive, resolved_at: rsql.Positive },
+    .cardinality = .optional,
+});
+
 const model_call_row = rsql.Read(.{
     .sql = "SELECT revision.model,o.model_evidence,o.usage_uncached_tokens AS uncached,o.usage_cache_read_tokens AS cached," ++
         "o.usage_cache_write_tokens AS cache_write,o.usage_output_tokens AS output,o.latency_ms,o.first_event_ms," ++
@@ -1639,6 +1658,7 @@ pub const ItemRead = struct {
         change: struct { row: session_change.Row = undefined, found: store_access.Found = undefined },
         compaction: compaction_row.Row,
         model_call: ModelCallRead,
+        reasoning: struct { row: reasoning_part.Result = null, metadata: content_domain.content_field.Result = null },
     } = undefined,
 
     fn queue(read: *ItemRead, a: *ReadAccess, session: []const u8, end: u64) void {
@@ -1715,6 +1735,12 @@ pub const ItemRead = struct {
                 const call = &read.state.model_call;
                 call.decoded = &a.store.reportScratch(ActivityItemReads).model_call;
                 readRow(a, model_call_row, .{ .operation = call.operation, .session = session }, call);
+            },
+            19 => {
+                const reasoning = &read.state.reasoning;
+                if (read.round == 1) {
+                    a.read(reasoning_part, .{ .session = session, .position = read.position, .operation = item.value.reasoning.operation, .ordinal = read.ordinal }, &reasoning.row);
+                } else a.read(content_domain.content_field, .{ .content_id = reasoning.row.?.content_id.get() }, &reasoning.metadata);
             },
             else => unreachable,
         }
@@ -1858,6 +1884,27 @@ pub const ItemRead = struct {
                 item.at = read.state.compaction.resolved_at.get();
             },
             15 => if (!try read.state.model_call.count.found()) return error.CorruptStore,
+            19 => {
+                const reasoning = &read.state.reasoning;
+                const row = reasoning.row orelse return error.CorruptStore;
+                if (read.round == 1) {
+                    item.at = row.resolved_at.get();
+                    item.value.reasoning.part = switch (row.part_kind) {
+                        3 => .summary,
+                        4 => .text,
+                        else => return error.CorruptStore,
+                    };
+                    return;
+                }
+                const content = try content_parts.publicAvailable(.ofMetadata(row.content_id.get(), reasoning.metadata), null);
+                // Reasoning is text the model wrote.
+                if (content == .value and content.value != .text) return error.CorruptStore;
+                item.value.reasoning.content = content;
+                switch (content) {
+                    .value => |value| read.exposes(row.content_id.get(), value),
+                    .unavailable => {},
+                }
+            },
             else => unreachable,
         }
         read.done = true;
@@ -1915,6 +1962,10 @@ pub const ItemRead = struct {
                 read.state = .{ .compaction = undefined };
             },
             15 => read.state = .{ .model_call = .{ .operation = (row.id orelse return error.CorruptStore).get(), .item = item } },
+            19 => {
+                item.value = .{ .reasoning = .{ .operation = (row.id orelse return error.CorruptStore).get(), .part = undefined, .content = undefined } };
+                read.state = .{ .reasoning = .{} };
+            },
             16, 18 => read.state = .{ .content = .{ .read = .{ .position = read.position, .ordinal = read.ordinal, .values = true } } },
             17 => {
                 item.value = .{ .skill = undefined };

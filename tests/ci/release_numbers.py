@@ -1,32 +1,18 @@
 import fnmatch
-import json
 import re
 import subprocess
 
 SCHEMA = "src/store/schema.zig"
-SCHEMA_SOURCES = (SCHEMA, "src/store/catalog.zig")
-VERSION = re.compile(r"^pub const schema_version: u32 = (\d+);$", re.MULTILINE)
-ROW = re.compile(r"\.\{ \.schema_version = (\d+), \.digest = 0x([0-9a-fA-F]+) \}")
-MIGRATIONS = re.compile(r"^pub const migrations = \[_\]Migration\{", re.MULTILINE)
-FROM = re.compile(r"\.from\s*=\s*(\d+)")
-WIRE_VERSION = re.compile(r'^pub const wire_version = "(\d+)";$', re.MULTILINE)
-WIRE_OWNER = "src/wire_version.zig"
-EARLIER_WIRE_OWNER = "src/protocol.zig"
-WIRE_CONTRACT = "openapi.json"
+STEPS_OWNER = "src/store/migrations.zig"
+SCHEMA_SOURCES = (SCHEMA, STEPS_OWNER, "src/store/catalog.zig")
+STEPS = re.compile(r"^pub const steps = \[_\]Step\{", re.MULTILINE)
+BASELINE = re.compile(r"^pub const baseline: u32 = (\d+);$", re.MULTILINE)
+# Before the steps moved to migrations.zig, schema.zig declared the number and numbered each step by hand.
+EARLIER_VERSION = re.compile(r"^pub const schema_version: u32 = (\d+);$", re.MULTILINE)
+EARLIER_MIGRATIONS = re.compile(r"^pub const migrations = \[_\]Migration\{", re.MULTILINE)
+EARLIER_FROM = re.compile(r"\.from\s*=\s*(\d+),?")
 MIGRATION_INPUTS = ("src/store/migration_*", "src/store/mysql_dialect_check.zig", "src/store/testing.zig",
                     "src/store/mysql_testing.zig")
-
-
-def bump_error(name, candidate, base, released):
-    if candidate < base:
-        return f"{name} {candidate} goes back below main's {base}"
-    allowed = base if base > released else released + 1
-    if candidate <= allowed:
-        return None
-    if base > released:
-        return (f"{name} {candidate} goes past main's unreleased {base}; "
-                f"the last release has {released}, so reuse {base}")
-    return f"{name} {candidate} skips past {allowed}, one past the last release's {released}"
 
 
 def git(root, *args):
@@ -49,113 +35,45 @@ def main_base(root):
     return git(root, "merge-base", "HEAD", "origin/main").strip()
 
 
-def wire_version(source):
-    match = WIRE_VERSION.search(source)
-    if match is None:
-        raise AssertionError(f"{WIRE_OWNER} declares no wire_version")
-    return int(match[1])
-
-
 def has_file(root, revision, path):
     return subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{revision}:{path}"],
                           capture_output=True).returncode == 0
 
 
-def wire_version_at(root, revision):
-    for path in (WIRE_OWNER, EARLIER_WIRE_OWNER):
-        if has_file(root, revision, path):
-            return wire_version(git(root, "show", f"{revision}:{path}"))
-    raise AssertionError(f"{revision} has no {WIRE_OWNER}")
-
-
-def wire_contract_at(root, revision):
-    """`revision`'s wire_version and openapi.json document, or None for a revision before either existed."""
-    if not has_file(root, revision, WIRE_CONTRACT):
-        return None
-    if not any(has_file(root, revision, path) for path in (WIRE_OWNER, EARLIER_WIRE_OWNER)):
-        return None
-    return wire_version_at(root, revision), json.loads(git(root, "show", f"{revision}:{WIRE_CONTRACT}"))
-
-
-def wire_contract_difference(before, after):
-    """The JSON path of the first wire difference between two openapi.json documents, or None when only
-    documentation and the release label differ."""
-    return first_difference(normalized_contract(before), normalized_contract(after))
-
-
-def normalized_contract(document):
-    documentation = {"description", "summary", "example", "examples"}
-    named_maps = {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas",
-                  "dependentRequired", "paths", "webhooks", "responses", "content", "headers",
-                  "encoding", "callbacks", "links", "variables", "mapping", "scopes", "parameters"}
-    literal_values = {"const", "enum", "default", "value", "security"}
-
-    def normalize(value, path=(), named_entries=False):
-        if isinstance(value, dict):
-            result = {}
-            for key, item in value.items():
-                if not named_entries and path != ("components",) and key in documentation:
-                    continue
-                if (*path, key) == ("info", "version"):
-                    continue
-                if not named_entries and (key in literal_values or key.startswith("x-")):
-                    result[key] = item
-                else:
-                    child_names = not named_entries and (key in named_maps or path == ("components",))
-                    result[key] = normalize(item, (*path, key), child_names)
-            return result
-        if isinstance(value, list):
-            return [normalize(item, (*path, index)) for index, item in enumerate(value)]
-        return value
-
-    return normalize(document)
-
-
-def first_difference(released, candidate, path="$"):
-    if type(released) is not type(candidate):
-        return path
-    if isinstance(released, dict):
-        for key in sorted(released.keys() | candidate.keys()):
-            child = f"{path}[{json.dumps(key)}]"
-            if key not in released or key not in candidate:
-                return child
-            difference = first_difference(released[key], candidate[key], child)
-            if difference is not None:
-                return difference
-    elif isinstance(released, list):
-        for index, (before, after) in enumerate(zip(released, candidate)):
-            difference = first_difference(before, after, f"{path}[{index}]")
-            if difference is not None:
-                return difference
-        if len(released) != len(candidate):
-            return f"{path}[{min(len(released), len(candidate))}]"
-    elif released != candidate:
-        return path
-    return None
-
-
-def digest_rows(source):
-    return {int(version): int(digest, 16) for version, digest in ROW.findall(source)}
-
-
-def drifted_row_fix(version, released, current):
-    return (f"schema {version} shipped with digest 0x{released:016x}, but this revision's row {version} holds "
-            f"0x{current:016x}: restore row {version} to 0x{released:016x}, set schema_version to {version + 1} "
-            f"and append .{{ .schema_version = {version + 1}, .digest = 0x{current:016x} }}")
+def format_source(root, revision=None):
+    """The text that declares the Store format at `revision` (the working tree when None): migrations.zig, or
+    schema.zig at a revision from before the steps moved there."""
+    for path in (STEPS_OWNER, SCHEMA, "src/store.zig"):
+        if revision is None and (root / path).exists():
+            return (root / path).read_text()
+        if revision is not None and has_file(root, revision, path):
+            return git(root, "show", f"{revision}:{path}")
+    raise AssertionError(f"{revision or 'the working tree'} has neither {STEPS_OWNER} nor {SCHEMA}")
 
 
 def schema_version(source):
-    match = VERSION.search(source)
+    """The Store format `source` (format_source's text) reaches: one step per format past the baseline."""
+    if STEPS.search(source):
+        return int(BASELINE.search(source)[1]) + len(migration_steps(source))
+    match = EARLIER_VERSION.search(source)
     if match is None:
-        raise AssertionError(f"{SCHEMA} declares no schema_version")
+        raise AssertionError(f"the Store source declares neither migration steps nor a schema_version")
     return int(match[1])
 
 
 def migration_steps(source):
-    match = MIGRATIONS.search(source)
-    if match is None:
-        return {}
-    steps, depth, entry, position = {}, 0, [], match.end()
+    """Each step's text without layout or comments, keyed by the format it moves a Store from."""
+    if match := STEPS.search(source):
+        baseline = int(BASELINE.search(source)[1])
+        return {baseline + position: text for position, text in enumerate(step_texts(source, match.end()))}
+    if match := EARLIER_MIGRATIONS.search(source):
+        return {int(EARLIER_FROM.search(text)[1]): EARLIER_FROM.sub("", text, count=1)
+                for text in step_texts(source, match.end())}
+    return {}
+
+
+def step_texts(source, position):
+    texts, depth, entry = [], 0, []
     while True:
         char = source[position]
         if char == '"':
@@ -172,14 +90,13 @@ def migration_steps(source):
             depth += 1
         elif char == "}":
             if depth == 0:
-                return steps
+                return texts
             depth -= 1
         if depth > 0 or char == "}":
             if not char.isspace():
                 entry.append(char)
         if char == "}" and depth == 0:
-            text = "".join(entry).removesuffix(",")
-            steps[int(FROM.search(text)[1])] = text
+            texts.append("".join(entry).removesuffix(","))
             entry = []
         position += 1
 

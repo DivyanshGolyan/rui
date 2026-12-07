@@ -116,80 +116,36 @@ pub fn copyName(buffer: *[copy_name_bytes]u8, session: []const u8) []const u8 {
 
 pub const Files = struct { scratch: std.Io.File, action: std.Io.File, inspection: std.Io.File, details: std.Io.File, actions: [2]std.Io.File, parts: std.Io.File };
 
-pub const Moment = struct { revision: u64, end: u64 };
+pub const Moment = session_line.Moment;
+pub const Line = session_line.Line;
 
-pub const Line = struct {
-    comptime {
-        std.debug.assert(@max(protocol.max_label_bytes, protocol.max_session_bytes) <= session_line.max_name_bytes);
-    }
+/// Whether the line was read at another revision or end than this page's.
+fn lineStale(read: ?Moment, page: *const protocol.ActivityFacts) bool {
+    const moment = read orelse return true;
+    return moment.revision != page.work.revision or moment.end != page.end;
+}
 
-    read: ?Moment = null,
-    label: ?Bounded(protocol.max_label_bytes) = null,
-    first: ?First = null,
-    folder: ?Bounded(protocol.max_workspace_bytes) = null,
-    model: Bounded(protocol.max_model_bytes) = .{},
-    provider: ?@import("connection.zig").Name = null,
-    effort: ?protocol.ReasoningEffort = null,
-    context: ?session_line.Context = null,
-    archive_state: protocol.SessionArchiveState = .active,
-    background: u64 = 0,
+/// The line a current read reports.
+fn takeLine(line: *?Line, current: *const protocol_reply.Current, moment: Moment) void {
+    const settings = &current.settings;
+    const first = (current.first_message.value orelse null) orelse null;
+    const trigger = settings.compaction_trigger;
+    const estimate = (settings.context_estimate.value orelse null) orelse null;
+    line.* = .{
+        .read = moment,
+        .label = if (settings.label) |label| plain(protocol.max_label_bytes, label.slice()) else null,
+        .first = if (first) |message| .{ .position = message.value.position, .content = message.value.content } else null,
+        .folder = if (first == null) plain(protocol.max_workspace_bytes, settings.workspace.slice()) else null,
+        .model = plain(protocol.max_model_bytes, settings.model.slice()),
+        .provider = @import("connection.zig").Name.parse(settings.connection.value.slice()),
+        .effort = if (settings.reasoning_effort) |effort| effort.value else null,
+        .context = session_line.Context.of(if (estimate) |tokens| tokens.value else null, if (trigger) |limit| limit.value else null),
+        .archive_state = current.archive_state,
+        .background = current.background_count,
+    };
+}
 
-    pub const First = struct { position: u64, content: content_value.Available };
-
-    fn stale(read: ?Moment, page: *const protocol.ActivityFacts) bool {
-        const moment = read orelse return true;
-        return moment.revision != page.work.revision or moment.end != page.end;
-    }
-
-    fn take(line: *?Line, current: *const protocol_reply.Current, moment: Moment) void {
-        const settings = &current.settings;
-        const first = (current.first_message.value orelse null) orelse null;
-        const trigger = settings.compaction_trigger;
-        const estimate = (settings.context_estimate.value orelse null) orelse null;
-        line.* = .{
-            .read = moment,
-            .label = if (settings.label) |label| plain(protocol.max_label_bytes, label.slice()) else null,
-            .first = if (first) |message| .{ .position = message.value.position, .content = message.value.content } else null,
-            .folder = if (first == null) plain(protocol.max_workspace_bytes, settings.workspace.slice()) else null,
-            .model = plain(protocol.max_model_bytes, settings.model.slice()),
-            .provider = @import("connection.zig").Name.parse(settings.connection.value.slice()),
-            .effort = if (settings.reasoning_effort) |effort| effort.value else null,
-            .context = session_line.Context.of(if (estimate) |tokens| tokens.value else null, if (trigger) |limit| limit.value else null),
-            .archive_state = current.archive_state,
-            .background = current.background_count,
-        };
-    }
-
-    pub fn title(self: *const Line, hint: *const Hint, reference: []const u8) []const u8 {
-        if (self.read == null) return reference;
-        const label: ?[]const u8 = if (self.label) |*text| text.slice() else null;
-        const line: ?[]const u8 = switch (hint.*) {
-            .line => |*text| text.slice(),
-            .unread, .absent => null,
-        };
-        return session_line.name(label, line, reference).text;
-    }
-
-    pub fn facts(self: *const Line, home: []const u8) ?session_line.Facts {
-        if (self.read == null) return null;
-        return .{
-            .model = self.model.slice(),
-            .folder = if (self.folder) |*folder| folder.slice() else null,
-            .home = home,
-            .effort = self.effort,
-            .context = self.context,
-            .background = self.background,
-        };
-    }
-};
-
-pub const Hint = union(enum) {
-    unread,
-    absent,
-    line: Bounded(session_line.max_line_bytes),
-};
-
-fn readHint(reads: client.SessionReads, job: *const Job, first: Line.First) !Hint {
+fn readHint(reads: client.SessionReads, job: *const Job, first: Line.First) !session_line.Hint.Found {
     const value = switch (first.content) {
         .value => |value| value,
         .unavailable => return .absent,
@@ -301,7 +257,7 @@ pub const Job = struct {
     pub const Result = struct {
         work: protocol.PageWork = .{},
         line: ?Line = null,
-        hint: ?Hint = null,
+        hint: ?session_line.Hint.Found = null,
         status: bool = false,
         tools: ?background_list.Rows = null,
         rows: [16]RenderedRow = undefined,
@@ -315,7 +271,7 @@ pub const Job = struct {
         queue_cutoff: ?u64 = null,
         queued_line: ?queued_line.Shown = null,
         accepted: ?Submission.Verdict = null,
-        live: View.Live = .{},
+        calls: protocol.CallActivity = .{},
         cursor: protocol_reply.ActivityCursor = .{},
         rendering: bool = false,
         reveal_detail: bool = false,
@@ -633,10 +589,10 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     };
     if (plan.kinds == .all) {
         job.result.work = page.facts.work;
-        const line_stale = Line.stale(job.request.line_read, &page.facts);
+        const line_stale = lineStale(job.request.line_read, &page.facts);
         if (job.request.open_status or job.request.watch_status or line_stale or job.request.read_tools) {
             const current = try View.currentWith(reads, job.env.files.scratch);
-            if (line_stale or job.request.open_status) Line.take(&job.result.line, &current, .{ .revision = page.facts.work.revision, .end = page.facts.end });
+            if (line_stale or job.request.open_status) takeLine(&job.result.line, &current, .{ .revision = page.facts.work.revision, .end = page.facts.end });
             // The rows follow every change to the chat, and every read while the list is open.
             if (line_stale or job.request.read_tools) job.result.tools = if (current.background_count == 0) .{} else try readTools(task.io, &current, job.env.files.scratch);
             if (job.env.status_taken) |taken| {
@@ -649,7 +605,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             }
         }
         const aggregates = page.facts.aggregates orelse return error.InvalidActivityPage;
-        job.result.live = View.Live.init(aggregates.call_activity);
+        job.result.calls = aggregates.call_activity;
         job.result.queued = aggregates.queued;
         job.result.queue_cutoff = aggregates.as_of;
         const queued = aggregates.queued;
@@ -1264,12 +1220,11 @@ test "session_reads the Session line takes archive and other facts from Current 
     const reference = "{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}";
     const reference_format = "{{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}}";
     var line: ?Line = null;
-    const unread: Hint = .unread;
     try std.testing.expect((Line{}).facts("") == null);
-    try std.testing.expectEqualStrings("k7m2qx", (Line{}).title(&unread, "k7m2qx"));
+    try std.testing.expectEqualStrings("k7m2qx", (Line{}).title(null, "k7m2qx"));
     const moment: Moment = .{ .revision = 3, .end = 40 };
     var page: protocol.ActivityFacts = .{ .end = 40, .work = .{ .revision = 3 } };
-    try std.testing.expect(Line.stale(null, &page));
+    try std.testing.expect(lineStale(null, &page));
     for ([_]struct { label: []const u8, mode: []const u8, effort: []const u8, trigger: []const u8, estimate: []const u8, first: []const u8, name: []const u8, left: ?u8 }{
         .{ .label = "\"Fix \\u001b[31mtests\"", .mode = "ask", .effort = "\"low\"", .trigger = "\"1000\"", .estimate = "\"310\"", .first = "null", .name = "Fix \\x1b[31mtests", .left = 69 },
         .{ .label = "null", .mode = "bypass", .effort = "null", .trigger = "null", .estimate = "null", .first = "null", .name = "k7m2qx", .left = null },
@@ -1285,11 +1240,11 @@ test "session_reads the Session line takes archive and other facts from Current 
                 std.debug.print("{s}\n", .{report});
                 return err;
             };
-            Line.take(&line, &reply.current, moment);
+            takeLine(&line, &reply.current, moment);
             try std.testing.expectEqual(archive, line.?.archive_state);
-            try std.testing.expect(!Line.stale(line.?.read, &page));
+            try std.testing.expect(!lineStale(line.?.read, &page));
             const facts = line.?.facts("/home/u").?;
-            try std.testing.expectEqualStrings(case.name, line.?.title(&unread, "k7m2qx"));
+            try std.testing.expectEqualStrings(case.name, line.?.title(null, "k7m2qx"));
             try std.testing.expectEqualStrings("/home/u", facts.home);
             if (std.mem.eql(u8, case.first, "null")) {
                 try std.testing.expectEqualStrings("/w", facts.folder.?);
@@ -1300,19 +1255,17 @@ test "session_reads the Session line takes archive and other facts from Current 
             try std.testing.expectEqual(!std.mem.eql(u8, case.first, "null"), line.?.first != null);
         }
     }
-    const hint: Hint = .{ .line = plain(session_line.max_line_bytes, session_line.firstLine("  Summarize\tCI\r\nand more")) };
-    try std.testing.expectEqualStrings("Summarize CI", line.?.title(&hint, "k7m2qx"));
-    const absent: Hint = .absent;
-    try std.testing.expectEqualStrings("k7m2qx", line.?.title(&absent, "k7m2qx"));
+    const hint = plain(session_line.max_line_bytes, session_line.firstLine("  Summarize\tCI\r\nand more"));
+    try std.testing.expectEqualStrings("Summarize CI", line.?.title(hint.slice(), "k7m2qx"));
     for ([_]Moment{ .{ .revision = 4, .end = 40 }, .{ .revision = 3, .end = 41 } }) |next| {
         page.work.revision = next.revision;
         page.end = next.end;
-        try std.testing.expect(Line.stale(moment, &page));
+        try std.testing.expect(lineStale(moment, &page));
     }
     page.end = 40;
     page.work.revision = 3;
     page.work.work = .{ .state = .{ .idle = .{ .since = 0 } }, .turn = 9, .operation = 12 };
-    try std.testing.expect(!Line.stale(moment, &page));
+    try std.testing.expect(!lineStale(moment, &page));
 }
 
 test "session_reads plain text keeps whole code points within its bound, escapes controls and cuts once" {

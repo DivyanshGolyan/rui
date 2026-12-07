@@ -72,9 +72,10 @@ def drain_captures():
 WAIT_HOOKS.append((drain_captures, capture_descriptors))
 
 
-def open_pty(columns=COLUMNS, rows=ROWS):
+def open_pty(columns=COLUMNS, rows=ROWS, cell_pixels=(0, 0)):
+    """A pty `columns` by `rows`; `cell_pixels` (width, height) also reports the window's pixel size."""
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, columns * cell_pixels[0], rows * cell_pixels[1]))
     with PTY_LOCK:
         PTY_MASTERS[master] = None
         MASTERS[slave] = master
@@ -375,8 +376,9 @@ class TerminalOutput:
 
 
 @contextmanager
-def terminal_process(args, *, env, cwd=None, columns=COLUMNS, rows=ROWS, feed=None, collected=None, condition=None, eof=False):
-    master, slave = open_pty(columns, rows)
+def terminal_process(args, *, env, cwd=None, columns=COLUMNS, rows=ROWS, feed=None, collected=None, condition=None, eof=False,
+                     cell_pixels=(0, 0)):
+    master, slave = open_pty(columns, rows, cell_pixels)
     process, output = None, None
     try:
         process = spawn(args, env=env, cwd=cwd, stdin=slave, stdout=slave, stderr=slave)

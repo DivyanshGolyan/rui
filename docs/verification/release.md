@@ -13,7 +13,7 @@ A Store schema edit compiles every unit partition on the PR tier ([enforced by t
 
 The [previous installed-release upgrade](../../.github/workflows/previous-release-upgrade.yml) runs on both systems in every promotion. Its fixture is a pinned v0.88.0 Host on wire 22, so the check also gates observation of a Host on another wire. Fixtures with unconfirmed release stay private on the runner at the path the job log records.
 
-For a Store format change, run `python3 tests/ci/schema_number.py --check` and `python3 tests/ci/schema_rules.py check`, exercise the affected migrations with `-Dtest-filter`, and confirm the new step fails when its statements are removed. Existing main digest rows and steps stay unchanged. A skipped MySQL witness is not proof; run it against a configured server.
+For a Store format change, append one step at the end of `src/store/migrations.zig`, run `python3 tests/ci/schema_rules.py check`, exercise the affected migrations with `-Dtest-filter`, and confirm the new step fails when its statements are removed. Steps already on main stay unchanged. A skipped MySQL witness is not proof; run it against a configured server.
 
 The documentation lane skips heavyweight policy, product builds and suites.
 Reference and consistency checks remain reviewed evidence, not automated link validation.
@@ -62,11 +62,6 @@ Keep cleanup and resource bounds, and do not retry failed required acceptance to
 Release build records `SHA256SUMS` when it packs the archives and npm tarballs. Publication checks the downloads against that record, so a byte that changed after the tests cannot ship. Only verified publication advances `stable`, which never rewinds.
 To recover an interrupted publication, rerun the promotion's failed jobs: `gh run rerun <promotion run id> --failed`. [Retry infrastructure failures](gates.md#ci-artifacts-and-caches) reruns an all-infrastructure first attempt once.
 
-On a ready PR that changes the wire files, the plan checks compatibility before Linux starts, and admission checks it again. After publishing, [recheck_wire_prs.py](../../tests/ci/recheck_wire_prs.py) reruns those PRs' failed preflights.
-A released `wire_version` names one wire contract, so [release.py](../../tests/ci/release.py) plans and publishes no commit whose `wire_version` the newest release shipped with another contract.
-Publication also refuses while `main` holds the commit's `wire_version` with another contract, since a PR reads that number as unreleased until its tag exists and can merge while the commit qualifies.
-Its error names the fix: merge a PR that raises `src/wire_version.zig` by one, then rerun the promotion's failed jobs.
-A red recheck step means the release did ship; its error names each PR it could not recheck. Do not rerun the promotion: push to each named PR, or rerun its failed wire preflight. A run past GitHub's 30-day rerun limit needs a push.
 
 Drafts and orphan tags reserve a version for their exact SHA, and recovery reuses that identity rather than skipping incomplete publication. A newer main SHA gets a newer version; one release covers a whole promotion batch.
 Archives are run artifacts kept for seven days, less a two-hour margin for reuse, so rerun a promotion's failed jobs within that window.
