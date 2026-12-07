@@ -1,0 +1,121 @@
+//! The one result route for an MCP call's answer, whoever settles it: the Host
+//! holding the call, or the task poller after a server held it.
+const std = @import("std");
+const store = @import("store.zig");
+const tool_result = @import("tool_result.zig");
+const result_fault = @import("result_fault.zig");
+
+const ImageDecoder = struct {
+    encoded: []const u8 = "",
+    decoder: @import("mcp/result_parts.zig").Decoder = undefined,
+
+    pub fn source(self: *ImageDecoder, image: @import("mcp/result_parts.zig").Image) error{ UnsupportedMimeType, InvalidBase64 }!@import("image_intake.zig").Source {
+        const format: @import("input_media.zig").Format = if (@import("codecs/json_document.zig").keyIs(image.mime, "image/png")) .png else if (@import("codecs/json_document.zig").keyIs(image.mime, "image/jpeg")) .jpeg else return error.UnsupportedMimeType;
+        self.encoded = image.data;
+        self.decoder = @import("mcp/result_parts.zig").Decoder.init(image.data);
+        var window: [2048]u8 = undefined;
+        var length: u64 = 0;
+        while (true) {
+            const bytes = try self.decoder.next(&window);
+            if (bytes.len == 0) break;
+            length += bytes.len;
+        }
+        self.decoder = @import("mcp/result_parts.zig").Decoder.init(image.data);
+        return .{ .length = length, .format = format, .context = self, .next = next, .rewind = rewind };
+    }
+
+    fn next(context: *anyopaque, window: []u8) anyerror!usize {
+        const self: *ImageDecoder = @ptrCast(@alignCast(context));
+        return (try self.decoder.next(window)).len;
+    }
+
+    fn rewind(context: *anyopaque) anyerror!void {
+        const self: *ImageDecoder = @ptrCast(@alignCast(context));
+        self.decoder = @import("mcp/result_parts.zig").Decoder.init(self.encoded);
+    }
+};
+
+pub const Rendered = union(enum) { code: @import("mcp/result_text.zig").Code, failed: @import("result_fault.zig").Failure };
+
+pub fn renderResult(result: *@import("tool_result.zig").Result, ended: @import("mcp/result_text.zig").Ended) Rendered {
+    var sink: ResultSink = .{ .out = result.text(), .result = result };
+    const code = @import("mcp/result_text.zig").render(&sink, ended) catch |err| return .{ .failed = sink.failure orelse .{ .capture = err } };
+    return .{ .code = code };
+}
+
+const ResultSink = struct {
+    out: *std.Io.Writer,
+    result: *@import("tool_result.zig").Result,
+    failure: ?@import("result_fault.zig").Failure = null,
+
+    fn diagnostic(self: *ResultSink, reason: []const u8) !void {
+        try @import("image_intake.zig").writeInPlace(self.out, reason);
+    }
+
+    pub fn badImage(self: *ResultSink, reason: []const u8, _: []const u8) !void {
+        try self.diagnostic(reason);
+    }
+
+    pub fn image(self: *ResultSink, image_block: @import("mcp/result_parts.zig").Image, _: []const u8, last: bool) !void {
+        var decoder: ImageDecoder = .{};
+        const source = decoder.source(image_block) catch |err| return self.diagnostic(switch (err) {
+            error.UnsupportedMimeType => "unsupported MIME type",
+            error.InvalidBase64 => "invalid base64",
+        });
+        var progress = self.result.beginImage(source, last);
+        while (true) switch (progress) {
+            .pending => progress = self.result.stepImage(),
+            .kept => return,
+            .rejected => |rejection| return self.diagnostic(switch (rejection) {
+                .reason => |reason| reason,
+                .failure => |failure| switch (failure) {
+                    inline else => |err| @errorName(err),
+                },
+            }),
+            .failed => |failure| {
+                self.failure = failure;
+                return error.ResultFailure;
+            },
+        };
+    }
+};
+
+/// One MCP result route for a call the Host holds (`*action_attempt.Attempt`) and for
+/// a task a server held (`*action_attempt.Held`): both settle a `Resolution`.
+pub noinline fn complete(results: tool_result.Results, settler: anytype, profile: @import("tool_record.zig").Profile, ended: @import("mcp/result_text.zig").Ended) void {
+    const result = results.create(settler.binding.action_id, profile) catch |err| {
+        _ = settler.settle(.{ .fence = .{ .phase = "MCP result creation", .fault = .{ .capture = err } } });
+        return;
+    };
+    defer result.destroy();
+    const rendered = renderResult(result, ended);
+    const code = switch (rendered) {
+        .failed => |failure| {
+            settleFailure(settler, failure, false);
+            return;
+        },
+        .code => |code| code,
+    };
+    const resolution: store.ActionResolutionCode = switch (code) {
+        .succeeded => .succeeded,
+        .failed => .failed,
+        .spawn_failed => .spawn_failed,
+        .indeterminate => .indeterminate,
+        .cancelled => .cancelled,
+    };
+    const finished = result.finish();
+    switch (finished) {
+        .failed => |failed| settleFailure(settler, failed.failure, failed.seal),
+        .value => |value| _ = settler.settle(.{ .result = .{ .code = resolution, .value = value, .retained = result } }),
+    }
+}
+
+fn settleFailure(settler: anytype, failure: result_fault.Failure, seal: bool) void {
+    if (seal) {
+        _ = settler.settle(.{ .fence = .{ .phase = "MCP image sealing", .fault = failure } });
+    } else if (result_fault.classify(failure) == .storage_full) {
+        _ = settler.settle(.{ .failure = .{ .fault = failure, .phase = "MCP result capture" } });
+    } else {
+        _ = settler.settle(.{ .fence = .{ .phase = "MCP result capture", .fault = failure } });
+    }
+}

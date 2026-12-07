@@ -9,6 +9,10 @@ const Running = @import("mcp/Running.zig");
 const post = @import("mcp/post.zig");
 const result_text = @import("mcp/result_text.zig");
 const action_attempt = @import("action_attempt.zig");
+const server_mcp_tasks = @import("server_mcp_tasks.zig");
+const server_mcp_result = @import("server_mcp_result.zig");
+const complete = server_mcp_result.complete;
+const renderResult = server_mcp_result.renderResult;
 const result_fault = @import("result_fault.zig");
 
 const server_settings = @import("server_mcp_settings.zig");
@@ -48,6 +52,27 @@ pub const Active = struct {
 
 pub const Calls = struct {
     entries: [capacity]?*Active = @splat(null),
+    /// Calls a server took as tasks; they no longer hold an entry.
+    tasks: server_mcp_tasks.Tasks = .{},
+
+    pub fn holdsToken(self: *const Calls, token: execution.CustodyToken) bool {
+        for (self.entries) |entry| if (entry) |active| if (std.meta.eql(active.attempt.token, token)) return true;
+        return false;
+    }
+
+    /// Each held call's custody is attached to its Action and its token is held once;
+    /// returns how many custody records the calls account for.
+    pub fn checkCustody(self: *const Calls, custody: *execution.CustodyPool) !usize {
+        var count: usize = 0;
+        for (self.entries, 0..) |entry, i| if (entry) |active| {
+            try custody.checkAttached(active.attempt.token, .{ .action = active.attempt.binding });
+            count += 1;
+            for (self.entries[i + 1 ..]) |later| if (later) |other| {
+                if (std.meta.eql(active.attempt.token, other.attempt.token)) return error.DuplicateExecutionToken;
+            };
+        };
+        return count;
+    }
 
     pub fn any(self: *const Calls) bool {
         for (self.entries) |entry| if (entry != null) return true;
@@ -110,8 +135,8 @@ pub const Calls = struct {
         return .admitted;
     }
 
-    pub fn service(self: *Calls, results: tool_result.Results) bool {
-        var progress = false;
+    pub fn service(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, servers: Servers) bool {
+        var progress = self.tasks.service(parts, results, servers);
         for (&self.entries) |*entry| if (entry.*) |active| {
             const now = nowMs(results.io);
             const running = &active.running.?;
@@ -141,7 +166,7 @@ pub const Calls = struct {
                 .progress => progress = true,
                 .ended => |ended| {
                     switch (ended) {
-                        .answer => |answer| complete(results, active, answer),
+                        .answer => |answer| finishAnswer(self, results, active, answer),
                         .stopped => |sent| settleStop(active, sent),
                     }
                     active.destroy(results);
@@ -158,120 +183,39 @@ pub const Calls = struct {
             active.destroy(results);
             entry.* = null;
         };
+        self.tasks.shutdown(results);
     }
 };
 
-const ImageDecoder = struct {
-    encoded: []const u8 = "",
-    decoder: @import("mcp/result_parts.zig").Decoder = undefined,
-
-    pub fn source(self: *ImageDecoder, image: @import("mcp/result_parts.zig").Image) error{ UnsupportedMimeType, InvalidBase64 }!@import("image_intake.zig").Source {
-        const format: @import("input_media.zig").Format = if (@import("codecs/json_document.zig").keyIs(image.mime, "image/png")) .png else if (@import("codecs/json_document.zig").keyIs(image.mime, "image/jpeg")) .jpeg else return error.UnsupportedMimeType;
-        self.encoded = image.data;
-        self.decoder = @import("mcp/result_parts.zig").Decoder.init(image.data);
-        var window: [2048]u8 = undefined;
-        var length: u64 = 0;
-        while (true) {
-            const bytes = try self.decoder.next(&window);
-            if (bytes.len == 0) break;
-            length += bytes.len;
-        }
-        self.decoder = @import("mcp/result_parts.zig").Decoder.init(image.data);
-        return .{ .length = length, .format = format, .context = self, .next = next, .rewind = rewind };
-    }
-
-    fn next(context: *anyopaque, window: []u8) anyerror!usize {
-        const self: *ImageDecoder = @ptrCast(@alignCast(context));
-        return (try self.decoder.next(window)).len;
-    }
-
-    fn rewind(context: *anyopaque) anyerror!void {
-        const self: *ImageDecoder = @ptrCast(@alignCast(context));
-        self.decoder = @import("mcp/result_parts.zig").Decoder.init(self.encoded);
-    }
-};
-
-const Rendered = union(enum) { code: @import("mcp/result_text.zig").Code, failed: @import("result_fault.zig").Failure };
-
-fn renderResult(result: *@import("tool_result.zig").Result, ended: @import("mcp/result_text.zig").Ended) Rendered {
-    var sink: ResultSink = .{ .out = result.text(), .result = result };
-    const code = @import("mcp/result_text.zig").render(&sink, ended) catch |err| return .{ .failed = sink.failure orelse .{ .capture = err } };
-    return .{ .code = code };
-}
-
-const ResultSink = struct {
-    out: *std.Io.Writer,
-    result: *@import("tool_result.zig").Result,
-    failure: ?@import("result_fault.zig").Failure = null,
-
-    fn diagnostic(self: *ResultSink, reason: []const u8) !void {
-        try @import("image_intake.zig").writeInPlace(self.out, reason);
-    }
-
-    pub fn badImage(self: *ResultSink, reason: []const u8, _: []const u8) !void {
-        try self.diagnostic(reason);
-    }
-
-    pub fn image(self: *ResultSink, image_block: @import("mcp/result_parts.zig").Image, _: []const u8, last: bool) !void {
-        var decoder: ImageDecoder = .{};
-        const source = decoder.source(image_block) catch |err| return self.diagnostic(switch (err) {
-            error.UnsupportedMimeType => "unsupported MIME type",
-            error.InvalidBase64 => "invalid base64",
-        });
-        var progress = self.result.beginImage(source, last);
-        while (true) switch (progress) {
-            .pending => progress = self.result.stepImage(),
-            .kept => return,
-            .rejected => |rejection| return self.diagnostic(switch (rejection) {
-                .reason => |reason| reason,
-                .failure => |failure| switch (failure) {
-                    inline else => |err| @errorName(err),
-                },
-            }),
-            .failed => |failure| {
-                self.failure = failure;
-                return error.ResultFailure;
-            },
-        };
-    }
-};
-
-noinline fn complete(results: tool_result.Results, active: *Active, ended: @import("mcp/result_text.zig").Ended) void {
-    const result = results.create(active.attempt.binding.action_id, active.profile) catch |err| {
-        _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP result creation", .fault = .{ .capture = err } } });
-        return;
-    };
-    defer result.destroy();
-    const rendered = renderResult(result, ended);
-    const code = switch (rendered) {
-        .failed => |failure| {
-            settleFailure(active, failure, false);
+/// A call's answer: a task the server started is handed to it and polled; any other
+/// answer, or a task the server already cancelled, settles through the result route.
+fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: @import("mcp/result_text.zig").Ended) void {
+    const outcome = if (answer.ended == .outcome) answer.ended.outcome else return complete(results, &active.attempt, active.profile, answer);
+    const task = if (outcome == .task) outcome.task else return complete(results, &active.attempt, active.profile, answer);
+    const handed: server_mcp_tasks.Handed = .{ .binding = active.attempt.binding, .server = answer.server_name, .task = task };
+    switch (task.status) {
+        .working => {},
+        .input_required => {
+            settle(active, .indeterminate, @import("mcp_action_text.zig").task_question);
+            calls.tasks.cancel(results, handed);
             return;
         },
-        .code => |code| code,
-    };
-    const resolution: store.ActionResolutionCode = switch (code) {
-        .succeeded => .succeeded,
-        .failed => .failed,
-        .spawn_failed => .spawn_failed,
-        .indeterminate => .indeterminate,
-        .cancelled => .cancelled,
-    };
-    const finished = result.finish();
-    switch (finished) {
-        .failed => |failed| settleFailure(active, failed.failure, failed.seal),
-        .value => |value| _ = active.attempt.settle(.{ .result = .{ .code = resolution, .value = value, .retained = result } }),
+        .completed, .failed, .cancelled => return complete(results, &active.attempt, active.profile, answer),
     }
-}
-
-fn settleFailure(active: *Active, failure: result_fault.Failure, seal: bool) void {
-    if (seal) {
-        _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP image sealing", .fault = failure } });
-    } else if (result_fault.classify(failure) == .storage_full) {
-        _ = active.attempt.settle(.{ .failure = .{ .fault = failure, .phase = "MCP result capture" } });
-    } else {
-        _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP result capture", .fault = failure } });
-    }
+    active.attempt.handToServer(.{ .server = answer.server_name, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms }) catch |err| switch (err) {
+        error.SupersededByControl => {
+            settleStop(active, true);
+            calls.tasks.cancel(results, handed);
+            return;
+        },
+        // A handle the Store cannot keep is a task Rui cannot follow.
+        error.InvalidActionTask => return complete(results, &active.attempt, active.profile, answer),
+        else => {
+            _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP task hand-off", .fault = .{ .store = err } } });
+            return;
+        },
+    };
+    calls.tasks.adopt(results, handed);
 }
 
 fn settle(active: *Active, code: store.ActionResolutionCode, text: []const u8) void {
@@ -436,15 +380,18 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         var calls: Calls = .{};
         defer calls.shutdown(results);
         try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, results, host.mcp_servers, selected));
+        const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
         const Drive = struct {
             calls: *Calls,
+            parts: action_attempt.Parts,
             results: tool_result.Results,
+            servers: Servers,
             fn step(self: *@This()) !bool {
-                _ = self.calls.service(self.results);
+                _ = self.calls.service(self.parts, self.results, self.servers);
                 return !self.calls.any();
             }
         };
-        var drive: Drive = .{ .calls = &calls, .results = results };
+        var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
         try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
         try std.testing.expect(script.request_received.load(.acquire));
         try std.testing.expect(!storage.isFenced());
@@ -516,15 +463,18 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     var calls: Calls = .{};
     defer calls.shutdown(results);
     try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, results, host.mcp_servers, selected));
+    const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
     const Drive = struct {
         calls: *Calls,
+        parts: action_attempt.Parts,
         results: tool_result.Results,
+        servers: Servers,
         fn step(self: *@This()) !bool {
-            _ = self.calls.service(self.results);
+            _ = self.calls.service(self.parts, self.results, self.servers);
             return !self.calls.any();
         }
     };
-    var drive: Drive = .{ .calls = &calls, .results = results };
+    var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
     try std.testing.expect(script.request_received.load(.acquire));
     const sent = script.seen[0..script.seen_len];
@@ -645,7 +595,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
                         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     }
                     if (case == .settlement) host.probes.arm(.result_before_commit);
-                    try std.testing.expect(calls.service(results));
+                    try std.testing.expect(calls.service(parts, results, host.mcp_servers));
                 }
             }
             const unresolved: u64 = @intFromBool(case == .shutdown or case == .settlement);
@@ -1071,7 +1021,7 @@ test "MCP retained response follows the actual delivery outcome" {
             .fenced => host.probes.arm(.result_before_commit),
             .normal => {},
         }
-        complete(.{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, &active, ended);
+        complete(.{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, &active.attempt, active.profile, ended);
         var filename_buffer: [128]u8 = undefined;
         const filename = try std.fmt.bufPrint(&filename_buffer, "mcp-output-{d}-1.tmp", .{selected.action_id});
         const kept = case == .normal or case == .session_stop;
