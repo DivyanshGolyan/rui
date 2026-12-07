@@ -883,6 +883,7 @@ export interface components {
                     first_event_ms: components["schemas"]["Decimal"] | null;
                     status: string;
                     attempts: components["schemas"]["Decimal"];
+                    tools: components["schemas"]["OfferedToolSet"] | null;
                 };
             };
         } | {
@@ -2962,6 +2963,10 @@ export interface components {
             store: string;
             key: string;
             since?: string | null;
+        };
+        OfferedToolSet: {
+            sha256: string;
+            count: components["schemas"]["Decimal"];
         };
         PageWork: {
             creator: string | null;

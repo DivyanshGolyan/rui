@@ -42,6 +42,14 @@ pub const ActivityCursor = struct {
 };
 pub const ActivityPageReply = union(enum) { page: ActivityPage, failure: ReadFailure };
 pub const ActivityPrefixReply = union(enum) { line: []const u8, failure: ReadFailure };
+fn lowerHexDigest(hex: []const u8) error{InvalidActivityPage}![32]u8 {
+    var out: [32]u8 = undefined;
+    if (hex.len != 64) return error.InvalidActivityPage;
+    for (hex) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return error.InvalidActivityPage;
+    _ = std.fmt.hexToBytes(&out, hex) catch return error.InvalidActivityPage;
+    return out;
+}
+
 pub const ActivityPage = struct {
     facts: protocol.ActivityFacts,
     kinds: protocol.ActivityPage.Kinds = .full,
@@ -70,7 +78,7 @@ pub const ActivityPage = struct {
         const Skill = struct { admission: JsonString(20), turn: JsonString(20), ordinal: JsonString(20), name: JsonString(skill_reference.max_name_bytes), content: JsonAvailableContent };
         const AgentsMd = struct { turn: JsonString(20), content: JsonAvailableContent };
         const Reasoning = struct { operation: JsonString(20), part: JsonEnum(Fact.ReasoningPart), content: JsonAvailableContent };
-        const ModelCall = struct { operation: JsonString(20), model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20) };
+        const ModelCall = struct { operation: JsonString(20), model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20), tools: ?struct { sha256: JsonString(64), count: JsonString(20) } };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
         const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
         const Items = JsonArray(Item, 16);
@@ -167,6 +175,7 @@ pub const ActivityPage = struct {
                         .first_event_ms = if (call.first_event_ms) |count| try id(count, true) else null,
                         .status = call.status.value,
                         .attempts = try id(call.attempts, false),
+                        .tools = if (call.tools) |tools| .{ .digest = try lowerHexDigest(tools.sha256.slice()), .count = try id(tools.count, true) } else null,
                     } };
                 },
                 .assistant => |assistant| {
@@ -5066,7 +5075,7 @@ test "activity golden model call null evidence and zero usage roundtrip" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try @import("host_reply.zig").renderActivityPage(.{ .writer = &out.writer }, facts);
-    const expected = "{\"operation\":\"4\",\"model\":\"requested\",\"served_model\":null,\"input_tokens\":null,\"output_tokens\":null,\"cached_tokens\":null,\"latency_ms\":\"0\",\"first_event_ms\":null,\"status\":\"provider_connection_closed\",\"attempts\":\"2\"}";
+    const expected = "{\"operation\":\"4\",\"model\":\"requested\",\"served_model\":null,\"input_tokens\":null,\"output_tokens\":null,\"cached_tokens\":null,\"latency_ms\":\"0\",\"first_event_ms\":null,\"status\":\"provider_connection_closed\",\"attempts\":\"2\",\"tools\":null}";
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
     defer parsed.deinit();
     const value = parsed.value.object.get("items").?.array.items[0].object.get("value").?.object.get("model_call").?;
@@ -5094,6 +5103,12 @@ test "activity golden model call null evidence and zero usage roundtrip" {
         try std.testing.expectEqual(@field(facts.items[0].value.model_call, field_name), @field(native.facts.items[0].value.model_call, field_name));
     }
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"input_tokens\":\"0\",\"output_tokens\":\"0\",\"cached_tokens\":\"0\"") != null);
+    // A call may offer an empty tool set.
+    facts.items[0].value.model_call.tools = .{ .digest = @splat(7), .count = 0 };
+    out.clearRetainingCapacity();
+    try @import("host_reply.zig").renderActivityPage(.{ .writer = &out.writer }, facts);
+    native.* = try ActivityPage.parse(out.written(), .{});
+    try std.testing.expectEqualDeep(facts.items[0].value.model_call.tools, native.facts.items[0].value.model_call.tools);
 }
 
 test "Session pin list ranks round trip as positive decimal strings" {
