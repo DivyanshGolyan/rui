@@ -12,11 +12,13 @@ import argparse
 import difflib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -211,7 +213,7 @@ def needs(paths, contents, reach):
 def cover(needs, chosen, reach):
     """The fewest more fixtures that, with `chosen`, run every needed function: Promote runs the rest, so a PR
     proves only that its edited code runs. Ties go to the fixture that runs least, the most specific one."""
-    size = {fixture: sum(map(len, files.values())) for fixture, files in reach["fixtures"].items()}
+    size = {fixture: sum(map(len, files.values())) for fixture, files in (reach["fixtures"] or {}).items()}
     open_needs, picked = [need for need in needs if need and not need & set(chosen)], set()
     while open_needs:
         best = max(sorted(set().union(*open_needs)), key=lambda fixture: (sum(fixture in need for need in open_needs), -size.get(fixture, 0)))
@@ -240,6 +242,27 @@ def fetch(repository, out):
     return True
 
 
+UNKNOWN = {"fixtures": None}
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "rui" / "fixture-reach.json"
+CACHE_SECONDS = 24 * 3600
+
+
+def load(path=None, repository="DivyanshGolyan/rui"):
+    """Main's reach map, for every reader of which fixture runs a source: the file at `path` (CI fetched it),
+    else a copy fetched at most a day ago into the user's cache. UNKNOWN when there is none: readers then
+    treat every fixture as running every source."""
+    if path is not None:
+        return json.loads(Path(path).read_text()) if Path(path).is_file() else UNKNOWN
+    if not CACHE.is_file() or time.time() - CACHE.stat().st_mtime > CACHE_SECONDS:
+        try:
+            CACHE.parent.mkdir(parents=True, exist_ok=True)
+            if not fetch(repository, CACHE):
+                return UNKNOWN
+        except (OSError, subprocess.CalledProcessError, KeyError, ValueError, zipfile.BadZipFile):
+            return UNKNOWN
+    return json.loads(CACHE.read_text())
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(ROOT))
@@ -257,7 +280,7 @@ def main(argv):
     options = parser.parse_args(argv)
     if options.command == "fetch":
         if not fetch(options.repository, options.out):
-            print("fixture-reach: main has no reach map yet; selection uses its file rules alone", file=sys.stderr)
+            print("fixture-reach: main has no reach map yet; selection runs every fixture for a Zig source edit", file=sys.stderr)
         return 0
     if options.command == "collect":
         result = collect(options.directory, options.binaries, options.root)

@@ -6,6 +6,9 @@ const first_line = @import("first_line.zig");
 const model_capability = @import("model_capability.zig");
 const unicode = @import("terminal_unicode");
 const gwidth = @import("terminal_width");
+const protocol = @import("protocol.zig");
+const connection = @import("connection.zig");
+const content_value = @import("content_value.zig");
 
 pub const Method = gwidth.Method;
 pub const ReasoningEffort = model_capability.ReasoningEffort;
@@ -118,6 +121,179 @@ pub fn fit(bytes: []const u8, limit: usize, method: Method) struct { len: usize,
         end = cluster.start + cluster.len;
     }
     return .{ .len = end, .cells = used };
+}
+
+pub const Moment = struct { revision: u64, end: u64 };
+
+/// What the chat's line shows about its Session, as the last current read found it. Before any
+/// read it holds only the route a new chat was created with.
+pub const Line = struct {
+    comptime {
+        std.debug.assert(@max(protocol.max_label_bytes, protocol.max_session_bytes) <= max_name_bytes);
+    }
+
+    read: ?Moment = null,
+    label: ?Bounded(protocol.max_label_bytes) = null,
+    first: ?First = null,
+    folder: ?Bounded(protocol.max_workspace_bytes) = null,
+    model: Bounded(protocol.max_model_bytes) = .{},
+    provider: ?connection.Name = null,
+    effort: ?protocol.ReasoningEffort = null,
+    context: ?Context = null,
+    archive_state: protocol.SessionArchiveState = .active,
+    background: u64 = 0,
+
+    pub const First = struct { position: u64, content: content_value.Available };
+    pub const Route = struct { provider: ?connection.Name, model: Bounded(protocol.max_model_bytes), effort: ?protocol.ReasoningEffort };
+    /// `read`: a current read's line replaces this one. `created`: the chat was created on a route.
+    pub const Event = union(enum) { read: Line, created: Route };
+
+    pub fn update(self: *Line, event: Event) void {
+        switch (event) {
+            .read => |line| self.* = line,
+            .created => |created| {
+                self.provider = created.provider;
+                self.model = created.model;
+                self.effort = created.effort;
+            },
+        }
+    }
+
+    /// The moment the line was read at, if it was.
+    pub fn moment(self: *const Line) ?Moment {
+        return self.read;
+    }
+
+    pub fn labelled(self: *const Line) bool {
+        return self.label != null;
+    }
+
+    pub fn firstMessage(self: *const Line) ?First {
+        return self.first;
+    }
+
+    /// Whether a read found an empty chat, which shows its folder.
+    pub fn empty(self: *const Line) bool {
+        return self.read != null and self.folder != null;
+    }
+
+    pub fn archive(self: *const Line) protocol.SessionArchiveState {
+        return self.archive_state;
+    }
+
+    pub fn connectionName(self: *const Line) ?*const connection.Name {
+        return if (self.provider) |*provider| provider else null;
+    }
+
+    /// The model and effort, once a read or a creation named them.
+    pub fn route(self: *const Line) struct { model: []const u8, effort: ?protocol.ReasoningEffort } {
+        return .{ .model = self.model.slice(), .effort = self.effort };
+    }
+
+    /// `hint` is the first message's line, when one was read.
+    pub fn title(self: *const Line, hint: ?[]const u8, reference: []const u8) []const u8 {
+        if (self.read == null) return reference;
+        const label: ?[]const u8 = if (self.label) |*text| text.slice() else null;
+        return name(label, hint, reference).text;
+    }
+
+    pub fn facts(self: *const Line, home: []const u8) ?Facts {
+        if (self.read == null) return null;
+        return .{
+            .model = self.model.slice(),
+            .folder = if (self.folder) |*folder| folder.slice() else null,
+            .home = home,
+            .effort = self.effort,
+            .context = self.context,
+            .background = self.background,
+        };
+    }
+};
+
+test "a chat's line takes a created route, then each read whole, and says what it knows" {
+    var model: Bounded(protocol.max_model_bytes) = .{};
+    try model.set("gpt");
+    const provider = connection.Name.parse("codex").?;
+    const created: Line.Event = .{ .created = .{ .provider = provider, .model = model, .effort = .high } };
+    var folder: Bounded(protocol.max_workspace_bytes) = .{};
+    try folder.set("/w");
+    var label: Bounded(protocol.max_label_bytes) = .{};
+    try label.set("Fix CI");
+    const empty_read: Line = .{ .read = .{ .revision = 1, .end = 2 }, .folder = folder, .archive_state = .archived };
+    const labelled_read: Line = .{ .read = .{ .revision = 2, .end = 3 }, .label = label, .first = .{ .position = 1, .content = .unavailable } };
+    const Case = struct { events: []const Line.Event, moment: ?Moment, empty: bool, labelled: bool, first: bool, model: []const u8, provider: bool, archive: protocol.SessionArchiveState, title: []const u8 };
+    const cases = [_]Case{
+        .{ .events = &.{}, .moment = null, .empty = false, .labelled = false, .first = false, .model = "", .provider = false, .archive = .active, .title = "ref" },
+        .{ .events = &.{created}, .moment = null, .empty = false, .labelled = false, .first = false, .model = "gpt", .provider = true, .archive = .active, .title = "ref" },
+        .{ .events = &.{ created, .{ .read = empty_read } }, .moment = .{ .revision = 1, .end = 2 }, .empty = true, .labelled = false, .first = false, .model = "", .provider = false, .archive = .archived, .title = "ref" },
+        .{ .events = &.{ .{ .read = empty_read }, .{ .read = labelled_read } }, .moment = .{ .revision = 2, .end = 3 }, .empty = false, .labelled = true, .first = true, .model = "", .provider = false, .archive = .active, .title = "Fix CI" },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var line: Line = .{};
+        for (case.events) |event| line.update(event);
+        try std.testing.expectEqual(case.moment, line.moment());
+        try std.testing.expectEqual(case.empty, line.empty());
+        try std.testing.expectEqual(case.labelled, line.labelled());
+        try std.testing.expectEqual(case.first, line.firstMessage() != null);
+        try std.testing.expectEqualStrings(case.model, line.route().model);
+        try std.testing.expectEqual(case.provider, line.connectionName() != null);
+        try std.testing.expectEqual(case.archive, line.archive());
+        try std.testing.expectEqualStrings(case.title, line.title(null, "ref"));
+    }
+}
+
+/// The first message's line, which names a chat that has no Label. It is read once; a read that
+/// finds no line, or cannot start, leaves the chat named by its Label or reference.
+pub const Hint = struct {
+    state: union(enum) { unread, absent, line: Bounded(max_line_bytes) } = .unread,
+
+    /// What a read of the first message found.
+    pub const Found = union(enum) { absent, line: Bounded(max_line_bytes) };
+    /// `found`: a read answered. `unavailable`: the read could not start, so none will.
+    pub const Event = union(enum) { found: Found, unavailable };
+
+    pub fn update(self: *Hint, event: Event) void {
+        self.state = switch (event) {
+            .found => |found| switch (found) {
+                .absent => .absent,
+                .line => |text| .{ .line = text },
+            },
+            .unavailable => .absent,
+        };
+    }
+
+    /// Whether the line is still to read.
+    pub fn owed(self: *const Hint) bool {
+        return self.state == .unread;
+    }
+
+    pub fn line(self: *const Hint) ?[]const u8 {
+        return switch (self.state) {
+            .line => |*text| text.slice(),
+            .unread, .absent => null,
+        };
+    }
+};
+
+test "a chat's title hint is owed until a read finds a line or none, or cannot start" {
+    const Case = struct { events: []const Hint.Event, owed: bool, line: ?[]const u8 };
+    var text: Bounded(max_line_bytes) = .{};
+    try text.set("Summarize CI");
+    const cases = [_]Case{
+        .{ .events = &.{}, .owed = true, .line = null },
+        .{ .events = &.{.{ .found = .{ .line = text } }}, .owed = false, .line = "Summarize CI" },
+        .{ .events = &.{.{ .found = .absent }}, .owed = false, .line = null },
+        .{ .events = &.{.unavailable}, .owed = false, .line = null },
+        .{ .events = &.{ .{ .found = .{ .line = text } }, .{ .found = .absent } }, .owed = false, .line = null },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var hint: Hint = .{};
+        for (case.events) |event| hint.update(event);
+        try std.testing.expectEqual(case.owed, hint.owed());
+        if (case.line) |want| try std.testing.expectEqualStrings(want, hint.line().?) else try std.testing.expect(hint.line() == null);
+    }
 }
 
 test "the name is the Label, else a first line that is not blank, else the reference" {

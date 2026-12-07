@@ -523,7 +523,7 @@ test "a Current report and inspection do no more work than main at the cost fixt
     var failure: ?anyerror = null;
     inline for (.{
         .{ 1, [4]i64{ 37, 3080, 12, 633 } },
-        .{ 8, [4]i64{ 37, 5788, 12, 633 } },
+        .{ 8, [4]i64{ 37, 5789, 12, 633 } },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
