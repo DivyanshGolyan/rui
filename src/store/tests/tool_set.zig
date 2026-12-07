@@ -2383,3 +2383,59 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
         }
     }.run);
 }
+
+test "SH-196 an app call reads in its Session's activity with its tool's name as its line" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const call = try appCall(&storage, &tmp, "sh196", "bypass", two_app_tools, &buffer);
+            var request: protocol.ActivityPage = .{};
+            try request.session.set(call.root);
+            const page = try store_core.activityPageForTesting(&storage, request);
+            var calls: usize = 0;
+            for (page.items[0..page.count]) |item| if (item.value == .call) {
+                try std.testing.expectEqualStrings("ask", item.value.call.description.?.slice());
+                calls += 1;
+            };
+            try std.testing.expectEqual(@as(usize, 1), calls);
+        }
+    }.run);
+}
+
+test "SH-197 after a real Store reopen clears every claim, recovery still offers a held safe call again and ends a held unsafe one" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var opened = true;
+            defer if (opened) storage.close() catch unreachable;
+            var safe_buffer: [128]u8 = undefined;
+            var unsafe_buffer: [128]u8 = undefined;
+            const safe = try appCall(&storage, &tmp, "sh197-safe", "bypass", safe_ask_tool, &safe_buffer);
+            const unsafe = try appCall(&storage, &tmp, "sh197-unsafe", "bypass", two_app_tools, &unsafe_buffer);
+            const now = (try waitUntil(&storage, safe.action_id)).? - 1;
+            storage.instance[0..4].* = .{ 0, 0, 0, 7 };
+            const claimant: app_call_domain.Claimant = .{ .instance = hostId(7), .line = 1 };
+            _ = (try storage.claimAppCall(safe.root, &.{safeAskDigest()}, &claimant.handle(1), now, .{})).?;
+            _ = (try storage.claimAppCall(unsafe.root, &.{askDigest()}, &claimant.handle(2), now, .{})).?;
+            // The Host stops while the app holds both calls; the next open clears every claim handle.
+            try storage.close();
+            opened = false;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            opened = true;
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE sender_handle IS NOT NULL", .{}));
+            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{safe.action_id}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{unsafe.action_id}));
+        }
+    }.run);
+}
