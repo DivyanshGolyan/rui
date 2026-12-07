@@ -1414,7 +1414,7 @@ jobs:
             cp "$(ls .zig-cache/o/ci-compiled/rui-release-safe-check* | head -1)" .zig-cache/o/ci-compiled/rui-release-under-test
           fi
           mkdir -p "$RUI_FAILURE_ARTIFACTS"
-          for round in ${DIAG_ROUNDS}; do
+          for round in 0:a 3:b 0:c 3:d; do
             cap=${round%%:*}
             export RUI_DIAG_CAP=$cap RUI_DIAG_READY_LOG=$RUNNER_TEMP/ready-$round.log
             python3 -B tests/ci/stall_witness.py "$RUNNER_TEMP/stalls-$round.log" &
