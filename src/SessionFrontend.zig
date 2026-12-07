@@ -203,7 +203,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted },
-        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.read, .provider = self.line.provider, .opened = self.screen.feed.opened },
+        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
     };
 
     const job = &self.job;
@@ -611,11 +611,12 @@ fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
             .home = self.home,
         };
     }
-    var facts = self.line.facts(self.home) orelse if (self.line.provider != null)
-        @as(@import("session_line.zig").Facts, .{ .model = self.line.model.slice(), .effort = self.line.effort })
+    const route = self.line.route();
+    var facts = self.line.facts(self.home) orelse if (self.line.connectionName() != null)
+        @as(@import("session_line.zig").Facts, .{ .model = route.model, .effort = route.effort })
     else
         return null;
-    if (self.line.provider) |*provider| {
+    if (self.line.connectionName()) |provider| {
         if (served.len > 1 or (served.len != 0 and !served.contains(provider.*))) facts.connection = provider.slice();
     }
     if (info_save.currentUnknown(self.panel.save)) {
@@ -642,8 +643,8 @@ fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
 
 fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overview_view.IntentAdmission {
     var reservation: @import("configure_outcome.zig").Intent = .{ .text = intent };
-    if (remember_chat and self.app_hooks.defaults_revision != null) if (self.line.provider) |connection| {
-        reservation.remember = .{ .connection = connection, .revision = self.preferencesRevision() };
+    if (remember_chat and self.app_hooks.defaults_revision != null) if (self.line.connectionName()) |connection| {
+        reservation.remember = .{ .connection = connection.*, .revision = self.preferencesRevision() };
     };
     return self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = reservation } });
 }
@@ -1534,7 +1535,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .thumbnails = self.thumbnails_shown[0..self.input.images().len],
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
-        .placeholder = if (self.prospective != null or (self.line.read != null and self.line.folder != null)) "What shall we work on?" else "",
+        .placeholder = if (self.prospective != null or self.line.empty()) "What shall we work on?" else "",
         .editor = self.input.editor(),
         .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
     });
@@ -1555,7 +1556,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     } else null;
     self.app_content.present(.{
         .caps = caps,
-        .welcome = (self.prospective != null or (self.line.read != null and self.line.folder != null and self.line.first == null)) and self.submission.messageText() == null,
+        .welcome = (self.prospective != null or (self.line.empty() and self.line.firstMessage() == null)) and self.submission.messageText() == null,
         .message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null,
         .tail = chrome.activityWidget(),
         .retry = if (self.canSubmitRetry()) retry: {
@@ -1591,7 +1592,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .stoppable = said.stoppable,
         .details = original_presentation.details,
         .repair_details = original_presentation.repair_details,
-        .facts = .{ .current = self.footerFacts(), .archive = self.line.archive_state },
+        .facts = .{ .current = self.footerFacts(), .archive = self.line.archive() },
         .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice,
         .info_footer = if (self.panel.open) self.app_info.footerWidget() else null,
 
@@ -2926,7 +2927,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
             .permission => try self.launch(self.freeze(.permission), reads.permission),
             .hint => {
                 const job = self.freeze(.hint);
-                job.request.hint_first = self.line.first.?;
+                job.request.hint_first = self.line.firstMessage().?;
                 // A worker that cannot start has no result to retry.
                 self.launch(job, reads.readTitleHint) catch self.hint.update(.unavailable);
             },
@@ -2942,15 +2943,15 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
 }
 
 fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
-    if (self.reading.opening.owing() or self.line.read == null) return null;
-    return self.line.archive_state;
+    if (self.reading.opening.owing() or self.line.moment() == null) return null;
+    return self.line.archive();
 }
 
 fn menuSource(self: *Self) slash_menu.Source {
     if (self.input.images().len != 0) return .none;
     const context: slash_commands_shared.Context = .{
-        .model = if (self.line.read != null) self.line.model.slice() else null,
-        .effort = if (self.line.read != null) self.line.effort else null,
+        .model = if (self.line.moment() != null) self.line.route().model else null,
+        .effort = if (self.line.moment() != null) self.line.route().effort else null,
         .archive_state = self.commandArchiveState(),
     };
     const draft = self.input.composition();
@@ -3324,7 +3325,7 @@ fn archive(self: *Self) !overview_view.IntentAdmission {
         self.notice.update(.{ .post = Say.quiet("Archive is available once the Session opens.") });
         return .refused;
     }
-    return self.converseAdmission(.{ .archive = self.line.archive_state });
+    return self.converseAdmission(.{ .archive = self.line.archive() });
 }
 
 fn converse(self: *Self, input: overview_view.ConversationInput) !void {
@@ -3478,7 +3479,7 @@ fn feedState(self: *Self) FeedPolicy.State {
         .scan_due_ns = self.pace.due(if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own),
         .opening = self.reading.opening.owing(),
         .geometry_ready = self.app_content.size.width != 0 and self.app_content.size.height != 0,
-        .hint_due = self.hint.owed() and self.line.read != null and self.line.label == null and self.line.first != null,
+        .hint_due = self.hint.owed() and self.line.moment() != null and !self.line.labelled() and self.line.firstMessage() != null,
         .need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges()),
         .at_end = screen.feed.at_end,
         .low = screen.feed.low,
@@ -3642,7 +3643,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
         .rejection => |why| {
             var writer = self.failures.compose();
             switch (why) {
-                .unserved => try session_notice.writeUnserved(&writer, self.line.provider),
+                .unserved => try session_notice.writeUnserved(&writer, if (self.line.connectionName()) |name| name.* else null),
                 .code => {
                     var text: TerminalText = .{ .mode = .line };
                     try writer.writeAll(switch (end.rejected.kind) {
@@ -3678,9 +3679,7 @@ fn attachCreated(self: *Self, created: Created) !void {
     self.session = self.submission.sessionReference();
     self.prospective = null;
     self.reading.opening.on(.created);
-    self.line.provider = created.route.connection;
-    self.line.model = created.route.model;
-    self.line.effort = created.route.effort;
+    self.line.update(.{ .created = .{ .provider = created.route.connection, .model = created.route.model, .effort = created.route.effort } });
     if (self.app_hooks.created) |attach_session| try attach_session(self.app_hooks.context, created);
 }
 
@@ -4139,8 +4138,8 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         .phase = phase,
         .feed_landed = read == .opening or read == .scan,
         .diagnostic = self.reading.diagnostic.owing() != null,
-        .hint_owed = self.hint.owed() and self.line.label == null,
-        .same_first = if (self.line.first) |first| request.hint_first != null and std.meta.eql(first, request.hint_first.?) else false,
+        .hint_owed = self.hint.owed() and !self.line.labelled(),
+        .same_first = if (self.line.firstMessage()) |first| request.hint_first != null and std.meta.eql(first, request.hint_first.?) else false,
     });
     const result = switch (applied) {
         .none => return,
@@ -4170,7 +4169,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         };
         if (request.accepted) |probe| if (adopted.accepted) |verdict| self.settleAccepted(probe.key, verdict);
         if (adopted.status or request.open_status or request.watch_status) try self.applyStatus();
-        if (adopted.line) |*line| self.line = line.*;
+        if (adopted.line) |*line| self.line.update(.{ .read = line.* });
         if (adopted.tools) |*rows| {
             self.tool_rows = rows.*;
             try self.toolsEvent(.rows);
