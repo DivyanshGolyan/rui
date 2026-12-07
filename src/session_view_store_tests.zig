@@ -228,7 +228,7 @@ test "Current facts traverse every attention row and preserve metadata with fixe
     var prefix: [2048]u8 = undefined;
     try std.testing.expectEqual(prefix.len, try file.readPositionalAll(io, &prefix, 0));
     inline for (.{
-        .{ "\"version\":\"" ++ protocol.wire_version ++ "\"", "\"version\":\"" ++ protocol.next_wire_version ++ "\"" },
+        .{ "\"version\":\"" ++ protocol.wire_version ++ "\"", "\"version\":\"" ++ protocol.other_wire_version ++ "\"" },
         .{ "\"tools\":[\"bash\"]", "\"tools\":[\"ba.h\"]" },
         .{ "\"tool\":\"bash\"", "\"tool\":\"ba.h\"" },
         .{ "\"loaded_tools\":[\"bash\"]", "\"loaded_tools\":[\"ba.h\"]" },

@@ -198,11 +198,12 @@ pub fn carriesSessions(comptime table: []const u8) bool {
     return comptime session_ownership.get(table) orelse @compileError("schema: no table named " ++ table);
 }
 
-const session_ownership = std.StaticStringMap(bool).initComptime(blk: {
+const session_ownership = blk: {
+    @setEvalBranchQuota(20_000);
     var entries: [tables.len]struct { []const u8, bool } = undefined;
     for (tables, &entries) |table, *entry| entry.* = .{ table.name, tableCarriesSessions(table) };
-    break :blk entries;
-});
+    break :blk std.StaticStringMap(bool).initComptime(entries);
+};
 
 pub const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref" };
 
@@ -2299,7 +2300,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, "DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, "DROP TABLE app_call;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);

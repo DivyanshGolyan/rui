@@ -136,7 +136,13 @@ run_case() {
     if [ "$phase" = serial ]; then
         run_timed "$@"
     elif [ "$phase" = batch ]; then
-        run_timed "$@" >"$output/$name.log" 2>&1 &
+        (
+            if [ -n "$slots" ]; then read -r _ <&3; fi
+            status=0
+            run_timed "$@" 3>&- || status=$?
+            if [ -n "$slots" ]; then echo >&3; fi
+            exit "$status"
+        ) >"$output/$name.log" 2>&1 &
         pids="$pids $!"
         names="$names $name"
     else
@@ -157,6 +163,16 @@ if [ "$part" = parallel ] || [ "$part" = callers ] || [ -n "$parallel_execution"
     pids=
     names=
     phase=batch
+    slots=
+    if [ -n "$parallel_execution" ]; then
+        # At most one fixture per CPU. Started all at once, they starved a 3-CPU Mac until a
+        # Host missed its 10 s readiness deadline (#3191).
+        mkfifo "$output/slots"
+        exec 3<>"$output/slots"
+        slots=$(getconf _NPROCESSORS_ONLN)
+        free=$slots
+        while [ "$free" -gt 0 ]; do echo >&3; free=$((free - 1)); done
+    fi
     if [ "$part" = parallel ]; then
         unit_mode=aggregate
         if [ -n "$store_binary" ]; then unit_mode=native; fi
@@ -182,6 +198,7 @@ if [ "$part" = parallel ] || [ "$part" = callers ] || [ -n "$parallel_execution"
             failed=1
         fi
     done
+    if [ -n "$slots" ]; then exec 3>&-; fi
     phase=isolated
     cases
     if [ "$failed" -eq 0 ] && [ -f "$output/native.log" ]; then

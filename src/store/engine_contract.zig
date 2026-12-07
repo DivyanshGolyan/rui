@@ -1,5 +1,6 @@
 const opening = @import("opening.zig");
 const action_domain = @import("domain/action.zig");
+const app_call_domain = @import("domain/app_call.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const Bounded = @import("../bounded.zig").Bounded;
@@ -1662,6 +1663,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try compactedTurn(&storage, &tmp, &meter, &replies);
     try coreTurn(&storage, &tmp, &meter, &replies);
     try mcpTurn(case, &meter, &replies);
+    try appTurn(case, &meter, &replies);
     try localRunnerTurn(case, &meter, &replies, .timer);
     try localRunnerTurn(case, &meter, &replies, .read_image);
     try localRunnerTurn(case, &meter, &replies, .github_pr_watch);
@@ -2014,6 +2016,52 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try meter.stop(.sealHistoryImport);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);
+    try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);
+}
+
+fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const previous_storage = meter.storage;
+    meter.storage = &storage;
+    defer meter.storage = previous_storage;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var command = try completeConfiguration("budget-app", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    command.configuration.tools = .{};
+    command.configuration.permission_mode.state = .value;
+    try command.configuration.permission_mode.value.set("bypass");
+    const tools = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
+    command.configuration.app_tools = .{ .state = .value, .borrowed = tools.ptr, .length = tools.len, .digest = protocol.contentDigest(tools) };
+    const configured = try replies.keep(storage.configure(&command, .{}));
+    try std.testing.expect(configured == .accepted);
+    try submitTestMessage(&storage, &tmp, "budget-app-input", "budget-app-key", configured.accepted.session.slice(), "ask the app");
+    const model = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
+    try settleCallsForTesting(&storage, &tmp, model, "budget-app-calls", &.{
+        .{ .item_id = "app-item", .name = "ask", .encoded_call_id = "app-call", .decoded_call_id = "app-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        .{ .item_id = "app-item-two", .name = "ask", .encoded_call_id = "app-call-two", .decoded_call_id = "app-call-two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    });
+    meter.start();
+    // The deadline is wall-clock time, so it stays out of the replies the engines must agree on.
+    const due = (try storage.nextAppCallDue()).?;
+    try meter.stop(.nextAppCallDue);
+    const claimant: app_call_domain.Claimant = .{ .instance = 1, .line = 1 };
+    const handle = claimant.handle(1);
+    const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+    meter.start();
+    try std.testing.expect((try replies.keep(storage.claimAppCall(configured.accepted.session.slice(), &served, &handle, due - 1, .{}))) != null);
+    try meter.stop(.claimAppCall);
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.cutOffAppCall(claimant.lineRange())));
+    try meter.stop(.cutOffAppCall);
+    // The unclaimed call fails at its wait; then the cut-off call's wait only ends.
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.expireAppCall(due, .{})));
+    try meter.stop(.expireAppCall);
+    try std.testing.expect(try replies.keep(storage.expireAppCall(due, .{})));
+    try std.testing.expect((try replies.keep(storage.nextAppCallDue())) == null);
     try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);
 }
 
