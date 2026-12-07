@@ -3848,7 +3848,9 @@ fn move(state: *State, action: Action) void {
 
 pub const Band = session_class.Band;
 
+/// The provider trouble the band shows; none while search takes the list's place, so the search box sits directly above its results.
 pub fn band(state: *const State) ?Band {
+    if (searchOpen(state)) return null;
     const Reader = struct {
         fn at(context: *const anyopaque, index: usize) session_class.Facts {
             const owner: *const State = @ptrCast(@alignCast(context));
@@ -4573,8 +4575,6 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
 }
 
 pub fn headerSegments(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}![]const Segment {
-    // Search takes the list's place, so its box sits directly above its results.
-    if (searchOpen(state)) return &.{};
     const trouble = band(state) orelse return &.{};
     var built: Spans = .of(arena, caps, width);
     return segmentsOf(arena, try providerBand(&built, trouble, state.now_ms), width, .{});
@@ -12401,12 +12401,17 @@ test "an open search hides the provider band, so its box sits directly above its
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
+    state.size = .{ .width = 80, .height = 24 };
     var search: @import("overview_search.zig").Search = .{};
     state.search = &search;
+    const shut = layout(&state);
     _ = search.step(.{ .open = false });
     try std.testing.expectEqual(@as(usize, 0), (try headerSegments(arena.allocator(), &state, 80, .{})).len);
+    // The list starts where the band was, not one row lower.
+    try std.testing.expectEqual(shut.top - 1, layout(&state).top);
     _ = search.step(.close);
     try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
+    try std.testing.expectEqual(shut.top, layout(&state).top);
 }
 
 test "overview redraw ignores roster animation while search results are visible" {
