@@ -9,6 +9,7 @@ import runpy
 import site
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 import urllib.request
@@ -21,7 +22,7 @@ SCRIPT = Path(__file__).parents[2] / ".claude/skills/verify-rui/scripts/verify-r
 
 
 sys.path.insert(0, str(SCRIPT.parents[4] / "tests/integration"))
-from terminal_screen import Cell, Cursor, Frame, composer_drawing
+from terminal_screen import Cell, Cursor, Frame, KittyGraphics, composer_drawing
 
 
 # A chat's composer box as Rui draws it, and the same chat as builds before the box drew it.
@@ -1860,6 +1861,43 @@ while True:
         self.assertNotIn("<script>", page)
         hidden = self.helper["cells_render"](frame._replace(visible=False))[2]
         self.assertNotIn('<i id=c', hidden)
+
+    def test_kitty_placements_draw_over_their_cells_in_html(self):
+        graphics = KittyGraphics()
+        graphics.command("f=100,s=3,v=2,i=1,m=1", "QUJD", Cursor(0, 0))
+        graphics.command("m=0", "REVG", Cursor(0, 0))
+        graphics.command("f=24,s=1,v=1,i=2", "AAAA", Cursor(0, 0))  # not a PNG: not modelled
+        graphics.command("a=p,i=1,r=3,c=6,C=1", "", Cursor(2, 1))
+        graphics.command("a=p,i=1,r=3,c=6,C=1", "", Cursor(12, 1))
+        graphics.command("a=p,i=2,r=1,c=1", "", Cursor(0, 0))
+        self.assertEqual([(p.x, p.y, p.columns, p.rows, p.png) for p in graphics.shown()],
+                         [(2, 1, 6, 3, "QUJDREVG"), (12, 1, 6, 3, "QUJDREVG")])
+        frame = committed("x")._replace(images=graphics.shown()[:1])
+        page = self.helper["cells_render"](frame)[2]
+        self.assertIn('src="data:image/png;base64,QUJDREVG" style="left:2ch;top:1.35em;width:6ch;height:4.05em', page)
+        self.assertIn("pre>img{position:absolute}", page)
+        graphics.command("a=d", "", Cursor(0, 0))
+        self.assertEqual(graphics.shown(), ())
+        graphics.command("a=p,i=1,r=3,c=6", "", Cursor(2, 1))
+        graphics.command("a=d,d=I,i=1", "", Cursor(0, 0))
+        self.assertEqual((graphics.shown(), graphics.images), ((), {}))
+        self.assertNotIn("<img", self.helper["cells_render"](committed("x"))[2])
+
+    @unittest.skipUnless(os.environ.get("RUI_TEST_GHOSTTY_VT"), "native observer library not selected")
+    def test_kitty_command_split_across_reads_places_its_image(self):
+        from terminal_screen import ScreenCapture
+        capture = ScreenCapture(20, 4)
+        self.addCleanup(capture.free)
+        for byte in b"ab\x1b_Gf=100,i=7;QUJD\x1b\\\r\ncd\x1b_Ga=p,i=7,r=2,c=3\x1b\\":
+            capture.cells(bytes([byte]))
+        self.assertEqual([(p.x, p.y, p.columns, p.rows, p.png) for p in capture.graphics.shown()],
+                         [(2, 1, 3, 2, "QUJD")])
+
+    def test_fake_clipboard_holds_a_valid_screenshot_png(self):
+        png = self.helper["clipboard_screenshot"]()
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(struct.unpack(">II", png[16:24]), (240, 150))
+        self.assertEqual(png, self.helper["clipboard_screenshot"]())
 
     def test_no_screen_guard_is_one_plain_line(self):
         err = io.StringIO()

@@ -571,8 +571,7 @@ export interface components {
     schemas: {
         AccountEmail: string;
         ActionBackgroundConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "action_background_reply";
             answer: {
@@ -587,8 +586,7 @@ export interface components {
             };
         };
         ActionBackgroundReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "action_background_reply";
             answer: {
@@ -604,8 +602,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "action_background_reply";
             answer: {
@@ -619,8 +616,7 @@ export interface components {
             };
         };
         ActionBackgroundRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "action_background";
             store: string;
@@ -635,8 +631,7 @@ export interface components {
             replayed: boolean;
         };
         ActionPublishRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "action_publish";
             store: string;
@@ -645,8 +640,7 @@ export interface components {
             value: string;
         };
         ActionStopConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "action_stop_reply";
             answer: {
@@ -661,8 +655,7 @@ export interface components {
             };
         };
         ActionStopReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "action_stop_reply";
             answer: {
@@ -674,8 +667,7 @@ export interface components {
                 resolution_position: components["schemas"]["Decimal"] | null;
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "action_stop_reply";
             answer: {
@@ -689,8 +681,7 @@ export interface components {
             };
         };
         ActionStopRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "action_stop";
             store: string;
@@ -699,8 +690,7 @@ export interface components {
             action: components["schemas"]["Decimal"];
         };
         ActivityContentRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "activity_content";
             store: string;
@@ -861,7 +851,7 @@ export interface components {
                 session_changed: {
                     revision: components["schemas"]["Decimal"];
                     /** @enum {string} */
-                    field: "provider" | "model" | "instructions" | "tools" | "loaded_tools" | "permission_mode" | "output_schema" | "compaction_trigger" | "output_reservation" | "reasoning_effort" | "label" | "reasoning_effort_refused" | "app_tools";
+                    field: "provider" | "model" | "instructions" | "tools" | "loaded_tools" | "permission_mode" | "output_schema" | "compaction_trigger" | "output_reservation" | "reasoning_effort" | "label" | "reasoning_effort_refused" | "app_tools" | "compaction_instructions";
                     report: components["schemas"]["FailureReport"] | null;
                     provider: string | null;
                 };
@@ -930,8 +920,7 @@ export interface components {
             };
         };
         ActivityPageReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "activity_page";
             end: components["schemas"]["Decimal"];
@@ -945,8 +934,7 @@ export interface components {
             delta: "full";
             since: string | null;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "activity_page";
             /** @constant */
@@ -954,8 +942,7 @@ export interface components {
             since: string;
         };
         ActivityPageRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "activity_page";
             store: string;
@@ -988,16 +975,14 @@ export interface components {
             hits: components["schemas"]["ActivitySearchFactsHit"][];
         };
         ActivitySearchReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "activity_search";
             items: components["schemas"]["ActivitySearchItem"][];
             next: components["schemas"]["ActivitySearchFactsCursor"] | null;
         };
         ActivitySearchRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "activity_search";
             store: string;
@@ -1023,6 +1008,7 @@ export interface components {
             /** @enum {string|null} */
             effort?: null | "none" | "low" | "medium" | "high" | "xhigh" | "max";
             label?: string | null;
+            compactionInstructions?: string | null;
             preferences?: {
                 /** @enum {string} */
                 reasoning_effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -1041,8 +1027,7 @@ export interface components {
             call: components["schemas"]["ClaimedAppCall"] | null;
         };
         AppCallClaimRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "app_call_claim";
             store: string;
@@ -1055,8 +1040,7 @@ export interface components {
             settled: boolean;
         };
         AppCallResultRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "app_call_result";
             store: string;
@@ -1137,12 +1121,12 @@ export interface components {
                 restart_limit?: number;
                 wait_ms?: number;
             }[] | null;
+            compactionInstructions?: string | null;
             parent?: string;
             preferences?: components["schemas"]["PreferencesShape"];
         };
         ConfigureConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1162,8 +1146,7 @@ export interface components {
             };
         };
         ConfigureReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1181,8 +1164,7 @@ export interface components {
                 reason: "direct_reply_does_not_wait_for_model_processing";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1214,8 +1196,7 @@ export interface components {
                 reason: "direct_reply_does_not_wait_for_model_processing";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1236,8 +1217,7 @@ export interface components {
                 reason: "direct_reply_does_not_wait_for_model_processing";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1257,8 +1237,7 @@ export interface components {
                 reason: "direct_reply_does_not_wait_for_model_processing";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "configuration_reply";
             answer: {
@@ -1279,8 +1258,7 @@ export interface components {
             };
         };
         ConfigureRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "configure";
             store: string;
@@ -1322,8 +1300,7 @@ export interface components {
         /** @description An unsigned 64-bit integer in decimal. */
         Decimal: string;
         ErrorReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @enum {string} */
             type: "invocation_error" | "observation_error" | "busy" | "unsupported" | "host_unavailable" | "result_unavailable" | "action_unavailable" | "activity_unavailable" | "failed_response_unavailable" | "parts_unavailable";
             code: string;
@@ -1342,8 +1319,7 @@ export interface components {
             content: components["schemas"]["AvailableContent"];
         };
         HostInfoReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "host_info";
             store: string;
@@ -1363,22 +1339,19 @@ export interface components {
             };
         };
         HostInfoRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "host_info";
             store: string;
         };
         HostPauseReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "host_pause_reply";
             paused: boolean;
         };
         HostPauseRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "host_pause";
             store: string;
@@ -1556,15 +1529,13 @@ export interface components {
             retiredConnections?: string[];
         };
         HostStopReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "host_stop_reply";
             /** @constant */
             status: "acknowledged";
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "host_stop_reply";
             /** @constant */
@@ -1572,14 +1543,12 @@ export interface components {
             until_unix_ms: components["schemas"]["Decimal"];
         };
         HostStopRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "host_stop";
             store: string;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "host_stop";
             store: string;
@@ -1605,8 +1574,7 @@ export interface components {
             data: string;
         };
         InspectSessionReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_report";
             /** @constant */
@@ -1629,8 +1597,7 @@ export interface components {
             background_actions: components["schemas"]["domainreportCurrentJsonBackground"][];
             execution: components["schemas"]["domainreportExecutionJson"];
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_report";
             /** @constant */
@@ -1651,8 +1618,7 @@ export interface components {
             full: components["schemas"]["domainreport_full_shapeFull"];
             execution: components["schemas"]["domainreportExecutionJson"];
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_report";
             /** @constant */
@@ -1670,8 +1636,7 @@ export interface components {
                 reason: "session_not_found";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_report";
             /** @constant */
@@ -1687,16 +1652,14 @@ export interface components {
             };
         };
         InspectSessionRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "inspect_session";
             store: string;
             session: string;
             since?: string | null;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "inspect_session";
             store: string;
@@ -1704,8 +1667,7 @@ export interface components {
             /** @constant */
             profile: "full";
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "inspect_session";
             store: string;
@@ -1716,8 +1678,7 @@ export interface components {
             attempt: components["schemas"]["Decimal"];
         };
         ListSessionsReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["SessionRow"][];
@@ -1729,8 +1690,7 @@ export interface components {
                 ceiling: components["schemas"]["Decimal"];
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["SessionRow"][];
@@ -1742,8 +1702,7 @@ export interface components {
                 after_reference: string;
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["SessionRow"][];
@@ -1752,8 +1711,7 @@ export interface components {
             since: string;
             next: null;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_list";
             sessions: components["schemas"]["ArchivedRowFields"][];
@@ -1768,8 +1726,7 @@ export interface components {
             };
         };
         ListSessionsRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "list_sessions";
             store: string;
@@ -1782,8 +1739,7 @@ export interface components {
             through?: components["schemas"]["Decimal"];
             after_reference?: string;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "list_sessions";
             store: string;
@@ -1796,8 +1752,7 @@ export interface components {
             limit: components["schemas"]["Decimal"];
         };
         MessageConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1848,8 +1803,7 @@ export interface components {
             more: boolean;
         };
         MessageReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1870,8 +1824,7 @@ export interface components {
                 status: "queued";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1906,8 +1859,7 @@ export interface components {
                 status: "queued";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1931,8 +1883,7 @@ export interface components {
                 status: "queued";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "message_reply";
             answer: {
@@ -1957,8 +1908,7 @@ export interface components {
             };
         };
         MessageRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "message";
             store: string;
@@ -1974,8 +1924,7 @@ export interface components {
             /** @constant */
             require_model?: true;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "message";
             store: string;
@@ -1987,8 +1936,7 @@ export interface components {
             require_model?: true;
         };
         ModelInterruptionConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "model_interruption_reply";
             answer: {
@@ -2006,8 +1954,7 @@ export interface components {
             };
         };
         ModelInterruptionReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "model_interruption_reply";
             answer: {
@@ -2021,8 +1968,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "model_interruption_reply";
             answer: {
@@ -2039,8 +1985,7 @@ export interface components {
             };
         };
         ModelInterruptionRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "model_interruption";
             store: string;
@@ -2062,14 +2007,12 @@ export interface components {
             }[];
         };
         ModelListReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "model_list";
             connections: components["schemas"]["ModelListEntry"][];
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "model_refresh";
             connections: components["schemas"]["ModelListEntry"][];
@@ -2081,14 +2024,12 @@ export interface components {
             cause: "none" | "no_answer" | "unauthorized" | "not_found" | "refused" | "unreadable";
         };
         ModelListRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "model_list";
             store: string;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "model_list";
             store: string;
@@ -2096,8 +2037,7 @@ export interface components {
             mode: "refresh";
             connection: string;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "model_list";
             store: string;
@@ -2112,8 +2052,7 @@ export interface components {
             label: string | null;
         };
         ObserveCommandReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2125,8 +2064,7 @@ export interface components {
                 status: "absent";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2165,8 +2103,7 @@ export interface components {
                 created: boolean;
             };
         } | ({
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2193,8 +2130,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2226,8 +2162,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2260,8 +2195,7 @@ export interface components {
                 recovery: components["schemas"]["MessageRecoveryJson"];
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2292,8 +2226,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2329,8 +2262,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2367,8 +2299,7 @@ export interface components {
                 recovery: components["schemas"]["MessageRecoveryJson"];
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2395,8 +2326,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2433,8 +2363,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2472,8 +2401,7 @@ export interface components {
                 recovery: components["schemas"]["MessageRecoveryJson"];
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2505,8 +2433,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2539,8 +2466,7 @@ export interface components {
                 recovery: components["schemas"]["MessageRecoveryJson"];
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2572,8 +2498,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2606,8 +2531,7 @@ export interface components {
                 recovery: components["schemas"]["MessageRecoveryJson"];
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2625,8 +2549,7 @@ export interface components {
                 state: "rejected";
             };
         }) | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2677,8 +2600,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2723,8 +2645,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2769,8 +2690,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2815,8 +2735,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2853,8 +2772,7 @@ export interface components {
                 pinned: boolean;
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2911,8 +2829,7 @@ export interface components {
                 };
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2961,8 +2878,7 @@ export interface components {
                 resolution_position: components["schemas"]["Decimal"] | null;
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -2999,8 +2915,7 @@ export interface components {
                 retry_offer: components["schemas"]["Decimal"];
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -3019,8 +2934,7 @@ export interface components {
                 choice: components["schemas"]["ChatChoice"];
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "command_observation";
             key: string;
@@ -3029,8 +2943,7 @@ export interface components {
             since: string;
         };
         ObserveCommandRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "observe_command";
             store: string;
@@ -3060,8 +2973,7 @@ export interface components {
             from_person_at: components["schemas"]["Decimal"] | null;
         };
         PermissionDecisionConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "permission_decision_reply";
             answer: {
@@ -3078,8 +2990,7 @@ export interface components {
             };
         };
         PermissionDecisionReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "permission_decision_reply";
             answer: {
@@ -3092,8 +3003,7 @@ export interface components {
                 decision: "allow_once" | "deny";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "permission_decision_reply";
             answer: {
@@ -3109,8 +3019,7 @@ export interface components {
             };
         };
         PermissionDecisionRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "permission_decision";
             store: string;
@@ -3144,8 +3053,7 @@ export interface components {
             sha256: string;
         };
         PublicPartContentRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "public_part_content";
             store: string;
@@ -3157,8 +3065,7 @@ export interface components {
             stream?: true;
         };
         PublicPartsReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "public_parts";
             session: string;
@@ -3166,8 +3073,7 @@ export interface components {
             parts: components["schemas"]["PublicPart"][];
         };
         PublicPartsRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "public_parts";
             store: string;
@@ -3182,8 +3088,7 @@ export interface components {
             newest_content: components["schemas"]["AvailableContent"] | null;
         };
         ReadActionArgumentsRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "read_action_arguments";
             store: string;
@@ -3191,8 +3096,7 @@ export interface components {
             action: components["schemas"]["Decimal"];
         };
         ReadActionCallIdRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "read_action_call_id";
             store: string;
@@ -3200,8 +3104,7 @@ export interface components {
             action: components["schemas"]["Decimal"];
         };
         ReadActionReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "action_read";
             session: string;
@@ -3220,8 +3123,7 @@ export interface components {
                 more: boolean;
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "action_read";
             session: string;
@@ -3250,8 +3152,7 @@ export interface components {
                 more: boolean;
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "action_read";
             session: string;
@@ -3276,8 +3177,7 @@ export interface components {
             };
         };
         ReadActionRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "read_action";
             store: string;
@@ -3287,8 +3187,7 @@ export interface components {
             after?: components["schemas"]["Decimal"];
         };
         ReadResultRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "read_result";
             store: string;
@@ -3322,8 +3221,7 @@ export interface components {
         };
         ServedDigest: string;
         SessionArchiveConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_archive_reply";
             answer: {
@@ -3341,8 +3239,7 @@ export interface components {
             };
         };
         SessionArchiveReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_archive_reply";
             answer: {
@@ -3357,8 +3254,7 @@ export interface components {
                 status: "pending" | "completed";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_archive_reply";
             answer: {
@@ -3375,8 +3271,7 @@ export interface components {
             };
         };
         SessionArchiveRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "session_archive";
             store: string;
@@ -3385,8 +3280,7 @@ export interface components {
             archived?: boolean;
         };
         SessionPinConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_pin_reply";
             answer: {
@@ -3400,8 +3294,7 @@ export interface components {
             };
         };
         SessionPinReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_pin_reply";
             answer: {
@@ -3412,8 +3305,7 @@ export interface components {
                 pinned: boolean;
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_pin_reply";
             answer: {
@@ -3426,8 +3318,7 @@ export interface components {
             };
         };
         SessionPinRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "session_pin";
             store: string;
@@ -3436,8 +3327,7 @@ export interface components {
             pinned: boolean;
         };
         SessionRetryConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_retry_reply";
             answer: {
@@ -3451,8 +3341,7 @@ export interface components {
             };
         };
         SessionRetryReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_retry_reply";
             answer: {
@@ -3463,8 +3352,7 @@ export interface components {
                 retry_offer: components["schemas"]["Decimal"];
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_retry_reply";
             answer: {
@@ -3477,8 +3365,7 @@ export interface components {
             };
         };
         SessionRetryRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "session_retry";
             store: string;
@@ -3515,8 +3402,7 @@ export interface components {
             peers: components["schemas"]["PeerFacts"];
         };
         SessionSearchReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_search";
             /** @enum {string} */
@@ -3526,8 +3412,7 @@ export interface components {
             catching_up: boolean;
         };
         SessionSearchRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "session_search";
             store: string;
@@ -3538,16 +3423,14 @@ export interface components {
             archive?: "all" | "active" | "archived";
             limit?: components["schemas"]["Decimal"];
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "session_search";
             store: string;
             cursor: string;
         };
         SessionStopConflictReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_stop_reply";
             answer: {
@@ -3565,8 +3448,7 @@ export interface components {
             };
         };
         SessionStopReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_stop_reply";
             answer: {
@@ -3584,8 +3466,7 @@ export interface components {
                 status: "pending" | "completed";
             };
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "session_stop_reply";
             answer: {
@@ -3602,8 +3483,7 @@ export interface components {
             };
         };
         SessionStopRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "session_stop";
             store: string;
@@ -3618,8 +3498,7 @@ export interface components {
             actions: components["schemas"]["WorkActionsJson"];
         };
         SkillSuggestionsReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "skill_suggestions";
             revision: components["schemas"]["Decimal"];
@@ -3630,16 +3509,14 @@ export interface components {
             }[];
         };
         SkillSuggestionsRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "skill_suggestions";
             store: string;
             session: string;
             prefix: string;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "skill_suggestions";
             store: string;
@@ -3667,8 +3544,7 @@ export interface components {
             publication_position: components["schemas"]["Decimal"] | null;
         };
         ToolsReloadReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "tools_reload_reply";
             instance: string;
@@ -3678,22 +3554,19 @@ export interface components {
             }[];
         };
         ToolsReloadRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "tools_reload";
             store: string;
         } | {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "tools_reload";
             store: string;
             server: string;
         };
         ToolsStatusReply: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             type: "tools_status";
             instance: string;
@@ -3711,8 +3584,7 @@ export interface components {
             }[];
         };
         ToolsStatusRequest: {
-            /** @constant */
-            version: "52";
+            version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "tools_status";
             store: string;
@@ -3727,6 +3599,8 @@ export interface components {
             minutes: components["schemas"]["Decimal"];
             reset_at: components["schemas"]["Decimal"] | null;
         };
+        /** @description The Host's wire version. Any other version is refused. */
+        WireVersion: string;
         WorkActionsJson: {
             stop: boolean;
             interrupt: components["schemas"]["WorkInterruptJson"] | null;
@@ -3876,6 +3750,7 @@ export interface components {
             instructions: components["schemas"]["AvailableContent"];
             output_schema: components["schemas"]["AvailableContent"] | null;
             label: string | null;
+            compaction_instructions: components["schemas"]["AvailableContent"] | null;
             created_at: components["schemas"]["Decimal"];
         };
         domainreportCurrentJsonUnresolved: {
@@ -4116,8 +3991,8 @@ export interface components {
     };
     responses: never;
     parameters: {
-        /** @description The wire version this document describes. Any other version is refused. */
-        WireVersion: "52";
+        /** @description The Host's wire version. Any other version is refused. */
+        WireVersion: components["schemas"]["WireVersion"];
         /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
         HostInstance: string;
         /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it, and a request without it is refused. */
@@ -4135,7 +4010,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4173,7 +4048,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it, and a request without it is refused. */
                 "X-Rui-Host-Instance": components["parameters"]["HostInstanceRequired"];
@@ -4211,7 +4086,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4249,7 +4124,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4296,7 +4171,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4345,7 +4220,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4392,7 +4267,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4439,7 +4314,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4486,7 +4361,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4533,7 +4408,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4580,7 +4455,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4627,7 +4502,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4674,7 +4549,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4721,7 +4596,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4759,7 +4634,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4797,7 +4672,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4835,7 +4710,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4873,7 +4748,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4911,7 +4786,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4949,7 +4824,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -4987,7 +4862,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5025,7 +4900,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5064,7 +4939,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5102,7 +4977,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5140,7 +5015,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5178,7 +5053,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5216,7 +5091,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5254,7 +5129,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5292,7 +5167,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5330,7 +5205,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5368,7 +5243,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5406,7 +5281,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
@@ -5444,7 +5319,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
-                /** @description The wire version this document describes. Any other version is refused. */
+                /** @description The Host's wire version. Any other version is refused. */
                 "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
                 /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
                 "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
