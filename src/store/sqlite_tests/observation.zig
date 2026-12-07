@@ -112,16 +112,16 @@ test "SH-68 compound observations project identity and parts listing certifies c
         const session = try configureTestSession(&storage, "observe-parts-config");
         try store_testing.submitTestMessageParts(&storage, &tmp, "observe-parts", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
         const before = (try store_testing.observeCommandForTesting(&storage, "observe-parts")).kind.message.?;
-        try std.testing.expect(before.content == .parts);
-        try std.testing.expectEqualDeep(@import("../../content_value.zig").Owner{ .message = before.queue.?.admission_id }, before.content.parts.owner);
+        try std.testing.expect(before.content.value == .parts);
+        try std.testing.expectEqualDeep(@import("../../content_value.zig").Owner{ .message = before.queue.?.admission_id }, before.content.value.parts.owner);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
         try sqlite.exec(storage.sqliteDatabase(), case.mutation);
         if (case.listing_error) |expected| {
             const observation = try store_testing.observeCommandForTesting(&storage, "observe-parts");
             try std.testing.expectEqual(.accepted, observation.status);
-            const content = observation.kind.message.?.content;
+            const content = observation.kind.message.?.content.value;
             try std.testing.expect(content == .parts);
-            try std.testing.expectEqualDeep(before.content.parts.owner, content.parts.owner);
+            try std.testing.expectEqualDeep(before.content.value.parts.owner, content.parts.owner);
             try std.testing.expect(!storage.isFenced());
 
             var reader = try public_parts.Reader.init(session, content.parts.owner);

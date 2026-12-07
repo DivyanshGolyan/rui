@@ -613,11 +613,11 @@ test "continued accepted output allows model revisions and keeps public text rea
         else => return error.ExpectedCompletedObservation,
     };
     try std.testing.expectEqual(completion_binding, completion.binding);
-    try std.testing.expectEqual(@as(u64, "answer".len), completion.answer.length);
+    try std.testing.expectEqual(@as(u64, "answer".len), completion.answer.?.length);
     try std.testing.expectEqualSlices(
         u8,
         &protocol.contentDigest("answer"),
-        &completion.answer.digest,
+        &completion.answer.?.digest,
     );
 }
 

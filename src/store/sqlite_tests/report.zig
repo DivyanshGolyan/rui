@@ -522,10 +522,11 @@ fn costFixtureForTesting(storage: *Store, tmp: *std.testing.TmpDir, cycles: usiz
 test "a Current report and inspection do no more work than main at the cost fixture" {
     var failure: ?anyerror = null;
     inline for (.{
-        // 3123 and 5861: each call field also reads `private`, so a private row fences (#2371); the metadata subquery adds 11 (#1654).
-        // 3159 and 5877: until action_stop folds into command (#2369 P6), an Action's direct stop is a probe of each.
-        .{ 1, [4]i64{ 37, 3159, 12, 633 } },
-        .{ 8, [4]i64{ 37, 5877, 12, 633 } },
+        // 3159 and 5947: each call field also reads `private`, so a private row fences (#2371); the metadata subquery adds 11 (#1654);
+        // a history floor weighs a tool call through LEFT JOINs, so a deleted field weighs nothing instead of failing (#2371): 16 and 86.
+        // 3175 and 5963: until action_stop folds into command (#2369 P6), an Action's direct stop is a probe of each.
+        .{ 1, [4]i64{ 37, 3175, 12, 633 } },
+        .{ 8, [4]i64{ 37, 5963, 12, 633 } },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

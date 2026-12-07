@@ -2410,7 +2410,7 @@ fn proveScratchNamespaceIsolation(provider_first: bool) !void {
     try std.testing.expectEqual(.accepted, observed.status);
     try std.testing.expectEqual(.queued, observed.kind.message.?.queue.?.state);
     var reader: store.ContentReader = undefined;
-    reader.open(try setup.storage.openContent(observed.kind.message.?.content.text));
+    reader.open(try setup.storage.openContent(observed.kind.message.?.content.value.text));
     defer reader.close();
     var actual: [text.len + 1]u8 = undefined;
     const count = try reader.read(0, &actual);
@@ -3056,7 +3056,7 @@ test "request preparation completed request is fenced by later stop before hando
         }
     };
     var calls: usize = 0;
-    try std.testing.expectError(error.SupersededByControl, setup.storage.withDispatchHandoff(binding, &calls, Launcher.run));
+    try std.testing.expectError(error.SupersededByControl, setup.storage.withDispatchHandoff(binding, try setup.storage.durableTicket(), &calls, Launcher.run));
     try std.testing.expectEqual(@as(usize, 0), calls);
     try std.testing.expectEqual(request.length, try request.file.length(std.testing.io));
     try std.testing.expectEqual(baseline + request.charged, used.load(.acquire));

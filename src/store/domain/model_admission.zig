@@ -130,14 +130,48 @@ const runnable_selection = RunnableSelection(runnable_eligibility_sql);
 const open_turn_selection = RunnableSelection(queued_input_sql ++ " AND " ++ open_turn_takes_input_sql);
 pub const runnable_selection_sql = runnable_selection.sql;
 
+/// The oldest message the Session `session` would admit, by any provider gate: its key in the ready set.
+pub fn readyMessageSql(comptime session: []const u8) []const u8 {
+    return oldestInputSql(session, runnable_eligibility_sql);
+}
+
+/// The same, among messages an open Turn takes, which admission may take while Turns are paused.
+pub fn openTurnMessageSql(comptime session: []const u8) []const u8 {
+    return oldestInputSql(session, queued_input_sql ++ " AND " ++ open_turn_takes_input_sql);
+}
+
+fn oldestInputSql(comptime session: []const u8, comptime eligibility: []const u8) []const u8 {
+    return "(SELECT min(m.admission_id) FROM session_admission m WHERE m.session_ref=" ++ session ++ " AND NOT " ++
+        history_import_domain.importingSql(session) ++ " AND " ++ eligibility ++ ")";
+}
+
+/// The Session's open Turn that continues after its tool results, keyed by its Operation as the selection orders it.
+pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
+    return "(SELECT min(active.operation_id) FROM turn active WHERE active.session_ref=" ++ session ++ " AND " ++ continuation_ready_sql ++
+        " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
+}
+
+const continuation_ready_sql = "active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id" ++
+    " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
+    " AND NOT EXISTS(SELECT 1 FROM session_admission m " ++
+    "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
+
+/// Whether the Session's open Turn waits to retry its current Operation, and whether that retry is scheduled.
+pub fn retryingSql(comptime session: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
+        "WHERE active.session_ref=" ++ session ++ " AND active.outcome_code IS NULL AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL)";
+}
+
+pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM turn waiting_turn JOIN model_operation waiting ON waiting.operation_id=waiting_turn.operation_id " ++
+        "WHERE waiting_turn.session_ref=" ++ session ++ " AND waiting_turn.outcome_code IS NULL AND waiting.resolution_code IS NULL AND " ++
+        rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0)";
+}
+
 pub const tool_continuation_selection = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,0 AS selected,0 AS session_retry,0 AS skills,active.turn_id " ++
         "FROM turn active @index(turn_tool_continuation) JOIN session s ON s.session_ref=active.session_ref " ++
-        "WHERE active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id AND " ++ admitsSql("active.session_ref", "s.provider") ++
-        " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
-        " AND NOT EXISTS(SELECT 1 FROM session_admission m " ++
-        "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++
-        ") ORDER BY active.operation_id LIMIT 1",
+        "WHERE " ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1",
     .Args = struct {},
     .Row = Selection,
     .cardinality = .optional,
@@ -350,7 +384,7 @@ fn latestUsageSql(comptime session: []const u8, comptime request: replay_wire.Si
 }
 
 fn historyBytesSql(comptime session: []const u8, comptime usage_position: []const u8, comptime aggregate: []const u8) []const u8 {
-    return "(SELECT " ++ aggregate ++ " FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
+    return "(SELECT " ++ aggregate ++ " FROM conversation_entry e " ++ content_domain.Field.joinStored("c", "e.content_id") ++
         "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ usage_position ++ ")";
 }
 
@@ -366,21 +400,21 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
             "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b") ++ "),0)))",
         "(SELECT coalesce(sum(c.byte_length),0) FROM model_operation o @index(model_operation_context_history) " ++
             "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref " ++
-            "JOIN content c ON c.content_id=tool_call.rejection_content_id WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
+            content_domain.Field.joinStored("c", "tool_call.rejection_content_id") ++ "WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
             "AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ " AND tool_call.acceptance_position>" ++ later ++ ")",
-        "((SELECT " ++ aggregate ++ " FROM action_operation a JOIN content c ON c.content_id=a.background_content_id " ++
+        "((SELECT " ++ aggregate ++ " FROM action_operation a " ++ content_domain.Field.joinStored("c", "a.background_content_id") ++
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position>" ++ later ++ ") + " ++
-            "(SELECT " ++ aggregate ++ " FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id " ++
+            "(SELECT " ++ aggregate ++ " FROM action_operation a " ++ content_domain.Field.joinStored("c", "a.resolution_content_id") ++
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position IS NULL AND a.acceptance_position>" ++ later ++ "))",
-        pending orelse "(SELECT " ++ aggregate ++ " FROM session_admission m JOIN message_admission input ON input.admission_id=m.admission_id AND input.session_ref=m.session_ref JOIN content c ON c.content_id=input.content_id " ++
+        pending orelse "(SELECT " ++ aggregate ++ " FROM session_admission m JOIN message_admission input ON input.admission_id=m.admission_id AND input.session_ref=m.session_ref " ++ content_domain.Field.joinStored("c", "input.content_id") ++
             "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ")",
         "(SELECT coalesce(sum(c.byte_length),0) FROM session_admission m JOIN message_skill k ON k.admission_id=m.admission_id " ++
-            "JOIN content c ON c.content_id=k.content_id WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ") + " ++
+            content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ") + " ++
             agents_md_domain.pendingBytesSql(session),
-        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r JOIN content c ON c.content_id=r.instructions_content_id " ++
+        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
             "WHERE r.session_ref=" ++ session ++ " AND r.revision>coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1) " ++
             "AND r.instructions_updated=1)",
-        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r JOIN content c ON c.content_id=r.instructions_content_id " ++
+        "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
             "WHERE r.session_ref=" ++ session ++ " AND r.revision=1 AND " ++ usage_position ++ "=0)",
     };
     return "((" ++ terms[0] ++ " + " ++ terms[1] ++ ") + (" ++ terms[2] ++ " + " ++ terms[3] ++ ")) + ((" ++ terms[4] ++ " + " ++ terms[5] ++ ") + (" ++ terms[6] ++ " + " ++ terms[7] ++ "))";

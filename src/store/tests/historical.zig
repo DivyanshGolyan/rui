@@ -741,7 +741,7 @@ test "an Attempt check reads no Session, and a prefix seal's Session read answer
             defer view.close();
             try store_testing.failReadsOf(&storage, "session");
             try std.testing.expectEqual(ModelOperationKind.assistant_response, try storage.modelOperationKind(attempt.binding));
-            try storage.withDispatchHandoff(attempt.binding, {}, TestingAttempt.handoff);
+            try storage.withDispatchHandoff(attempt.binding, try storage.durableTicket(), {}, TestingAttempt.handoff);
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectError(error.OperationReadFailed, view.recordPrefixSeal(&TestingAttempt.seal));
             try std.testing.expect(storage.isFenced());

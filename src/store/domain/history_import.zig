@@ -46,8 +46,14 @@ pub const Step = struct {
         return std.mem.eql(u8, command_key, own.key(&buffer));
     }
 
-    pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead) void {
-        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + 1 });
+    /// Count this item as landed, with the reasoning parts the Host dropped from it.
+    pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, dropped_reasoning: u64) void {
+        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + 1, .dropped_reasoning = dropped_reasoning });
+    }
+
+    /// Name this import as the writer of `turn_id`, a Turn its item opened.
+    pub fn queueTurn(step: Step, a: anytype, turn_id: u64) void {
+        a.write(insert_turn, .{ .turn_id = turn_id, .import_id = step.import_id });
     }
 };
 
@@ -59,8 +65,14 @@ const next_item = rsql.Read(.{
 });
 
 const advance = rsql.Write(.{
-    .sql = "UPDATE history_import SET next_ordinal=?4 WHERE import_id=?1 AND session_ref=@session(?2) AND next_ordinal=?3 AND sealed_at IS NULL",
-    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, next: u64 },
+    .sql = "UPDATE history_import SET next_ordinal=?4,dropped_reasoning=dropped_reasoning+?5 WHERE import_id=?1 AND session_ref=@session(?2) AND next_ordinal=?3 AND sealed_at IS NULL",
+    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, next: u64, dropped_reasoning: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const insert_turn = rsql.Write(.{
+    .sql = "INSERT INTO history_import_turn(turn_id,import_id) VALUES(?1,?2)",
+    .Args = struct { turn_id: u64, import_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
