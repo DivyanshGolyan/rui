@@ -46,6 +46,11 @@ pub const State = struct {
     /// The highlighted row's Action, and where it last stood, so the highlight lands nearby when that row settles.
     highlight: ?u64 = null,
     at: usize = 0,
+
+    /// Whether the list is up in the draft's place.
+    pub fn shown(self: State) bool {
+        return self.open;
+    }
 };
 
 pub const Event = union(enum) {
