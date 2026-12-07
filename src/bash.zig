@@ -79,6 +79,7 @@ const BashObservation = extern struct {
 
 extern fn rui_bash_observe(pid: c_int, observation: *BashObservation) c_int;
 extern fn rui_bash_reap(pid: c_int, observation: *BashObservation) c_int;
+extern fn rui_bash_exit_watch(pid: c_int) c_int;
 extern fn rui_bash_pipe_queued_bytes(fd: c_int, bytes: *u64) c_int;
 extern fn rui_bash_group_absent(pgid: c_int) c_int;
 extern fn rui_bash_group_holds_only(pgid: c_int, leader: c_int) c_int;
@@ -374,9 +375,11 @@ pub const Prepared = struct {
         self.stdout_capture = null;
         self.stderr_capture = null;
         self.stdin_capture = null;
+        const watch = rui_bash_exit_watch(pid);
         return .{
             .lifecycle = .start(started, self.timeout_ms),
             .leader = pid,
+            .exit_watch = if (watch >= 0) watch else null,
             .pgid = pid,
             .pipes = .init(.{
                 .stdout = .{ .handle = stdout_fd, .flags = .{ .nonblocking = false } },
@@ -439,6 +442,9 @@ const ObservationSource = union(enum) {
 pub const Execution = struct {
     lifecycle: BashLifecycle,
     leader: ?std.process.Child.Id,
+    /// Readable once the leader exits; held until the leader is reaped. Without one, the
+    /// command is serviced every pass instead of waiting quietly.
+    exit_watch: ?std.posix.fd_t = null,
     pgid: std.process.Child.Id,
     pipes: std.enums.EnumArray(BashLifecycle.Stream, ?std.Io.File),
     stdout_capture: OwnedFile,
@@ -499,13 +505,13 @@ pub const Execution = struct {
     };
 
     /// While its leader has not been seen to exit and its deadline lies ahead, a running command
-    /// changes only when one of these pipes turns readable or a child exits, so servicing it
-    /// before then reads nothing. Null when it must be serviced now.
-    pub fn quietPipes(self: *const Execution, now: std.Io.Clock.Timestamp) ?[2]?std.posix.fd_t {
+    /// changes only when one of these turns readable: an open pipe or the leader's exit watch.
+    /// Servicing it before then reads nothing. Null when it must be serviced now.
+    pub fn quietDescriptors(self: *const Execution, now: std.Io.Clock.Timestamp) ?[3]?std.posix.fd_t {
         const seen = self.lifecycle.view();
         if (seen.phase != .running or !std.meta.eql(self.faults, Faults{})) return null;
         if (deadline.reached(now, seen.deadline.?)) return null;
-        var descriptors: [2]?std.posix.fd_t = .{ null, null };
+        var descriptors: [3]?std.posix.fd_t = .{ null, null, self.exit_watch orelse return null };
         for (std.enums.values(BashLifecycle.Stream), 0..) |stream, index| {
             if (seen.pipes.get(stream) == .closed) continue;
             if (seen.pipes.get(stream) != .reading) return null;
@@ -818,6 +824,8 @@ pub const Execution = struct {
         }
         if (result < 0) return error.BashWaitFailed;
         self.leader = null;
+        if (self.exit_watch) |watch| _ = std.c.close(watch);
+        self.exit_watch = null;
         const outcome = self.lifecycle.apply(.{ .reap = .{ .term = decodeObservation(observation), .at = now } });
         if (outcome.status_changed) return error.BashStatusChanged;
         return true;
@@ -1133,14 +1141,14 @@ fn runningWithDeadline(started: std.Io.Clock.Timestamp, timeout_ms: u64) Executi
     };
 }
 
-test "only a running command with no fault, its deadline ahead and every pipe reading or closed waits quietly" {
+test "only a running command with no fault, its deadline ahead, an exit watch and every pipe reading or closed waits quietly" {
     const started: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(1_000_000_000), .clock = .awake };
     const ahead = deadline.after(started, 50);
     const reached = deadline.after(started, 100);
     const Phase = enum { running, grace, reaping, checking_group, gone };
     const Pipes = enum { reading, stdout_closed, closed, stdout_tail };
     const Fault = enum { none, service, lifecycle };
-    for (std.enums.values(Phase)) |phase| for (std.enums.values(Pipes)) |pipes| for (std.enums.values(Fault)) |fault| for ([_]bool{ false, true }) |due| {
+    for (std.enums.values(Phase)) |phase| for (std.enums.values(Pipes)) |pipes| for (std.enums.values(Fault)) |fault| for ([_]bool{ false, true }) |due| for ([_]?std.posix.fd_t{ null, 9 }) |watch| {
         var lifecycle: BashLifecycle = switch (phase) {
             .running, .grace => .start(started, 100),
             .reaping => reapingLifecycle(started, .stopped),
@@ -1157,6 +1165,7 @@ test "only a running command with no fault, its deadline ahead and every pipe re
         var execution: Execution = .{
             .lifecycle = lifecycle,
             .leader = 1,
+            .exit_watch = watch,
             .pgid = 1,
             .pipes = .initFill(null),
             .stdout_capture = undefined,
@@ -1172,14 +1181,41 @@ test "only a running command with no fault, its deadline ahead and every pipe re
         for (std.enums.values(BashLifecycle.Stream), [_]std.posix.fd_t{ 7, 8 }) |stream, fd| {
             if (execution.lifecycle.view().pipes.get(stream) != .closed) execution.pipes.set(stream, .{ .handle = fd, .flags = .{ .nonblocking = false } });
         }
-        const quiet = phase == .running and fault == .none and !due and pipes != .stdout_tail;
-        const result = execution.quietPipes(if (due) reached else ahead);
+        const quiet = phase == .running and fault == .none and !due and pipes != .stdout_tail and watch != null;
+        const result = execution.quietDescriptors(if (due) reached else ahead);
         try std.testing.expectEqual(quiet, result != null);
         if (result) |descriptors| {
             try std.testing.expectEqual(@as(?std.posix.fd_t, if (pipes == .reading) 7 else null), descriptors[0]);
             try std.testing.expectEqual(@as(?std.posix.fd_t, if (pipes == .closed) null else 8), descriptors[1]);
+            try std.testing.expectEqual(watch, descriptors[2]);
         }
     };
+}
+
+test "a leader's exit watch stays quiet while it runs and turns readable once it exits" {
+    const Sleeper = struct {
+        extern "c" fn pause() c_int;
+    };
+    const leader = std.c.fork();
+    if (leader < 0) return error.TestForkFailed;
+    if (leader == 0) while (true) {
+        _ = Sleeper.pause();
+    };
+    var reaped = false;
+    defer if (!reaped) {
+        _ = std.c.kill(leader, std.posix.SIG.KILL);
+        _ = std.c.waitpid(leader, null, 0);
+    };
+    const watch = rui_bash_exit_watch(leader);
+    try std.testing.expect(watch >= 0);
+    defer _ = std.c.close(watch);
+    var entry = [_]std.posix.pollfd{.{ .fd = watch, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&entry, 0));
+    _ = std.c.kill(leader, std.posix.SIG.KILL);
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&entry, 5000));
+    var observation: BashObservation = undefined;
+    try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(leader, &observation));
+    reaped = true;
 }
 
 test "the group probe sees a lone exited leader and any member it left behind" {

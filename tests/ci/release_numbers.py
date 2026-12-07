@@ -4,11 +4,14 @@ import re
 import subprocess
 
 SCHEMA = "src/store/schema.zig"
-SCHEMA_SOURCES = (SCHEMA, "src/store/catalog.zig")
-VERSION = re.compile(r"^pub const schema_version: u32 = (\d+);$", re.MULTILINE)
-ROW = re.compile(r"\.\{ \.schema_version = (\d+), \.digest = 0x([0-9a-fA-F]+) \}")
-MIGRATIONS = re.compile(r"^pub const migrations = \[_\]Migration\{", re.MULTILINE)
-FROM = re.compile(r"\.from\s*=\s*(\d+)")
+STEPS_OWNER = "src/store/migrations.zig"
+SCHEMA_SOURCES = (SCHEMA, STEPS_OWNER, "src/store/catalog.zig")
+STEPS = re.compile(r"^pub const steps = \[_\]Step\{", re.MULTILINE)
+BASELINE = re.compile(r"^pub const baseline: u32 = (\d+);$", re.MULTILINE)
+# Before the steps moved to migrations.zig, schema.zig declared the number and numbered each step by hand.
+EARLIER_VERSION = re.compile(r"^pub const schema_version: u32 = (\d+);$", re.MULTILINE)
+EARLIER_MIGRATIONS = re.compile(r"^pub const migrations = \[_\]Migration\{", re.MULTILINE)
+EARLIER_FROM = re.compile(r"\.from\s*=\s*(\d+),?")
 WIRE_VERSION = re.compile(r'^pub const wire_version = "(\d+)";$', re.MULTILINE)
 WIRE_OWNER = "src/wire_version.zig"
 EARLIER_WIRE_OWNER = "src/protocol.zig"
@@ -134,28 +137,40 @@ def first_difference(released, candidate, path="$"):
     return None
 
 
-def digest_rows(source):
-    return {int(version): int(digest, 16) for version, digest in ROW.findall(source)}
-
-
-def drifted_row_fix(version, released, current):
-    return (f"schema {version} shipped with digest 0x{released:016x}, but this revision's row {version} holds "
-            f"0x{current:016x}: restore row {version} to 0x{released:016x}, set schema_version to {version + 1} "
-            f"and append .{{ .schema_version = {version + 1}, .digest = 0x{current:016x} }}")
+def format_source(root, revision=None):
+    """The text that declares the Store format at `revision` (the working tree when None): migrations.zig, or
+    schema.zig at a revision from before the steps moved there."""
+    for path in (STEPS_OWNER, SCHEMA, "src/store.zig"):
+        if revision is None and (root / path).exists():
+            return (root / path).read_text()
+        if revision is not None and has_file(root, revision, path):
+            return git(root, "show", f"{revision}:{path}")
+    raise AssertionError(f"{revision or 'the working tree'} has neither {STEPS_OWNER} nor {SCHEMA}")
 
 
 def schema_version(source):
-    match = VERSION.search(source)
+    """The Store format `source` (format_source's text) reaches: one step per format past the baseline."""
+    if STEPS.search(source):
+        return int(BASELINE.search(source)[1]) + len(migration_steps(source))
+    match = EARLIER_VERSION.search(source)
     if match is None:
-        raise AssertionError(f"{SCHEMA} declares no schema_version")
+        raise AssertionError(f"the Store source declares neither migration steps nor a schema_version")
     return int(match[1])
 
 
 def migration_steps(source):
-    match = MIGRATIONS.search(source)
-    if match is None:
-        return {}
-    steps, depth, entry, position = {}, 0, [], match.end()
+    """Each step's text without layout or comments, keyed by the format it moves a Store from."""
+    if match := STEPS.search(source):
+        baseline = int(BASELINE.search(source)[1])
+        return {baseline + position: text for position, text in enumerate(step_texts(source, match.end()))}
+    if match := EARLIER_MIGRATIONS.search(source):
+        return {int(EARLIER_FROM.search(text)[1]): EARLIER_FROM.sub("", text, count=1)
+                for text in step_texts(source, match.end())}
+    return {}
+
+
+def step_texts(source, position):
+    texts, depth, entry = [], 0, []
     while True:
         char = source[position]
         if char == '"':
@@ -172,14 +187,13 @@ def migration_steps(source):
             depth += 1
         elif char == "}":
             if depth == 0:
-                return steps
+                return texts
             depth -= 1
         if depth > 0 or char == "}":
             if not char.isspace():
                 entry.append(char)
         if char == "}" and depth == 0:
-            text = "".join(entry).removesuffix(",")
-            steps[int(FROM.search(text)[1])] = text
+            texts.append("".join(entry).removesuffix(","))
             entry = []
         position += 1
 

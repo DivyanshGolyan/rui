@@ -362,15 +362,17 @@ class PrMySqlMigrationTest(unittest.TestCase):
         import build_files
         from select_tests import select
         available = set(build_files.steps())
-        before = """pub const schema_version: u32 = 92;
-pub const migrations = [_]Migration{
-    .{ .from = 91, .sqlite = &.{"A"}, .mysql = &.{"B"} },
-    .{ .from = 92, .sqlite = &.{"C"}, .mysql = &.{"D"} },
+        before = """pub const baseline: u32 = 91;
+pub const steps = [_]Step{
+    .{ .sqlite = &.{"A"}, .mysql = &.{"B"} },
+    .{ .sqlite = &.{"C"}, .mysql = &.{"D"} },
 };
 """
+        steps = 'src/store/migrations.zig'
         cases = (
-            (['src/store/schema.zig'], {'src/store/schema.zig': (before, before.replace('"D"', '"E"'))}, True),
-            (['src/store/schema.zig'], {'src/store/schema.zig': (before, before + '// a note\n')}, False),
+            ([steps], {steps: (before, before.replace('"D"', '"E"'))}, True),
+            ([steps], {steps: (before, before + '// a note\n')}, False),
+            (['src/store/schema.zig'], {'src/store/schema.zig': ('', 'pub const x = 1;\n')}, True),
             (['src/store/migration_expected_rows.sql'], {}, True),
             (['src/store/migration_expected_rows.sql', 'README.md'], {}, True),
             (['README.md'], {}, False),
