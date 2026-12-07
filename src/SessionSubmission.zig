@@ -578,15 +578,19 @@ fn captureDraft(self: *Self, io: std.Io, ticket: Input.Ticket, configuration: ?C
         .configuration = configuration,
         .require_model = true,
     };
-    var operands: [1 + Input.max_images]client.MessageOperand = undefined;
-    var paths: [Input.max_images][std.Io.Dir.max_path_bytes]u8 = undefined;
     const images = try self.input.messageImages(ticket);
+    // A draft can hold up to `Input.max_images` paths of `max_path_bytes` each, far too much for the stack; the arena
+    // lives until the capture below has read the operands.
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
     if (images.len != 0) {
+        const operands = try arena.allocator().alloc(client.MessageOperand, 1 + images.len);
+        const paths = try arena.allocator().alloc([std.Io.Dir.max_path_bytes]u8, images.len);
         operands[0] = .{ .text = text };
-        for (images, operands[1..][0..images.len], paths[0..images.len]) |image, *operand, *path|
+        for (images, operands[1..], paths) |image, *operand, *path|
             operand.* = .{ .image = try imagePath(path, self.image_directory, image) };
         message.text = null;
-        message.operands = operands[@intFromBool(text.len == 0) .. 1 + images.len];
+        message.operands = operands[@intFromBool(text.len == 0)..];
         message.operand_stdin = .none;
     }
     return client.captureMessage(io, message, self.target).get();

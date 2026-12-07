@@ -121,6 +121,7 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: ht
         .tls = &self.tls_context,
         .connect_timeout_ns = options.connect_timeout_ns,
         .protocol_requirement = options.protocol_requirement,
+        .http1_reuse = options.http1_reuse,
         .stream_capacity = options.stream_capacity,
         .streams = .{
             .context = self,
@@ -249,6 +250,7 @@ pub fn addEndpoint(self: *Engine, url: []const u8) http.EndpointError!http.Endpo
             break @intCast(index);
     } else blk: {
         self.origins[self.origin_count] = Origin.init(parsed, if (self.proxy_route) |*via| via else null);
+        if (parsed.scheme == .http and self.options.cleartext == .http1) self.origins[self.origin_count].learn(.http1);
         self.pending[self.origin_count] = .{};
         self.origin_count += 1;
         break :blk self.origin_count - 1;
@@ -345,6 +347,11 @@ pub fn cancel(self: *Engine, record: *Record) void {
     }
     record.releaseFields(self.allocator);
     _ = record.apply(.cancel);
+}
+
+pub fn take(self: *Engine, record: *Record, bytes: usize) void {
+    std.debug.assert(self.receiver == null);
+    record.take(bytes);
 }
 
 pub fn nextFinished(self: *Engine) ?*Record {

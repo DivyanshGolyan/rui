@@ -28,18 +28,19 @@ pub fn start(self: *H1Session, env: *const Env, _: *Wire) Env.Report {
 
 pub fn submit(self: *H1Session, record: *Record, origin: *const Origin, path: []const u8) ?i32 {
     std.debug.assert(self.record == null);
-    self.request = serialize(self.env.allocator, record, origin, path) catch return null;
+    self.request = serialize(self.env.allocator, record, origin, path, self.env.http1_reuse) catch return null;
     self.record = record;
     return 1;
 }
 
-fn serialize(allocator: std.mem.Allocator, record: *const Record, origin: *const Origin, path: []const u8) ![]u8 {
+fn serialize(allocator: std.mem.Allocator, record: *const Record, origin: *const Origin, path: []const u8, reuse: bool) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const writer = &out.writer;
     try writer.print("{s} {s} HTTP/1.1\r\nhost: {s}\r\n", .{ if (record.flags.get) "GET" else "POST", path, origin.authority });
     if (!record.flags.get) try writer.print("content-length: {d}\r\n", .{record.body_length});
     try writer.writeAll("accept-encoding: identity\r\n");
+    if (!reuse) try writer.writeAll("connection: close\r\n");
     var entries = record.fieldEntries();
     while (entries.next()) |entry| try writer.print("{s}: {s}\r\n", .{ entry.name, entry.value });
     try writer.writeAll("\r\n");
@@ -169,7 +170,7 @@ fn onEnd(self: *H1Session, trailing: bool) ?policy.Cause {
     const record = self.record orelse return .protocol_error;
     // The whole request must be sent, and no byte of the next response may already sit behind this one.
     self.complete(record, reuseAfter(.{
-        .head_reusable = self.reusable,
+        .head_reusable = self.reusable and self.env.http1_reuse,
         .request_sent = record.flags.body_done,
         .trailing_bytes = trailing,
     }));

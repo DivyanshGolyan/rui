@@ -178,6 +178,23 @@ pub fn remoteNameOf(name: []const u8, remote_name: []const u8) []const u8 {
     return if (remote_name.len == 0) name else remote_name;
 }
 
+pub const Text = enum { description, input_schema };
+
+/// What a record offers in place of a text a database team deleted (#2371): no description, and the
+/// least schema a model accepts, or none for a provider tool, which never has one.
+pub fn unavailable(owner: Owner, text: Text) []const u8 {
+    return switch (text) {
+        .description => "",
+        .input_schema => if (owner == .provider) "" else "{\"type\":\"object\"}",
+    };
+}
+
+/// A stored text's digest, or its stand-in's when the text was deleted, so every reader rebuilds the
+/// same identity a record read through `unavailable` has.
+pub fn storedDigest(owner: Owner, text: Text, digest: ?[32]u8) [32]u8 {
+    return digest orelse content_string.digest(unavailable(owner, text));
+}
+
 pub const max_name_bytes = tool_name.max_bytes;
 
 pub const max_tools = tool_name.max_tools;
