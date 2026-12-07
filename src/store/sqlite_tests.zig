@@ -410,7 +410,8 @@ pub fn freshStoreWithExpectedRows(path: []const u8, root: []const u8) !void {
         const raw = try openRaw(path);
         defer _ = c.sqlite3_close(raw);
         try sqlite.exec(raw, "PRAGMA foreign_keys=OFF");
-        try sqlite.exec(raw, "DELETE FROM host_tool_set; DELETE FROM tool_set_member; DELETE FROM tool_set; DELETE FROM tool_record; DELETE FROM content");
+        // The Store takes the expected rows as its own history: its next open marks each identity at their highest row.
+        try sqlite.exec(raw, "DELETE FROM host_tool_set; DELETE FROM tool_set_member; DELETE FROM tool_set; DELETE FROM tool_record; DELETE FROM content; DELETE FROM identity_mark");
         try sqlite.exec(raw, store_testing.expected_rows);
         const violations = try sqlite.prepare(raw, "PRAGMA foreign_key_check");
         defer _ = c.sqlite3_finalize(violations);
