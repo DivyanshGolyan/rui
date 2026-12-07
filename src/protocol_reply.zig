@@ -65,7 +65,6 @@ pub const ActivityPage = struct {
     pub fn parse(bytes: []const u8, cursor: ActivityCursor) !ActivityPage {
         try cursor.validate();
         if (bytes.len > activity_reply.max_page_bytes) return error.InvalidActivityPage;
-        const Ref = JsonContentValue;
         const Fact = protocol.ActivityItem;
         const Message = struct { admission: JsonString(20), key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), state: JsonEnum(@FieldType(Fact.Message, "state")), admitted_at: JsonString(20), origin: JsonOrigin, content: JsonAvailableContent };
         const Call = struct { operation: JsonString(20), turn: JsonString(20), call_ordinal: JsonString(20), action: ?JsonString(20), rejection: ?JsonEnum(protocol.ProposalRejection), fields: [3]JsonAvailableContent, description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
@@ -73,7 +72,7 @@ pub const ActivityPage = struct {
         const ApprovalRequested = struct { session: JsonString(protocol.session_id_bytes), action: JsonString(20), operation: JsonString(20), call_ordinal: JsonString(20), description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
         const SessionChanged = struct { revision: JsonString(20), field: protocol.SessionField, report: ?JsonFailureReport = null, provider: ?JsonString(@import("connection.zig").max_name_bytes) = null };
         const Compacted = struct { operation: JsonString(20), dropped: JsonString(20), summary: ?JsonAvailableContent };
-        const HostedAction = struct { kind: JsonEnum(hosted_action.HostedAction), targets: JsonArray(Ref, protocol.HostedActionJson.max_served), targets_total: JsonString(20), pattern: ?Ref };
+        const HostedAction = struct { kind: JsonEnum(hosted_action.HostedAction), targets: JsonArray(JsonAvailableContent, protocol.HostedActionJson.max_served), targets_total: JsonString(20), pattern: ?JsonAvailableContent };
         const Instruction = struct { turn: ?JsonString(20), revision: ?JsonString(20), content: JsonAvailableContent };
         const Skill = struct { admission: JsonString(20), turn: JsonString(20), ordinal: JsonString(20), name: JsonString(skill_reference.max_name_bytes), content: JsonAvailableContent };
         const AgentsMd = struct { turn: JsonString(20), content: JsonAvailableContent };
@@ -192,8 +191,8 @@ pub const ActivityPage = struct {
                     const served = call.action.targets.slice();
                     if (call.action.kind.value == .none and (total != 0 or call.action.pattern != null)) return error.InvalidActivityPage;
                     if (total > hosted_action.max_targets or served.len != @min(total, protocol.HostedActionJson.max_served)) return error.InvalidActivityPage;
-                    var action: Fact.HostedAction = .{ .kind = call.action.kind.value, .targets_total = total, .pattern = if (call.action.pattern) |pattern| try textOf(pattern) else null };
-                    for (served) |target| action.targets.append(try textOf(target)) catch return error.InvalidActivityPage;
+                    var action: Fact.HostedAction = .{ .kind = call.action.kind.value, .targets_total = total, .pattern = if (call.action.pattern) |pattern| try hostedTextOf(pattern) else null };
+                    for (served) |target| action.targets.append(try hostedTextOf(target)) catch return error.InvalidActivityPage;
                     fact.value = .{ .hosted_call = .{ .presentation = call.presentation.value, .action = action } };
                 },
                 .call => |call| {
@@ -283,8 +282,14 @@ pub const ActivityPage = struct {
         if (result > std.math.maxInt(i64)) return error.InvalidActivityPage;
         return result;
     }
-    fn textOf(value: JsonContentValue) !content_value.Reference {
-        return value.text() catch error.InvalidActivityPage;
+    fn hostedTextOf(value: JsonAvailableContent) !protocol.ActivityItem.HostedAction.Text {
+        return switch (value.value) {
+            .value => |found| switch (found) {
+                .text => |text| .{ .text = text },
+                .parts => error.InvalidActivityPage,
+            },
+            .unavailable => .unavailable,
+        };
     }
 };
 
@@ -774,50 +779,7 @@ pub const ResultReadReply = union(enum) {
     failure: ReadFailure,
 };
 
-pub const ReadFailure = struct {
-    status: u16,
-    diagnostic: InvocationDiagnostic,
-
-    pub fn err(self: ReadFailure) error{ CanonicalStoreFailure, HostInvocationFailed } {
-        return if (self.diagnostic.code.eql("canonical_store_failure")) error.CanonicalStoreFailure else error.HostInvocationFailed;
-    }
-
-    /// Whether the Host fenced this client's dispatch, because another client now owns the Store.
-    pub fn fenced(self: ReadFailure) bool {
-        return self.status == 503 and self.diagnostic.code.eql("dispatch_fenced");
-    }
-
-    /// The status, type and code, with the Host's text escaped onto one line.
-    pub fn write(self: ReadFailure, out: *std.Io.Writer) !void {
-        try out.print("HTTP {d}; type: ", .{self.status});
-        var text: @import("TerminalText.zig") = .{ .mode = .line };
-        try text.feed(out, self.diagnostic.type.slice());
-        try text.finish(out);
-        try out.writeAll("; code: ");
-        try text.feed(out, self.diagnostic.code.slice());
-        try text.finish(out);
-    }
-};
-
-test "a read failure writes the Host's type and code as escaped line text, and knows a fenced dispatch" {
-    var failure: ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
-    try failure.diagnostic.type.set("busy");
-    var bytes: [1024]u8 = undefined;
-    for ([_][2][]const u8{
-        .{ "classification_capacity_exhausted", "HTTP 503; type: busy; code: classification_capacity_exhausted" },
-        .{ "other\x1b\n", "HTTP 503; type: busy; code: other\\x1b\\n" },
-    }) |case| {
-        try failure.diagnostic.code.set(case[0]);
-        var out = std.Io.Writer.fixed(&bytes);
-        try failure.write(&out);
-        try std.testing.expectEqualStrings(case[1], out.buffered());
-        try std.testing.expect(!failure.fenced());
-    }
-    try failure.diagnostic.code.set("dispatch_fenced");
-    try std.testing.expect(failure.fenced());
-    failure.status = 500;
-    try std.testing.expect(!failure.fenced());
-}
+pub const ReadFailure = mutation_answer.ReadFailure;
 
 pub const ReportReply = union(enum) {
     report: struct { bytes: u64 },
@@ -4805,13 +4767,14 @@ test "a background Action's tool name a database team deleted travels as unavail
     }
 }
 
-test "a hosted call travels as its presentation alone, in the activity" {
+test "a hosted call travels as its presentation alone, in the activity, a deleted target as unavailable" {
     const presentation: protocol.ToolPresentation = .{ .line = try protocol.ToolLine.plain("Search \"zig\""), .code = .failed, .sign = .failed, .publication_position = 7 };
     var facts: protocol.ActivityFacts = .{ .end = 9, .aggregates = .{ .as_of = 9 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
     try facts.work.workspace.set("/w");
-    var action: protocol.ActivityItem.HostedAction = .{ .kind = .search, .targets_total = 2, .pattern = .{ .length = 1, .digest = @splat(3) } };
-    try action.targets.append(.{ .length = 4, .digest = @splat(1) });
-    try action.targets.append(.{ .length = 0, .digest = @splat(2) });
+    var action: protocol.ActivityItem.HostedAction = .{ .kind = .search, .targets_total = 3, .pattern = .unavailable };
+    try action.targets.append(.{ .text = .{ .length = 4, .digest = @splat(1) } });
+    try action.targets.append(.unavailable);
+    try action.targets.append(.{ .text = .{ .length = 0, .digest = @splat(2) } });
     facts.items[0] = .{ .position = 7, .at = 5, .value = .{ .hosted_call = .{ .presentation = presentation, .action = action } } };
     var activity_buffer: [activity_reply.max_page_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&activity_buffer);
@@ -4843,8 +4806,8 @@ test "a hosted call's action names nothing under none and serves as many targets
         .{ .kind = .find_in_page, .served = 1, .total = 1, .pattern = true, .valid = true },
         .{ .kind = .open_page, .served = 1, .total = 1, .valid = true },
     }) |case| {
-        var action: protocol.ActivityItem.HostedAction = .{ .kind = case.kind, .targets_total = case.total, .pattern = if (case.pattern) .{ .length = 2, .digest = @splat(9) } else null };
-        for (0..case.served) |index| try action.targets.append(.{ .length = index, .digest = @splat(1) });
+        var action: protocol.ActivityItem.HostedAction = .{ .kind = case.kind, .targets_total = case.total, .pattern = if (case.pattern) .{ .text = .{ .length = 2, .digest = @splat(9) } } else null };
+        for (0..case.served) |index| try action.targets.append(.{ .text = .{ .length = index, .digest = @splat(1) } });
         var facts: protocol.ActivityFacts = .{ .end = 9, .aggregates = .{ .as_of = 9 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
         try facts.work.workspace.set("/w");
         facts.items[0] = .{ .position = 7, .at = 5, .value = .{ .hosted_call = .{ .presentation = presentation, .action = action } } };

@@ -6,6 +6,7 @@ const session_chrome = @import("session_chrome.zig");
 const Say = @import("marks.zig").Say;
 const say_text = @import("testing/say_text.zig");
 const background_list = @import("background_list.zig");
+const image_tiles = @import("image_tiles.zig");
 
 pub const Action = enum {
     page_up,
@@ -132,6 +133,8 @@ pub const Key = union(enum) {
     text,
     /// Backspace with no modifier.
     backspace,
+    /// Delete with no modifier.
+    delete,
     other,
     paste_start,
     paste_end,
@@ -180,6 +183,19 @@ pub const Facts = struct {
     caret_at_start: bool = false,
     insertable: bool = false,
     send: Send = .{},
+    /// The draft's image tiles as the frame presents them; see image_tiles.zig.
+    tiles: Tiles = .{},
+
+    pub const Tiles = struct {
+        /// How many tiles the frame drew: none when the frame did not draw the composer.
+        shown: usize = 0,
+        /// The selected tile, when it is among those shown (null: none).
+        selected: ?usize = null,
+        /// The caret is on the draft's first line, where a plain ↑ selects the last tile shown.
+        first_line: bool = false,
+        /// The slash menu has a pick to accept, so the menu keeps the keys the tiles would take.
+        menu_pick: bool = false,
+    };
 
     pub const Choice = enum {
         closed,
@@ -223,6 +239,9 @@ pub const State = struct {
     consent: ?*ActionConsent = null,
 };
 
+/// A key that acts on the draft's image tile at `at`.
+pub const Tile = struct { at: usize, key: image_tiles.Key };
+
 pub const Take = union(enum) {
     taken,
     /// Escape only ended the held quote.
@@ -248,8 +267,37 @@ pub const Take = union(enum) {
     back_to_list,
     /// Backspace at the start of a draft with an image removes the image.
     drop_image,
+    /// A plain ↑ on the draft's first line selects the last image tile shown.
+    tile_enter,
+    /// The selected image tile takes the key.
+    tile: Tile,
     edit: struct { send: bool },
 };
+
+/// The draft's image tiles take plain keys only while the draft itself takes them: never during a paste, a first message
+/// being saved, a slash menu pick or a row the menu takes, or when focus is off the draft. With a tile selected its keys act
+/// on it, and any other key falls through to its owner, which clears the selection. With none selected, a plain ↑ on the
+/// draft's first line selects the last tile shown.
+fn tileRoute(focus: *const @import("app_input.zig").State, facts: Facts, input: Input) ?Take {
+    const tiles = facts.tiles;
+    if (input.pasted or focus.field != .input or facts.first_pending or facts.shown_row or tiles.menu_pick or tiles.shown == 0) return null;
+    if (tiles.selected) |at| {
+        const key: image_tiles.Key = switch (input.key) {
+            .named => |name| switch (name) {
+                .left => .previous,
+                .right => .next,
+                .down, .escape => .leave,
+                else => return null,
+            },
+            .enter => .open,
+            .backspace, .delete => .remove,
+            else => return null,
+        };
+        return .{ .tile = .{ .at = at, .key = key } };
+    }
+    if (tiles.first_line and input.key == .named and input.key.named == .up) return .tile_enter;
+    return null;
+}
 
 pub fn step(state: State, facts: Facts, input: Input) Take {
     if (facts.quote_held and input.key == .named and input.key.named == .escape) return .quote_ended;
@@ -290,6 +338,11 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         .forward => {},
     }
     if (input.key == .host_start and !input.pasted and facts.draft_empty and facts.host_startable) return .start_host;
+    // The draft's tiles come before the permission draft row's routes, which Enter and Escape would otherwise take; the
+    // selector row draws no composer, so it never has tiles.
+    if (state.consent == null or state.consent.?.row == .draft) {
+        if (tileRoute(state.focus, facts, input)) |take| return take;
+    }
     if (state.consent) |consent| return switch (consent.route(rowKey(input))) {
         .screen => .{ .perform = action.? },
         .selector => switch (input.key) {
@@ -322,7 +375,7 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
         .named => |name| if (name == .left or name == .right) .arrows else .other,
         .text, .host_start => .printable,
         .paste_start => .paste,
-        .backspace, .other, .paste_end, .paste_image => .other,
+        .backspace, .delete, .other, .paste_end, .paste_image => .other,
     };
 }
 
@@ -598,4 +651,74 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
         }, .{ .key = case.key, .pasted = case.pasted }));
         try std.testing.expectEqual(case.after, focus_owner.field);
     }
+}
+
+test "the draft's image tiles take keys only on the plain draft and the permission draft row, and every other owner keeps its keys" {
+    const Setup = enum { plain, caret_below_first, no_tiles, selector_row, draft_row, info_open, choice_shown, footer_focused, tools_open, slash_pick, first_pending };
+    const Pressed = enum { up, down, left, right, enter, backspace, delete, escape };
+    const Case = struct {
+        fn input(pressed: Pressed) Input {
+            return switch (pressed) {
+                .up => .{ .key = .{ .named = .up } },
+                .down => .{ .key = .{ .named = .down } },
+                .left => .{ .key = .{ .named = .left } },
+                .right => .{ .key = .{ .named = .right } },
+                .enter => .{ .key = .enter },
+                .backspace => .{ .key = .backspace },
+                .delete => .{ .key = .delete },
+                .escape => .{ .key = .{ .named = .escape } },
+            };
+        }
+        fn facts(setup: Setup, tile_selected: bool) Facts {
+            const shown: usize = if (setup == .no_tiles) 0 else 3;
+            return .{
+                .info_open = setup == .info_open,
+                .choice = if (setup == .choice_shown) .shown else .closed,
+                .tools_open = setup == .tools_open,
+                .first_pending = setup == .first_pending,
+                .has_effort = true,
+                .draft_empty = false,
+                .image_attached = true,
+                .caret_at_start = true,
+                .insertable = true,
+                .tiles = .{
+                    .shown = shown,
+                    .selected = image_tiles.shown(if (tile_selected) 1 else null, shown),
+                    .first_line = setup != .caret_below_first,
+                    .menu_pick = setup == .slash_pick,
+                },
+            };
+        }
+        fn take(setup: Setup, facts_for: Facts, input_for: Input) Take {
+            var focus_owner: @import("app_input.zig").State = .{ .field = if (setup == .footer_focused) .model else .input };
+            var footer_state: session_chrome.Footer = .{};
+            var consent: ActionConsent = .{};
+            consent.apply(.{ .adopt = 17 });
+            if (setup == .draft_row) consent.row = .draft;
+            const waits = setup == .selector_row or setup == .draft_row;
+            return step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (waits) &consent else null }, facts_for, input_for);
+        }
+        /// The take a selected tile gives its keys: ↑ is not one of them, so it falls through to its owner.
+        fn selected(pressed: Pressed) ?Take {
+            return switch (pressed) {
+                .up => null,
+                .left => .{ .tile = .{ .at = 1, .key = .previous } },
+                .right => .{ .tile = .{ .at = 1, .key = .next } },
+                .enter => .{ .tile = .{ .at = 1, .key = .open } },
+                .backspace, .delete => .{ .tile = .{ .at = 1, .key = .remove } },
+                .down, .escape => .{ .tile = .{ .at = 1, .key = .leave } },
+            };
+        }
+    };
+    for (std.enums.values(Setup)) |setup| for ([_]bool{ false, true }) |selected| for (std.enums.values(Pressed)) |pressed| {
+        errdefer std.debug.print("setup={s} selected={} key={s}\n", .{ @tagName(setup), selected, @tagName(pressed) });
+        const input = Case.input(pressed);
+        var without_tiles = Case.facts(setup, selected);
+        without_tiles.tiles = .{};
+        const baseline = Case.take(setup, without_tiles, input);
+        const with_tiles = Case.take(setup, Case.facts(setup, selected), input);
+        const draft_takes_tiles = setup == .plain or setup == .caret_below_first or setup == .draft_row;
+        const want: Take = if (!draft_takes_tiles) baseline else if (selected) Case.selected(pressed) orelse baseline else if (pressed == .up and setup != .caret_below_first) .tile_enter else baseline;
+        try std.testing.expectEqualDeep(want, with_tiles);
+    };
 }

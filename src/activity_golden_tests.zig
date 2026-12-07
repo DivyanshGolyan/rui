@@ -202,15 +202,15 @@ test "activity golden every kind" {
     var skill_name: protocol.Bounded(@import("skill_reference.zig").max_name_bytes) = .{};
     try skill_name.set("release-notes");
     var hosted_targets: protocol.ActivityItem.HostedAction.Targets = .{};
-    try hosted_targets.append(content);
-    try hosted_targets.append(.{ .length = 0, .digest = @splat(0x02) });
+    try hosted_targets.append(.{ .text = content });
+    try hosted_targets.append(.{ .text = .{ .length = 0, .digest = @splat(0x02) } });
     const values = [_]protocol.ActivityItem.Value{
         .{ .admission = .{ .admission = 1, .key = key, .turn = null, .state = .queued, .content = .{ .value = .{ .text = content } }, .admitted_at = 100 } },
         .{ .user = .{ .admission = 1, .key = key, .turn = 2, .state = .applied, .content = .{ .value = .{ .text = content } }, .admitted_at = 100 } },
         .{ .assistant = .{ .content = .{ .value = .{ .text = content } }, .final = true } },
         .{ .call = .{ .position = 5, .operation = 3, .turn = 2, .call_ordinal = 1, .action = null, .rejection = .unknown_tool, .fields = .{ field, .{ .length = 0, .digest = @splat(0x02) }, field } } },
         .{ .tool_result = .{ .content = .{ .value = .{ .text = content } }, .presentation = presentation } },
-        .{ .hosted_call = .{ .presentation = .{ .line = null, .code = .succeeded, .sign = .finished, .publication_position = null }, .action = .{ .kind = .find_in_page, .targets = hosted_targets, .targets_total = 12, .pattern = content } } },
+        .{ .hosted_call = .{ .presentation = .{ .line = null, .code = .succeeded, .sign = .finished, .publication_position = null }, .action = .{ .kind = .find_in_page, .targets = hosted_targets, .targets_total = 12, .pattern = .{ .text = content } } } },
         .{ .turn_ended = .{ .session = session, .turn = 2, .operation = 3, .ending = .done, .code = code, .content = null } },
         .{ .stop = .{ .key = key, .turn = null, .cutoff = 9, .completion = .pending } },
         .{ .received = .{ .admission = 5, .key = key, .turn = 3, .state = .excluded, .content = .{ .value = .{ .text = content } }, .admitted_at = 102, .origin = .{ .peer = bare } } },
