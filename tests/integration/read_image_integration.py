@@ -76,11 +76,11 @@ def prove_case(root, name):
         if tracer:
             processes.append(host_process.start_ready_process(
                 [tracer, "--kill-on-exit", "-f", "-o", trace, "-s", "4096", "-e", "trace=%file",
-                 *fixture.host_arguments(store, url, active_capacity=2)],
+                 *fixture.host_arguments(store, url, call_ceiling=2)],
                 required_fields=host_process.READY_TRANSPORT,
             )[0])
         else:
-            processes.append(fixture.start_host(store, url, active_capacity=2))
+            processes.append(fixture.start_host(store, url, call_ceiling=2))
             if pending:
                 print(name + ": syscall witness unavailable (Linux strace required)")
 

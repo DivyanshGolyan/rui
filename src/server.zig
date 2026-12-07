@@ -936,7 +936,6 @@ pub noinline fn serve(
 ) !void {
     failure.* = null;
     const settings = prepared.get();
-    const wanted_capacity = settings.execution.active_capacity.value;
     const line_capacity = settings.interface.line_capacity.value;
     const limits = tuning.limits;
     const served_value = providers.fromSettings(settings, connected);
@@ -946,41 +945,33 @@ pub noinline fn serve(
     const mcp_servers = connections.servers;
     const stdio_servers = connections.stdioCount();
     const http_servers = mcp_servers.len - stdio_servers;
-    var descriptor_observation = try descriptor_limit.observe(io);
-    var descriptor_requirement = try hostDescriptors(descriptor_observation, wanted_capacity, line_capacity, served, http_servers, stdio_servers);
-    if (descriptor_observation.soft_limit) |limit| {
-        if (limit < descriptor_requirement.total) {
-            descriptor_limit.raise(descriptor_requirement.total);
-            descriptor_observation = try descriptor_limit.observe(io);
-            descriptor_requirement = try hostDescriptors(descriptor_observation, wanted_capacity, line_capacity, served, http_servers, stdio_servers);
-        }
-    }
-    const descriptor_reserve = descriptor_requirement.total - try descriptor_capacity.callDescriptors(wanted_capacity);
-    const active_capacity = descriptor_capacity.fitCalls(wanted_capacity, descriptor_reserve, descriptor_observation.soft_limit) catch |err| {
+    descriptor_limit.raise(std.math.maxInt(usize));
+    const descriptor_observation = try descriptor_limit.observe(io);
+    const one_call = try hostDescriptors(descriptor_observation, 1, line_capacity, served, http_servers, stdio_servers);
+    const descriptor_reserve = one_call.total - try descriptor_capacity.callDescriptors(1);
+    const fitted_calls = descriptor_capacity.fitCalls(descriptor_reserve, descriptor_observation.soft_limit) catch |err| {
         if (err == error.DescriptorCapacityInsufficient) {
-            const one = try hostDescriptors(descriptor_observation, 1, line_capacity, served, http_servers, stdio_servers);
             stderr.print(
                 "rui: Host cannot start: descriptor soft limit {d} is below {d}, what the Store, {d} clients and one running call need. Rui already tried raising it. Inspect limits with ulimit -Sn and ulimit -Hn; raise the hard limit in your system/session settings (ask your administrator if needed), then retry rui host start.\n",
-                .{ descriptor_observation.soft_limit.?, one.total, product_defaults.intake_capacity },
+                .{ descriptor_observation.soft_limit, one_call.total, product_defaults.intake_capacity },
             );
             stderr.print(
-                "rui: descriptor capacity insufficient: active_capacity={d} required={d} soft_limit={d} inherited={d} fixed_host={d} clients={d} execution={d} authentication={d} self_wake={d} lines={d} (required is for one running call; RLIMIT_NOFILE).\n",
+                "rui: descriptor capacity insufficient: required={d} soft_limit={d} inherited={d} fixed_host={d} clients={d} execution={d} authentication={d} self_wake={d} lines={d} (required is for one running call; RLIMIT_NOFILE).\n",
                 .{
-                    wanted_capacity, one.total,   descriptor_observation.soft_limit.?, one.inherited,
-                    one.fixed_host,  one.clients, one.execution,                       one.authentication,
-                    one.self_wake,   one.lines,
+                    one_call.total,          descriptor_observation.soft_limit, one_call.inherited,
+                    one_call.fixed_host,     one_call.clients,                  one_call.execution,
+                    one_call.authentication, one_call.self_wake,                one_call.lines,
                 },
             );
         }
         return err;
     };
-    descriptor_requirement = try hostDescriptors(descriptor_observation, active_capacity, line_capacity, served, http_servers, stdio_servers);
+    // Tests may hold every call (a ceiling of 0) to queue work; descriptors are still sized for one call.
+    const active_capacity = if (limits.test_call_ceiling) |ceiling| @min(ceiling, fitted_calls) else fitted_calls;
+    const descriptor_requirement = try hostDescriptors(descriptor_observation, @max(active_capacity, 1), line_capacity, served, http_servers, stdio_servers);
     const intake_capacity = product_defaults.intake_capacity;
     var descriptor_limit_buffer: [32]u8 = undefined;
-    const descriptor_limit_text = if (descriptor_observation.soft_limit) |limit|
-        try std.fmt.bufPrint(&descriptor_limit_buffer, "{d}", .{limit})
-    else
-        "unlimited";
+    const descriptor_limit_text = try std.fmt.bufPrint(&descriptor_limit_buffer, "{d}", .{descriptor_observation.soft_limit});
     const mysql_url = if (settings.store == .mysql) try mysqlLogin(allocator, &settings.store.mysql.url.bytes) else null;
     defer if (mysql_url) |url| url.destroy();
     var socket_buffer: [host_settings.max_launch_socket_path_bytes]u8 = undefined;
@@ -1005,7 +996,7 @@ pub noinline fn serve(
     };
     defer if (diagnostics) |*writer| writer.close();
     if (diagnostics) |*writer| writer.record("begin", "lease_acquired");
-    if (diagnostics) |*writer| try recordCapacity(writer, active_capacity, wanted_capacity, descriptor_requirement.total, descriptor_limit_text);
+    if (diagnostics) |*writer| try recordCapacity(writer, active_capacity, descriptor_requirement.total, descriptor_limit_text);
     var startup_failure: []const u8 = "startup_error";
     errdefer if (diagnostics) |*writer| writer.record("failed", startup_failure);
     const mcp_relist = try allocator.create(server_mcp_relist.Relist);
@@ -1290,10 +1281,10 @@ fn finishServing(storage: *const store_module.Store, failure: *?start_report.Fai
     return result;
 }
 
-noinline fn recordCapacity(writer: *HostDiagnostics, active_capacity: usize, wanted_capacity: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
+noinline fn recordCapacity(writer: *HostDiagnostics, active_capacity: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
     var detail: [256]u8 = undefined;
-    writer.record("capacity", try std.fmt.bufPrint(&detail, "active_capacity={d} wanted_capacity={d} ordinary_intake={d} descriptor_requirement={d} descriptor_limit={s}", .{
-        active_capacity,        wanted_capacity,       product_defaults.intake_capacity,
+    writer.record("capacity", try std.fmt.bufPrint(&detail, "active_capacity={d} ordinary_intake={d} descriptor_requirement={d} descriptor_limit={s}", .{
+        active_capacity,        product_defaults.intake_capacity,
         descriptor_requirement, descriptor_limit_text,
     }));
 }

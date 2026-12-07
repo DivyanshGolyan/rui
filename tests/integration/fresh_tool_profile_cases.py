@@ -209,7 +209,7 @@ class ChildReplies(dict):
 
 def attached_child(world, engine):
     replies = ChildReplies()
-    with world("attached-tool-profile", replies, active_capacity=2) as w:
+    with world("attached-tool-profile", replies, call_ceiling=2) as w:
         parent = w.session("--tools", "skill,start_agent", "--permission-mode", "ask")
         replies.model = profile(w, parent, ["skill", "start_agent"], ["skill", "start_agent"], "ask")["model"]
         w.run("session", "send", "--session", parent, input="restricted parent")

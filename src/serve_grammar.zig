@@ -51,6 +51,7 @@ const serve_test = &[_]Option{
     .{ .name = "fault", .argument = "VALUE", .hidden = true, .repeated = true },
     hiddenNumber("test-bash-scratch-limit-bytes", 0, std.math.maxInt(u64)),
     hiddenNumber("test-retention-entry-capacity", 2, retention_capacity.entries),
+    hiddenNumber("test-call-ceiling", 0, std.math.maxInt(usize)),
     hiddenFlag("test-retention-removal-failure"),
     hiddenNumber("test-provider-inactivity-seconds", 1, std.math.maxInt(i64) / 1_000_000_000),
     hiddenValue("test-retry-waits-ms"),
@@ -113,7 +114,7 @@ test "running Host sources have one syntax owner" {
         .{ .argv = &.{ "rui", "host", "serve" } },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host" }, .dir = "/host" },
         .{ .argv = &.{ "rui", "host", "serve", "--store-hex", "2f686f7374", "--settings", "/document-\xff" }, .dir = "/host", .settings = "/document-\xff" },
-        .{ .argv = &.{ "rui", "host", "serve", "--settings", "/document", "--set", "providers={}", "--set", "execution.activeCapacity=3" }, .settings = "/document", .assignments = &.{ "providers={}", "execution.activeCapacity=3" } },
+        .{ .argv = &.{ "rui", "host", "serve", "--settings", "/document", "--set", "providers={}", "--set", "execution.paused=false" }, .settings = "/document", .assignments = &.{ "providers={}", "execution.paused=false" } },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host", "--settings", "/document-\xff", "--set", "execution=@/values-\xff", "--" ++ settings_handoff.input_option, "5" }, .dir = "/host", .settings = "/document-\xff", .assignments = &.{"execution=@/values-\xff"} },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "-" }, .settings = "-" },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "relative.json" }, .settings = "relative.json" },
@@ -144,7 +145,7 @@ test "running Host sources have one syntax owner" {
     @memcpy(full[0..3], &[_][]const u8{ "rui", "host", "serve" });
     for (0..limit) |index| {
         full[3 + 2 * index] = "--set";
-        full[4 + 2 * index] = "execution.activeCapacity=2";
+        full[4 + 2 * index] = "execution.paused=false";
     }
     try std.testing.expect(!(try runningSources(arena.allocator(), &full)).restartable);
     try std.testing.expect((try runningSources(arena.allocator(), full[0 .. full.len - 2])).restartable);

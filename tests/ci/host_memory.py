@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import re
 from pathlib import Path
 import resource
 import socket
@@ -19,14 +20,20 @@ import host_process
 import settings_fixture
 import os_semantics
 
+
+def budget(name):
+    """A number from src/memory_budget.zig, the promise's one owner."""
+    match = re.search(rf"^pub const {name} = ([0-9_]+);$", (ROOT / "src/memory_budget.zig").read_text(), re.M)
+    return int(match[1].replace("_", ""))
+
 RUNS = 7
 RAMP_RUNS = 5
-RAMP_FROM, RAMP_TO = 100, 1_000
-SLOPE_AGENTS = RAMP_TO - RAMP_FROM
-PER_AGENT_BUDGET = 4_096
 # The README headline promises this many agents in this many bytes; test_host_memory keeps the two in step.
-HEADLINE_AGENTS = RAMP_TO
-HEADLINE_BUDGET = 8_000_000
+HEADLINE_AGENTS = budget("headline_agents")
+HEADLINE_BUDGET = budget("headline")
+PER_AGENT_BUDGET = budget("per_agent")
+RAMP_FROM, RAMP_TO = 100, HEADLINE_AGENTS
+SLOPE_AGENTS = RAMP_TO - RAMP_FROM
 MIN_RAMP_RUNS = 3
 PUBLISH_AGENTS = 100
 WORK_TURNS = 5
@@ -138,7 +145,7 @@ def served(endpoint, args, **options):
 
 
 def codex_args(binary, root, store, endpoint, capacity):
-    return [binary, "host", "serve", "--store", store, "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--set", "execution.activeCapacity=" + str(capacity),
+    return [binary, "host", "serve", "--store", store, "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--test-call-ceiling", str(capacity),
             "--set", "providers={}",
                 "--set", "providers.codex.endpoint=" + str(f"https://localhost:{endpoint.server_address[1]}/responses"),
                 "--set", "providers.codex.unauthenticated=true",
@@ -262,7 +269,7 @@ def model_listing(binary, root, store):
     environment = {**os.environ, "RUI_OPENAI_KEY_FILE": str(root / "openai.key"),
                    **os_semantics.system_trust(root / "cert.pem")}
     with served(endpoint, [binary, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}',
-                           "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--set", "execution.activeCapacity=" + str(PUBLISH_AGENTS)], env=environment) as (host, _):
+                           "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--test-call-ceiling", str(PUBLISH_AGENTS)], env=environment) as (host, _):
         host_process.wait_for(lambda: any(headers[b":path"] == b"/v1/models" for headers in list(endpoint.request_headers)),
                               "the OpenAI model listing held open", timeout=10)
         yield host.pid
@@ -278,7 +285,6 @@ def mcp_listing(binary, root, store):
         runtime = Path(tempfile.mkdtemp(dir=root))
         document = {"store": {"sqlite": {"dir": str(store)}},
                     "interface": {"dir": str(runtime), "lifetime": "stdin"},
-                    "execution": {"activeCapacity": PUBLISH_AGENTS},
                     "providers": {"openai": {"endpoint": "https://127.0.0.1:1/v1/responses", "key": {"value": "sk-synthetic"}}},
                     "tools": {"mcp": {"silent": {"url": f"http://127.0.0.1:{silent.getsockname()[1]}/mcp",
                                                  "bearerToken": {"value": "t"}}}}}

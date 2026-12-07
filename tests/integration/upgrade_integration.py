@@ -166,7 +166,7 @@ class Case:
             (build / "revision").write_text("synthetic-source-revision-marker\n")
         destination = ["--store-hex", os.fsencode(self.store).hex()] if store_hex else ["--store", self.store]
         provider = [] if any(str(value).startswith("providers.") or str(value).startswith("providers=") for value in extra) else ["--set", 'providers={"codex":{}}']
-        defaults = [] if sources_only else ["--set", 'execution.activeCapacity=2', *provider]
+        defaults = [] if sources_only else provider
         process, ready = start_ready_process(
             [build / "bin/rui", "host", "serve", *destination, *defaults, *extra], env=self.env, isolate_settings=not sources_only)
         self.hosts.append(process)
@@ -388,26 +388,26 @@ def frozen_upgrade_cases(root, binary, releases):
             arguments = []
             if source_kind == "saved":
                 source = saved
-                admitted_a = {**placement, "execution": {"paused": False, "activeCapacity": 2}}
+                admitted_a = {**placement, "execution": {"paused": False}}
             elif source_kind == "file":
                 source = c.root / "settings.json"
-                admitted_a = {"providers": {}, "execution": {"paused": False, "activeCapacity": 2}}
+                admitted_a = {"providers": {}, "execution": {"paused": False}}
                 arguments = ["--settings", source]
             else:
                 source = c.root / "execution.json"
-                admitted_a = {"paused": False, "activeCapacity": 2}
+                admitted_a = {"paused": False}
                 arguments = ["--set", f"execution=@{source}"]
             save(source, admitted_a)
             started = c.json("host", "start", "--store", c.store, *arguments)
             previous = c.status()
             old_pid = peer_pid(c.ready["socket"])
             assert started["instance"] == previous["instance"] and previous["paused"] is False, previous
-            assert previous["active_capacity"] == "2" and host_process.capability_routes(previous["capabilities"]) == none, previous
+            assert int(previous["active_capacity"]) >= 1 and host_process.capability_routes(previous["capabilities"]) == none, previous
             assert os_semantics.process_executable(old_pid) == retained / "bin/rui"
 
             admitted_b = json.loads(json.dumps(admitted_a))
             execution_b = admitted_b if source_kind == "assignment-file" else admitted_b["execution"]
-            execution_b.update(paused=True, activeCapacity=7)
+            execution_b.update(paused=True)
             if source_kind != "assignment-file":
                 admitted_b["providers"] = exact
             save(source, admitted_b)
@@ -434,7 +434,6 @@ def frozen_upgrade_cases(root, binary, releases):
                 assert c.status()["status"] == "unavailable"
                 if mutation == "changed":
                     admitted_c = json.loads(json.dumps(admitted_a))
-                    admitted_c["execution"]["activeCapacity"] = 11
                     save(source, admitted_c)
                 elif mutation == "malformed":
                     source.write_text("{malformed-after-check")
@@ -449,7 +448,7 @@ def frozen_upgrade_cases(root, binary, releases):
             current = c.status()
             for facts in (direct, current):
                 assert facts["instance"] != previous["instance"] and facts["paused"] is True, (source_kind, facts)
-                assert facts["active_capacity"] == "2", "observed active capacity is projected last"
+                assert facts["active_capacity"] == previous["active_capacity"], "observed active capacity is projected last"
                 assert host_process.capability_routes(facts["capabilities"]) == expected_providers, facts
                 assert facts["store"] == previous["store"], facts
             assert direct["instance"] == current["instance"]
@@ -467,7 +466,7 @@ def frozen_upgrade_cases(root, binary, releases):
                 assert "1 restarted" in next_output, next_output
                 next_status = c.status()
                 assert next_status["instance"] != current["instance"] and next_status["paused"] is False, next_status
-                assert next_status["active_capacity"] == "2" and host_process.capability_routes(next_status["capabilities"]) == none, next_status
+                assert next_status["active_capacity"] == previous["active_capacity"] and host_process.capability_routes(next_status["capabilities"]) == none, next_status
             print(f"upgrade native: frozen {source_kind} A -> new checked B -> {mutation} C consumed B; full verification passed", flush=True)
 
 
@@ -481,7 +480,6 @@ def frozen_credential_refusal_case(root, binary, releases):
         key_file.chmod(0o600)
         saved = c.store / "host.json"
         saved.write_text(json.dumps({"interface": {"dir": str(runtime)},
-                                     "execution": {"activeCapacity": 2},
                                      "providers": {"openai": {"endpoint": "https://127.0.0.1:9/v1/responses",
                                                                "key": {"file": str(key_file)}}}}))
         saved.chmod(0o600)
@@ -530,8 +528,7 @@ def pre_freeze_target_case(root, binary, releases, pre_freeze_binary):
         runtime = interfaces.enter_context(host_process.short_interface_directory())
         c.store.mkdir(mode=0o700)
         saved = c.store / "host.json"
-        saved.write_text(json.dumps({"interface": {"dir": str(runtime)}, "providers": {},
-                                     "execution": {"activeCapacity": 2}}))
+        saved.write_text(json.dumps({"interface": {"dir": str(runtime)}, "providers": {}}))
         saved.chmod(0o600)
         old, previous = c.start_host(sources_only=True, native=pre_freeze_binary)
         target = c.build("actual-pre-freeze-build")
@@ -881,7 +878,7 @@ def refused_source_cases(root, binary, releases):
                     c.run("host", "pause", "--store", c.store, "--instance", previous["instance"])
 
                     path.write_text(json.dumps(settings))
-                    started = c.json("host", "start", "--store", c.store, "--set", "execution.activeCapacity=2", *extra)
+                    started = c.json("host", "start", "--store", c.store, *extra)
                     previous = c.status()
                     old_pid = peer_pid(c.ready["socket"])
                     assert started["instance"] == previous["instance"] and previous["settings_digest"], previous
@@ -1041,7 +1038,7 @@ def adopted_replacement_case(root, binary, releases):
             assert old.poll() is not None and c.status()["status"] == "unavailable"
             child, ready = start_ready_process(
                 [alternate / "bin/rui", "host", "serve", "--store", c.store,
-                 "--set", "providers={}", "--set", "execution.activeCapacity=" + previous["active_capacity"]],
+                 "--set", "providers={}", "--test-call-ceiling", previous["active_capacity"]],
                 env=c.env, isolate_settings=False)
             c.hosts.append(child)
             assert c.status()["instance"] == ready["instance"] != previous["instance"]
@@ -1104,7 +1101,7 @@ def alias_restart_cases(root, binary, releases):
                 canonical_store.mkdir(mode=0o700)
                 if saved:
                     document = canonical_store / "host.json"
-                    document.write_text(json.dumps({"providers": {}, "execution": {"activeCapacity": 3}}))
+                    document.write_text(json.dumps({"providers": {}}))
                     document.chmod(0o600)
                 if spelling == "symlink":
                     alias = c.root / "host-alias"
@@ -1133,7 +1130,7 @@ def restart_all_cases(root, binary, releases):
         with case(root, binary, releases, f"restart-sources-{source}") as c:
             extra = ()
             if source in ("saved", "file"):
-                document = {"providers": {}, "execution": {"paused": True, "activeCapacity": 3},
+                document = {"providers": {}, "execution": {"paused": True},
                             "tools": {"bash": {"path": "/bin/bash", "timeoutMs": 1500}}}
                 path = c.store / "host.json" if source == "saved" else c.root / "settings.json"
                 path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1143,7 +1140,7 @@ def restart_all_cases(root, binary, releases):
                 if source == "file":
                     extra = ("--settings", path)
             elif source == "set":
-                extra = ("--set", "providers={}", "--set", "execution.paused=true", "--set", "execution.activeCapacity=3")
+                extra = ("--set", "providers={}", "--set", "execution.paused=true")
             old, previous = c.start_host(f"retained-{source}", sources_only=True, extra=extra)
             c.select(c.build(f"selected-{source}"))
             c.binary = c.link

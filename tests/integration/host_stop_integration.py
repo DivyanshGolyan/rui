@@ -125,7 +125,7 @@ def mixed_effect_drain(provider_first):
             host = fixture.start_host(
                 store, f"http://127.0.0.1:{endpoint.server_port}/responses",
                 "--test-phase-trace",
-                active_capacity=3, observations="stop", stderr_pipe=stderr_pipe, pause=signalled,
+                call_ceiling=3, observations="stop", stderr_pipe=stderr_pipe, pause=signalled,
             )
             diagnostics = HostDiagnostics(host)
             bash_session = bash_fixture.configure(state, store, "configure-bash")
@@ -413,7 +413,7 @@ def main():
             assert status(store) == "owned_unavailable"
             assert host.poll() is None, "acknowledgement was mistaken for completion"
             contender = subprocess.run(
-                [RUI, "host", "serve", "--store", store, "--set", 'execution.activeCapacity=1', "--set", "providers={}"],
+                [RUI, "host", "serve", "--store", store, "--test-call-ceiling", "1", "--set", "providers={}"],
                 capture_output=True, timeout=10,
             )
             assert contender.returncode != 0 and b"ready " not in contender.stdout, contender

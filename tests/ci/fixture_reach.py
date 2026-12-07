@@ -191,22 +191,33 @@ def changed_functions(before, after):
     return changed
 
 
-def reached_by(paths, contents, reach):
-    """The fixtures that ran a function the change edits: from `reach`'s map, for changed src/*.zig files
-    whose before and after text `contents` holds. A change outside every function selects each fixture
-    that ran anything in the file."""
-    selected = set()
+def needs(paths, contents, reach):
+    """One set per edited function some fixture ran: the fixtures that ran it, from `reach`'s map, for changed
+    src/*.zig files whose before and after text `contents` holds. A change outside every function needs one
+    fixture that ran anything in the file."""
+    found = []
     for path in paths:
         if not (path.startswith("src/") and path.endswith(".zig")) or path not in contents:
             continue
         changed = changed_functions(*contents[path])
-        if not changed:
-            continue
-        for fixture, files in reach["fixtures"].items():
-            ran = set(files.get(path, ()))
-            if ran and (OUTSIDE in changed or ran & changed):
-                selected.add(fixture)
-    return selected
+        ran = {fixture: set(files.get(path, ())) for fixture, files in reach["fixtures"].items()}
+        for name in sorted(changed):
+            runners = frozenset(fixture for fixture, names in ran.items() if names and (name == OUTSIDE or name in names))
+            if runners:
+                found.append(runners)
+    return found
+
+
+def cover(needs, chosen, reach):
+    """The fewest more fixtures that, with `chosen`, run every needed function: Promote runs the rest, so a PR
+    proves only that its edited code runs. Ties go to the fixture that runs least, the most specific one."""
+    size = {fixture: sum(map(len, files.values())) for fixture, files in reach["fixtures"].items()}
+    open_needs, picked = [need for need in needs if need and not need & set(chosen)], set()
+    while open_needs:
+        best = max(sorted(set().union(*open_needs)), key=lambda fixture: (sum(fixture in need for need in open_needs), -size.get(fixture, 0)))
+        picked.add(best)
+        open_needs = [need for need in open_needs if best not in need]
+    return picked
 
 
 def fetch(repository, out):
