@@ -36,6 +36,7 @@ const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const forward_domain = @import("forward.zig");
 const turn_domain = @import("turn.zig");
+const history_import = @import("history_import.zig");
 const failure_class = @import("../../failure_class.zig");
 const pages = @import("../../os/pages.zig");
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
@@ -640,16 +641,21 @@ const max_rui_names_bytes = blk: {
 
 const success_facts = rsql.Read(.{
     .sql = "SELECT r.revision AS frozen_revision,coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .rui) ++ ",'') AS rui_names," ++
-        "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .mcp) ++ ",'') AS mcp_names,coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .app) ++ ",'') AS app_names," ++
+        // An imported Operation's set holds imported records only, and no other set holds any: its names take the MCP list's place.
+        "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .mcp) ++ "," ++ tool_set.ownerNamesSql("o.tool_set_id", .imported) ++ ",'') AS mcp_names," ++
+        "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .app) ++ ",'') AS app_names," ++
+        "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=o.tool_set_id AND tool.owner='imported') AS imported_set," ++
+        // Only an import's own items run in a Session it is filling (live admission refuses one), so this marks an imported Operation.
+        history_import.importingSql("o.session_ref") ++ " AS importing," ++
         "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "WHERE member.tool_set_id=o.tool_set_id AND tool.name NOT IN (" ++ builtin_names_sql ++ ") AND tool.owner NOT IN ('mcp','app') AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ") AS invalid_owner," ++
+        "WHERE member.tool_set_id=o.tool_set_id AND tool.name NOT IN (" ++ builtin_names_sql ++ ") AND tool.owner NOT IN ('mcp','app','imported') AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ") AS invalid_owner," ++
         "s.permission_mode,s.revision," ++
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         compaction_writer.instructionsSql("o.session_ref", "o.settings_revision") ++ " IS NOT NULL AS host_writes " ++
         "FROM model_operation o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
-    .Row = struct { frozen_revision: ?rsql.Positive = null, rui_names: *Bounded(max_rui_names_bytes), mcp_names: *Bounded(tool_set.max_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0, host_writes: bool = false },
+    .Row = struct { frozen_revision: ?rsql.Positive = null, rui_names: *Bounded(max_rui_names_bytes), mcp_names: *Bounded(tool_set.max_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), imported_set: bool = false, importing: bool = false, invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0, host_writes: bool = false },
     .cardinality = .optional,
 });
 
@@ -1019,8 +1025,17 @@ pub const Batch = struct {
         batch.last = true;
     }
 
-    fn offered(batch: *const Batch) tool_record.Offered {
-        return .{ .rui = batch.rui_names.slice(), .mcp = batch.mcp_names.slice(), .apps = batch.offered_app_names.slice(), .historical_digests = &batch.identity_digests, .withdrawn = &batch.withdrawn };
+    /// The Operation's offered names; `imported` says its MCP list holds an imported set's names instead.
+    fn offered(batch: *const Batch, imported: bool) tool_record.Offered {
+        const listed = batch.mcp_names.slice();
+        return .{
+            .rui = batch.rui_names.slice(),
+            .mcp = if (imported) "" else listed,
+            .apps = batch.offered_app_names.slice(),
+            .imported = if (imported) listed else "",
+            .historical_digests = &batch.identity_digests,
+            .withdrawn = &batch.withdrawn,
+        };
     }
 
     fn successFacts(batch: *Batch) success_facts.Row {
@@ -1270,6 +1285,14 @@ fn validateCandidate(io: std.Io, output: *const ValidatedOutput, candidate: turn
     if (!turn_policy.accepts(candidate, shape)) return error.InvalidProviderEnvelope;
 }
 
+/// An imported assistant item that an Operation settles: its Session, its step in the import,
+/// and how many reasoning parts the Host dropped from it (another model's reasoning).
+pub const ImportedItem = struct {
+    session: []const u8,
+    step: history_import.Step,
+    dropped_reasoning: u64,
+};
+
 pub const SettleSuccess = struct {
     const named = .{
         .{ attempt_facts, error.OperationReadFailed },
@@ -1297,6 +1320,8 @@ pub const SettleSuccess = struct {
         output: *const ValidatedOutput,
         faults: Faults,
         batch: *Batch,
+        /// Set when the Operation is an imported assistant item's: the item is counted as it settles.
+        imported: ?*const ImportedItem = null,
     };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.model_success;
@@ -1308,6 +1333,7 @@ pub const SettleSuccess = struct {
     success: success_facts.Row = undefined,
     success_found: store_access.Found = .missing,
     pending: pending_messages.Result = undefined,
+    import_next: history_import.Step.Next = .{ .fits = false },
     oversized: Oversized = .{},
     settlement: Settlement = undefined,
 
@@ -1329,6 +1355,7 @@ pub const SettleSuccess = struct {
         r.read(attempt_facts, .{ .operation_id = operation_id, .closes = true }, &t.facts);
         r.readInto(success_facts, .{ .operation_id = operation_id }, &t.success, &t.success_found);
         r.read(pending_messages, .{ .operation_id = operation_id }, &t.pending);
+        if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
         collectItems(batch, t.input.output, t.input.io, 0, false, &t.oversized.cut);
         try batch.queueReads(r, operation_id, t.input.output, t.input.io);
@@ -1343,6 +1370,8 @@ pub const SettleSuccess = struct {
         if (!t.success_found.get()) return error.CorruptStore;
         if (t.success.frozen_revision == null) return error.StaleAttemptBinding;
         if (t.success.invalid_owner) return error.CorruptStore;
+        if (t.success.importing != (t.input.imported != null)) return error.StaleAttemptBinding;
+        if (t.input.imported) |item| if (!t.import_next.fits or !std.mem.eql(u8, &row.session.ref, item.session)) return error.StaleAttemptBinding;
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
         try validateCandidate(io, output, .of(purpose, if (t.success.host_writes) .host else .provider));
         try t.input.batch.checkReads();
@@ -1360,7 +1389,7 @@ pub const SettleSuccess = struct {
             .positions = positions,
             .first_item_position = first_item_position,
             .purpose = purpose,
-            .tools = batch.offered(),
+            .tools = batch.offered(t.success.imported_set),
             .settling = t.success,
             .call_items = call_items,
         };
@@ -1394,6 +1423,7 @@ pub const SettleSuccess = struct {
             const answer = s.answer_id orelse return error.CorruptOutputMetadata;
             try turn_domain.queueCloseOr(r, s.positions, binding.turn_id, .{ .completed = @intCast(answer) }, &failure_report.Report.empty, error.StaleAttemptBinding);
         } else turn_domain.queueContinuation(r, binding.turn_id, row.session);
+        if (t.input.imported) |item| item.step.queueAdvance(r, row.session, item.dropped_reasoning);
         if (s.faults.output_commit) return error.InjectedOutputCommitFailure;
         return .commit;
     }
@@ -1794,7 +1824,8 @@ const Settlement = struct {
         });
         if (rejection_code != null) return;
         const tool = &call_facts.tool.?;
-        const authorized = tool.runner() == .core or s.settling.permission_mode;
+        // An imported call already ran, or was lost, in its source: nothing here asks before it.
+        const authorized = tool.runner() == .core or tool.runner() == .imported or s.settling.permission_mode;
         const action_id = try a.identity(.action_id);
         a.write(insert_action, .{
             .action_id = action_id,
@@ -1891,6 +1922,12 @@ fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.C
 }
 
 noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.Io.File, arguments: OutputMetadataRecord) !?tool_record.Description {
+    // An imported call's line is its tool's name: its arguments are the source's, in no shape Rui knows.
+    if (facts.tool) |*tool| if (tool.runner() == .imported) {
+        var name: tool_record.Description = .{ .len = 0 };
+        try name.set(tool.name);
+        return name;
+    };
     if (facts.tool) |*tool| if (tool.runner().takesForeignArguments()) {
         var fallback: tool_record.Description = .{ .len = 0 };
         try fallback.set(tool.name);

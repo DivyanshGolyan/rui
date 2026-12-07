@@ -329,6 +329,31 @@ pub fn settleCallsForTestingWithFaults(
     faults: Faults,
     usage_json: ?[]const u8,
 ) !void {
+    return settleCalls(storage, tmp, binding, file_prefix, calls, faults, usage_json, null);
+}
+
+/// Settles an imported assistant item's Operation with `calls`; see `Store.settleImportedOperation`.
+pub fn settleImportedCallsForTesting(
+    storage: *Store,
+    tmp: *std.testing.TmpDir,
+    binding: AttemptBinding,
+    file_prefix: []const u8,
+    calls: []const TestingCall,
+    item: @import("domain/model_settlement.zig").ImportedItem,
+) !void {
+    return settleCalls(storage, tmp, binding, file_prefix, calls, .{}, null, item);
+}
+
+fn settleCalls(
+    storage: *Store,
+    tmp: *std.testing.TmpDir,
+    binding: AttemptBinding,
+    file_prefix: []const u8,
+    calls: []const TestingCall,
+    faults: Faults,
+    usage_json: ?[]const u8,
+    imported: ?@import("domain/model_settlement.zig").ImportedItem,
+) !void {
     var capacity: usize = if (usage_json) |bytes| bytes.len else 0;
     for (calls) |call| capacity += 128 + 6 * (call.item_id.len + call.name.len) +
         call.encoded_call_id.len + call.encoded_arguments.len;
@@ -383,7 +408,7 @@ pub fn settleCallsForTestingWithFaults(
         });
     }
     try metadata.sealForRead();
-    try storage.settleModelSuccess(binding, &.{
+    const output: ValidatedOutput = .{
         .source = source,
         .source_length = source_bytes.len,
         .metadata = metadata.file,
@@ -394,7 +419,9 @@ pub fn settleCallsForTestingWithFaults(
         .response_id = .{},
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
-    }, faults);
+    };
+    if (imported) |item| return storage.settleImportedOperation(binding, &output, item, faults);
+    try storage.settleModelSuccess(binding, &output, faults);
 }
 
 pub fn settleTwoActionsForTesting(

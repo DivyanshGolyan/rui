@@ -3838,7 +3838,9 @@ fn move(state: *State, action: Action) void {
 
 pub const Band = session_class.Band;
 
+/// The provider trouble the band shows; none while search takes the list's place, so the search box sits directly above its results.
 pub fn band(state: *const State) ?Band {
+    if (state.search) |search| if (search.presentation() != null) return null;
     const Reader = struct {
         fn at(context: *const anyopaque, index: usize) session_class.Facts {
             const owner: *const State = @ptrCast(@alignCast(context));
@@ -4604,24 +4606,45 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     if (drop != null) {
         taken = hint_at + try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
-    const new_at = width -| 2;
-    const search_at = new_at -| 3;
-    if (search_at >= taken + gap and search_at + 1 < new_at) {
-        try built.pad(search_at, .{});
-        const open = searchPresentation(state) != null;
-        _ = try built.put(search_at, if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", 1, .{ .colour = .ink });
-        regions[region_count] = .{ .start = @intCast(search_at), .end = @intCast(search_at + 1), .target = .search };
+    // Each button is a bold icon, then its word one cell later.
+    const open = searchPresentation(state) != null;
+    // Search keeps one width open or closed, so its icon does not move under the pointer.
+    const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
+    const new: Button = .{ .icon = if (caps.unicode) "✚" else "+", .word = "New", .room = "New".len };
+    // The sidebar beside a chat keeps the icons alone; the full list says the words when they fit.
+    const worded = state.conversing == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
+    const new_at = width -| 1 -| new.cells(worded);
+    const search_at = new_at -| @as(usize, if (worded) 3 else 2) -| search.cells(worded);
+    const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
+    if (search_at >= taken + gap and search_at + search.cells(worded) < new_at) {
+        regions[region_count] = try search.put(&built, search_at, worded, false, .search);
         region_count += 1;
     }
     if (new_at >= taken + gap) {
-        try built.pad(new_at, .{});
-        const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
-        _ = try built.put(new_at, "+", 1, .{ .colour = .ink, .underline = plus.underline });
-        regions[region_count] = .{ .start = @intCast(new_at), .end = @intCast(new_at + 1), .target = .new_session };
+        regions[region_count] = try new.put(&built, new_at, worded, plus.underline, .new_session);
         region_count += 1;
     }
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, regions[0..region_count]) };
 }
+
+/// A tab-row button: a bold icon, and while the row is wide its word one cell later.
+const Button = struct {
+    icon: []const u8,
+    word: []const u8,
+    /// Cells kept for the word, at least its length.
+    room: usize,
+
+    fn cells(self: Button, worded: bool) usize {
+        return if (worded) 2 + self.room else 1;
+    }
+
+    fn put(self: Button, built: *Spans, at: usize, worded: bool, underline: bool, target: Target) error{OutOfMemory}!Region {
+        try built.pad(at, .{});
+        _ = try built.put(at, self.icon, 1, .{ .colour = .ink, .bold = true, .underline = underline });
+        if (worded) _ = try built.put(at + 2, self.word, self.word.len, .{ .colour = .ink, .underline = underline });
+        return .{ .start = @intCast(at), .end = @intCast(at + self.cells(worded)), .target = target };
+    }
+};
 
 pub const LaunchChoice = union(enum) { reopen: Reference, compose, wait };
 
@@ -6394,8 +6417,8 @@ fn expectLines(text: []const u8, first: usize, expected: []const []const u8) !vo
 }
 
 /// The tab row of an 80-column list: the tabs on the names' edge, the new-chat mark ending on the ages' edge.
-const tab_row_80 = "   Chats  Archived                                                         ⌕  +";
-const tab_row_80_ascii = "   Chats  Archived                                                         S  +";
+const tab_row_80 = "   Chats  Archived                                             ⌕ Search   ✚ New";
+const tab_row_80_ascii = "   Chats  Archived                                             S Search   + New";
 
 fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
     const text = try screenText(state, 80, 24, .{});
@@ -7737,7 +7760,7 @@ test "the tab row marks the keyboard cursor with an underline, never a shade, ov
         for (tabs) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
         const chats = try styleOf(tabs, "Chats");
         const archived = try styleOf(tabs, "Archived");
-        const plus = try styleOf(tabs, "+");
+        const plus = try styleOf(tabs, "✚");
         try std.testing.expectEqual(filter == .active, chats.bold);
         try std.testing.expectEqual(filter == .archived, archived.bold);
         try std.testing.expectEqual(cursor == .sessions, chats.underline);
@@ -7746,7 +7769,8 @@ test "the tab row marks the keyboard cursor with an underline, never a shade, ov
         try std.testing.expectEqual(if (filter == .active) Colour.strong else Colour.quiet, chats.colour);
         try std.testing.expectEqual(if (filter == .archived) Colour.strong else Colour.quiet, archived.colour);
         try std.testing.expectEqual(Colour.ink, plus.colour);
-        try std.testing.expect(!plus.bold);
+        try std.testing.expect(plus.bold);
+        try std.testing.expectEqual(cursor == .new_session, (try styleOf(tabs, "New")).underline);
     };
 }
 
@@ -10660,7 +10684,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, text));
         const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, width, caps)).segments);
         try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, tabs, "Chats").?);
-        try std.testing.expect(std.mem.endsWith(u8, tabs, "+ "));
+        try std.testing.expect(std.mem.endsWith(u8, tabs, if (!sidebar and width >= 37) (if (caps.unicode) "✚ New " else "+ New ") else if (caps.unicode) "✚ " else "+ "));
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, tabs));
         try std.testing.expect(std.mem.indexOf(u8, tabs, "New chat") == null);
     };
@@ -12318,6 +12342,25 @@ test "refresh completion retains the last menu for stale host, a newer check, an
         try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);
         if (scenario == .timeout) try std.testing.expect(state.modelRefreshOpportunity(21 * 1_000_000_000, false) == null);
     }
+}
+
+test "an open search hides the provider band, so its box sits directly above its results" {
+    var state = try opened(&.{failedRow("aaaaaa", 60, "provider_quota", test_now_s + 600)});
+    defer state.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
+    state.size = .{ .width = 80, .height = 24 };
+    var search: @import("overview_search.zig").Search = .{};
+    state.search = &search;
+    const shut = layout(&state);
+    _ = search.step(.{ .open = false });
+    try std.testing.expectEqual(@as(usize, 0), (try headerSegments(arena.allocator(), &state, 80, .{})).len);
+    // The list starts where the band was, not one row lower.
+    try std.testing.expectEqual(shut.top - 1, layout(&state).top);
+    _ = search.step(.close);
+    try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
+    try std.testing.expectEqual(shut.top, layout(&state).top);
 }
 
 test "overview redraw ignores roster animation while search results are visible" {

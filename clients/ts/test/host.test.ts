@@ -429,7 +429,7 @@ test("invalid provider CA paths are refused with the settings document", { skip 
 
 test("an invalid MCP server is a RuiStartError", { skip }, async () => {
 	const token = "mcp-secret-test";
-	const tools = { mcp: { drift: { url: "http://example.com/mcp", bearerToken: token, callTimeoutMs: 1000 } } };
+	const tools = { mcp: { drift: { url: "ftp://example.com/mcp", bearerToken: token, callTimeoutMs: 1000 } } };
 	await assert.rejects(connect(newStore(), { tools }), (error: unknown) => {
 		assert.ok(error instanceof RuiStartError);
 		assert.equal(error.code, "settings_invalid");
