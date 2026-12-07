@@ -6294,7 +6294,7 @@
                             }
                           ],
                           "format": "credential-source",
-                          "description": "HTTP bearer-token source."
+                          "description": "HTTP bearer-token source. Leave it unset for a server that needs no token."
                         },
                         {
                           "type": "null"
