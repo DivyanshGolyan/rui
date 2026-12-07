@@ -8,6 +8,7 @@ const model_capability = @import("../../model_capability.zig");
 const product_defaults = @import("../../product_defaults.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
+const content_domain = @import("../domain/content.zig");
 const historical_domain = @import("../domain/historical.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
@@ -1006,7 +1007,7 @@ test "each compaction that succeeds is one compacted row, with the entries its f
     }.run);
 }
 
-test "a Host-written compaction is one compacted row that carries the model's summary" {
+test "a compacted row carries a Host summary that opens, reads unavailable once deleted, and null for a provider's compaction" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1024,23 +1025,57 @@ test "a Host-written compaction is one compacted row that carries the model's su
             try submitTestMessage(&storage, &tmp, "summary-row-first", "summary-row-first", session.slice(), "first");
             const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
-            const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(compact));
+            const host = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(host));
             const summary = "the ledger summary";
-            try store_testing.settleItemsForTesting(&storage, &tmp, compact, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
+            try store_testing.settleItemsForTesting(&storage, &tmp, host, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
+            // Clearing the instructions hands the next compaction back to the provider.
+            var clear: wire_request.ConfigureCommand = .{};
+            try clear.key.set("summary-row-clear");
+            try clear.session.set(session.slice());
+            clear.configuration.compaction_instructions.state = .explicit_null;
+            try std.testing.expect(try storage.configure(&clear, .{}) == .accepted);
+            try submitTestMessage(&storage, &tmp, "summary-row-second", "summary-row-second", session.slice(), "second");
+            const again = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(again, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+            const provider = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(provider));
+            try settleCompactionForTesting(&storage, &tmp, provider, &.{.compaction});
+
             var request: protocol.ActivityPage = .{ .kinds = .initOne(.compacted) };
             try request.session.set(session.slice());
             const page = try store_core.activityPageForTesting(&storage, request);
-            try std.testing.expectEqual(@as(usize, 1), page.count);
-            const compacted = page.items[0].value.compacted;
-            try std.testing.expectEqual(compact.operation_id, compacted.operation);
-            const text = compacted.summary.?.value.text;
+            try std.testing.expectEqual(@as(usize, 2), page.count);
+            const written = page.items[0];
+            try std.testing.expect(written.position < page.items[1].position);
+            try std.testing.expectEqual(host.operation_id, written.value.compacted.operation);
+            const text = written.value.compacted.summary.?.value.text;
             try std.testing.expectEqual(@as(u64, summary.len), text.length);
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest(summary), &text.digest);
+            try std.testing.expectEqual(protocol.ActivityItem.Compacted{ .operation = provider.operation_id, .dropped = page.items[1].value.compacted.dropped }, page.items[1].value.compacted);
+            try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = request.session, .position = page.items[1].position, .ordinal = 0 }));
+
+            const opened = try storage.openActivityContent(&.{ .session = request.session, .position = written.position, .ordinal = 0 });
+            {
+                var reader: content_domain.ContentReader = undefined;
+                reader.open(opened);
+                defer reader.close();
+                var bytes: [64]u8 = undefined;
+                const count = try reader.read(0, &bytes);
+                try std.testing.expectEqualStrings(summary, bytes[0..count]);
+            }
             // The summary is the compaction's row, never an assistant answer.
             var answers: protocol.ActivityPage = .{ .kinds = .initOne(.assistant) };
             try answers.session.set(session.slice());
             try std.testing.expectEqual(@as(usize, 0), (try store_core.activityPageForTesting(&storage, answers)).count);
+
+            // A database team deletes the summary: the row stays where it was and reads unavailable.
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{opened.content_id});
+            const after = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 2), after.count);
+            try std.testing.expectEqual(written.position, after.items[0].position);
+            try std.testing.expect(after.items[0].value.compacted.summary.? == .unavailable);
+            try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = request.session, .position = written.position, .ordinal = 0 }));
         }
     }.run);
 }
