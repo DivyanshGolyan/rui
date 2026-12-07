@@ -598,6 +598,100 @@ test "Action admission never visits an Action waiting for permission, in rounds"
     }.run);
 }
 
+test "a ready call whose arguments a database team deleted fails, not run, for every runner, and private arguments fence" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const records = comptime testingHostToolRecords(&.{
+                .{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Fetch a docs page.", .input_schema = "{\"type\":\"object\"}" },
+            });
+            const digests = comptime blk: {
+                @setEvalBranchQuota(1_000_000);
+                var out: [records.len][32]u8 = undefined;
+                for (&records, &out) |*record, *digest| digest.* = tool_defs.recordDigest(record);
+                break :blk out;
+            };
+            const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
+            inline for (.{ .core, .bash, .mcp, .read_image, .github_pr_watch, .timer }) |runner| for ([_]bool{ false, true }) |private| {
+                damaged(case, &host_tool_set, runner, private) catch |err| {
+                    std.debug.print("{s} private={}\n", .{ @tagName(runner), private });
+                    return err;
+                };
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, host_tool_set: *const tool_defs.HostToolSet, comptime runner: tool_defs.Runner, private: bool) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = host_tool_set });
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var configure = try completeConfiguration("gone-arguments", "", workspace, "model-a");
+            const tool = switch (runner) {
+                .core => "read_transcript",
+                .bash => "bash",
+                .mcp => "fetch_page",
+                .read_image => "read_image",
+                .github_pr_watch => "watch_github_pr",
+                .timer => "timer",
+                else => unreachable,
+            };
+            const arguments_text = switch (runner) {
+                .bash => "{\"cmd\":\"printf gone\",\"description\":\"Print gone\",\"timeout_ms\":5678}",
+                .read_image => "{\"path\":\"./image.png\"}",
+                .github_pr_watch => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
+                .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
+                else => "{\"gone\":true}",
+            };
+            const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments_text, .{});
+            defer std.testing.allocator.free(encoded);
+            configure.configuration.tools = try .of(&.{tool});
+            configure.configuration.permission_mode.state = .value;
+            try configure.configuration.permission_mode.value.set("bypass");
+            const configured = try storage.configure(&configure, .{});
+            try std.testing.expect(configured == .accepted);
+            const session = configured.accepted.session;
+            try submitTestMessage(&storage, &tmp, "gone-arguments-input", "gone-arguments-message", session.slice(), "call a tool");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, model, "gone-arguments-calls", &.{
+                .{ .item_id = "gone-arguments-item", .name = tool, .encoded_call_id = "gone-arguments-call", .decoded_call_id = "gone-arguments-call", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments_text },
+            });
+            const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
+            const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call WHERE operation_id=?1", .{model.operation_id});
+            const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
+            if (private) {
+                // A private arguments row is damage, not a deletion: the call's runner reads it and fences.
+                try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{arguments});
+                if (runner == .core) {
+                    try std.testing.expectError(error.CorruptStore, storage.nextCoreWork(capacity));
+                } else {
+                    if (runner != .bash) try std.testing.expect(try storage.nextCoreWork(capacity) != null);
+                    const selected = (try storage.nextAction(runner, capacity)).?;
+                    const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
+                    var input: action_domain.ActionExecutionInput = undefined;
+                    try std.testing.expectError(error.CorruptStore, storage.readActionExecutionInput(runner, binding, &input));
+                }
+                try std.testing.expect(storage.isFenced());
+                return;
+            }
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});
+            const selected = (try storage.nextCoreWork(capacity)).?.unavailable_arguments;
+            try std.testing.expectEqual(action, selected.action_id);
+            try std.testing.expectEqual(runner, selected.runner);
+            if (runner != .core) try std.testing.expect(try storage.nextAction(runner, capacity) == null);
+            try std.testing.expect(try storage.admitNextActionAttempt(capacity, 1234, .{}) == null);
+            try storage.resolveAction(selected, .spawn_failed, action_domain.unavailable_arguments_text, .{});
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id " ++
+                "WHERE a.action_id=?1 AND a.attempt_ordinal=0 AND a.resolution_code='spawn_failed' AND c.byte_length=?2", .{ action, @as(u64, action_domain.unavailable_arguments_text.len) }));
+            // The Turn goes on: the model is asked again with the refusal as the call's result.
+            try std.testing.expect(try storage.nextCoreWork(capacity) == null);
+            try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) != null);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "runner action seam covers selection admission input settlement stop and recovery" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

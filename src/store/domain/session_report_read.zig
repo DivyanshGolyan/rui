@@ -136,17 +136,20 @@ const recent_messages = rsql.Read(.{
     .cardinality = .each,
 });
 
+/// A listed Action's tool name, which a database team may have deleted (#2371).
+const call_name_columns = "@payload(call_name) AS tool_name,call_name.private AS name_private";
+
 /// One branch of the background list (attempted, ready to start, or awaiting permission): unresolved background
 /// Actions found through `index`, a partial index whose rows are only live Actions, so the read costs what is
 /// running, not the Session's history.
 fn backgroundBranchSql(comptime index: []const u8) []const u8 {
-    return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at,@payload(call_name) AS tool_name,call_name.digest AS name_digest," ++
+    return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at," ++ call_name_columns ++ "," ++
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
         "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at," ++ content_domain.Field.columns("value", "latest.content_id") ++ ",substr(@payload(value),1," ++ std.fmt.comptimePrint("{d}", .{latest_head_bytes}) ++ ") AS latest_head " ++
         "FROM action_operation a @index(" ++ index ++ ") " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
-        "CROSS JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++ reads_domain.call_subject_join("tool_call", "call_subject") ++ " " ++
+        reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         "LEFT JOIN action_value latest ON latest.action_id=a.action_id AND latest.ordinal=(SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=a.action_id) " ++
         content_domain.Field.join("value", "latest.content_id") ++
         "WHERE a.session_ref=?1 AND a.background_position IS NOT NULL AND a.resolution_code IS NULL";
@@ -164,11 +167,11 @@ const background_actions = rsql.Read(.{
         background_position: rsql.Positive,
         background_at: rsql.Positive,
         attempt_at: ?rsql.Positive,
-        tool_name: Bounded(tool_defs.max_name_bytes),
-        name_digest: [32]u8,
+        tool_name: ?Bounded(tool_defs.max_name_bytes),
+        name_private: ?bool,
         server: ?Bounded(64),
         call_tool: ?reads_domain.CallTool,
-        call_name_gone: bool,
+        call_gone_name: ?[32]u8,
         call_rejection: ?tool_proposal.Rejection,
         call_label: ?Description,
         call_subject: ?reads_domain.CallSubject,
@@ -186,16 +189,15 @@ const background_actions = rsql.Read(.{
 });
 
 const unresolved_actions = rsql.Read(.{
-    .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.permission_revision,a.authorized,revision.permission_mode,@payload(call_name) AS tool_name," ++
+    .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.permission_revision,a.authorized,revision.permission_mode," ++ call_name_columns ++ "," ++
         content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++ content_domain.Field.textColumns("arguments", "tool_call.arguments_content_id") ++ "," ++
-        "call_name.digest AS name_digest," ++ action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ " FROM action_operation a " ++
+        action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ " FROM action_operation a " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id " ++
         "CROSS JOIN session_revision revision ON revision.session_ref=a.session_ref AND revision.revision=a.permission_revision " ++
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
-        "CROSS JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++
         content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
-        reads_domain.call_subject_join("tool_call", "call_subject") ++ " " ++
+        reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         "WHERE a.session_ref=?1 AND a.acceptance_position IS NULL AND " ++ rules.render(action_domain.unresolved("a")) ++ " ORDER BY a.action_id",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -205,17 +207,19 @@ const unresolved_actions = rsql.Read(.{
         permission_revision: rsql.Positive,
         authorized: bool,
         permission_mode: u1,
-        tool_name: Bounded(tool_defs.max_name_bytes),
+        tool_name: ?Bounded(tool_defs.max_name_bytes),
+        name_private: ?bool,
         call_id_ref: rsql.Positive,
         call_id_length: ?u64,
         call_id_digest: ?[32]u8,
+        call_id_private: ?bool,
         arguments_ref: rsql.Positive,
         arguments_length: ?u64,
         arguments_digest: ?[32]u8,
-        name_digest: [32]u8,
+        arguments_private: ?bool,
         server: ?Bounded(64),
         call_tool: ?reads_domain.CallTool,
-        call_name_gone: bool,
+        call_gone_name: ?[32]u8,
         call_rejection: ?tool_proposal.Rejection,
         call_label: ?Description,
         call_subject: ?reads_domain.CallSubject,
@@ -261,7 +265,7 @@ const resolved_actions = rsql.Read(.{
         result_private: ?bool,
         result_form: ?u8,
         call_tool: ?reads_domain.CallTool,
-        call_name_gone: bool,
+        call_gone_name: ?[32]u8,
         call_rejection: ?tool_proposal.Rejection,
         call_label: ?Description,
         call_subject: ?reads_domain.CallSubject,
@@ -298,15 +302,19 @@ const rejected_calls = rsql.Read(.{
         rejection_ref: rsql.Positive,
         rejection_length: ?u64,
         rejection_digest: ?[32]u8,
+        rejection_private: ?bool,
         name_ref: rsql.Positive,
         name_length: ?u64,
         name_digest: ?[32]u8,
+        name_private: ?bool,
         call_id_ref: rsql.Positive,
         call_id_length: ?u64,
         call_id_digest: ?[32]u8,
+        call_id_private: ?bool,
         arguments_ref: rsql.Positive,
         arguments_length: ?u64,
         arguments_digest: ?[32]u8,
+        arguments_private: ?bool,
         publication: ?rsql.Positive,
     },
     .cardinality = .each,
@@ -591,20 +599,28 @@ fn recentRow(row: *const recent_messages.Row) ValuesError!session_report.Row {
     return .{ .recent_messages = .{ .turn = row.turn_id.get(), .message = row.command_key.slice(), .outcome = row.outcome_code.slice() } };
 }
 
-/// The reported name of a call's tool: an MCP tool's own name under its server, or a built-in's.
-fn reportedTool(tool: []const u8, digest: *const [32]u8, server: ?[]const u8) ValuesError!struct { name: []const u8, built_in: ?built_in_tool.BuiltInTool } {
-    const built_in = actionTool(digest);
+/// The reported name of a listed Action's tool: an MCP tool's own name under its server, a built-in's, or null
+/// once a database team deleted the name (#2371). The call's certified name digest says whether it is a built-in
+/// even then; a private name fences.
+fn reportedTool(row: anytype) ValuesError!struct { name: ?[]const u8, server: ?[]const u8, built_in: ?built_in_tool.BuiltInTool } {
+    const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
+    const tool = if (row.tool_name) |*name| name.slice() else {
+        const certified = row.call_gone_name orelse return error.CorruptStore;
+        if (row.name_private != null or server != null) return error.CorruptStore;
+        return .{ .name = null, .server = null, .built_in = reads_domain.builtInOf(&certified) };
+    };
+    if (row.name_private orelse return error.CorruptStore) return error.CorruptStore;
+    const built_in = reads_domain.builtInOf(&content_string.digest(tool));
     if (server) |name| {
         if (!tool_name.valid(name) or built_in != null or !tool_name.valid(tool)) return error.CorruptStore;
-        return .{ .name = tool, .built_in = null };
+        return .{ .name = tool, .server = server, .built_in = null };
     }
-    return .{ .name = @tagName(built_in orelse return error.CorruptStore), .built_in = built_in };
+    return .{ .name = @tagName(built_in orelse return error.CorruptStore), .server = null, .built_in = built_in };
 }
 
 fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.Row {
     const head = row.latest_head orelse Bounded(latest_head_bytes){};
-    const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
-    const tool = try reportedTool(row.tool_name.slice(), &row.name_digest, server);
+    const tool = try reportedTool(row);
     const latest: ?session_report.Background.Value = if (row.latest_ordinal) |ordinal| .{
         .ordinal = ordinal.get(),
         .published_at = (row.latest_at orelse return error.CorruptStore).get(),
@@ -615,7 +631,7 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
         .background_actions = .{
             .action = row.action_id.get(),
             .tool = tool.name,
-            .server = server,
+            .server = tool.server,
             .presentation = try reads_domain.presentationOf(.of(row, "call_"), .{}, null, row.authorized, null),
             .attempted_at = if (row.attempt_at) |at| at.get() else null,
             .background_at = row.background_at.get(),
@@ -627,8 +643,7 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
 
 fn unresolvedRow(row: *const unresolved_actions.Row) ValuesError!session_report.Row {
     if (row.permission_mode == 1 and !row.authorized) return error.CorruptStore;
-    const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
-    const tool = try reportedTool(row.tool_name.slice(), &row.name_digest, server);
+    const tool = try reportedTool(row);
     const core = if (tool.built_in) |built_in| tool_defs.Runner.of(tool_defs.record(built_in)) == .core else false;
     if (core and !row.authorized) return error.CorruptStore;
     return .{
@@ -640,19 +655,11 @@ fn unresolvedRow(row: *const unresolved_actions.Row) ValuesError!session_report.
             .permission_revision = row.permission_revision.get(),
             .authorization = if (core) .core else if (!row.authorized) .pending else if (row.permission_mode == 1) .bypass else .allow_once,
             .call_id = try content_parts.publicAvailable(try content_domain.Field.of(row, "call_id"), null),
-            .server = server,
+            .server = tool.server,
             .arguments = try content_parts.publicAvailable(try content_domain.Field.of(row, "arguments"), null),
             .presentation = try reads_domain.presentationOf(.of(row, "call_"), .{}, null, row.authorized, null),
         },
     };
-}
-
-fn actionTool(digest: *const [32]u8) ?built_in_tool.BuiltInTool {
-    for (std.enums.values(built_in_tool.BuiltInTool)) |tool| {
-        const owned = tool_defs.record(tool);
-        if (owned.owner == .rui and std.mem.eql(u8, digest, &content_string.digest(owned.name))) return tool;
-    }
-    return null;
 }
 
 fn resolvedRow(row: *const resolved_actions.Row) ValuesError!session_report.Row {

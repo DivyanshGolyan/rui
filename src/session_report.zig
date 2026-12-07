@@ -75,7 +75,8 @@ pub const Unresolved = struct {
     action: u64,
     parent_operation: u64,
     call_ordinal: u64,
-    tool: []const u8,
+    /// The tool's name, or null once a database team deleted it (#2371); the report shows it unavailable.
+    tool: ?[]const u8,
     permission_revision: u64,
     authorization: Authorization,
     call_id: Available,
@@ -111,7 +112,8 @@ pub const Actionable = struct { action: u64, permission_revision: u64 };
 /// One unresolved Action in the background, in background order, whatever Turn proposed it.
 pub const Background = struct {
     action: u64,
-    tool: []const u8,
+    /// The tool's name, or null once a database team deleted it (#2371); the report shows it unavailable.
+    tool: ?[]const u8,
     server: ?[]const u8,
     presentation: tool_presentation.ToolPresentation,
     /// Host seconds; null while it waits for a credit.

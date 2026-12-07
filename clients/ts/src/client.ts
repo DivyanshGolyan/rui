@@ -11,6 +11,7 @@ import { prepareSettings, type HostSettings, type PreparedSettings } from "./set
 import { Follows } from "./follow.ts";
 import { readPage } from "./feed.ts";
 import { Line, LineProtocolError, type LineFrame, type LineHandler } from "./line.ts";
+import { serveAppTools, type AppTool, type AppToolServer, type ServeOptions } from "./app-tools.ts";
 import { resolveBinary } from "./binary.ts";
 import { TRANSPORT_ENVIRONMENT } from "./host-environment.ts";
 import { RuiRequestError, RuiStartError, RuiStoreFailedError, RuiUnavailableError } from "./errors.ts";
@@ -115,6 +116,16 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	};
 	/** Create, list and search Sessions. */
 	readonly sessions: Sessions = new Sessions(this);
+	/** Answer app tool calls: `serve(lane, tools)` claims the calls a lane's Sessions make to `tools`. */
+	readonly tools = {
+		serve: (lane: string, tools: readonly AppTool[], options?: ServeOptions): AppToolServer => serveAppTools({
+			exchange: (path, build, environment, limits, signal) => this.exchange(path, build, environment, limits, signal),
+			openLine: async (handler, signal) => {
+				const host = await this.#ready(signal);
+				return Line.open({ socketPath: this.#launch.socketPath, instance: host.instance, handler, signal });
+			},
+		}, lane, tools, options),
+	};
 
 	private constructor(launch: Launch, runtimeDir: string, host: Host) {
 		super();

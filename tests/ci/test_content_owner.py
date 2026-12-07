@@ -44,7 +44,7 @@ CONTENT_READERS = {
     "src/store/domain/reads.zig": 14,
     "src/store/domain/report.zig": 2,
     "src/store/domain/session_list_read.zig": 1,
-    "src/store/domain/session_report_read.zig": 5,
+    "src/store/domain/session_report_read.zig": 2,
     "src/store/domain/tool_offer.zig": 4,
     "src/store/domain/tool_set.zig": 8,
 }

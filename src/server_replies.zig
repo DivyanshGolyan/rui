@@ -687,8 +687,10 @@ pub const Replies = struct {
             self.store.actionCallId(command.session.slice(), command.action_id)
         else
             self.store.actionArguments(command.session.slice(), command.action_id);
+        // A call id or arguments row a database team deleted (#2371) is unavailable, as on the activity page.
         const resolved = reference catch |err| switch (err) {
             error.ActionNotFound => return refuse(fd, 404, .action_unavailable, "action_not_found"),
+            error.ContentNotFound => return refuse(fd, 409, .action_unavailable, @errorName(err)),
             else => return Replies.refuseRead(self, fd, phase, err),
         };
         const location = self.store.openContent(resolved) catch |err| return Replies.refuseRead(self, fd, phase, err);

@@ -2110,6 +2110,7 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
         .ending => |*owed| runOwedEnding(run, owed),
         .forward => |id| runSessionForward(run, id),
         .auto_deny => |decision| runMessageDecline(run, decision.action_id, decision.session.slice()),
+        .unavailable_arguments => |call| runUnavailableArguments(run, call),
         .action => |*input| switch (input.tool) {
             .find_tools => runFindTools(run, input),
             .message_agent => runMessageAgent(run, input),
@@ -2120,6 +2121,16 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
             .skill => runSkill(run, input),
         },
     };
+}
+
+/// A call whose arguments a database team deleted (#2371) never runs: the Action fails, not run, so the model
+/// reads why instead of a result of arguments it did not write.
+noinline fn runUnavailableArguments(run: *Run, call: store_module.ReadyAction) execution_turn.Admission {
+    run.shared.store.resolveAction(call, .spawn_failed, store_module.unavailable_arguments_text, run.shared.probes.storeFaults(.action_result)) catch |err| {
+        run.shared.lifecycle.fenceDispatch("unavailable call arguments", err);
+        return .retry_later;
+    };
+    return .admitted;
 }
 
 noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) execution_turn.Admission {
