@@ -380,7 +380,7 @@ pub fn openDraft(self: *Self, creation: FirstCreation, retained: ?session_drafts
     self.reading.opening.on(.draft);
     if (retained) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
-        self.input.restoreWithImage(draft.snapshot, draft.image);
+        self.input.restoreWithImages(draft.snapshot, draft.images);
     }
 }
 
@@ -414,7 +414,7 @@ pub const AppHooks = struct {
     created: ?*const fn (*anyopaque, Created) anyerror!void = null,
     defaults_revision: ?*const fn (*anyopaque) anyerror!u64 = null,
     connections: ?*const fn (*anyopaque) @import("connection_names.zig").NameSet = null,
-    keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, ?Input.Image) anyerror!void = null,
+    keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, []const Input.Image) anyerror!void = null,
     parked_image_bytes: ?*const fn (*anyopaque) usize = null,
     notice: ?Say = null,
 };
@@ -490,7 +490,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
     if (self.prospective == null) if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
-        self.input.restoreWithImage(draft.snapshot, draft.image);
+        self.input.restoreWithImages(draft.snapshot, draft.images);
     };
     self.screen.setWidth(self.viewCaps().width);
     self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
@@ -1162,7 +1162,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
         .first_pending = self.firstPending(),
-        .image_attached = self.input.image() != null,
+        .image_attached = self.input.images().len != 0,
         .caret_at_start = self.input.composition().cursor == 0,
         .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
@@ -1236,7 +1236,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         },
         .drop_image => {
             self.notice.update(.withdraw);
-            self.input.setImage(null);
+            self.input.dropLastImage();
         },
         .edit => |edit| {
             self.notice.update(.withdraw);
@@ -1327,7 +1327,7 @@ fn pasteLocalImage(self: *Self) !void {
 fn attachImage(self: *Self, bytes: []u8) void {
     const retained = if (self.app_hooks.drafts) |drafts| drafts.imageBytes() else 0;
     const parked = if (self.app_hooks.parked_image_bytes) |count| count(self.app_hooks.context) else 0;
-    if (bytes.len > Input.image_budget -| (retained + parked + self.input.submittedImageBytes())) {
+    if (bytes.len > Input.image_budget -| (retained + parked + self.input.heldImageBytes())) {
         std.heap.page_allocator.free(bytes);
         self.notice.update(.{ .post = Say.attention("Clipboard image exceeds the draft storage limit") });
         return;
@@ -1337,7 +1337,7 @@ fn attachImage(self: *Self, bytes: []u8) void {
         self.notice.update(.{ .post = Say.attention("Clipboard image is invalid or too large") });
         return;
     };
-    self.input.setImage(attachment);
+    self.input.addImage(attachment) catch self.notice.update(.{ .post = Say.attention(std.fmt.comptimePrint("A message holds at most {d} images", .{Input.max_images})) });
 }
 
 fn toolStopClick(raw: *anyopaque, ctx: *vxfw.EventContext, action: u64) !void {
@@ -1463,10 +1463,10 @@ pub fn deinit(self: *Self) void {
 
 pub fn keepDraft(self: *Self) !void {
     if (self.prospective) |*draft| {
-        if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, self.input.snapshot(), self.input.image());
+        if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, self.input.snapshot(), self.input.images());
         return;
     }
-    if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, self.input.snapshot(), self.input.image());
+    if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, self.input.snapshot(), self.input.images());
 }
 
 fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -1524,7 +1524,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.app_input.composer.present(.{
         .caps = caps,
-        .image_attached = self.input.image() != null,
+        .images = @intCast(self.input.images().len),
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or (self.line.read != null and self.line.folder != null)) "What shall we work on?" else "",
@@ -2169,7 +2169,7 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
         defer if (result.takeImage()) |bytes| std.heap.page_allocator.free(bytes);
         if (change_draft) try held.keys("!");
         try root.handleEvent(&ctx, .{ .clipboard_read = &result });
-        try std.testing.expectEqual(!change_draft, held.self.input.image() != null);
+        try std.testing.expectEqual(@intFromBool(!change_draft), held.self.input.images().len);
         try std.testing.expect(held.self.submission.intent == null);
     }
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
@@ -2180,10 +2180,20 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     };
     try root.handleEvent(&ctx, .{ .clipboard_read = &failure });
     try std.testing.expect((try rowWith(held, "Could not read the clipboard")) != null);
-    try std.testing.expectEqualSlices(u8, png, held.self.input.image().?.bytes);
+    try std.testing.expectEqualSlices(u8, png, held.self.input.images()[0].bytes);
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
+    // Each later paste adds the next image up to the limit; one more is refused and the held images stay.
+    for (2..Input.max_images + 2) |number| {
+        held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+        try std.testing.expectEqual(@min(number, Input.max_images), held.self.input.images().len);
+    }
+    try std.testing.expect((try rowWith(held, "[Image 1] [Image 2] [Image 3] [Image 4] [Image 5]")) != null);
+    try say_text.expect("! A message holds at most 5 images", held.self.notice.pending().?);
+    // Backspace at the start of the caption drops the newest image only.
     try held.keys("\x1b[H\x7f");
-    try std.testing.expect(held.self.input.image() == null);
+    try std.testing.expectEqual(Input.max_images - 1, held.self.input.images().len);
+    for (1..Input.max_images) |_| try held.keys("\x7f");
+    try std.testing.expectEqual(0, held.self.input.images().len);
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
     try std.testing.expect(imagePasteKey(.{ .codepoint = 'v', .mods = .{ .ctrl = true } }));
     try std.testing.expectEqual(!clipboard_image.command_key, imagePasteKey(.{ .codepoint = 'v', .mods = .{ .alt = true } }));
@@ -2238,12 +2248,12 @@ test "SUI-129 Ctrl-D detaches only an empty draft and otherwise deletes text at 
             defer held.destroy();
             try held.settle();
             const input = &held.self.input;
-            if (attached) input.setImage(try image.clone());
+            if (attached) try input.addImage(try image.clone());
             if (captioned) try held.keys("abc\x1b[D");
             try held.keys(key);
             try std.testing.expectEqual(if (attached or captioned) null else @as(?Outcome, .detached), held.left);
             try std.testing.expectEqualStrings(if (captioned) "ab" else "", input.composition().bytes);
-            try std.testing.expectEqual(attached, input.image() != null);
+            try std.testing.expectEqual(@intFromBool(attached), input.images().len);
             try std.testing.expect(held.self.notice.pending() == null);
         };
     }
@@ -2932,7 +2942,7 @@ fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
 }
 
 fn menuSource(self: *Self) slash_menu.Source {
-    if (self.input.image() != null) return .none;
+    if (self.input.images().len != 0) return .none;
     const context: slash_commands_shared.Context = .{
         .model = if (self.line.read != null) self.line.model.slice() else null,
         .effort = if (self.line.read != null) self.line.effort else null,
@@ -9484,7 +9494,7 @@ fn localQueueImage() !void {
     defer fixture.destroy();
     const self = &fixture.held.self;
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
-    self.input.setImage(try image.clone());
+    try self.input.addImage(try image.clone());
     const ticket = self.input.submitText("caption");
     self.submission.intent = .{ .message = ticket };
     self.submission.key = @splat('K');
@@ -9498,7 +9508,7 @@ fn localQueueImage() !void {
     try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) [Image 1] caption") != null);
     _ = self.input.append("next draft");
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
-    try std.testing.expect((try self.input.messageImage(ticket)) != null);
+    try std.testing.expectEqual(1, (try self.input.messageImages(ticket)).len);
 }
 
 fn newerQueueHandoff() !void {
@@ -13298,6 +13308,6 @@ test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows m
     try std.testing.expect(!held.self.tools.open);
     shown = try held.shown();
     try std.testing.expectEqualStrings("draft words", held.self.input.composition().bytes);
-    try std.testing.expect(held.self.input.image() == null);
+    try std.testing.expectEqual(0, held.self.input.images().len);
     try std.testing.expect(std.mem.indexOf(u8, shown, "draft words") != null);
 }

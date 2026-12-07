@@ -10,7 +10,7 @@ const stderr = @import("stderr.zig");
 pub const Entry = struct {
     id: []const u8,
     snapshot: Input.Snapshot,
-    image_base64: ?[]const u8 = null,
+    images_base64: []const []const u8 = &.{},
 
     pub fn jsonStringify(self: Entry, json: anytype) !void {
         try json.beginObject();
@@ -18,9 +18,9 @@ pub const Entry = struct {
         try json.write(self.id);
         try json.objectField("snapshot");
         try json.write(self.snapshot);
-        if (self.image_base64) |encoded| {
-            try json.objectField("image_base64");
-            try json.write(encoded);
+        if (self.images_base64.len != 0) {
+            try json.objectField("images_base64");
+            try json.write(self.images_base64);
         }
         try json.endObject();
     }
@@ -34,7 +34,7 @@ pub const Prospect = struct {
     preferred_effort: ?protocol.ReasoningEffort,
     permission: ?protocol.PermissionMode,
     snapshot: Input.Snapshot,
-    image_base64: ?[]const u8 = null,
+    images_base64: []const []const u8 = &.{},
 };
 
 const image_encoded_limit = std.base64.standard.Encoder.calcSize(Input.max_image_bytes);
@@ -105,9 +105,9 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
     defer seen.deinit();
     var image_bytes: usize = 0;
     for (payload.drafts) |draft| {
-        if (draft.image_base64) |encoded| {
+        if (draft.images_base64.len != 0) {
             if (payload.v < 2) return error.InvalidHandoffDraft;
-            try countImage(encoded, &image_bytes);
+            try countImages(draft.images_base64, &image_bytes);
         }
         if (!session_id.valid(draft.id)) return error.InvalidHandoffSession;
         try validateSnapshot(draft.snapshot);
@@ -123,8 +123,13 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
             prospect.workspace.len > protocol.max_workspace_bytes or !std.fs.path.isAbsolute(prospect.workspace) or
             !std.unicode.utf8ValidateSlice(prospect.workspace) or prospect.snapshot.anchor != null) return error.InvalidHandoffDraft;
         try validateSnapshot(prospect.snapshot);
-        if (prospect.image_base64) |encoded| try countImage(encoded, &image_bytes);
+        try countImages(prospect.images_base64, &image_bytes);
     }
+}
+
+fn countImages(images: []const []const u8, total: *usize) !void {
+    if (images.len > Input.max_images) return error.InvalidHandoffDraft;
+    for (images) |encoded| try countImage(encoded, total);
 }
 
 fn countImage(encoded: []const u8, total: *usize) !void {
@@ -291,6 +296,23 @@ test "handoff exact versioned bytes and owned round trip" {
     defer parsed.deinit();
     gpa.free(source);
     try std.testing.expectEqualDeep(payload, parsed.value);
+}
+
+test "handoff carries up to the most images a draft holds, in order, and refuses one more" {
+    const gpa = std.testing.allocator;
+    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
+    var encoded_png: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
+    const one = std.base64.standard.Encoder.encode(&encoded_png, png);
+    const most: [Input.max_images][]const u8 = @splat(one);
+    var payload: Payload = .{ .v = 2, .store = "/store", .overview = .{ .bytes = "", .cursor = 0 }, .drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images_base64 = &most }}, .line = "" };
+    const encoded = try encode(gpa, payload);
+    defer gpa.free(encoded);
+    const parsed = try decode(gpa, encoded, "/store");
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(payload, parsed.value);
+    const too_many = most ++ [_][]const u8{one};
+    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images_base64 = &too_many }};
+    try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
 }
 
 test "handoff validates version Store IDs duplicates and editor bounds" {

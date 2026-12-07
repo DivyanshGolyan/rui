@@ -421,7 +421,7 @@ pub fn messageText(self: *const Self) ?[]const u8 {
 
 pub fn messageHasImage(self: *const Self) bool {
     const ticket = self.heldTicket() orelse return false;
-    return (self.input.messageImage(ticket) catch unreachable) != null;
+    return (self.input.messageImages(ticket) catch unreachable).len != 0;
 }
 
 pub fn holdAccepted(self: *Self, ticket: Input.Ticket, key: [36]u8, store: protocol.Bounded(protocol.max_store_bytes)) void {
@@ -576,11 +576,13 @@ fn captureDraft(self: *Self, io: std.Io, ticket: Input.Ticket, configuration: ?C
         .configuration = configuration,
         .require_model = true,
     };
-    var operands: [2]client.MessageOperand = undefined;
-    if (try self.input.messageImage(ticket)) |image| {
-        operands = .{ .{ .text = text }, .{ .image_bytes = image.bytes } };
+    var operands: [1 + Input.max_images]client.MessageOperand = undefined;
+    const images = try self.input.messageImages(ticket);
+    if (images.len != 0) {
+        operands[0] = .{ .text = text };
+        for (images, operands[1..][0..images.len]) |image, *operand| operand.* = .{ .image_bytes = image.bytes };
         message.text = null;
-        message.operands = operands[@intFromBool(text.len == 0)..];
+        message.operands = operands[@intFromBool(text.len == 0) .. 1 + images.len];
         message.operand_stdin = .none;
     }
     return client.captureMessage(io, message, self.target).get();
@@ -588,12 +590,13 @@ fn captureDraft(self: *Self, io: std.Io, ticket: Input.Ticket, configuration: ?C
 
 fn draftTarget(self: *const Self, ticket: Input.Ticket) !protocol_reply.MutationTarget {
     const bytes = try self.input.message(ticket);
-    if (try self.input.messageImage(ticket)) |image| {
+    const images = try self.input.messageImages(ticket);
+    if (images.len != 0) {
         const parts = @import("input_parts.zig");
         var manifest: parts.Manifest.Encoder = .{};
         var encoded: [parts.Manifest.max_entry_bytes]u8 = undefined;
         if (bytes.len != 0) _ = try manifest.append(&.{ .length = bytes.len, .digest = protocol.contentDigest(bytes), .kind = .text }, &encoded);
-        _ = try manifest.append(&image.identity, &encoded);
+        for (images) |image| _ = try manifest.append(&image.identity, &encoded);
         const identity = (try manifest.finish()).parts;
         return .{ .message = .{ .bytes = identity.length, .digest = identity.digest, .form = .parts } };
     }
@@ -782,7 +785,7 @@ test "first Message recovers only the sealed creation and settles its draft once
         input.init();
         defer input.deinit();
         const image = if (with_image) try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png")) else null;
-        if (image) |part| input.setImage(try part.clone());
+        if (image) |part| try input.addImage(try part.clone());
         _ = input.typed("first draft\x1b[D");
         const original = input.composition();
         const ticket = input.typed("\r").message;
@@ -804,7 +807,7 @@ test "first Message recovers only the sealed creation and settles its draft once
         try std.testing.expect(self.join() == .failed);
         try std.testing.expectEqual(State.unconfirmed, self.view().?.state);
         try std.testing.expectEqualStrings("first draft", try input.message(ticket));
-        if (image) |part| try std.testing.expectEqualSlices(u8, part.bytes, (try input.messageImage(ticket)).?.bytes);
+        if (image) |part| try std.testing.expectEqualSlices(u8, part.bytes, (try input.messageImages(ticket))[0].bytes);
         const key = self.key;
         const identity = (try self.draftTarget(ticket)).message;
         const record = self.target.reserved.record;
@@ -883,7 +886,7 @@ test "first Message recovers only the sealed creation and settles its draft once
             try std.testing.expectEqual(key, end.rejected.first_key.?);
             try std.testing.expectEqualStrings("first draft", input.composition().bytes);
             try std.testing.expectEqual(original.cursor, input.composition().cursor);
-            if (image) |part| try std.testing.expectEqualSlices(u8, part.bytes, input.image().?.bytes);
+            if (image) |part| try std.testing.expectEqualSlices(u8, part.bytes, input.images()[0].bytes);
         }
         try std.testing.expectError(error.NoSubmission, input.message(ticket));
         try std.testing.expect(self.view() == null and self.join() == .absent);
@@ -898,19 +901,19 @@ test "first Message recovers only the sealed creation and settles its draft once
     };
 }
 
-test "SUI-114 clipboard image submission recovers the original multipart identity" {
+test "SUI-114 clipboard image submission recovers the original multipart identity, one image or the most a draft holds" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.setPermissions(io, .fromMode(0o700));
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-    for ([_][]const u8{ "", "caption" }) |caption| {
+    for ([_][]const u8{ "", "caption" }) |caption| for ([_]usize{ 1, Input.max_images }) |count| {
         var input: Input = undefined;
         input.init();
         defer input.deinit();
         const attachment = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
-        input.setImage(try attachment.clone());
+        for (0..count) |_| try input.addImage(try attachment.clone());
         _ = input.append(caption);
         const ticket = input.typed("\r").message;
         var self: Self = .{ .io = io, .store = root, .destination = .{ .existing = "k7m2qx" }, .directory = root, .input = &input, .environment = .empty };
@@ -930,8 +933,9 @@ test "SUI-114 clipboard image submission recovers the original multipart identit
         try std.testing.expectEqualDeep(capture.target, recovered.target);
         try std.testing.expectEqualSlices(u8, &key, &self.key);
         try std.testing.expectEqualStrings("next draft", input.composition().bytes);
-        try std.testing.expectEqualSlices(u8, attachment.bytes, (try input.messageImage(ticket)).?.bytes);
-    }
+        try std.testing.expectEqual(count, (try input.messageImages(ticket)).len);
+        for (try input.messageImages(ticket)) |held| try std.testing.expectEqualSlices(u8, attachment.bytes, held.bytes);
+    };
 }
 
 test "an unconfirmed Session retry recovers the original key, Session and offer" {
