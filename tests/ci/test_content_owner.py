@@ -54,7 +54,7 @@ CONTENT_READERS = {
 
 TOKEN = re.compile(
     r'//[^\n]*|\\\\[^\n]*|@"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"|'
-    r"'(?:\\.|[^'\\])*'|@?[A-Za-z_][A-Za-z_0-9]*|=>|[^\s]"
+    r"'(?:\\.|[^'\\])*'|@?[A-Za-z_][A-Za-z_0-9]*|=>|\+\+|[^\s]"
 )
 NAMES = re.compile(r"\b(?:FROM|JOIN)\s+content\b(?!_)|@payload\(", re.IGNORECASE)
 
@@ -64,7 +64,11 @@ def is_test_file(name):
 
 
 def readings(source):
-    """Counts the places production code's SQL names the content table or reads its bytes."""
+    """Counts the places production code's SQL names the content table or reads its bytes.
+
+    String literals joined by `++`, and the lines of one multi-line string, read as one SQL text, so splitting
+    "JOIN " ++ "content" across literals or lines still counts. Any other operand reads as a space.
+    """
     tokens = []
     line = 1
     for match in TOKEN.finditer(source):
@@ -72,8 +76,26 @@ def readings(source):
         if not text.startswith("//"):
             tokens.append(Token(text, line))
         line += text.count("\n")
-    strings = (token.text for token in production(tokens) if token.text.startswith(('"', "\\\\")))
-    return sum(len(NAMES.findall(text)) for text in strings)
+    texts, run, joined = [], [], False
+    for token in production(tokens):
+        text = token.text
+        if text.startswith('"'):
+            run.append(text[1:-1])
+        elif text.startswith("\\\\"):
+            run.append(text[2:] + "\n")
+        elif text == "++":
+            joined = True
+            continue
+        elif joined and run:
+            run.append(" ")
+        else:
+            if run:
+                texts.append("".join(run))
+            run = []
+        joined = False
+    if run:
+        texts.append("".join(run))
+    return sum(len(NAMES.findall(text)) for text in texts)
 
 
 def violations(root=ROOT, readers=None):
@@ -102,7 +124,9 @@ class ContentOwnerTest(unittest.TestCase):
 
     def test_scan_reads_sql_in_strings_but_not_comments_tests_or_other_tables(self):
         for source in ('const s = "SELECT 1 FROM content WHERE content_id=?1";', 'const s = "x LEFT JOIN content c ON c.content_id=t.y";',
-                       'const s = "SELECT @payload(c) AS bytes";', "const s =\n    \\\\SELECT byte_length FROM content\n;"):
+                       'const s = "SELECT @payload(c) AS bytes";', "const s =\n    \\\\SELECT byte_length FROM content\n;",
+                       'const s = "x LEFT JOIN " ++ "content c ON c.content_id=t.y";',
+                       "const s =\n    \\\\SELECT 1 FROM\n    \\\\ content c\n;", 'const s = "SELECT 1 FROM " ++\n    "content";'):
             self.assertEqual(readings(source), 1, source)
         for source in ('// FROM content', 'const s = "FROM content_chunk";', 'const s = "JOIN content_unavailable";',
                        'const content = x.from(content);', 'test "x" {\n    _ = "SELECT 1 FROM content";\n}\n'):
