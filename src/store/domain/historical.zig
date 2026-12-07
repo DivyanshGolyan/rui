@@ -1299,6 +1299,7 @@ fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error
         .position = row.frontier,
         .floor = if (row.base_floor) |floor| floor.get() else 0,
         .binding = try replay_wire.optionalBinding(row.base_provider, row.base_codec, if (row.base_model) |*model| model.slice() else null),
+        .writer = .provider,
     } else null, if (row.own_floor) |floor| floor.get() else 0);
     const compatible = (view.selected_base != 0) == (recipe.frontier != 0);
     if (!compatible) {
