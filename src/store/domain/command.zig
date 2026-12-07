@@ -637,7 +637,7 @@ pub const SubmitMessage = struct {
         t.answer = .{ .accepted = true };
         try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
         const admission_id = try sourced_input.queue(r, &t.head, .{ .person = command.key.slice() }, text_id);
-        if (t.input.import_step) |own| own.queueAdvance(r, t.head);
+        if (t.input.import_step) |own| own.queueAdvance(r, t.head, 0);
         t.later = .{ .skills = .of(admission_id, &t.head, &message.bound) };
         t.admission_id = admission_id;
         return t.saveSkills(r);
@@ -2641,12 +2641,12 @@ const message_observation = rsql.Read(.{
         "SELECT stopped.command_key FROM session_stop stopped JOIN core_command stop_command " ++
         "ON stop_command.command_key=stopped.command_key WHERE stopped.session_ref=m.session_ref " ++
         "AND m.admission_id<=stopped.admission_cutoff ORDER BY stop_command.command_seq LIMIT 1) END AS excluding_stop," ++
-        "input.byte_length AS input_length,input.digest AS input_digest,input.private AS input_private,input.form AS input_form,answer.byte_length AS answer_length,answer.digest AS answer_digest," ++
+        content_domain.Field.columns("input", "m.content_id") ++ ",answer.byte_length AS answer_length,answer.digest AS answer_digest," ++
         "s.created_at,demand.admitted_at,EXISTS(SELECT 1 FROM action_operation a @index(action_operation_indeterminate) WHERE " ++ recovery_range_sql ++ ") AS has_recovery " ++
-        "FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id JOIN content input ON input.content_id=m.content_id JOIN session s ON s.session_ref=m.session_ref " ++
+        "FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id " ++ content_domain.Field.join("input", "m.content_id") ++ "JOIN session s ON s.session_ref=m.session_ref " ++
         "LEFT JOIN turn t ON t.turn_id=demand.turn_id " ++
         "LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
-        "LEFT JOIN content answer ON answer.content_id=t.outcome_content_id " ++
+        content_domain.Field.join("answer", "t.outcome_content_id") ++
         "WHERE demand.command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct {
@@ -2660,10 +2660,11 @@ const message_observation = rsql.Read(.{
         outcome_code: ?Bounded(outcome_code.max_bytes),
         outcome_content_id: ?rsql.Positive,
         excluding_stop: ?Bounded(128),
-        input_length: u64,
-        input_digest: [32]u8,
-        input_private: bool,
-        input_form: u8,
+        input_ref: rsql.Positive,
+        input_length: ?u64,
+        input_digest: ?[32]u8,
+        input_private: ?bool,
+        input_form: ?u8,
         answer_length: ?u64,
         answer_digest: ?[32]u8,
         created_at: rsql.Positive,
@@ -2713,10 +2714,12 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
             const row = message orelse return error.CorruptStore;
             const content_id = command.primary_content_id orelse return error.CorruptStore;
             if (!row.session_ref.eql(command.target.slice()) or row.content_id.get() != content_id) return error.CorruptStore;
-            const metadata: content_domain.content_metadata.Row = .{ .byte_length = row.input_length, .digest = row.input_digest, .private = row.input_private, .form = row.input_form };
             const queue = try messageQueue(&row);
             observation.kind.message = .{
-                .content = try content_parts.publicValue(&metadata, .{ .message = queue.admission_id }),
+                .content = switch (try content_domain.Field.of(&row, "input")) {
+                    .present => |found| .{ .value = try content_parts.publicValue(&found.metadata, .{ .message = queue.admission_id }) },
+                    .unavailable => .unavailable,
+                },
                 .queue = queue,
                 .admitted_at = row.admitted_at.get(),
             };
@@ -2797,11 +2800,12 @@ fn messageQueue(row: *const message_observation.Row) !AcceptedMessageQueue {
             const outcome = applied.outcome_code orelse
                 break :blk .{ .admission_id = projection.admission_id, .state = .{ .processing = applied.binding } };
             break :blk switch (try TurnOutcome.decode(outcome.slice(), applied.outcome_content_id)) {
-                .completed => .{ .admission_id = projection.admission_id, .state = .{ .completed = .{
+                .completed => |answer_id| .{ .admission_id = projection.admission_id, .state = .{ .completed = .{
                     .binding = applied.binding,
-                    .answer = .{
-                        .length = row.answer_length orelse return error.CorruptStore,
-                        .digest = row.answer_digest orelse return error.CorruptStore,
+                    .answer = switch (try (turn_domain.TurnOutcome{ .completed = answer_id }).answer(row.answer_length, row.answer_digest)) {
+                        .present => |found| .{ .length = found.length, .digest = found.digest },
+                        .unavailable => null,
+                        .none => unreachable,
                     },
                 } } },
                 .cancelled => .{ .admission_id = projection.admission_id, .state = .{ .cancelled = .{ .binding = applied.binding, .code = outcome } } },
@@ -2856,10 +2860,10 @@ const message_result = rsql.Read(.{
         "SELECT 1 FROM session_stop stopped WHERE stopped.session_ref=m.session_ref " ++
         "AND m.admission_id<=stopped.admission_cutoff) AS stopped,answer.byte_length AS answer_length,answer.digest AS answer_digest,answer.private AS outcome_private,0 AS direct " ++
         "FROM core_command command JOIN session_admission demand ON demand.command_key=command.command_key JOIN message_admission m ON m.admission_id=demand.admission_id " ++
-        "LEFT JOIN turn t ON t.turn_id=demand.turn_id LEFT JOIN content answer ON answer.content_id=t.outcome_content_id " ++
+        "LEFT JOIN turn t ON t.turn_id=demand.turn_id " ++ content_domain.Field.join("answer", "t.outcome_content_id") ++
         "WHERE command.command_key=?1 AND command.kind=2 AND command.accepted=1 UNION ALL " ++
         "SELECT NULL,CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END,0,outcome.byte_length,outcome.digest,outcome.private,1 " ++
-        "FROM core_command command LEFT JOIN content outcome ON outcome.content_id=CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END " ++
+        "FROM core_command command " ++ content_domain.Field.join("outcome", "CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END") ++
         "WHERE command.command_key=?1 AND (CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END) IS NOT NULL AND " ++
         "(command.accepted=0 OR (command.kind=1 AND command.code IN ('skills_reloaded','skills_unchanged')))",
     .Args = struct { key: []const u8 },
@@ -2880,18 +2884,19 @@ pub fn commandResult(a: anytype, key: []const u8) !ContentReference {
     a.read(message_result, .{ .key = key }, &result);
     try store_access.runAs(a, error.ResultReadFailed);
     const row = result orelse return error.ResultNotFound;
+    // A result a database team deleted (#2371) is ResultDeleted, not corruption.
     if (row.direct) {
-        if (row.outcome_content_id == null or row.outcome_private != false) return error.CorruptStore;
-        return .{ .length = row.answer_length orelse return error.CorruptStore, .digest = row.answer_digest orelse return error.CorruptStore };
+        if (row.outcome_content_id == null) return error.CorruptStore;
+        const length = row.answer_length orelse return error.ResultDeleted;
+        if (row.outcome_private != false) return error.CorruptStore;
+        return .{ .length = length, .digest = row.answer_digest orelse return error.CorruptStore };
     }
     const outcome = row.outcome_code orelse return if (row.stopped) error.ResultFailed else error.ResultNotReady;
-    switch (try TurnOutcome.decode(outcome.slice(), if (row.outcome_content_id) |id| @intCast(id.get()) else null)) {
-        .completed => return .{
-            .length = row.answer_length orelse return error.CorruptStore,
-            .digest = row.answer_digest orelse return error.CorruptStore,
-        },
-        .cancelled, .retry_exhausted, .resource_exceeded, .failed => return error.ResultFailed,
-    }
+    return switch (try (try TurnOutcome.decode(outcome.slice(), if (row.outcome_content_id) |id| @intCast(id.get()) else null)).answer(row.answer_length, row.answer_digest)) {
+        .present => |answer| .{ .length = answer.length, .digest = answer.digest },
+        .unavailable => error.ResultDeleted,
+        .none => error.ResultFailed,
+    };
 }
 
 pub fn projectMessage(row: anytype, excluding_stop: ?[]const u8) !MessageProjection {

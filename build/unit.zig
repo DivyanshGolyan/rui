@@ -165,7 +165,6 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         const collecting_store = identity == .store and product.rsqlCollect(b);
         const compile = b.addTest(.{
             .name = definition.name,
-            .max_rss = darwin.unitMaxRss(test_filters.len, target),
             // Zig 0.17.1's x86-64 backend crashes (SIGSEGV) on the Store root of a collect build,
             // so that one compile takes LLVM; rsql_table.py reads only its exports. A collect build
             // is Debug, whose default backend on x86-64 is that same backend, so it is named here.

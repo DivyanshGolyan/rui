@@ -264,9 +264,9 @@ fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
 }
 
-/// Each call's runner must be ready for it: provider and app calls are not the Host's to start, an MCP call
+/// Each call's runner must be ready for it: provider, app and imported calls are not the Host's to start, an MCP call
 /// waits for an open MCP lane, a Bash call for the Bash preparation lane, and a built-in stop_action for its targets.
-const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ ") " ++
+const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ " OR " ++ runnerIs(.imported) ++ ") " ++
     "AND (?2=1 OR NOT " ++ runnerIs(.mcp) ++ ") AND (?3=1 OR NOT " ++ runnerIs(.bash) ++ ") " ++
     "AND (NOT " ++ runnerIs(.core) ++ " OR NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
     "WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL))";
@@ -961,12 +961,13 @@ pub const SettleAttempt = struct {
 };
 
 /// Every attempted call no runner holds, after a Host start. App calls this Host instance's lines
-/// claimed (handles in `live`) are still held by their apps.
+/// claimed (handles in `live`) are still held by their apps. Opening the Store clears every handle, so an
+/// earlier instance's claim has none: `IS NOT NULL` keeps the exclusion from going unknown, which would skip it.
 const uncertain_actions = rsql.Read(.{
     .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
-        " AND NOT (action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
+        " AND NOT (action.sender_handle IS NOT NULL AND action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
         " AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id) ORDER BY action.action_id",
     .Args = struct { live_low: []const u8, live_high: []const u8 },
     .Row = HeldRow,

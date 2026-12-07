@@ -2230,19 +2230,27 @@ pub const Store = struct {
         faults: Faults,
     ) !void {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
-        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, faults });
+        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, null), faults });
+    }
+
+    /// Settle the Operation `openImportedOperation` opened for an imported assistant item, from
+    /// `output` the Host framed from the item, and count the item as landed.
+    pub fn settleImportedOperation(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, item: model_settlement_domain.ImportedItem, faults: Faults) !void {
+        EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
+        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, item), faults });
     }
 
     fn settleModelSuccessHeld(
         self: *Store,
         binding: AttemptBinding,
         output: *const ValidatedOutput,
+        imported: ?model_settlement_domain.ImportedItem,
         faults: Faults,
     ) !void {
         const entry = try enter(self, .fromSettlement(faults.settlement_trace));
         defer entry.release();
         const Settle = model_settlement_domain.SettleSuccess;
-        var settlement: Settle = .{ .input = .{ .io = self.io, .binding = binding, .output = output, .faults = faults, .batch = self.settlementBatch() } };
+        var settlement: Settle = .{ .input = .{ .io = self.io, .binding = binding, .output = output, .faults = faults, .batch = self.settlementBatch(), .imported = if (imported) |*item| item else null } };
         return entry.finishTransaction(Ordinary.model_success, faults, transition.run(&entry, Settle, &settlement, faults));
     }
 
@@ -2442,7 +2450,7 @@ pub const Ordinary = struct {
     pub const action_read = action || error{InvalidCursor};
     /// A call field a database team deleted (#2371) is not found, not corrupt.
     const action_content = action || content;
-    const result = error{ ResultNotFound, ResultNotReady, ResultFailed };
+    const result = error{ ResultNotFound, ResultNotReady, ResultFailed, ResultDeleted };
     pub const attempt_binding = error{ StaleAttemptBinding, SupersededByControl };
     pub const historical_entry = error{ HistoricalPending, InputPartsNotSupported };
     pub const model_success = attempt_binding || error{InvalidProviderEnvelope};

@@ -1753,7 +1753,7 @@ fn compoundTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, r
     const session = try replies.keep(configureTestSession(storage, "budget-compound"));
     try store_testing.submitTestMessageParts(storage, tmp, "budget-compound-message", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
     const observed = try replies.keep(store_testing.observeCommandForTesting(storage, "budget-compound-message"));
-    const owner = observed.kind.message.?.content.parts.owner;
+    const owner = observed.kind.message.?.content.value.parts.owner;
     const PressureRead = @import("domain/model_admission.zig").PartsPressure.Read;
     const pressure_map = try @import("../os/pages.zig").Mapped(PressureRead).map();
     defer pressure_map.unmap();
@@ -2029,10 +2029,16 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     const imported_tools = try @import("opening.zig").saveImportedToolSet(&storage, &imported_set);
     try meter.stop(.saveImportedToolSet);
     meter.start();
-    _ = try replies.keep(storage.openImportedOperation(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 1 }, imported_tools, .{}));
+    const answered = (try replies.keep(storage.openImportedOperation(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 1 }, imported_tools, .{}))).opened;
     try meter.stop(.openImportedOperation);
+    // Settling shares settleModelSuccess's body and budget.
+    try store_testing.settleImportedAnswerForTesting(&storage, &tmp, answered, "budget-import-answer", &.{.{ .encoded = "done", .decoded = "done" }}, .{
+        .session = imported.accepted.session.slice(),
+        .step = .{ .import_id = step.import_id, .ordinal = 1 },
+        .dropped_reasoning = 0,
+    });
     meter.start();
-    _ = try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 1, .{}));
+    _ = try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 2, .{}));
     try meter.stop(.sealHistoryImport);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);
