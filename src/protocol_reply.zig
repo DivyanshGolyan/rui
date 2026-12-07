@@ -2163,7 +2163,6 @@ pub const JsonContentValue = struct {
     }
 };
 
-/// Decodes `protocol.AvailableContentJson`: message content a database team may have deleted (#2371).
 /// A listed Action's tool name, or `{"type":"unavailable"}` once a database team deleted it (#2371).
 pub const JsonReportedTool = struct {
     value: ?JsonString(protocol.max_tool_name_bytes),
@@ -2185,6 +2184,7 @@ pub const JsonReportedTool = struct {
     }
 };
 
+/// Decodes `protocol.AvailableContentJson`: message content a database team may have deleted (#2371).
 pub const JsonAvailableContent = struct {
     value: content_value.Available,
 
