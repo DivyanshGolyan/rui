@@ -1,7 +1,6 @@
 const std = @import("std");
 const operation_effort = @import("operation_effort.zig");
 const session_settings = @import("../../session_settings.zig");
-const turn_policy = @import("../../turn_policy.zig");
 const codecs = @import("../../codecs.zig");
 const command_reply = @import("../../command_reply.zig");
 const command_input = @import("../../command_input.zig");
@@ -522,9 +521,15 @@ pub fn compactionInstructionsSql(comptime session: []const u8, comptime revision
     return "(SELECT ci.content_id FROM session_compaction_instructions ci WHERE ci.session_ref=" ++ session ++ " AND ci.revision<=" ++ revision ++ " ORDER BY ci.revision DESC LIMIT 1)";
 }
 
-/// Who writes this Session's compactions at its head revision.
-pub fn compactionWriter(current: *const CurrentConfiguration) ?turn_policy.Writer {
-    return turn_policy.compactionWriter(codecs.compacts(current.codec), current.compaction_instructions_id != null);
+/// Whether a Session compacts: the Host writes the summary when it has compaction instructions (#1650), else the
+/// provider does when the pinned codec compacts.
+pub fn compactsWith(codec: provider_name.Codec, has_instructions: bool) bool {
+    return has_instructions or codecs.compacts(codec);
+}
+
+/// Whether this Session compacts at its head revision.
+pub fn compacts(current: *const CurrentConfiguration) bool {
+    return compactsWith(current.codec, current.compaction_instructions_id != null);
 }
 
 const saved_session = rsql.Read(.{

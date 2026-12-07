@@ -29,7 +29,6 @@ const model_settlement_domain = @import("model_settlement.zig");
 const skills_domain = @import("skills.zig");
 const history_floor_domain = @import("history_floor.zig");
 const turn_policy = @import("../../turn_policy.zig");
-const codecs = @import("../../codecs.zig");
 const reads_domain = @import("reads.zig");
 const sourced_input = @import("sourced_input.zig");
 const rsql = @import("../rsql.zig");
@@ -113,8 +112,9 @@ pub const HistoricalSettings = struct {
     compaction_instructions: ?HistoricalContent = null,
     tool_count: u64,
 
-    pub fn compactionWriter(settings: *const HistoricalSettings) ?turn_policy.Writer {
-        return turn_policy.compactionWriter(codecs.compacts(settings.codec), settings.compaction_instructions != null);
+    /// What the response to this Operation decodes as.
+    pub fn decodedAs(settings: *const HistoricalSettings) ModelOperationKind {
+        return turn_policy.decodedAs(settings.operation, settings.compaction_instructions != null);
     }
 };
 
