@@ -2,6 +2,7 @@ const std = @import("std");
 const grammar = @import("cli_grammar.zig");
 const settings_handoff = @import("host_settings_handoff.zig");
 const retention_capacity = @import("retention_capacity.zig");
+const host_settings = @import("host_settings.zig");
 const Option = grammar.Option;
 const value = grammar.value;
 const hiddenValue = grammar.hiddenValue;
@@ -29,10 +30,18 @@ pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !Runni
         if (std.mem.eql(u8, option.name, settings_handoff.input_option)) continue;
         if (option.hidden and parsed.hasNamed(option.name)) restartable = false;
     }
+    const given = parsed.all("set");
+    const assignments = try arena.alloc([]const u8, given.len);
+    var kept: usize = 0;
+    for (given) |assignment| {
+        if (!host_settings.knows(assignment[0 .. std.mem.indexOfScalar(u8, assignment, '=') orelse assignment.len])) continue;
+        assignments[kept] = assignment;
+        kept += 1;
+    }
     return .{
         .dir = parsed.get("store"),
         .settings_file = parsed.get("settings"),
-        .assignments = try arena.dupe([]const u8, parsed.all("set")),
+        .assignments = assignments[0..kept],
         .restartable = restartable,
     };
 }
@@ -116,6 +125,7 @@ test "running Host sources have one syntax owner" {
         .{ .argv = &.{ "rui", "host", "serve", "--store-hex", "2f686f7374", "--settings", "/document-\xff" }, .dir = "/host", .settings = "/document-\xff" },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "/document", "--set", "providers={}", "--set", "execution.paused=false" }, .settings = "/document", .assignments = &.{ "providers={}", "execution.paused=false" } },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host", "--settings", "/document-\xff", "--set", "execution=@/values-\xff", "--" ++ settings_handoff.input_option, "5" }, .dir = "/host", .settings = "/document-\xff", .assignments = &.{"execution=@/values-\xff"} },
+        .{ .argv = &.{ "rui", "host", "serve", "--set", "execution.activeCapacity=2", "--set", "execution.paused=true" }, .assignments = &.{"execution.paused=true"} },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "-" }, .settings = "-" },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "relative.json" }, .settings = "relative.json" },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host", "--fault", "injected" }, .dir = "/host", .restartable = false },
