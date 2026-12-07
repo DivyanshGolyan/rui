@@ -1753,7 +1753,7 @@ fn compoundTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, r
     const session = try replies.keep(configureTestSession(storage, "budget-compound"));
     try store_testing.submitTestMessageParts(storage, tmp, "budget-compound-message", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
     const observed = try replies.keep(store_testing.observeCommandForTesting(storage, "budget-compound-message"));
-    const owner = observed.kind.message.?.content.parts.owner;
+    const owner = observed.kind.message.?.content.value.parts.owner;
     const PressureRead = @import("domain/model_admission.zig").PartsPressure.Read;
     const pressure_map = try @import("../os/pages.zig").Mapped(PressureRead).map();
     defer pressure_map.unmap();
