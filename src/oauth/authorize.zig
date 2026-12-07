@@ -114,29 +114,6 @@ fn stateMatches(query: Query, expected: *const Secret) bool {
 
 pub const max_request_line_bytes = 8 * 1024;
 
-/// The target of a GET once its request line has ended, or null while it may still come.
-pub fn requestTarget(received: []const u8) error{NotCallbackAddress}!?[]const u8 {
-    const end = std.mem.indexOf(u8, received, "\r\n") orelse {
-        if (received.len >= max_request_line_bytes) return error.NotCallbackAddress;
-        return null;
-    };
-    var words = std.mem.splitScalar(u8, received[0..end], ' ');
-    const method = words.next().?;
-    const target = words.next() orelse return error.NotCallbackAddress;
-    const version = words.next() orelse return error.NotCallbackAddress;
-    if (!std.mem.eql(u8, method, "GET") or words.next() != null or !std.mem.startsWith(u8, version, "HTTP/1.") or target.len == 0)
-        return error.NotCallbackAddress;
-    return target;
-}
-
-pub const page_signed_in = page("200 OK", "Signed in. You can close this tab.\n");
-pub const page_failed = page("400 Bad Request", "Sign-in did not finish. Go back to Rui.\n");
-pub const page_not_found = page("404 Not Found", "Not found.\n");
-
-fn page(comptime status: []const u8, comptime body: []const u8) []const u8 {
-    return std.fmt.comptimePrint("HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body });
-}
-
 test "the S256 challenge is RFC 7636's example" {
     const verifier_bytes = [_]u8{ 116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212, 37, 77, 105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121 };
     const verifier = secret(&verifier_bytes);
@@ -160,34 +137,4 @@ test "a callback's query comes from a path or this port's address, each paramete
     var decoded: [8]u8 = undefined;
     try std.testing.expectEqualStrings("c+", try decode(got.code.?, &decoded, error.Bad));
     try std.testing.expectError(error.Bad, decode("%zz", &decoded, error.Bad));
-}
-
-test "the listener reads a GET's target once its request line ends" {
-    try std.testing.expectEqualStrings("/auth/callback?code=c", (try requestTarget("GET /auth/callback?code=c HTTP/1.1\r\nHost: 127.0.0.1\r\n")).?);
-    try std.testing.expectEqualStrings("/favicon.ico", (try requestTarget("GET /favicon.ico HTTP/1.0\r\n")).?);
-    for ([_][]const u8{ "", "GET /auth/callback?code=c HTTP/1.1", "GET /auth/callback?code=c HTTP/1.1\r" }) |partial|
-        try std.testing.expectEqual(@as(?[]const u8, null), try requestTarget(partial));
-    for ([_][]const u8{
-        "POST /auth/callback HTTP/1.1\r\n",
-        "GET /auth/callback\r\n",
-        "GET  HTTP/1.1\r\n",
-        "GET /a b HTTP/1.1\r\n",
-        "GET /auth/callback HTTP/2\r\n",
-        "\r\n",
-    }) |refused| try std.testing.expectError(error.NotCallbackAddress, requestTarget(refused));
-    const endless: [max_request_line_bytes]u8 = @splat('a');
-    try std.testing.expectEqual(@as(?[]const u8, null), try requestTarget(endless[0 .. endless.len - 1]));
-    try std.testing.expectError(error.NotCallbackAddress, requestTarget(&endless));
-}
-
-test "the listener's pages are one plain line each" {
-    for ([_][]const u8{ page_signed_in, page_failed, page_not_found }) |answer| {
-        const head_end = std.mem.indexOf(u8, answer, "\r\n\r\n").? + 4;
-        const body = answer[head_end..];
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\n"));
-        try std.testing.expect(std.mem.endsWith(u8, body, "\n"));
-        var length: [32]u8 = undefined;
-        try std.testing.expect(std.mem.indexOf(u8, answer[0..head_end], try std.fmt.bufPrint(&length, "Content-Length: {d}\r\n", .{body.len})) != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "terminal") == null);
-    }
 }
