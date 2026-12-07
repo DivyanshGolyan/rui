@@ -90,7 +90,8 @@ Its frozen record's `wait_ms` runs from when the call is ready: written authoriz
 An app claims the oldest ready call in its lane whose frozen record digest it serves; the first claim wins and writes the call's Attempt with the claimant's handle as its sender, so only that claimant's answer settles it.
 A handle is the Host instance, the claimant line and the claim, so a closed line's claims, or every claim a Host start finds from another instance, end `indeterminate` as one range.
 At its limit an unclaimed call settles `failed` and a claimed one `indeterminate`, each with text naming the stage and the limit; the Host rereads the next limit only after a transaction changes a wait.
-The claim and answer routes arrive with #2078's Host half. Planned: replay defaults to `unsafe`, never repeated; a `safe` call is offered again while claims are fewer than `restart_limit`.
+A cut-off claim of a `safe` tool (replay defaults to `unsafe`) is instead offered again under the same call id, its wait started over, up to the tool's `restart_limit` restarts; one more cut-off settles it `failed`, and a stopped call is never offered again.
+A claim that reaches its wait stays final whatever the replay.
 
 ### Validating and importing output
 

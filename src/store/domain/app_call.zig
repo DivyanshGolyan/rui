@@ -83,8 +83,30 @@ test "a claimant's handles name its line and fall in its instance's range, and n
 /// What the model reads when the line that claimed a call closed before the app answered.
 pub const cut_off_text = "The app's connection closed while it held this call. The app may have run it; it was not automatically repeated.";
 
+/// What the model reads when a replay-safe call lost its claimant once more after its last restart.
+pub const restart_limit_text = "The app lost this call after every restart its tool allows, so it was not run again.";
+
+/// What a claimed call becomes once its claimant is gone (its line closed, or its Host restarted).
+/// An unsafe call ends `indeterminate`, since the app may have run it. A replay-safe one is offered
+/// again under the same call id while it has restarts left, and then fails with `restart_limit_text`.
+pub const CutOff = enum { indeterminate, offer_again, restart_limit };
+
+/// `restarts_left` is the row's: null for an unsafe call.
+pub fn cutOff(restarts_left: ?u64) CutOff {
+    const left = restarts_left orelse return .indeterminate;
+    return if (left > 0) .offer_again else .restart_limit;
+}
+
+test "a cut-off call is offered again only while it is safe and has restarts left" {
+    try std.testing.expectEqual(CutOff.indeterminate, cutOff(null));
+    try std.testing.expectEqual(CutOff.offer_again, cutOff(1));
+    try std.testing.expectEqual(CutOff.offer_again, cutOff(16));
+    try std.testing.expectEqual(CutOff.restart_limit, cutOff(0));
+}
+
 const insert = rsql.Write(.{
-    .sql = "INSERT INTO app_call(action_id,wait_ms,wait_until) SELECT ?1,tool.wait_ms,CASE WHEN ?4 THEN @now*1000+tool.wait_ms END " ++
+    .sql = "INSERT INTO app_call(action_id,wait_ms,wait_until,restarts_left) SELECT ?1,tool.wait_ms,CASE WHEN ?4 THEN @now*1000+tool.wait_ms END," ++
+        "CASE WHEN tool.replay='safe' THEN tool.restart_limit END " ++
         "FROM model_operation operation JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE operation.operation_id=?2 AND tool.name=?3 AND tool.owner='app'",
     .Args = struct { action_id: u64, operation_id: u64, name: []const u8, ready: bool },
@@ -126,5 +148,17 @@ const end_wait = rsql.Write(.{
 /// The call's wait is over: it expired, or its Action resolved first.
 pub fn endWait(a: anytype, action_id: u64) void {
     a.write(end_wait, .{ .action_id = action_id });
+    noteWaits(a);
+}
+
+const restart = rsql.Write(.{
+    .sql = "UPDATE app_call SET restarts_left=restarts_left-1,wait_until=@now*1000+wait_ms WHERE action_id=?1 AND restarts_left>0",
+    .Args = struct { action_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
+});
+
+/// A cut-off safe call is ready again: it spends one restart, and its wait starts over.
+pub fn restarted(a: anytype, action_id: u64) void {
+    a.write(restart, .{ .action_id = action_id });
     noteWaits(a);
 }

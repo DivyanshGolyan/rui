@@ -1510,4 +1510,9 @@ pub const steps = [_]Step{
             "CREATE INDEX app_call_due ON app_call(wait_until,action_id)",
         },
     },
+    // A replay-safe app call keeps the restarts it has left, so a cut-off claim is offered again; null for an unsafe one.
+    .{
+        .sqlite = &.{"ALTER TABLE app_call ADD COLUMN restarts_left INTEGER"},
+        .mysql = &.{"ALTER TABLE app_call ADD COLUMN restarts_left BIGINT AFTER wait_until"},
+    },
 };
