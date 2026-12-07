@@ -19,6 +19,7 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"invalid_arguments": "The tool arguments are invalid.",
 	"invalid_compaction_trigger": "The compaction trigger is not a positive token count.",
 	"invalid_label": "The Label is too long or contains a line break or control character.",
+	"invalid_metadata": "The Session metadata is not a flat object of strings within the size limit.",
 	"invalid_model": "The model ID is empty.",
 	"invalid_output_reservation": "The output reservation is not a nonnegative token count.",
 	"invalid_output_schema": "The output schema is not valid JSON.",

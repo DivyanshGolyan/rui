@@ -254,6 +254,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
             .parent_session_id = if (input.runner.mcp.parent) |*parent| parent.slice() else null,
             .root_session_id = input.runner.mcp.root.slice(),
             .turn_id = turn.written(),
+            .metadata = if (input.runner.mcp.metadata) |metadata| try readContent(active.store, arena, metadata) else null,
         },
     };
     const target: Running.Target = switch (config.link()) {

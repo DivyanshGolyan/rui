@@ -2288,16 +2288,34 @@ test "a step from format 106 on creates each catalog table exactly as a fresh St
     const plain_mysql = comptime objectsIn(.mysql, .plain);
     const plain_sqlite = comptime objectsIn(.sqlite, .plain);
     const strict_sqlite = comptime objectsIn(.sqlite, .strict);
-    for (migrations[106 - migration_baseline ..]) |step| {
+    const steps = migrations[106 - migration_baseline ..];
+    for (steps, 0..) |step, index| {
         for (step.mysql) |statement| for (plain_mysql) |object| {
-            if (object.kind == .table and std.mem.startsWith(u8, statement["CREATE TABLE ".len..], object.name) and statement["CREATE TABLE ".len + object.name.len] == '(')
+            if (object.kind == .table and createsTable(statement, object.name) and !recreatedAfter(steps[index + 1 ..], .mysql, object.name))
                 try std.testing.expectEqualStrings(object.sql, statement);
         };
         for (step.sqlite) |statement| for (plain_sqlite, strict_sqlite) |plain, strict| {
-            if (plain.kind == .table and std.mem.startsWith(u8, statement, "CREATE TABLE ") and std.mem.startsWith(u8, statement["CREATE TABLE ".len..], plain.name) and statement["CREATE TABLE ".len + plain.name.len] == '(')
+            if (plain.kind == .table and createsTable(statement, plain.name) and !recreatedAfter(steps[index + 1 ..], .sqlite, plain.name))
                 try std.testing.expect(std.mem.eql(u8, plain.sql, statement) or std.mem.eql(u8, strict.sql, statement));
         };
     }
+}
+
+fn createsTable(statement: []const u8, name: []const u8) bool {
+    const prefix = "CREATE TABLE ";
+    return std.mem.startsWith(u8, statement, prefix) and std.mem.startsWith(u8, statement[prefix.len..], name) and
+        statement.len > prefix.len + name.len and statement[prefix.len + name.len] == '(';
+}
+
+/// A later step that creates the table again owns its final shape, so an earlier rebuild need not match the catalog.
+fn recreatedAfter(later: []const Migration, engine: enum { sqlite, mysql }, name: []const u8) bool {
+    for (later) |step| for (switch (engine) {
+        .sqlite => step.sqlite,
+        .mysql => step.mysql,
+    }) |statement| {
+        if (createsTable(statement, name)) return true;
+    };
+    return false;
 }
 
 test "schema 107 migration preserves the SQLite Store's CHECK form" {
@@ -2315,7 +2333,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, "DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2338,7 +2356,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            "DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++ std.fmt.comptimePrint("PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ schema_version - 2, schema_version - 2 }));
+            "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++ std.fmt.comptimePrint("PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ schema_version - 3, schema_version - 3 }));
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000"));
