@@ -1429,13 +1429,8 @@ pub const Store = struct {
         const entry = try enter(self, .none);
         defer entry.release();
         const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
-        const first = admitModelAttemptOnce(&entry, admission_kind, .weighed, faults, starting, preparation);
-        const due = if (first) |_| false else |err| err == error.CompactionDue;
-        if (due and preparation.phase == .candidate) {
-            preparation.phase = .weighing;
-            return null;
-        }
-        const outcome = if (due) admitModelAttemptOnce(&entry, admission_kind, .over, faults, starting, preparation) else first;
+        const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation);
+        if (preparation.phase == .weighing) return null;
         return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, if (preparation.pending()) outcome else idleUnlessAdmitted(&entry, outcome)) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
@@ -1451,6 +1446,51 @@ pub const Store = struct {
         };
     }
 
+    /// Admits a continuation from the Session the ready set picks, while it is trusted, and every other kind from
+    /// the Store. A pick whose Session's work ended without a commit touching it (a parent's stop owed to it) is read
+    /// again, applied, and the next pick taken.
+    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+        const store = entry.store;
+        const ready = &store.identities().ready;
+        var refreshed: ?change_ring.Id = null;
+        while (true) {
+            const picked: ?change_ring.Id = if (admission_kind == .tool_continuation and ready.trusted())
+                ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses())).continuation orelse return null
+            else
+                null;
+            var missed = false;
+            const first = admitModelAttemptOnce(entry, admission_kind, .weighed, faults, starting, preparation, if (picked) |*id| id else null, &missed);
+            const due = if (first) |_| false else |err| err == error.CompactionDue;
+            if (due and preparation.phase == .candidate) {
+                preparation.phase = .weighing;
+                return null;
+            }
+            const outcome = if (due) admitModelAttemptOnce(entry, admission_kind, .over, faults, starting, preparation, if (picked) |*id| id else null, &missed) else first;
+            const stale = picked orelse return outcome;
+            if (!missed) return outcome;
+            if (refreshed) |last| if (std.mem.eql(u8, &last, &stale)) {
+                ready.distrust();
+                continue;
+            };
+            try refreshStale(entry, stale);
+            refreshed = stale;
+        }
+    }
+
+    /// Reads one Session's readiness again and applies it, without moving the record of applied commits.
+    fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {
+        const store = entry.store;
+        const ready = &store.identities().ready;
+        var access: ReadAccess = .open(entry);
+        defer access.deinit();
+        const queued = ready.queueStale(&access, session);
+        store_access.runNamed(&access, .{}, error.TurnReadFailed) catch |err| {
+            ready.distrust();
+            return err;
+        };
+        ready.settle(queued, store.servedSet());
+    }
+
     noinline fn idleUnlessAdmitted(entry: *const Entry, outcome: anytype) !?AttemptAdmission {
         if (try outcome) |selected| return selected;
         var checks: model_admission_domain.CheckIdle = .{};
@@ -1458,7 +1498,7 @@ pub const Store = struct {
         return null;
     }
 
-    noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
         const Admit = model_admission_domain.AdmitModel;
         var admission: Admit = .{ .input = .{
             .entry = entry,
@@ -1468,7 +1508,9 @@ pub const Store = struct {
             .faults = faults,
             .start = starting,
             .scratch = entry.store.reportScratch(Admit.Scratch),
+            .picked = picked,
         } };
+        defer missed.* = admission.missed;
         return transition.run(entry, Admit, &admission, faults);
     }
 
@@ -1802,15 +1844,30 @@ pub const Store = struct {
         var oracle: readiness_domain.Oracle = .{};
         defer if (@import("builtin").is_test) oracle.deinit();
         if (@import("builtin").is_test) oracle.queue(&access, self.servedSet());
-        const surveyed = entry.finish(Ordinary.none, model_admission_domain.dispatchWork(&access, paused, capacity, self.idleScope(&through))) catch |err| {
+        var reads: model_admission_domain.DispatchSurvey = .{};
+        reads.queue(&access, paused, capacity, self.idleScope(&through));
+        const surveyed = entry.finish(Ordinary.none, self.concludeSurvey(&access, &reads, queued)) catch |err| {
             ready.distrust();
             return err;
         };
         if (surveyed.clean) self.identities().idle_checked = through;
-        ready.settle(queued, self.servedSet());
         if (@import("builtin").is_test) if (ready.trusted())
             oracle.expectWork(ready, surveyed.work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
         return surveyed.work;
+    }
+
+    /// Runs a survey's reads, applies its ready reads, and answers what it found.
+    fn concludeSurvey(self: *Store, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: ?readiness_domain.Ready.Queued) !model_admission_domain.Surveyed {
+        try model_admission_domain.DispatchSurvey.run(access);
+        self.identities().ready.settle(queued, self.servedSet());
+        return survey.conclude(access, self.readyKept());
+    }
+
+    /// What the ready set answers for a survey, or `unknown` while it is not trusted, so admission reads the Store.
+    fn readyKept(self: *Store) model_admission_domain.Kept {
+        const ready = &self.identities().ready;
+        if (!ready.trusted()) return .unknown;
+        return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses())).kept();
     }
 
     /// Queues what brings the ready set up to the newest recorded commit, with this commit's touched Sessions when
@@ -2680,12 +2737,13 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     }
     if (follow) |after| after.followed();
     if (!surveyed) return;
+    if (ready.trusted()) ready.settle(queued, self.servedSet());
+    const answered = self.readyKept();
     if (ready.trusted()) {
-        ready.settle(queued, self.servedSet());
-        if (@import("builtin").is_test) if (ready.trusted())
-            oracle.expect(ready, &survey, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.asked == .paused, kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+        if (@import("builtin").is_test)
+            oracle.expect(ready, &survey, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.asked == .paused, kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
     }
-    const work = survey.work() catch |err| {
+    const work = survey.work(answered) catch |err| {
         @as(anyerror!void, fence(self, err)) catch {};
         return;
     };
