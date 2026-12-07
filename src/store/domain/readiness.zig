@@ -350,7 +350,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 
     pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served, paused: bool, capacity: action_domain.Capacity) void {
         oracle.paused = paused;
-        oracle.calls.queue(reader, capacity);
+        oracle.calls.queue(reader, capacity, null);
         if (paused) reader.read(model_admission.open_turn_selection, .{}, &oracle.message) else reader.read(model_admission.runnable_selection, .{}, &oracle.message);
         oracle.filling = .{ .set = &oracle.fresh, .served = served };
         reader.readEach(open_readiness, .{}, std.math.maxInt(u64), &oracle.filling);
