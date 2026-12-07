@@ -220,7 +220,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         const status = self.panel.statusRead();
         job.request.open_status = status.owed;
         job.request.watch_status = self.statusShown();
-        job.request.read_tools = self.tools.open;
+        job.request.read_tools = self.tools.shown();
         job.env.status_shown = status.shown;
         job.env.status_taken = status.taking;
         job.env.status_actions = self.files.actions[status.slot];
@@ -519,7 +519,7 @@ fn toPanel(self: *Self, event: chat_panel.Panel.Event) void {
 }
 
 fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (self.panel.open or self.prospective != null) return;
+    if (self.panel.shown() or self.prospective != null) return;
     self.closePresentation();
     self.toPanel(.open);
     self.app_hooks.root.input.invalidateClipboardDestination();
@@ -537,7 +537,7 @@ fn footerClick(self: *Self, ctx: *vxfw.EventContext, field: ?session_chrome.Foot
 }
 
 fn footerKeyFacts(self: *const Self) session_keys.FooterFacts {
-    return .{ .has_effort = self.hasEffort(), .opens = !self.panel.open and self.app_info.pending == null and !self.firstPending() };
+    return .{ .has_effort = self.hasEffort(), .opens = !self.panel.shown() and self.app_info.pending == null and !self.firstPending() };
 }
 
 fn hasEffort(self: *const Self) bool {
@@ -636,7 +636,7 @@ fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overv
 
 fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Completion) !void {
     if (self.panel.saveEffect() != .configure) return;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .outcome = completion.outcome, .default_effort = completion.default_effort } } });
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = completion } });
     self.toPanel(.{ .save = .{ .edit_done = switch (completion.outcome) {
         .accepted => .saved,
         .rejected, .not_sent => .failed,
@@ -1133,8 +1133,8 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
         .quote_held = quote_held,
-        .tools_open = self.tools.open,
-        .info_open = self.panel.open,
+        .tools_open = self.tools.shown(),
+        .info_open = self.panel.shown(),
         .info_choice = self.app_info.hasChoice(),
         .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
         .has_effort = self.hasEffort(),
@@ -1272,7 +1272,7 @@ fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
 fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipboard.Result) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     // The draft is hidden under the open background list and comes back as it was.
-    if (self.tools.open) return;
+    if (self.tools.shown()) return;
     self.notice.update(.dismiss);
     self.notice.update(.withdraw);
     _ = self.app_content.cancelQuote();
@@ -1626,13 +1626,13 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .repair_details = original_presentation.repair_details,
         .facts = .{ .current = self.footerFacts(), .archive = self.line.archive() },
         .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice,
-        .info_footer = if (self.panel.open) self.app_info.footerWidget() else null,
+        .info_footer = if (self.panel.shown()) self.app_info.footerWidget() else null,
 
-        .overlay = if (self.panel.open)
+        .overlay = if (self.panel.shown())
             .{ .full = self.app_info.bodyWidget() }
         else if (self.app_info.standaloneOpen())
             .{ .full = self.app_info.standaloneWidget() }
-        else if (self.tools.open) blk: {
+        else if (self.tools.shown()) blk: {
             self.tools_stopping = said.stopping;
             break :blk .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, self.tools_stopping.slice()) };
         } else if (palette) |widget_|
@@ -2142,12 +2142,9 @@ fn leaving(self: *const Self) departure.Leaving {
 }
 
 pub fn writeDeparture(self: *Self, result: Departure) void {
-    if (self.reading.diagnostic.owing()) |owed| {
-        var bytes: [1024]u8 = undefined;
-        var out = std.Io.Writer.fixed(&bytes);
-        writeReadDiagnostic(owed.failure, &out) catch unreachable;
-        stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
-    }
+    var bytes: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    if (self.reading.diagnostic.writeFailure(&out) catch unreachable) stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
     if (result.recovery_before_notice) self.recoveryGuide();
     if (self.inspection.running() and self.inspection.kind() == .command) self.commandOutputGuide();
     if (result.failure) |err| switch (err) {
@@ -4138,46 +4135,14 @@ fn joinReader(self: *Self) ReadEnd {
             .failure = failure,
             .phase = self.job.request.phase,
             .recoverable = end.preparationFailure(),
-            .fenced = failure.status == 503 and failure.diagnostic.code.eql("dispatch_fenced"),
         } });
     }
     return end;
 }
 
-fn writeReadDiagnostic(failure: protocol_reply.ReadFailure, out: *std.Io.Writer) !void {
-    try out.print("HTTP {d}; type: ", .{failure.status});
-    var text: TerminalText = .{ .mode = .line };
-    try text.feed(out, failure.diagnostic.type.slice());
-    try text.finish(out);
-    try out.writeAll("; code: ");
-    try text.feed(out, failure.diagnostic.code.slice());
-    try text.finish(out);
-}
-
-test "read diagnostic shows the Host's type and code as escaped line text" {
-    var failure: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
-    try failure.diagnostic.type.set("busy");
-    var bytes: [1024]u8 = undefined;
-    for ([_][2][]const u8{
-        .{ "classification_capacity_exhausted", "HTTP 503; type: busy; code: classification_capacity_exhausted" },
-        .{ "other\x1b\n", "HTTP 503; type: busy; code: other\\x1b\\n" },
-    }) |case| {
-        try failure.diagnostic.code.set(case[0]);
-        var out = std.Io.Writer.fixed(&bytes);
-        try writeReadDiagnostic(failure, &out);
-        try std.testing.expectEqualStrings(case[1], out.buffered());
-    }
-}
-
 fn presentReadDiagnostic(self: *Self) !void {
-    const pending = self.reading.diagnostic.owing().?;
     var out = self.notice.compose();
-    try out.writeAll(switch (reader_policy.unavailable(pending.phase, self.readInspection())) {
-        .say => |said| said.words,
-        .copy => reader_policy.copy_unavailable.words,
-    });
-    try out.writeAll(" ");
-    try writeReadDiagnostic(pending.failure, &out);
+    try self.reading.diagnostic.writeNotice(self.readInspection(), &out);
     self.notice.update(.{ .post = Say.attention(out.buffered()) });
     self.reading.diagnostic.update(.presented);
 }
@@ -4261,7 +4226,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         const cursor = adopted.cursor;
         self.reading.opening.on(.{ .landed = read });
         self.after_upgrade.update(.read_landed);
-        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.open } });
+        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.shown() } });
     }
     if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
     if (result.hint) if (self.job.result.hint) |found| self.hint.update(.{ .found = found });
@@ -4449,11 +4414,11 @@ fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.panel.statusPage() == null) return;
     if (self.job.result.status) self.toPanel(.stored);
     if (self.job.request.open_status) self.toPanel(.served);
-    self.app_info.capture(if (self.panel.open or self.footer.waiting()) .shown else .retained);
+    self.app_info.capture(if (self.panel.covers(self.footer.waiting())) .shown else .retained);
 }
 
 fn leaveFor(self: *Self, _: Inspection) !void {
-    if (!self.panel.open) try self.screen.latest();
+    if (!self.panel.shown()) try self.screen.latest();
 }
 
 fn statusShown(self: *const Self) bool {
