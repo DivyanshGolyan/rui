@@ -523,8 +523,8 @@ test "a Current report and inspection do no more work than main at the cost fixt
     var failure: ?anyerror = null;
     inline for (.{
         .{ 1, [4]i64{ 37, 3080, 12, 633 } },
-        // 5796: each call field also reads `private`, so a private row fences (#2371).
-        .{ 8, [4]i64{ 37, 5796, 12, 633 } },
+        // 5797: each call field also reads `private`, so a private row fences (#2371).
+        .{ 8, [4]i64{ 37, 5797, 12, 633 } },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

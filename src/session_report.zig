@@ -40,6 +40,7 @@ pub const Current = struct {
     instructions: Available,
     output_schema: ?Available,
     label: ?[]const u8,
+    compaction_instructions: ?Available = null,
     created_at: u64,
     archive_state: session_archive.State,
     pending_messages: u64,

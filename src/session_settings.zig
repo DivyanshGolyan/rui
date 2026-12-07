@@ -18,6 +18,9 @@ pub const Entry = struct {
     cli: ?Cli,
     digest: enum { always, unless_omitted } = .always,
     column: []const u8,
+    /// Kept in its own table `session_<field>`, one row per revision that holds a value, rather than as a head and
+    /// revision column (a new setting adds a table instead of changing existing ones).
+    beside: bool = false,
     /// Added after the refused marker: its revision tag follows `reasoning_effort_refused`, so the tags before it
     /// never move (revision tags are append-only).
     since_refused: bool = false,
@@ -39,6 +42,9 @@ pub const entries = [_]Entry{
     // The declared app tools of a lane root: the document is validated by tool_record.app_tools, saved as a tool set
     // and read back as the declared list. Only a lane root may declare them (a child refuses by name).
     .{ .field = "app_tools", .spec = "appTools", .kind = .app_tools, .nullable = true, .cli = null, .digest = .unless_omitted, .column = "app_tool_set_id", .since_refused = true },
+    // Instructions for a Host-written compaction (#1650). Set, the Session compacts by asking its model for a summary
+    // under these instructions; null, it compacts the provider's way where its codec can.
+    .{ .field = "compaction_instructions", .spec = "compactionInstructions", .kind = .content, .nullable = true, .cli = .{ .name = "compaction-instructions", .on_start = false }, .digest = .unless_omitted, .column = "content_id", .beside = true, .since_refused = true },
 };
 
 /// The CLI spelling of a Session setting: every grammar, requirement and
@@ -81,8 +87,9 @@ test "Session settings revision tags retain persisted names ordinals and backing
     const expected = @typeInfo(Before).@"enum";
     const actual = @typeInfo(SessionField).@"enum";
     try std.testing.expect(expected.tag_type == actual.tag_type);
-    // The marker takes the ordinal after the eleven settings it followed, and app_tools the next: later settings append.
-    try std.testing.expectEqual(expected.field_names.len + 2, actual.field_names.len);
+    // The marker takes the ordinal after the eleven settings it followed, then app_tools and compaction_instructions:
+    // later settings append.
+    try std.testing.expectEqual(expected.field_names.len + 3, actual.field_names.len);
     inline for (expected.field_names, actual.field_names[0..expected.field_names.len], expected.field_values, actual.field_values[0..expected.field_names.len]) |old, new, old_value, new_value| {
         try std.testing.expectEqualStrings(old, new);
         try std.testing.expectEqual(old_value, new_value);
@@ -91,6 +98,7 @@ test "Session settings revision tags retain persisted names ordinals and backing
     try std.testing.expectEqual(expected.field_names.len, @backingInt(SessionField.reasoning_effort_refused));
     try std.testing.expectEqualStrings("app_tools", actual.field_names[expected.field_names.len + 1]);
     try std.testing.expectEqual(expected.field_names.len + 1, @backingInt(SessionField.app_tools));
+    try std.testing.expectEqual(expected.field_names.len + 2, @backingInt(SessionField.compaction_instructions));
     inline for (entries) |entry| try std.testing.expect(!std.mem.eql(u8, entry.field, "reasoning_effort_refused"));
 }
 

@@ -823,7 +823,7 @@ test "archive list visibility is independent of all Workspaces" {
 
 test "Session settings CLI membership and order preserve configure and start" {
     inline for (.{
-        .{ settings, &[_][]const u8{ "workspace", "instructions", "tools", "loaded-tools", "permission-mode", "output-schema", "text-output", "compaction-trigger", "output-reservation", "reasoning-effort", "label" } },
+        .{ settings, &[_][]const u8{ "workspace", "instructions", "tools", "loaded-tools", "permission-mode", "output-schema", "text-output", "compaction-trigger", "output-reservation", "reasoning-effort", "label", "compaction-instructions" } },
         .{ start_settings, &[_][]const u8{ "workspace", "tools", "loaded-tools", "permission-mode", "compaction-trigger", "output-reservation", "reasoning-effort", "label" } },
         .{ binding, &[_][]const u8{ "connection", "model" } },
     }) |case| {

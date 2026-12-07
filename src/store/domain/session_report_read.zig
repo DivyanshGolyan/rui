@@ -349,6 +349,7 @@ const CurrentFacts = struct {
     archive: archive_state.Result = null,
     instructions: content_domain.content_field.Result = null,
     output_schema: content_domain.content_field.Result = null,
+    compaction_instructions: content_domain.content_field.Result = null,
     counts: SessionCounts,
     compaction: model_admission_domain.CompactionRead,
     work: WorkRead,
@@ -402,10 +403,11 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         .tools = &scratch.tools,
     };
     const instructions_id = current.instructions_id.?;
-    if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0) return error.CorruptStore;
+    if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0 or (current.compaction_instructions_id orelse 1) < 0) return error.CorruptStore;
     const metadata = content_domain.content_field;
     a.read(metadata, .{ .content_id = @intCast(instructions_id) }, &facts.instructions);
     if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.output_schema);
+    if (current.compaction_instructions_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.compaction_instructions);
     a.read(archive_state, .{ .session = session_ref }, &facts.archive);
     facts.counts.queue(a);
     _ = facts.compaction.queue(a);
@@ -470,6 +472,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         .instructions = try publicAvailable(@intCast(instructions_id), facts.instructions),
         .output_schema = if (current.output_schema_id) |content_id| try publicAvailable(@intCast(content_id), facts.output_schema) else null,
         .label = if (current.label) |*label| label.slice() else null,
+        .compaction_instructions = if (current.compaction_instructions_id) |content_id| try publicAvailable(@intCast(content_id), facts.compaction_instructions) else null,
         .created_at = current.created_at,
         .archive_state = if (facts.archive) |row| row.archive_state else .active,
         .pending_messages = counted.pending,

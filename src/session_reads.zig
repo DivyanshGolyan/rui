@@ -160,14 +160,11 @@ pub const Line = struct {
         };
     }
 
-    pub fn title(self: *const Line, hint: *const Hint, reference: []const u8) []const u8 {
+    /// `hint` is the first message's line, when one was read.
+    pub fn title(self: *const Line, hint: ?[]const u8, reference: []const u8) []const u8 {
         if (self.read == null) return reference;
         const label: ?[]const u8 = if (self.label) |*text| text.slice() else null;
-        const line: ?[]const u8 = switch (hint.*) {
-            .line => |*text| text.slice(),
-            .unread, .absent => null,
-        };
-        return session_line.name(label, line, reference).text;
+        return session_line.name(label, hint, reference).text;
     }
 
     pub fn facts(self: *const Line, home: []const u8) ?session_line.Facts {
@@ -183,13 +180,7 @@ pub const Line = struct {
     }
 };
 
-pub const Hint = union(enum) {
-    unread,
-    absent,
-    line: Bounded(session_line.max_line_bytes),
-};
-
-fn readHint(reads: client.SessionReads, job: *const Job, first: Line.First) !Hint {
+fn readHint(reads: client.SessionReads, job: *const Job, first: Line.First) !session_line.Hint.Found {
     const value = switch (first.content) {
         .value => |value| value,
         .unavailable => return .absent,
@@ -301,7 +292,7 @@ pub const Job = struct {
     pub const Result = struct {
         work: protocol.PageWork = .{},
         line: ?Line = null,
-        hint: ?Hint = null,
+        hint: ?session_line.Hint.Found = null,
         status: bool = false,
         tools: ?background_list.Rows = null,
         rows: [16]RenderedRow = undefined,
@@ -315,7 +306,7 @@ pub const Job = struct {
         queue_cutoff: ?u64 = null,
         queued_line: ?queued_line.Shown = null,
         accepted: ?Submission.Verdict = null,
-        live: View.Live = .{},
+        calls: protocol.CallActivity = .{},
         cursor: protocol_reply.ActivityCursor = .{},
         rendering: bool = false,
         reveal_detail: bool = false,
@@ -650,7 +641,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             }
         }
         const aggregates = page.facts.aggregates orelse return error.InvalidActivityPage;
-        job.result.live = View.Live.init(aggregates.call_activity);
+        job.result.calls = aggregates.call_activity;
         job.result.queued = aggregates.queued;
         job.result.queue_cutoff = aggregates.as_of;
         const queued = aggregates.queued;
@@ -1265,9 +1256,8 @@ test "session_reads the Session line takes archive and other facts from Current 
     const reference = "{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}";
     const reference_format = "{{\"type\":\"text\",\"bytes\":\"7\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}}";
     var line: ?Line = null;
-    const unread: Hint = .unread;
     try std.testing.expect((Line{}).facts("") == null);
-    try std.testing.expectEqualStrings("k7m2qx", (Line{}).title(&unread, "k7m2qx"));
+    try std.testing.expectEqualStrings("k7m2qx", (Line{}).title(null, "k7m2qx"));
     const moment: Moment = .{ .revision = 3, .end = 40 };
     var page: protocol.ActivityFacts = .{ .end = 40, .work = .{ .revision = 3 } };
     try std.testing.expect(Line.stale(null, &page));
@@ -1290,7 +1280,7 @@ test "session_reads the Session line takes archive and other facts from Current 
             try std.testing.expectEqual(archive, line.?.archive_state);
             try std.testing.expect(!Line.stale(line.?.read, &page));
             const facts = line.?.facts("/home/u").?;
-            try std.testing.expectEqualStrings(case.name, line.?.title(&unread, "k7m2qx"));
+            try std.testing.expectEqualStrings(case.name, line.?.title(null, "k7m2qx"));
             try std.testing.expectEqualStrings("/home/u", facts.home);
             if (std.mem.eql(u8, case.first, "null")) {
                 try std.testing.expectEqualStrings("/w", facts.folder.?);
@@ -1301,10 +1291,8 @@ test "session_reads the Session line takes archive and other facts from Current 
             try std.testing.expectEqual(!std.mem.eql(u8, case.first, "null"), line.?.first != null);
         }
     }
-    const hint: Hint = .{ .line = plain(session_line.max_line_bytes, session_line.firstLine("  Summarize\tCI\r\nand more")) };
-    try std.testing.expectEqualStrings("Summarize CI", line.?.title(&hint, "k7m2qx"));
-    const absent: Hint = .absent;
-    try std.testing.expectEqualStrings("k7m2qx", line.?.title(&absent, "k7m2qx"));
+    const hint = plain(session_line.max_line_bytes, session_line.firstLine("  Summarize\tCI\r\nand more"));
+    try std.testing.expectEqualStrings("Summarize CI", line.?.title(hint.slice(), "k7m2qx"));
     for ([_]Moment{ .{ .revision = 4, .end = 40 }, .{ .revision = 3, .end = 41 } }) |next| {
         page.work.revision = next.revision;
         page.end = next.end;
