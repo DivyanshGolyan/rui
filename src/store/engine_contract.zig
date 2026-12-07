@@ -2031,7 +2031,8 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
         .{ .item_id = "app-item-two", .name = "ask", .encoded_call_id = "app-call-two", .decoded_call_id = "app-call-two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     });
     meter.start();
-    const due = (try replies.keep(storage.nextAppCallDue())).?;
+    // The deadline is wall-clock time, so it stays out of the replies the engines must agree on.
+    const due = (try storage.nextAppCallDue()).?;
     try meter.stop(.nextAppCallDue);
     const claimant: app_call_domain.Claimant = .{ .instance = 1, .line = 1 };
     const handle = claimant.handle(1);
