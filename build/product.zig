@@ -1,6 +1,7 @@
 const std = @import("std");
 const Translator = @import("translate_c").Translator;
 const darwin = @import("darwin.zig");
+const code_digest = @import("../src/code_digest.zig");
 
 pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool) void {
     configureOptions(b, compile, enabled, "");
@@ -13,6 +14,9 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
     options.addOption([]const u8, "fixture_reach_prefix", reach_prefix);
     const statements = rsqlTable(b);
     options.addOption([]const u8, "rsql_inputs", statements.inputs);
+    const keys = rsqlKeys(b);
+    options.addOption([]const u8, "rsql_checker", keys.checker);
+    options.addOption([]const u8, "rsql_schema", keys.schema);
     options.addOption(bool, "rsql_collect", statements.collect);
     compile.root_module.addOptions("build_options", options);
 }
@@ -27,6 +31,69 @@ pub const rsql_table_inputs = [_][]const u8{
     "src/turn_policy.zig",      "src/store/domain/model_admission.zig", "src/store/sqlite.zig",     "src/store/mysql_literal.zig",
     "src/outcome_code.zig",     "src/store/catalog.zig",                "src/store/rules/rule.zig", "src/store/corpus_schema.zig",
 };
+
+/// The statement table's keys. `checker` digests the code the comptime statement check runs: rsql.zig,
+/// schema.zig and every file they import outside tests, less catalog.zig (each table a statement reads keys
+/// that statement itself). `schema` digests the same walk through catalog.zig, for the rendered schema.
+/// Comments and tests move neither (src/code_digest.zig).
+const RsqlKeys = struct { checker: []const u8, schema: []const u8 };
+var rsql_keys: ?RsqlKeys = null;
+
+fn rsqlKeys(b: *std.Build) RsqlKeys {
+    if (rsql_keys) |known| return known;
+    const roots = [_][]const u8{ "src/store/rsql.zig", "src/store/schema.zig" };
+    rsql_keys = .{
+        .checker = codeKey(b, &roots, &.{ "src/store/rsql_table.zig", "src/store/catalog.zig" }),
+        .schema = codeKey(b, &roots, &.{"src/store/rsql_table.zig"}),
+    };
+    return rsql_keys.?;
+}
+
+/// Digests the code of `roots` and every file they import, leaving out `stops` and what only they import.
+fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8) []const u8 {
+    const Files = struct {
+        b: *std.Build,
+        stops: []const []const u8,
+        dir: []const u8 = "",
+        paths: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+        pub fn add(files: *@This(), relative: []const u8) !void {
+            const path = try std.fs.path.resolveAllocPosix(files.b.allocator, &.{ files.dir, relative });
+            if (!isStop(path, files.stops)) try files.paths.put(files.b.allocator, path, {});
+        }
+    };
+    var files: Files = .{ .b = b, .stops = stops };
+    for (roots) |root| files.add(root) catch @panic("OOM");
+    var sources: std.ArrayList([:0]const u8) = .empty;
+    while (sources.items.len < files.paths.count()) {
+        const path = files.paths.keys()[sources.items.len];
+        const source = b.root.root_dir.handle.readFileAllocOptions(b.graph.io, b.pathJoin(&.{ b.root.sub_path, path }), b.allocator, .limited(64 * 1024 * 1024), .of(u8), 0) catch
+            std.debug.panic("cannot read statement table key input {s}", .{path});
+        sources.append(b.allocator, source) catch @panic("OOM");
+        files.dir = std.fs.path.dirnamePosix(path) orelse "";
+        code_digest.eachImport(&files, source) catch @panic("OOM");
+    }
+    const order = b.allocator.alloc(usize, sources.items.len) catch @panic("OOM");
+    for (order, 0..) |*slot, at| slot.* = at;
+    std.mem.sort(usize, order, files.paths.keys(), pathBefore);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for (order) |at| {
+        hash.update(files.paths.keys()[at]);
+        hash.update(&.{0});
+        code_digest.hashCode(&hash, sources.items[at]);
+    }
+    const digest = hash.finalResult();
+    return b.fmt("{x}", .{digest[0..16]});
+}
+
+fn isStop(path: []const u8, stops: []const []const u8) bool {
+    for (stops) |stop| if (std.mem.eql(u8, path, stop)) return true;
+    return false;
+}
+
+fn pathBefore(paths: []const []const u8, a: usize, b: usize) bool {
+    return std.mem.lessThan(u8, paths[a], paths[b]);
+}
 
 /// The Store format number declared in src/store/schema.zig, read as text: importing schema.zig
 /// into the build script would compile its whole comptime schema there.
