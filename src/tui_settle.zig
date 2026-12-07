@@ -11,7 +11,7 @@ pub const fence_limit: u21 = 0xFFFFD;
 pub const report_prefix = "\x1b]7777;rui-settled;";
 pub const report_suffix = "\x1b\\";
 
-pub fn fenceOf(codepoint: u21) ?u16 {
+fn fenceOf(codepoint: u21) ?u16 {
     if (codepoint < fence_base or codepoint > fence_limit) return null;
     return @intCast(codepoint - fence_base);
 }
@@ -29,8 +29,10 @@ pub const State = struct {
     fence: ?u16 = null,
     reported: ?u16 = null,
 
-    pub fn fenced(self: *State, n: u16) void {
-        self.fence = n;
+    /// Records a fence key and reports whether the key was one, so the caller consumes it.
+    pub fn take(self: *State, codepoint: u21) bool {
+        self.fence = fenceOf(codepoint) orelse return false;
+        return true;
     }
 
     /// The fence to report after this tick, once per fence.
@@ -48,7 +50,8 @@ test "a fence is reported once, only after a drawn tick that changed nothing wit
     const quiet: Tick = .{ .drawn = true, .changed = false, .running = 0 };
     var state: State = .{};
     try std.testing.expectEqual(@as(?u16, null), state.step(quiet));
-    state.fenced(4);
+    try std.testing.expect(!state.take('a'));
+    try std.testing.expect(state.take(fence_base + 4));
     const cases = [_]Case{
         .{ .tick = .{ .drawn = false, .changed = false, .running = 0 }, .reports = null },
         .{ .tick = .{ .drawn = true, .changed = true, .running = 0 }, .reports = null },
@@ -57,7 +60,7 @@ test "a fence is reported once, only after a drawn tick that changed nothing wit
         .{ .tick = quiet, .reports = null },
     };
     for (cases) |case| try std.testing.expectEqual(case.reports, state.step(case.tick));
-    state.fenced(5);
+    try std.testing.expect(state.take(fence_base + 5));
     try std.testing.expectEqual(@as(?u16, 5), state.step(quiet));
 }
 
