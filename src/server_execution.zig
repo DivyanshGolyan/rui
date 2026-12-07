@@ -702,21 +702,13 @@ fn checkSlotCustodyAgreement(slots: []const SlotTable.Entry, custody: *execution
             .detached => try custody.checkDetached(token, slotBinding(slot)),
         }
         represented += 1;
-        if (mcp) |calls| for (calls.entries) |entry| if (entry) |active| {
-            if (std.meta.eql(active.attempt.token, token)) return error.DuplicateExecutionToken;
-        };
+        if (mcp) |calls| if (calls.holdsToken(token)) return error.DuplicateExecutionToken;
         for (slots[i + 1 ..]) |*later| {
             const other = slotToken(&later.slot) orelse continue;
             if (other.index == token.index and other.generation == token.generation) return error.DuplicateExecutionToken;
         }
     }
-    if (mcp) |calls| for (calls.entries, 0..) |entry, i| if (entry) |active| {
-        try custody.checkAttached(active.attempt.token, .{ .action = active.attempt.binding });
-        represented += 1;
-        for (calls.entries[i + 1 ..]) |later| if (later) |other| {
-            if (std.meta.eql(active.attempt.token, other.attempt.token)) return error.DuplicateExecutionToken;
-        };
-    };
+    if (mcp) |calls| represented += try calls.checkCustody(custody);
     if (represented != custody.occupied()) return error.OrphanedExecutionCustody;
 }
 
@@ -1214,7 +1206,7 @@ const NativeTurn = struct {
             }
         }
         const relist_progress = serviceRelist(self.run);
-        const mcp_progress = self.mcp.service(toolResults(self.run));
+        const mcp_progress = self.mcp.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers);
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
