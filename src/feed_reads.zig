@@ -324,6 +324,15 @@ pub const Opening = struct {
         self.owed = self.owed or !at_end;
         return if (at_end) .follow else .keep_frame;
     }
+
+    pub fn owing(self: *const Opening) bool {
+        return self.owed;
+    }
+
+    /// The feed read a page takes: the owed opening read on an activity page, otherwise a scan.
+    pub fn feedRead(self: *const Opening, activity_page: bool) Read {
+        return if (self.owed and activity_page) .opening else .scan;
+    }
 };
 
 test "feed_reads owes an opening read from acceptance, creation and a jump away from the end until one lands" {
@@ -348,6 +357,20 @@ test "feed_reads owes an opening read from acceptance, creation and a jump away 
             try std.testing.expectEqual(@as(Jump, if (at_end) .follow else .keep_frame), opening.jumpToEnd(at_end));
             try std.testing.expectEqual(owed or !at_end, opening.owed);
         }
+    }
+}
+
+test "feed_reads takes the owed opening read only on an activity page" {
+    const cases = [_]struct { owed: bool, activity: bool, read: Read }{
+        .{ .owed = false, .activity = false, .read = .scan },
+        .{ .owed = false, .activity = true, .read = .scan },
+        .{ .owed = true, .activity = false, .read = .scan },
+        .{ .owed = true, .activity = true, .read = .opening },
+    };
+    for (cases) |case| {
+        const opening: Opening = .{ .owed = case.owed };
+        try std.testing.expectEqual(case.read, opening.feedRead(case.activity));
+        try std.testing.expectEqual(case.owed, opening.owing());
     }
 }
 
