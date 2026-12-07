@@ -4135,7 +4135,6 @@ fn joinReader(self: *Self) ReadEnd {
             .failure = failure,
             .phase = self.job.request.phase,
             .recoverable = end.preparationFailure(),
-            .fenced = failure.fenced(),
         } });
     }
     return end;

@@ -10,8 +10,7 @@ pub fn Owed(comptime Failure: type) type {
         pending: ?Pending = null,
 
         const Self = @This();
-        /// `fenced`: the Host fenced this client's dispatch, because another client now owns the Store.
-        pub const Pending = struct { failure: Failure, phase: ReadPhase, recoverable: bool, fenced: bool };
+        pub const Pending = struct { failure: Failure, phase: ReadPhase, recoverable: bool };
         /// `presented`: the chat said it. `lost`: the Host is lost, so nobody will.
         pub const Event = union(enum) { joined: Pending, presented, lost };
 
@@ -35,8 +34,9 @@ pub fn Owed(comptime Failure: type) type {
             return if (self.pending) |pending| pending.recoverable else false;
         }
 
+        /// Whether the owed failure says the Host fenced this client's dispatch, because another client now owns the Store.
         pub fn fenced(self: *const Self) bool {
-            return if (self.pending) |pending| pending.fenced else false;
+            return if (self.pending) |pending| pending.failure.fenced() else false;
         }
 
         /// Writes the owed failure for the log, if any is owed.
@@ -71,18 +71,24 @@ test "a read's diagnostic is owed until said or the Host is lost" {
         .{ .steps = &.{ .joined_fenced, .lost }, .owed = null },
         .{ .steps = &.{ .joined_render, .presented, .joined_prepare }, .owed = 1, .recoverable = true },
     };
-    const D = Owed(u8);
+    const Failure = struct {
+        id: u8,
+        pub fn fenced(self: @This()) bool {
+            return self.id == 3;
+        }
+    };
+    const D = Owed(Failure);
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
         var diagnostic: D = .{};
         for (case.steps) |step| diagnostic.update(switch (step) {
-            .joined_prepare => .{ .joined = .{ .failure = 1, .phase = .permission, .recoverable = true, .fenced = false } },
-            .joined_render => .{ .joined = .{ .failure = 2, .phase = .activity, .recoverable = false, .fenced = false } },
-            .joined_fenced => .{ .joined = .{ .failure = 3, .phase = .activity, .recoverable = false, .fenced = true } },
+            .joined_prepare => .{ .joined = .{ .failure = .{ .id = 1 }, .phase = .permission, .recoverable = true } },
+            .joined_render => .{ .joined = .{ .failure = .{ .id = 2 }, .phase = .activity, .recoverable = false } },
+            .joined_fenced => .{ .joined = .{ .failure = .{ .id = 3 }, .phase = .activity, .recoverable = false } },
             .presented => .presented,
             .lost => .lost,
         });
-        try std.testing.expectEqual(case.owed, if (diagnostic.owing()) |owed| owed.failure else null);
+        try std.testing.expectEqual(case.owed, if (diagnostic.owing()) |owed| owed.failure.id else null);
         try std.testing.expectEqual(case.recoverable, diagnostic.recoverable());
         try std.testing.expectEqual(case.fenced, diagnostic.fenced());
     }
