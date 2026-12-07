@@ -1,8 +1,10 @@
 """Streaming provider disconnect accounting covers the whole response."""
 import errno
+import os
 from pathlib import Path
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -17,6 +19,23 @@ sys.path.insert(0, str(ROOT / "tests/integration"))
 with patch.object(sys, "argv", [__file__, "/unused/rui"]):
     import control_fixture
 import host_process
+
+
+class SilentHostTest(unittest.TestCase):
+    def test_a_host_that_never_answers_is_reported_with_where_its_threads_wait(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            path = os.path.join(directory, "s")
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(path)
+            listener.listen()
+            try:
+                with self.assertRaises(TimeoutError) as raised:
+                    control_fixture.raw_request(path, "/v1/message", b"{}")
+            finally:
+                listener.close()
+        header, waits = str(raised.exception).split("\n", 1)
+        self.assertEqual(header, f"Host {os.getpid()} gave no answer to /v1/message; where it waits:")
+        self.assertTrue(waits.strip(), waits)
 
 
 class StreamingDisconnectTest(unittest.TestCase):

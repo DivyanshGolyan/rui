@@ -20,6 +20,8 @@ const rules = @import("../rules/rule.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const saved_label = @import("../../saved_label.zig");
 const tool_line = @import("../../tool_line.zig");
+const built_in_tool = @import("../../built_in_tool.zig");
+const tool_record = @import("../../tool_record.zig");
 const hosted_action = @import("../../hosted_action.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
@@ -630,7 +632,7 @@ const stored_presentation = rsql.Read(.{
     .Args = struct { operation: u64, ordinal: u64 },
     .Row = struct {
         call_tool: ?CallTool,
-        call_name_gone: bool,
+        call_gone_name: ?[32]u8,
         call_rejection: ?tool_proposal.Rejection,
         call_label: ?Bounded(tool_presentation.max_description_bytes),
         call_subject: ?CallSubject,
@@ -675,7 +677,7 @@ pub const StoredOutcome = struct {
 /// The columns `StoredCall.of` reads under `prefix`; `name` is LEFT JOINed, so a name a database team deleted (#2371) reads as gone.
 pub fn call_line_columns(comptime call: []const u8, comptime name: []const u8, comptime subject: []const u8, comptime prefix: []const u8) []const u8 {
     return "CASE WHEN " ++ name ++ ".byte_length<=" ++ std.fmt.comptimePrint("{d}", .{activity_read.CallText.max_tool_bytes}) ++ " THEN @payload(" ++ name ++ ") END AS " ++ prefix ++ "tool," ++
-        name ++ ".content_id IS NULL AS " ++ prefix ++ "name_gone," ++
+        "CASE WHEN " ++ name ++ ".content_id IS NULL THEN " ++ activity_read.FieldCertificate.digestSql(call ++ ".field_metadata", @backingInt(tool_proposal.Field.name)) ++ " END AS " ++ prefix ++ "gone_name," ++
         call ++ ".rejection_code AS " ++ prefix ++ "rejection," ++ call ++ ".label AS " ++ prefix ++ "label," ++ call ++ ".subject AS " ++ prefix ++ "subject," ++
         subject ++ ".label AS " ++ prefix ++ "subject_label";
 }
@@ -696,10 +698,19 @@ const CallDescription = struct {
     linked: bool = false,
 };
 
+/// The Rui built-in whose name has this digest, as a call's certificate or a stored name records it.
+pub fn builtInOf(digest: *const [32]u8) ?built_in_tool.BuiltInTool {
+    for (std.enums.values(built_in_tool.BuiltInTool)) |tool| {
+        const owned = tool_record.record(tool);
+        if (owned.owner == .rui and std.mem.eql(u8, digest, &content_string.digest(owned.name))) return tool;
+    }
+    return null;
+}
+
 pub const StoredCall = struct {
     tool: ?CallTool = null,
-    /// A database team deleted the name (#2371), so the call has no line of its own.
-    name_gone: bool = false,
+    /// The certified digest of a name a database team deleted (#2371), or null while the name is stored.
+    gone_name: ?[32]u8 = null,
     rejection: ?tool_proposal.Rejection = null,
     label: ?Bounded(tool_presentation.max_description_bytes) = null,
     subject: ?CallSubject = null,
@@ -709,7 +720,7 @@ pub const StoredCall = struct {
     pub fn of(row: anytype, comptime prefix: []const u8) StoredCall {
         return .{
             .tool = @field(row, prefix ++ "tool"),
-            .name_gone = @field(row, prefix ++ "name_gone"),
+            .gone_name = @field(row, prefix ++ "gone_name"),
             .rejection = @field(row, prefix ++ "rejection"),
             .label = @field(row, prefix ++ "label"),
             .subject = @field(row, prefix ++ "subject"),
@@ -718,10 +729,14 @@ pub const StoredCall = struct {
     }
 
     pub fn line(self: *const StoredCall) error{CorruptStore}!?tool_presentation.Line {
-        // Only a refused call's name may be too long to show; a deleted name shows no line.
-        const tool = self.tool orelse return if (self.rejection != null or self.name_gone) null else error.CorruptStore;
+        // Only a refused call's name may be too long to show. A deleted name (#2371) keeps its line: its certified
+        // digest still says which built-in it is, and any other tool's line is its saved label whatever its name.
+        const name = if (self.tool) |*tool| tool.slice() else if (self.gone_name) |*digest|
+            if (builtInOf(digest)) |built_in| tool_record.record(built_in).name else ""
+        else
+            return if (self.rejection != null) null else error.CorruptStore;
         return tool_line.of(.{
-            .name = tool.slice(),
+            .name = name,
             .rejection = self.rejection,
             .label = if (self.label) |*label| label.slice() else null,
             .subject = if (self.subject) |*subject| subject.slice() else null,
@@ -1423,7 +1438,7 @@ const call_details = rsql.Read(.{
     .Row = struct {
         resolved_at: rsql.Positive,
         tool: *?activity_read.CallText.Tool,
-        name_gone: bool,
+        gone_name: ?[32]u8,
         rejection: ?tool_proposal.Rejection,
         label: *?activity_read.CallText.Description,
         subject: ?CallSubject,
@@ -1435,14 +1450,14 @@ const call_details = rsql.Read(.{
 
 fn callDetailsDescription(details: *const call_details.Row, metadata: *const activity_read.ProposalMetadata) error{CorruptStore}!CallDescription {
     try checkCallDetails(details, metadata);
-    const stored: StoredCall = .{ .tool = details.tool.*, .name_gone = details.name_gone, .rejection = details.rejection, .label = details.label.*, .subject = details.subject, .subject_label = details.subject_label };
+    const stored: StoredCall = .{ .tool = details.tool.*, .gone_name = details.gone_name, .rejection = details.rejection, .label = details.label.*, .subject = details.subject, .subject_label = details.subject_label };
     return stored.describe();
 }
 
 fn checkCallDetails(details: *const call_details.Row, metadata: *const activity_read.ProposalMetadata) error{CorruptStore}!void {
     // A name a database team deleted (#2371) has no text to compare.
     const field = metadata.fields[@backingInt(tool_proposal.Field.name)] orelse
-        return if (details.name_gone) {} else error.CorruptStore;
+        return if (details.gone_name != null) {} else error.CorruptStore;
     if (details.tool.*) |*tool| {
         if (tool.slice().len != field.length or !std.mem.eql(u8, &content_string.digest(tool.slice()), &field.digest)) return error.CorruptStore;
     } else if (field.length <= activity_read.CallText.max_tool_bytes) return error.CorruptStore;

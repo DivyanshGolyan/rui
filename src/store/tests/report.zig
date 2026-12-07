@@ -1483,6 +1483,90 @@ test "Current lists a background Action while it awaits permission and after it 
     }.run);
 }
 
+test "a call field a database team deleted reads unavailable in both reports after its Turn ended, and a private one fences" {
+    try store_testing.forEachEngine(struct {
+        /// The background call still awaits permission after its Turn ended; the denied one is only in the full report.
+        const Target = enum { background_name, background_call_id, background_arguments, denied_call_id, denied_arguments };
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |private| for (std.enums.values(Target)) |target| damaged(case, private, target) catch |err| {
+                std.debug.print("private={} {s}\n", .{ private, @tagName(target) });
+                return err;
+            };
+        }
+
+        fn damaged(case: *store_testing.Case, private: bool, target: Target) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "ended-fields-config");
+            try submitTestMessage(&storage, &tmp, "ended-fields-file", "ended-fields-message", session.slice(), "propose");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, model, "ended-fields-calls");
+            const background = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
+            const denied = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
+            var promotion: @import("../../command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = background };
+            try promotion.key.set("ended-fields-promote");
+            try std.testing.expect(storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
+            try shared_fixtures.denyForTesting(&storage, session.slice(), "ended-fields-deny", denied);
+            const continued = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+            const answer = [_][]const u8{"{\"type\":\"message\",\"id\":\"ended-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"};
+            try store_testing.settleItemsForTesting(&storage, &tmp, continued, &answer, "Done.");
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_code IS NULL", .{}));
+
+            const action: u64, const field: u64, const column: []const u8 = switch (target) {
+                .background_name => .{ background, 0, "tool" },
+                .background_call_id => .{ background, 1, "call_id" },
+                .background_arguments => .{ background, 2, "arguments" },
+                .denied_call_id => .{ denied, 1, "call_id" },
+                .denied_arguments => .{ denied, 2, "arguments" },
+            };
+            const content_id = try store_testing.queryU64(&storage, "SELECT CASE ?2 WHEN 0 THEN t.name_content_id WHEN 1 THEN t.call_id_content_id ELSE t.arguments_content_id END " ++
+                "FROM model_tool_call t JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{ action, field });
+            const listed = action == background;
+            if (private) {
+                try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
+                // Only the background call is listed in the current report; the full report lists every call.
+                if (listed) {
+                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current));
+                } else {
+                    std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current));
+                    try std.testing.expect(!storage.isFenced());
+                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                }
+                try std.testing.expect(storage.isFenced());
+                return;
+            }
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+            const current = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current);
+            defer std.testing.allocator.free(current);
+            var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, current, .{});
+            defer report.deinit();
+            const unresolved = report.value.object.get("actions").?.object.get("unresolved").?.array.items;
+            const running = report.value.object.get("background_actions").?.array.items;
+            // The row stays, so the list still matches its count.
+            try std.testing.expectEqual(@as(usize, 1), unresolved.len);
+            try std.testing.expectEqual(@as(usize, 1), running.len);
+            if (listed) try std.testing.expectEqualStrings("unavailable", unresolved[0].object.get(column).?.object.get("type").?.string);
+            if (target == .background_name) {
+                try std.testing.expectEqualStrings("unavailable", running[0].object.get("tool").?.object.get("type").?.string);
+                // The certified name still says the call is Bash's, which asks permission.
+                try std.testing.expectEqualStrings("pending", unresolved[0].object.get("authorization").?.string);
+                try std.testing.expect(unresolved[0].object.get("server") == null and running[0].object.get("server") == null);
+            } else {
+                try std.testing.expectEqualStrings("bash", unresolved[0].object.get("tool").?.string);
+                try std.testing.expectEqualStrings("bash", running[0].object.get("tool").?.string);
+            }
+            const full = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full);
+            defer std.testing.allocator.free(full);
+            try std.testing.expect(std.mem.indexOf(u8, full, "{\"type\":\"unavailable\"}") != null);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 fn expectBackgroundActions(storage: *Store, dir: *std.testing.TmpDir, session: []const u8, expected: []const u64) !void {
     const bytes = try shared_fixtures.testingSessionReportWithProfile(storage, dir, session, 1024 * 1024, .current);
     defer std.testing.allocator.free(bytes);

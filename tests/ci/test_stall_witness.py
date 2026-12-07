@@ -33,5 +33,14 @@ class StallWitnessTest(unittest.TestCase):
         self.assertEqual(self.witness([0.0, 0.0, 9.0, 11.0, 11.25, 13.25, 13.5, 40.0, 40.25]),
                          ["start", "stall", "sample"])
 
+    def test_memory_reads_free_megabytes_page_ins_and_compressions_from_vm_stat(self):
+        report = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                  "Pages free:                                5120.\n"
+                  "Pages active:                            200000.\n"
+                  "Pageins:                                 123456.\n"
+                  "Compressions:                              7890.\n")
+        self.assertEqual(stall_witness.vm_pressure(report), "free=80M pageins=123456 compressions=7890")
+        self.assertEqual(stall_witness.vm_pressure(""), "unknown")
+
 if __name__ == "__main__":
     unittest.main()
