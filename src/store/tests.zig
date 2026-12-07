@@ -121,6 +121,7 @@ test {
     _ = @import("schema.zig");
     _ = @import("access.zig");
     _ = @import("queue.zig");
+    _ = @import("syncer.zig");
 }
 
 pub fn testSettings(view: *TestingPage) !HistoricalSettings {
@@ -1208,7 +1209,7 @@ pub const TestingAttempt = struct {
         try submitTestMessage(storage, tmp, "attempt-input", "attempt-message", session.slice(), "work");
         return .{
             .binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding,
-            .content = (try store_testing.observeCommandForTesting(storage, "attempt-message")).kind.message.?.content.text,
+            .content = (try store_testing.observeCommandForTesting(storage, "attempt-message")).kind.message.?.content.value.text,
         };
     }
 
@@ -1276,6 +1277,9 @@ pub const EntryPoint = enum {
     handActionToServer,
     readServerTasks,
     beginHistoryImport,
+    appendImportedMessage,
+    saveImportedToolSet,
+    openImportedOperation,
     sealHistoryImport,
     claimAppCall,
     cutOffAppCall,
@@ -1369,6 +1373,9 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .handActionToServer = 2,
     .readServerTasks = 1,
     .beginHistoryImport = 2,
+    .appendImportedMessage = 2,
+    .saveImportedToolSet = 1,
+    .openImportedOperation = 2,
     .sealHistoryImport = 2,
     .claimAppCall = 3,
     .cutOffAppCall = 4,

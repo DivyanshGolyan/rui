@@ -19,14 +19,14 @@ caps: Caps = .{},
 command_style: vaxis.Style = .{},
 known_word: ?commands.Span = null,
 placeholder: []const u8 = "",
-images: u8 = 0,
+images: usize = 0,
 /// Each held image's terminal thumbnail in paste order (null: none); empty when the terminal shows no images.
 thumbnails: []const ?vaxis.Image = &.{},
 /// Who removes a held image when its tile's ✕ is clicked; without one the tiles show no ✕.
 on_images: ?ImageActions = null,
 /// The ✕ beside each tile, kept across frames so a press and its release reach the same one.
-removers: [max_images]Remover = @splat(.{}),
-openers: [max_images]Opener = @splat(.{}),
+removers: [max_tiles]Remover = @splat(.{}),
+openers: [max_tiles]Opener = @splat(.{}),
 ascii: bool = false,
 caret: bool = true,
 /// The chat name on the top edge (empty when it is not shown); the legend style draws it on the ground.
@@ -41,7 +41,7 @@ max_rows: u16 = std.math.maxInt(u16),
 /// What a frame presents: the caps derive the styles, and the rest are the frame's facts.
 pub const Props = struct {
     caps: Caps,
-    images: u8 = 0,
+    images: usize = 0,
     thumbnails: []const ?vaxis.Image = &.{},
     on_images: ?ImageActions = null,
     caret: bool = true,
@@ -75,14 +75,14 @@ pub fn present(self: *Self, props: Props) void {
 /// What a click on a tile does: its image opens the viewer at its place, its ✕ removes it from the draft.
 pub const ImageActions = struct {
     userdata: *anyopaque,
-    removed: *const fn (*anyopaque, *vxfw.EventContext, index: u8) anyerror!void,
-    opened: *const fn (*anyopaque, *vxfw.EventContext, index: u8) anyerror!void,
+    removed: *const fn (*anyopaque, *vxfw.EventContext, index: usize) anyerror!void,
+    opened: *const fn (*anyopaque, *vxfw.EventContext, index: usize) anyerror!void,
 };
 
 /// A tile's ✕: a click on it removes that tile's image from the draft; underlined while the pointer is on it.
 const Remover = struct {
     composer: *const Self = undefined,
-    index: u8 = 0,
+    index: usize = 0,
     label: []const u8 = "",
     style: vaxis.Style = .{},
     hover: vaxis.Style = .{},
@@ -135,7 +135,7 @@ const Remover = struct {
 /// A tile's image as its own surface, so a click on any of its cells opens the viewer at its place.
 const Opener = struct {
     composer: *const Self = undefined,
-    index: u8 = 0,
+    index: usize = 0,
     placement: vaxis.Image.Placement = undefined,
     size: vxfw.Size = .{},
     ground: vaxis.Style = .{},
@@ -226,7 +226,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             if (thumbnail != null) break true;
         } else false;
     const labelled = held and !pictured and height > 2 * rule + 1;
-    const labels: ImageLabels = if (labelled) imageLabels(try ctx.cell_arena.create([image_labels_capacity]u8), self.images, inner) else .{ .text = "", .shown = 0 };
     const image_rows: u16 = if (pictured) thumbnail_rows else @intFromBool(labelled);
     const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
     const text = if (self.draft == .hidden) try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = inner, .height = 0 }) else text_drawn.surface;
@@ -295,37 +294,53 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = window.child(.{ .x_off = @intCast(right_end - title_cells), .height = 1 }).printSegment(.{ .text = title_text, .style = self.legend }, .{ .wrap = .none });
         }
     }
-    if (labelled) _ = window.child(.{ .x_off = side, .y_off = text_row - 1, .height = 1, .width = inner }).printSegment(.{ .text = labels.text, .style = self.quiet }, .{ .wrap = .none });
+    if (labelled) {
+        // Whole labels in paste order, then "+N" after a space for the rest.
+        const whole = labelsShown(self.images, inner);
+        var column: u16 = side;
+        for (0..whole) |index| {
+            const tag = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{index + 1});
+            _ = window.child(.{ .x_off = column, .y_off = text_row - 1, .height = 1, .width = (side + inner) -| column }).printSegment(.{ .text = tag, .style = self.quiet }, .{ .wrap = .none });
+            column += @intCast(tag.len + 1);
+        }
+        if (whole < self.images) {
+            const more = try std.fmt.allocPrint(ctx.arena, "+{d}", .{self.images - whole});
+            _ = window.child(.{ .x_off = column, .y_off = text_row - 1, .height = 1, .width = (side + inner) -| column }).printSegment(.{ .text = more, .style = self.quiet }, .{ .wrap = .none });
+        }
+    }
     // Each tile is its thumbnail fitted inside tile_cols by thumbnail_rows (or its label when it has none), then its ✕
     // beside the top-right corner and two cells of ground; "+N" after the last whole tile counts the images with no room.
-    var controls: [2 * max_images]vxfw.SubSurface = undefined;
+    // Only the first max_tiles images get tiles, so the ✕ arrays and the terminal uploads stay bounded.
+    var controls: [2 * max_tiles]vxfw.SubSurface = undefined;
     var controls_shown: usize = 0;
     if (pictured) {
         const top = text_row - thumbnail_rows;
-        var widths: [max_images]u16 = undefined;
-        for (widths[0..self.images], 0..) |*cols, index| cols.* = tileWidth(self.thumbnailAt(index), ctx.cell_size);
-        const tiles = tilesShown(widths[0..self.images], inner);
+        var widths: [max_tiles]u16 = undefined;
+        const candidates = @min(self.images, max_tiles);
+        for (widths[0..candidates], 0..) |*cols, index| cols.* = tileWidth(self.thumbnailAt(index), index + 1, ctx.cell_size);
+        const tiles = tilesShown(widths[0..candidates], self.images, inner);
         var column: u16 = side;
         for (0..tiles) |index| {
             if (self.thumbnailAt(index)) |image| {
                 const size = fitted(image, ctx.cell_size);
                 const opener = &self.openers[index];
                 opener.composer = self;
-                opener.index = @intCast(index);
+                opener.index = index;
                 opener.placement = .{ .img_id = image.id, .options = .{ .size = .{ .cols = size.width, .rows = size.height } } };
                 opener.size = size;
                 opener.ground = widget_style.of(self.caps, .{});
                 controls[controls_shown] = .{ .origin = .{ .row = top, .col = column }, .surface = try opener.widget().draw(ctx), .z_index = 1 };
                 controls_shown += 1;
             } else {
-                _ = window.child(.{ .x_off = column, .y_off = top + 1, .height = 1, .width = label_len }).printSegment(.{ .text = all_image_labels[index * (label_len + 1) ..][0..label_len], .style = self.quiet }, .{ .wrap = .none });
+                const tag = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{index + 1});
+                _ = window.child(.{ .x_off = column, .y_off = top + 1, .height = 1, .width = widths[index] }).printSegment(.{ .text = tag, .style = self.quiet }, .{ .wrap = .none });
             }
             const cross_column = column + widths[index];
             column = cross_column + tile_gap;
             if (self.on_images == null) continue;
             const remover = &self.removers[index];
             remover.composer = self;
-            remover.index = @intCast(index);
+            remover.index = index;
             remover.label = if (self.ascii) "x" else "✕";
             remover.style = self.quiet;
             remover.hover = Hover.underlined(self.command_style);
@@ -339,7 +354,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     if (self.draft == .shown and self.images == 0 and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
     if (self.caret and self.draft == .shown) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
-    var children: [2 + 2 * max_images]vxfw.SubSurface = undefined;
+    var children: [2 + 2 * max_tiles]vxfw.SubSurface = undefined;
     @memcpy(children[0..controls_shown], controls[0..controls_shown]);
     var count: usize = controls_shown;
     if (panel) |drawn| {
@@ -354,19 +369,23 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
-/// The chat name padded by a space each side; cut with an ellipsis when it cannot fit in `room` cells.
-const ImageLabels = struct { text: []const u8, shown: u8 };
+/// The width of the compact label "[Image N]" for the image numbered `number` (from 1).
+fn labelWidth(number: usize) usize {
+    return std.fmt.count("[Image {d}]", .{number});
+}
 
-/// The composer's image row: one compact label per held image in paste order, as many whole labels as fit in `room` cells,
-/// then "+N" for the rest; `shown` counts the whole labels.
-fn imageLabels(buffer: *[image_labels_capacity]u8, count: u8, room: usize) ImageLabels {
-    std.debug.assert(count != 0 and count <= max_images);
-    var shown = count;
-    while (true) : (shown -= 1) {
-        const labels = all_image_labels[0 .. label_len * shown + shown - 1];
-        const text = if (shown == count) labels else std.fmt.bufPrint(buffer, "{s} +{d}", .{ labels, count - shown }) catch unreachable;
-        if (text.len <= room or shown == 1) return .{ .text = text, .shown = shown };
+/// How many whole labels of the `count` held images fit in `room` cells, with " +N" for the rest when some do not fit; at least one.
+fn labelsShown(count: usize, room: usize) usize {
+    std.debug.assert(count != 0);
+    var shown: usize = 1;
+    var width: usize = 0;
+    for (1..count + 1) |number| {
+        width += labelWidth(number) + @intFromBool(number > 1);
+        if (width > room) break;
+        const total = if (number == count) width else width + std.fmt.count(" +{d}", .{count - number});
+        if (total <= room) shown = number;
     }
+    return shown;
 }
 
 /// The thumbnail of the image at `index`, null when it has none yet.
@@ -381,19 +400,20 @@ const tile_cols: u16 = 16;
 /// Columns after a tile's image: its ✕ and two cells of ground.
 const tile_gap: u16 = 3;
 
-/// The columns a tile's image takes: the fitted thumbnail, or its label when it has none.
-fn tileWidth(thumbnail: ?vaxis.Image, cell: vxfw.Size) u16 {
-    const image = thumbnail orelse return label_len;
+/// The columns a tile's image takes: the fitted thumbnail, or the label of image `number` when it has none.
+fn tileWidth(thumbnail: ?vaxis.Image, number: usize, cell: vxfw.Size) u16 {
+    const image = thumbnail orelse return @intCast(labelWidth(number));
     return fitted(image, cell).width;
 }
 
-/// How many whole tiles fit in `room` cells, leaving room for "+N" when some do not fit; at least one.
-fn tilesShown(widths: []const u16, room: usize) u8 {
-    var shown: u8 = @intCast(widths.len);
+/// How many whole tiles fit in `room` cells, leaving room for "+N" when some of the `total` held images do not fit; at least one.
+/// `widths` are the first tiles in paste order, so it is no longer than `total`.
+fn tilesShown(widths: []const u16, total: usize, room: usize) usize {
+    var shown = widths.len;
     while (shown > 1) : (shown -= 1) {
         var used: usize = 0;
         for (widths[0..shown]) |cols| used += cols + tile_gap;
-        const needed = if (shown == widths.len) used - (tile_gap - 1) else used + std.fmt.count("+{d}", .{widths.len - shown});
+        const needed = if (shown == total) used - (tile_gap - 1) else used + std.fmt.count("+{d}", .{total - shown});
         if (needed <= room) break;
     }
     return shown;
@@ -404,14 +424,8 @@ fn fitted(image: vaxis.Image, cell: vxfw.Size) vxfw.Size {
     return @import("image_viewer.zig").fitted(image, cell, .{ .width = tile_cols, .height = thumbnail_rows });
 }
 
-const max_images = @import("SessionInput.zig").max_images;
-const label_len = "[Image 1]".len;
-const all_image_labels = blk: {
-    var text: []const u8 = "";
-    for (1..max_images + 1) |number| text = text ++ (if (number == 1) "" else " ") ++ std.fmt.comptimePrint("[Image {d}]", .{number});
-    break :blk text;
-};
-const image_labels_capacity = all_image_labels.len + std.fmt.count(" +{d}", .{max_images});
+/// The most images that get a tile or a ✕ (and a terminal thumbnail); the rest show as labels or in "+N".
+const max_tiles = @import("composer_thumbnails.zig").max_tiles;
 
 fn titleText(arena: std.mem.Allocator, title: []const u8, room: usize, method: vaxis.gwidth.Method) std.mem.Allocator.Error![]const u8 {
     const padded = try std.fmt.allocPrint(arena, " {s} ", .{title});
@@ -948,7 +962,7 @@ test "composer tiles replace the labels with a thumbnail or label and a ✕ each
     };
     var ignored: u8 = 0;
     const ignore = struct {
-        fn act(_: *anyopaque, _: *vxfw.EventContext, _: u8) !void {}
+        fn act(_: *anyopaque, _: *vxfw.EventContext, _: usize) !void {}
     }.act;
     const actions: ImageActions = .{ .userdata = &ignored, .removed = ignore, .opened = ignore };
     for (cases) |case| {
@@ -998,13 +1012,13 @@ test "clicking a tile's image opens it and its ✕ removes it; without actions t
     var bytes: [8]u8 = undefined;
     var editor: Editor = .init(&bytes);
     const Clicked = struct {
-        removed: ?u8 = null,
-        opened: ?u8 = null,
-        fn remove(raw: *anyopaque, _: *vxfw.EventContext, index: u8) !void {
+        removed: ?usize = null,
+        opened: ?usize = null,
+        fn remove(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.removed = index;
         }
-        fn open(raw: *anyopaque, _: *vxfw.EventContext, index: u8) !void {
+        fn open(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.opened = index;
         }
@@ -1031,8 +1045,8 @@ test "clicking a tile's image opens it and its ✕ removes it; without actions t
     try std.testing.expectEqual(4, surface.children.len);
     try std.testing.expectEqualStrings("x", surface.children[3].surface.readCell(0, 0).char.grapheme);
     try Click.on(&ctx, surface.children[3].surface.widget);
-    try std.testing.expectEqual(@as(?u8, 1), clicked.removed);
-    try std.testing.expectEqual(@as(?u8, null), clicked.opened);
+    try std.testing.expectEqual(@as(?usize, 1), clicked.removed);
+    try std.testing.expectEqual(@as(?usize, null), clicked.opened);
     try Click.on(&ctx, surface.children[2].surface.widget);
-    try std.testing.expectEqual(@as(?u8, 1), clicked.opened);
+    try std.testing.expectEqual(@as(?usize, 1), clicked.opened);
 }

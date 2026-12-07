@@ -367,7 +367,7 @@ pub const ending_stop_sql = "EXISTS(SELECT 1 FROM session_stop st WHERE st.selec
 const owed_ending = rsql.Read(.{
     .sql = "SELECT e.source_id AS turn_id,t.session_ref,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.byte_length,c.digest," ++ ending_stop_sql ++ " " ++
         "FROM session_forward e @index(session_forward_message) JOIN turn t ON t.turn_id=e.source_id JOIN session child ON child.session_ref=t.session_ref " ++
-        "LEFT JOIN content c ON c.content_id=t.outcome_content_id " ++
+        content_domain.Field.join("c", "t.outcome_content_id") ++
         "WHERE e.message_delivered=0 AND " ++ session_link.forwardPresent("e") ++ " ORDER BY e.source_id LIMIT 1",
     .Args = struct {},
     .Row = struct {
@@ -468,7 +468,10 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
             .child = owed.session_ref,
             .parent = owed.parent,
             .ending = outcome.ending(owed.stopped),
-            .answer = if (outcome == .completed) .{ .length = owed.byte_length orelse return error.CorruptStore, .digest = owed.digest orelse return error.CorruptStore } else null,
+            .answer = switch (try outcome.answer(owed.byte_length, owed.digest)) {
+                .present => |found| .{ .length = found.length, .digest = found.digest },
+                .none, .unavailable => null,
+            },
             .quiet = owed.quiet,
         } };
     }
@@ -552,7 +555,9 @@ pub const ActionExecutionInput = struct {
             name: Bounded(tool_name.max_bytes),
             remote_name: Bounded(tool_name.max_bytes),
             server: Bounded(tool_defs.max_server_bytes),
-            input_schema: ContentReference,
+            /// The tool's input schema; null when a database team deleted it (#2371), and the call carries
+            /// `tool_record.unavailable(.mcp, .input_schema)`, the stand-in the offer showed.
+            input_schema: ?ContentReference,
             /// The Session's app metadata at the calling Operation's settings revision (#1654); null when none is set
             /// or a database team deleted its content.
             metadata: ?ContentReference,
@@ -1268,7 +1273,7 @@ pub const AdmitSelected = struct {
     }
 };
 const mcp_input = rsql.Read(.{
-    .sql = "SELECT item.session_position AS position,action.session_ref AS session,action.sender_handle,@payload(name) AS name,tool.remote_name,tool.server,schema_content.digest,schema_content.byte_length AS length,action.attempt_timeout_ms AS timeout_ms," ++
+    .sql = "SELECT item.session_position AS position,action.session_ref AS session,action.sender_handle,@payload(name) AS name,tool.remote_name,tool.server," ++ content_domain.Field.textColumns("input_schema", "tool.input_schema_content_id") ++ ",action.attempt_timeout_ms AS timeout_ms," ++
         "EXISTS(SELECT 1 FROM tool_set_member bash_member JOIN tool_record bash_tool ON bash_tool.tool_record_id=bash_member.tool_record_id " ++
         "WHERE bash_member.tool_set_id=operation.tool_set_id AND bash_tool.name='bash') AS bash_offered," ++
         "(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=action.session_ref AND m.revision<=operation.settings_revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id FROM action_operation action " ++
@@ -1277,12 +1282,12 @@ const mcp_input = rsql.Read(.{
         "JOIN content name ON name.content_id=tool_call.name_content_id " ++
         "JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id AND @bytes(tool.name)=@payload(name) AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp) ++ " " ++
-        "JOIN content schema_content ON schema_content.content_id=tool.input_schema_content_id " ++
+        content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
         "LEFT JOIN model_output_item item ON item.operation_id=tool_call.operation_id AND item.item_ordinal=tool_call.item_ordinal " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
         " AND action.resolution_code IS NULL AND " ++ mcpCallSql("action", "operation"),
     .Args = struct { action_id: u64, parent_operation_id: u64, turn_id: u64 },
-    .Row = struct { position: ?rsql.Positive, session: *Bounded(session_id.max_reference_bytes), sender_handle: *Bounded(32), name: *Bounded(tool_name.max_bytes), remote_name: *Bounded(tool_name.max_bytes), server: *Bounded(tool_defs.max_server_bytes), digest: [32]u8, length: u64, timeout_ms: rsql.Positive, bash_offered: bool, metadata_id: ?rsql.Positive },
+    .Row = struct { position: ?rsql.Positive, session: *Bounded(session_id.max_reference_bytes), sender_handle: *Bounded(32), name: *Bounded(tool_name.max_bytes), remote_name: *Bounded(tool_name.max_bytes), server: *Bounded(tool_defs.max_server_bytes), input_schema_ref: rsql.Positive, input_schema_length: ?u64, input_schema_digest: ?[32]u8, input_schema_private: ?bool, timeout_ms: rsql.Positive, bash_offered: bool, metadata_id: ?rsql.Positive },
     .cardinality = .optional,
 });
 test "MCP execution input uses each engine's tool-name content layout" {
@@ -1303,14 +1308,17 @@ const session_parent = rsql.Read(.{
 });
 pub fn readMcpExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
     out.binding = binding;
-    out.runner = .{ .mcp = .{ .bash_offered = false, .parent = null, .root = .{ .len = 0 }, .name = .{ .len = 0 }, .remote_name = .{ .len = 0 }, .server = .{ .len = 0 }, .input_schema = .{ .length = 0, .digest = @splat(0) }, .metadata = null } };
+    out.runner = .{ .mcp = .{ .bash_offered = false, .parent = null, .root = .{ .len = 0 }, .name = .{ .len = 0 }, .remote_name = .{ .len = 0 }, .server = .{ .len = 0 }, .input_schema = null, .metadata = null } };
     const specific = &out.runner.mcp;
-    var row: mcp_input.Row = .{ .position = null, .session = &out.session, .sender_handle = &out.sender_handle, .name = &specific.name, .remote_name = &specific.remote_name, .server = &specific.server, .digest = undefined, .length = undefined, .timeout_ms = undefined, .bash_offered = undefined, .metadata_id = null };
+    var row: mcp_input.Row = .{ .position = null, .session = &out.session, .sender_handle = &out.sender_handle, .name = &specific.name, .remote_name = &specific.remote_name, .server = &specific.server, .input_schema_ref = undefined, .input_schema_length = null, .input_schema_digest = null, .input_schema_private = null, .timeout_ms = undefined, .bash_offered = undefined, .metadata_id = null };
     var found: store_access.Found = undefined;
     a.readInto(mcp_input, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }, &row, &found);
     try a.run();
     if (!found.get()) return error.StaleActionAttemptBinding;
-    specific.input_schema = .{ .length = row.length, .digest = row.digest };
+    specific.input_schema = switch (try content_domain.Field.of(&row, "input_schema")) {
+        .present => |schema| if (schema.metadata.private) return error.CorruptStore else .{ .length = schema.metadata.byte_length, .digest = schema.metadata.digest },
+        .unavailable => null,
+    };
     specific.bash_offered = row.bash_offered;
     if (row.metadata_id) |id| {
         var metadata: content_domain.content_field.Result = null;

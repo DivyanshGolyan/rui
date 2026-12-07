@@ -1654,7 +1654,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try meter.stop(.readHostToolSetRecords);
     var text: [tool_defs.bash_record.description.len]u8 = undefined;
     meter.start();
-    try storage.readHostToolSetText(rows[0].description_id.get(), &text);
+    try storage.readHostToolSetText(rows[0].description_ref.get(), &text);
     try meter.stop(.readHostToolSetText);
     try std.testing.expectEqualStrings(tool_defs.bash_record.description, &text);
     try plainTurn(&storage, &tmp, &meter, &replies);
@@ -1753,7 +1753,7 @@ fn compoundTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, r
     const session = try replies.keep(configureTestSession(storage, "budget-compound"));
     try store_testing.submitTestMessageParts(storage, tmp, "budget-compound-message", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
     const observed = try replies.keep(store_testing.observeCommandForTesting(storage, "budget-compound-message"));
-    const owner = observed.kind.message.?.content.parts.owner;
+    const owner = observed.kind.message.?.content.value.parts.owner;
     const PressureRead = @import("domain/model_admission.zig").PartsPressure.Read;
     const pressure_map = try @import("../os/pages.zig").Mapped(PressureRead).map();
     defer pressure_map.unmap();
@@ -2011,8 +2011,28 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     meter.start();
     const begun = try replies.keep(storage.beginHistoryImport(imported.accepted.session.slice(), source, 1, .{}));
     try meter.stop(.beginHistoryImport);
+    const step: @import("domain/history_import.zig").Step = .{ .import_id = begun.begun.import_id, .ordinal = 0 };
+    var step_key: [@import("domain/history_import.zig").Step.max_key_bytes]u8 = undefined;
+    const item_file = try tmp.dir.createFile(std.testing.io, "budget-import-item", .{ .read = true });
+    try item_file.writeStreamingAll(std.testing.io, "imported");
+    try item_file.sync(std.testing.io);
+    var item = try store_testing.completeMessage(step.key(&step_key), imported.accepted.session.slice(), item_file, "imported");
+    defer item.removeTemporaryContent(std.testing.io) catch unreachable;
     meter.start();
-    _ = try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 0, .{}));
+    try std.testing.expect(replies.keep(storage.appendImportedMessage(&item, step, .{})) == .accepted);
+    try meter.stop(.appendImportedMessage);
+    const imported_record: @import("../tool_record.zig").Record = .{ .name = "read_file", .owner = .imported };
+    const imported_set: @import("../tool_record.zig").HostToolSet = .{ .records = &.{imported_record}, .digests = &.{@import("../tool_record.zig").recordDigest(&imported_record)} };
+    // The common path: an item names tools an earlier item already saved.
+    _ = try @import("opening.zig").saveImportedToolSet(&storage, &imported_set);
+    meter.start();
+    const imported_tools = try @import("opening.zig").saveImportedToolSet(&storage, &imported_set);
+    try meter.stop(.saveImportedToolSet);
+    meter.start();
+    _ = try replies.keep(storage.openImportedOperation(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 1 }, imported_tools, .{}));
+    try meter.stop(.openImportedOperation);
+    meter.start();
+    _ = try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 1, .{}));
     try meter.stop(.sealHistoryImport);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);

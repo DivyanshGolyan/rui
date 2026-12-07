@@ -695,7 +695,7 @@ fn digestArgs(comptime S: type, comptime width: usize, digests: *[width][32]u8, 
 
 fn ContentBatch(comptime width: usize) type {
     return rsql.Read(.{
-        .sql = "SELECT content_id,digest,byte_length,private FROM content WHERE digest IN (" ++ parameters(1, width) ++ ")",
+        .sql = content_domain.byDigestsSql(parameters(1, width)),
         .Args = DigestArgs(&.{}, width),
         .Row = LookupRow,
         .cardinality = .each,
@@ -715,7 +715,7 @@ fn DuplicateItems(comptime width: usize) type {
 
 fn DuplicateCalls(comptime width: usize) type {
     return rsql.Read(.{
-        .sql = "SELECT c.digest FROM model_tool_call t JOIN content c ON c.content_id=t.call_id_content_id " ++
+        .sql = "SELECT c.digest FROM model_tool_call t " ++ content_domain.Field.join("c", "t.call_id_content_id") ++
             "WHERE t.operation_id=?1 AND c.private=0 AND c.digest IN (" ++ parameters(2, width) ++ ")",
         .Args = DigestArgs(&.{"operation_id"}, width),
         .Row = DuplicateRow,

@@ -473,6 +473,7 @@ pub const Replies = struct {
             error.ResultNotFound => return refuse(fd, 409, .result_unavailable, "result_not_found"),
             error.ResultNotReady => return refuse(fd, 409, .result_unavailable, "result_not_ready"),
             error.ResultFailed => return refuse(fd, 409, .result_unavailable, "result_failed"),
+            error.ResultDeleted => return refuse(fd, 409, .result_unavailable, "result_deleted"),
             else => return Replies.refuseRead(self, fd, "result observation", err),
         };
         const location = self.store.openContent(reference) catch |err| return Replies.refuseRead(self, fd, "result content read", err);
@@ -766,7 +767,7 @@ const SessionListExport = struct {
 
 /// A model call's offered tools as one JSON list, in offer order: `[{"name","server","description","input_schema"}]`, with
 /// `server` null for a tool no MCP server owns and `input_schema` the schema's own JSON, or null for a provider tool,
-/// which has none.
+/// which has none. A description or schema a database team deleted (#2371) reads `{"type":"unavailable"}`.
 const ToolSetExport = struct {
     replies: *Replies,
     digest: [32]u8,
@@ -777,25 +778,26 @@ const ToolSetExport = struct {
         var line: std.Io.Writer.Allocating = .init(self.replies.allocator);
         defer line.deinit();
         try storage.append("[");
-        for (saved.records, 0..) |*record, index| {
+        for (saved.records, saved.unavailable, 0..) |*record, unavailable, index| {
             line.clearRetainingCapacity();
             if (index != 0) try line.writer.writeByte(',');
-            try writeToolDefinition(&line.writer, record);
+            try writeToolDefinition(&line.writer, record, unavailable);
             try storage.append(line.written());
         }
         try storage.append("]");
     }
 };
 
-fn writeToolDefinition(out: *std.Io.Writer, record: *const @import("tool_record.zig").Record) !void {
+fn writeToolDefinition(out: *std.Io.Writer, record: *const @import("tool_record.zig").Record, unavailable: store_module.SavedHostToolSet.Unavailable) !void {
+    const unavailable_json = protocol.AvailableContentJson.unavailable_shape[0];
     try out.writeAll("{\"name\":");
     try std.json.Stringify.value(record.name, .{}, out);
     try out.writeAll(",\"server\":");
     try std.json.Stringify.value(if (record.server.len == 0) null else record.server, .{}, out);
     try out.writeAll(",\"description\":");
-    try std.json.Stringify.value(record.description, .{}, out);
+    if (unavailable.description) try out.writeAll(unavailable_json) else try std.json.Stringify.value(record.description, .{}, out);
     try out.writeAll(",\"input_schema\":");
-    try out.writeAll(if (record.input_schema.len == 0) "null" else record.input_schema);
+    try out.writeAll(if (unavailable.input_schema) unavailable_json else if (record.input_schema.len == 0) "null" else record.input_schema);
     try out.writeByte('}');
 }
 
@@ -809,12 +811,15 @@ test "a tool definition is JSON for a built-in, an MCP tool and a provider tool 
     defer out.deinit();
     for (&records) |*record| {
         out.clearRetainingCapacity();
-        try writeToolDefinition(&out.writer, record);
+        try writeToolDefinition(&out.writer, record, .{});
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
         defer parsed.deinit();
         try std.testing.expectEqualStrings(record.name, parsed.value.object.get("name").?.string);
     }
     try std.testing.expectEqualStrings("{\"name\":\"docs_search\",\"server\":\"docs\",\"description\":\"Search \\\"docs\\\"\",\"input_schema\":{\"type\":\"object\"}}", out.written());
+    out.clearRetainingCapacity();
+    try writeToolDefinition(&out.writer, &records[1], .{ .description = true, .input_schema = true });
+    try std.testing.expectEqualStrings("{\"name\":\"docs_search\",\"server\":\"docs\",\"description\":{\"type\":\"unavailable\"},\"input_schema\":{\"type\":\"unavailable\"}}", out.written());
 }
 
 const PublicPartsExport = struct {
@@ -1692,7 +1697,7 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     try std.testing.expectEqualDeep(@import("content_value.zig").Owner{ .message = result.accepted.admission_id }, content.parts.owner);
     var observed: store_module.Observed = undefined;
     try storage.observeCommand(command.key.slice(), null, &observed);
-    try std.testing.expectEqualDeep(content, observed.full.observation.kind.message.?.content);
+    try std.testing.expectEqualDeep(@import("content_value.zig").Available{ .value = content }, observed.full.observation.kind.message.?.content);
 }
 
 pub const MutationWitness = struct {
