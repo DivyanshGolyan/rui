@@ -296,12 +296,13 @@ pub fn addImage(self: *Self, attachment: Image) error{TooManyImages}!void {
     self.changed();
 }
 
-/// Removes the most recently added image, if any.
-pub fn dropLastImage(self: *Self) void {
+/// Removes the image at `index` in paste order, if the draft holds one there; later images move up.
+pub fn dropImage(self: *Self, index: usize) void {
     const held = &self.attachments[self.active];
-    if (held.len == 0) return;
+    if (index >= held.len) return;
+    held.items[index].deinit();
+    std.mem.copyForwards(Image, held.items[index .. held.len - 1], held.items[index + 1 .. held.len]);
     held.len -= 1;
-    held.items[held.len].deinit();
     self.changed();
 }
 
@@ -339,6 +340,29 @@ test "held image bytes count the typed draft's images and a submitted Message's"
     try std.testing.expectEqual((max_images + 1) * png.len, self.heldImageBytes());
     try self.release(ticket);
     try std.testing.expectEqual(png.len, self.heldImageBytes());
+}
+
+test "dropping an image by its place keeps the others in paste order and ignores a place past the end" {
+    const self = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(self);
+    self.init();
+    defer self.deinit();
+    const image = try Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    var pasted: [3][*]const u8 = undefined;
+    for (&pasted) |*at| {
+        const copy = try image.clone();
+        at.* = copy.bytes.ptr;
+        try self.addImage(copy);
+    }
+    self.dropImage(3);
+    try std.testing.expectEqual(3, self.images().len);
+    self.dropImage(1);
+    try std.testing.expectEqual(2, self.images().len);
+    try std.testing.expectEqual(pasted[0], self.images()[0].bytes.ptr);
+    try std.testing.expectEqual(pasted[2], self.images()[1].bytes.ptr);
+    self.dropImage(1);
+    self.dropImage(0);
+    try std.testing.expectEqual(0, self.images().len);
 }
 
 pub fn deinit(self: *Self) void {

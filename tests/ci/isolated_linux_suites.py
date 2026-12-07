@@ -34,9 +34,16 @@ def init(environment, *command):
         raise ValueError('isolated fixture init needs a private PID namespace and the runner UID')
     env = json.loads(Path(environment).read_text())
     Path(environment).unlink()
-    child = subprocess.Popen(command, env=env, start_new_session=True)
+    # PID 1 drops any signal it has no handler for, so the handlers exist
+    # before the child does; a signal that arrives before the child is known
+    # waits in `early` and is forwarded once it is.
+    child = None
+    early = []
 
     def forward(signum, _frame):
+        if child is None:
+            early.append(signum)
+            return
         try:
             os.killpg(child.pid, signum)
         except ProcessLookupError:
@@ -44,6 +51,9 @@ def init(environment, *command):
 
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, forward)
+    child = subprocess.Popen(command, env=env, start_new_session=True)
+    for signum in early:
+        forward(signum, None)
     # Several process fixtures verify that a terminated process group actually
     # disappears. Reap orphaned children while the named fixture runs.
     while True:
