@@ -1474,7 +1474,7 @@ fn dropReadAhead(view: *RequestPage) void {
 const declared_members_from = "tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id";
 
 fn declared_members_where(comptime set: []const u8, comptime position: []const u8, comptime anchor: []const u8) []const u8 {
-    return "member.tool_set_id=" ++ set ++ " AND tool.owner!='provider' AND member.tool_record_id NOT IN (" ++
+    return "member.tool_set_id=" ++ set ++ " AND tool.owner NOT IN ('provider','imported') AND member.tool_record_id NOT IN (" ++
         "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce((" ++
         "SELECT previous.tool_set_id FROM model_operation previous " ++
         "WHERE previous.session_ref=current.session_ref AND previous.admission_position<" ++ position ++

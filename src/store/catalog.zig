@@ -208,7 +208,7 @@ pub const tables = blk: {
                 .{ .name = "tool_record_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "name", .type = .{ .text = .{ .min = 1, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
                 .{ .name = "remote_name", .type = .{ .text = .{ .min = 0, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
-                .{ .name = "owner", .type = .{ .tag = &.{ "rui", "provider", "mcp", "app" } } },
+                .{ .name = "owner", .type = .{ .tag = &.{ "rui", "provider", "mcp", "app", "imported" } } },
                 .{
                     .name = "server",
                     .type = .{ .text = .{ .min = 0, .max = tool_defs.max_server_bytes } },
@@ -606,6 +606,20 @@ pub const tables = blk: {
             .primary_key = &.{"import_id"},
             .uniques = &.{ &.{"session_ref"}, &.{ "source_system", "source_id" } },
             .foreign_keys = &.{references("session_ref", "session", session_reference)},
+        },
+        // Each Turn an import wrote names its import; every other Turn has no row.
+        .{
+            .name = "history_import_turn",
+            .columns = &.{
+                .{ .name = "turn_id", .type = .int },
+                .{ .name = "import_id", .type = .int },
+            },
+            .primary_key = &.{"turn_id"},
+            .foreign_keys = &.{
+                references("turn_id", "turn", &.{"turn_id"}),
+                references("import_id", "history_import", &.{"import_id"}),
+            },
+            .without_rowid = true,
         },
         .{
             .name = "session_compaction_choice",

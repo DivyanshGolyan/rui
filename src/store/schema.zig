@@ -10,7 +10,7 @@ const c = sqlite.c;
 const corpus = @import("corpus_schema.zig");
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 109;
+pub const schema_version: u32 = 110;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -82,6 +82,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 107, .digest = 0x8d90591c001a2806 },
     .{ .schema_version = 108, .digest = 0xa93a962fd6f2c6ba },
     .{ .schema_version = 109, .digest = 0x5f4f0399a629e0e0 },
+    .{ .schema_version = 110, .digest = 0xc88538b97ef8a5ed },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1628,6 +1629,21 @@ pub const migrations = [_]Migration{
         },
         .mysql = &.{
             "CREATE TABLE history_import(\n import_id BIGINT NOT NULL,\n session_ref VARCHAR(6) NOT NULL,\n source_system VARCHAR(64) NOT NULL,\n source_version TEXT NOT NULL,\n source_id VARCHAR(256) NOT NULL,\n transcript_version BIGINT NOT NULL,\n next_ordinal BIGINT NOT NULL,\n lost_calls BIGINT NOT NULL,\n dropped_reasoning BIGINT NOT NULL,\n begun_at BIGINT NOT NULL,\n sealed_at BIGINT,\n PRIMARY KEY(import_id),\n UNIQUE(session_ref),\n UNIQUE(source_system,source_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        },
+    },
+    // An imported call keeps the tool its source named under the imported owner. SQLite keeps exact table SQL, so a strict
+    // Store rebuilds tool_record to take the wider owner CHECK; a plain one copies it unchanged. MySQL Stores are plain.
+    .{
+        .from = 109,
+        .sqlite = &.{
+            "ALTER TABLE tool_record RENAME TO tool_record_before_110",
+            "CREATE TABLE tool_record(\n tool_record_id INTEGER PRIMARY KEY NOT NULL,\n name TEXT NOT NULL,\n remote_name TEXT NOT NULL,\n owner TEXT NOT NULL,\n server TEXT NOT NULL,\n replay TEXT NOT NULL,\n restart_limit INTEGER NOT NULL,\n wait_ms INTEGER NOT NULL,\n description_content_id INTEGER NOT NULL,\n input_schema_content_id INTEGER NOT NULL,\n UNIQUE(name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id)\n) STRICT",
+            "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) SELECT tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record_before_110",
+            "DROP TABLE tool_record_before_110",
+            "CREATE TABLE history_import_turn(\n turn_id INTEGER PRIMARY KEY NOT NULL,\n import_id INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
+        },
+        .mysql = &.{
+            "CREATE TABLE history_import_turn(\n turn_id BIGINT NOT NULL,\n import_id BIGINT NOT NULL,\n PRIMARY KEY(turn_id),\n KEY(import_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
 };
@@ -3916,11 +3932,36 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         const database = raw.?;
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the tables later steps create and the format number.
-        try sqlite.exec(database, "DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, "DROP TABLE history_import_turn;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
         try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
+    }
+}
+
+test "schema 110 migration keeps every tool record and lets a strict SQLite Store hold an imported one" {
+    inline for (.{ Form.strict, Form.plain }) |form| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [store_path.max_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+        var path_buffer: [store_path.max_bytes + 32]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/format.sqlite3", .{root}, 0);
+        var raw: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(raw);
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
+        const database = raw.?;
+        try bootstrapIn(database, root, form);
+        try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
+            "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
+            "DROP TABLE history_import_turn;PRAGMA user_version=109;UPDATE store_meta SET meta_value='109' WHERE meta_key='format'");
+        try openExisting(std.testing.io, database, root, null, null);
+        try validateObjects(database, form, true);
+        try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000"));
+        try sqlite.exec(database, "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(8,'deploy','','imported','','',0,0,1,1)");
+        const unknown_owner = sqlite.exec(database, "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(9,'deploy','','elsewhere','','',0,0,1,1)");
+        if (form == .strict) try std.testing.expectError(error.SqliteExecFailed, unknown_owner) else try unknown_owner;
     }
 }
 

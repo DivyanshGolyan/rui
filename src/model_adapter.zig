@@ -1182,6 +1182,8 @@ pub const Preparation = struct {
                             return self.loadItemHeader(.tool, 0b111);
                         },
                         .provider => return self.loadProviderTool(),
+                        // The declared-tools read excludes imported records: history names them, no request offers them.
+                        .imported => return error.CorruptStore,
                     }
                 }
                 self.state.stage = .text_format;
