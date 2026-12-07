@@ -55,6 +55,8 @@ export interface AgentSpec {
 	effort?: Schemas["AgentSpec"]["effort"];
 	/** Compact the conversation at this many tokens. `null` requests the Host default. */
 	compactAt?: number | null;
+	/** Compact by asking the model for a summary under these instructions; `null` compacts the provider's way. */
+	compactionInstructions?: string | null;
 	/** Soft creation preferences, used when no stronger setting applies. */
 	preferences?: { reasoningEffort?: NonNullable<Schemas["AgentSpec"]["effort"]>; permissionMode?: "ask" | "bypass" };
 	/** A name shown in lists. `null` clears it. */
@@ -81,7 +83,7 @@ export type SessionCreate = CreationSettings & (
 );
 
 /** The settings `update` may change: everything but the ones fixed at creation. */
-export type SessionUpdate = Partial<Pick<SessionSpec, "model" | "instructions" | "outputSchema" | "tools" | "permissionMode" | "effort" | "compactAt" | "label" | "loadedTools" | "outputReservation" | "appTools">>;
+export type SessionUpdate = Partial<Pick<SessionSpec, "model" | "instructions" | "outputSchema" | "tools" | "permissionMode" | "effort" | "compactAt" | "label" | "loadedTools" | "outputReservation" | "appTools" | "compactionInstructions">>;
 
 export interface WriteOptions {
 	/** Optional caller-supplied key for replay. Takes precedence over `idempotencyKey`. */
@@ -195,6 +197,7 @@ export function agentSpec(spec: Partial<SessionSpec>): Schemas["Configuration"] 
 		...(spec.permissionMode === undefined ? {} : { permissionMode: spec.permissionMode }),
 		...(spec.outputSchema === undefined ? {} : { outputSchema: spec.outputSchema }),
 		...(spec.compactAt === undefined ? {} : { compactAt: spec.compactAt }),
+		...(spec.compactionInstructions === undefined ? {} : { compactionInstructions: spec.compactionInstructions }),
 		...(spec.outputReservation === undefined ? {} : { outputReservation: spec.outputReservation }),
 		...(spec.effort === undefined ? {} : { effort: spec.effort }),
 		...(spec.label === undefined ? {} : { label: spec.label }),

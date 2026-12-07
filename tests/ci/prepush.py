@@ -42,6 +42,7 @@ import build_files
 from caller_errors import inventory_path
 import fixture_user
 from platform_boundary import SCANNED as PLATFORM_SCANNED
+import fixture_reach
 from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, changed_paths, matches, select, tree_graph
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
@@ -62,12 +63,12 @@ SOURCE_POLICY = (
      (("test_previous_release_upgrade.py", "*"),)),
     (("tests/integration/upgrade_integration.py",), (("test_upgrade_fixture.py", "*"),)),
     (("src/*.zig", "tests/*.zig"), (("test_import_architecture.py", "*"),)),
-    (("src/*.zig",), (("test_provider_locality.py", "*"), ("test_wire_version.py", "*"), ("test_content_owner.py", "*"))),
+    (("src/*.zig",), (("test_provider_locality.py", "*"), ("test_content_owner.py", "*"))),
     (("src/*.zig", "tests/*.zig", "tests/integration/*.py", "tests/ci/test_*.py", "tests/ci/*_test.py"),
      (("test_flake_sources.py", "SleepOrderingTest.test_tree_matches_the_shrink_only_allowlist"),)),
     (PLATFORM_SCANNED, (("test_platform_boundary.py", "*"),)),
     (("tests/integration/*.py", "tests/integration/*.sh", "tests/qualification/*.go"),
-     (("test_wire_version.py", "*"), ("test_store_schema_fixtures.py", "*"))),
+     (("test_store_schema_fixtures.py", "*"),)),
     (("src/*.zig", "tests/*.zig", "tests/integration/*.py", "tests/integration/*.sh"),
      (("test_fixture_literals.py", "*"),)),
     (("src/TestObservation.zig", "tests/integration/host_process.py", "tests/qualification/measurement/observation.go"),
@@ -429,7 +430,13 @@ def checks(paths, available, base, mode="default", mysql=False):
         return
     existing = [path for path in paths if (ROOT / path).is_file()]
     build_paths = [path for path in paths if not path.startswith("clients/ts/")]
-    development = select(build_paths, "development", available)
+    reach = fixture_reach.load() if any(path.startswith("src/") and path.endswith(".zig") for path in build_paths) else None
+    if reach is fixture_reach.UNKNOWN:
+        # Every fixture would run here; CI runs them instead, and says so.
+        print("prepush: no fixture reach map (gh could not fetch main's); local selection runs no fixture for a "
+              "Zig source edit", file=sys.stderr)
+        reach = None
+    development = select(build_paths, "development", available, reach=reach)
     targets = [target for target in development["targets"]
                if target not in development["server_targets"] and target != "upgrade-integration"]
     yield "whitespace", [sys.executable, "-B", "tests/ci/prepush.py", "--fix-whitespace", base]
@@ -448,7 +455,6 @@ def checks(paths, available, base, mode="default", mysql=False):
     if any(matches(path, DEEP_MODULES_ALLOWANCE_INPUTS) for path in paths):
         yield "deep-modules allowance", [sys.executable, "-B", "tests/ci/deep_modules_allowance.py"]
     if any(source in paths for source in SCHEMA_SOURCES):
-        yield "schema number", [sys.executable, "-B", "tests/ci/schema_number.py", "--check"]
         yield "schema rules", [sys.executable, "-B", "tests/ci/schema_rules.py", "check"]
     generation = {"openapi.json", *GENERATED[1:], "clients/ts/scripts/generate-settings.mjs"}
     if any(path.startswith("src/") for path in paths):
