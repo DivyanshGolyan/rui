@@ -191,6 +191,7 @@ test "INS-14 entry text prints every fact of every Activity row" {
                 .presentation => " code=",
                 .hosted => " action.kind=",
                 .report => " report=",
+                .tool_set => std.fmt.bufPrint(&needle, " {s}.count=", .{name}) catch unreachable,
                 else => std.fmt.bufPrint(&needle, " {s}=", .{name}) catch unreachable,
             };
             if (std.mem.indexOf(u8, text, expected) == null) {

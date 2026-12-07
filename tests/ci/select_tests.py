@@ -25,7 +25,7 @@ from import_architecture import scoped_imports
 from platform_boundary import mac_path
 from qualification import RESOURCES
 from strict_paths import strict
-from release_numbers import SCHEMA as STORE_SCHEMA, SCHEMA_SOURCES, digest_rows, migration_steps, schema_version, touches_mysql_migration
+from release_numbers import STEPS_OWNER, SCHEMA_SOURCES, code_changed, touches_mysql_migration
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,6 +52,8 @@ MODULES = {
     "openapi.json": "openapi.json", "rejections.ts": "clients/ts/src/rejections.ts",
     "host-environment.ts": "clients/ts/src/host-environment.ts", "turn-endings.ts": "clients/ts/src/turn-endings.ts",
     "transport_environment": "src/tls_client/environment.zig",
+    # The wire identity is the hash of openapi.json (build/product.zig addWireIdentity).
+    "wire_identity": "openapi.json",
 }
 PACKAGES = {"std", "builtin", "vaxis", "terminal_width", "terminal_unicode", "h2_c", "openssl_c", "posix",
             "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition"}
@@ -67,97 +69,58 @@ UNIT_ROOTS = {
 }
 
 I = "tests/integration/"
-BASH = ("src/bash.zig", "src/BashLifecycle.zig", "src/deadline.zig")
-MODEL = ("src/provider.zig", "src/transport_policy.zig", "src/output_decode.zig", "src/history_memo.zig",
-         "src/model_capability.zig", "src/failed_responses.zig")
 DISPATCH_RETENTION_INPUTS = ("src/retry_policy.zig", "src/failed_responses.zig", I + "model_fixture.py", I + "dispatch_integration.py")
-CREDENTIALS = ("src/codex_credential_policy.zig", "src/codex_token_wire.zig")
 UPGRADE = "src/[Uu]pgrade*.zig"
 FIXTURES = {
-    "admission-integration": ((I + "admission_integration.sh",), (), (CALLER, HOST)),
+    # (scripts, executables, owners). What a fixture covers in src/*.zig comes from the reach map main records
+    # daily (tests/ci/fixture_reach.py); owners list only what that map cannot see: files that aren't Zig, and
+    # the fixtures whose binaries the reach build does not record.
+    "admission-integration": ((I + "admission_integration.sh",), (), ()),
     "admission-debug-integration": ((I + "admission_integration.sh",), (), ()),
-    "dispatch-integration": ((I + "dispatch_integration.py",), (), ("src/model_adapter.zig", *MODEL)),
+    "dispatch-integration": ((I + "dispatch_integration.py",), (), ()),
     "dispatch-debug-integration": ((I + "dispatch_integration.py",), (), ()),
-    "cli-image-integration": ((I + "cli_image_integration.py",), (),
-                              (CALLER, HOST, "src/InputCapture.zig", "src/image_intake.zig")),
-    "public-parts-integration": ((I + "public_parts_integration.py",), ("src/store/tests/public_parts.zig",),
-                                 ("src/store/domain/public_parts.zig", "src/protocol.zig", "src/protocol_reply.zig",
-                                  "src/cli_args.zig", RUI, HOST)),
-    "read-image-integration": ((I + "read_image_integration.py",), (),
-                               ("src/server_read_image.zig", "src/os/read_image_file.zig", "src/input_media.zig",
-                                "src/session_reads.zig", "src/part_text.zig")),
-    "bash-integration": ((I + "bash_integration.py", I + "github_pr_watch_integration.py"), (),
-                         (*BASH, "src/github_pr_watch.zig", "src/github_pr_watch_descriptor.zig",
-                          "src/github_transport.zig", "src/github_observation.zig", "src/github_observation_fetch.zig",
-                          "src/github_watch_pressure.zig", "src/github_watch_origin.zig", "src/server_github_pr_watch.zig")),
-    "bash-owner-integration": ((I + "bash_owner_integration.py",), (), BASH),
-    "bash-lifecycle-integration": ((I + "bash_lifecycle_integration.py",), (), BASH),
-    "bash-recovery-integration": ((I + "bash_recovery_integration.py",), (), BASH),
-    "bash-environment-integration": ((I + "bash_environment_integration.py",), (),
-                                     ("src/bash.zig", "src/SessionEnvironments.zig")),
-    "peer-integration": ((I + "peer_integration.py",), (), ("src/bash.zig", "src/peer_message.txt",
-        "src/AnswerRenderer.zig", "src/ConversationViewport.zig", "src/TerminalText.zig", "src/FeedView.zig")),
-    "codex-integration": ((I + "codex_integration.py",), (), ("src/providers.zig", *CREDENTIALS)),
-    "codex-h2-integration": ((I + "codex_h2_integration.py",), (), ("src/providers.zig", *CREDENTIALS)),
-    "chatgpt-plan-integration": ((I + "chatgpt_plan_integration.py",), (),
-                                 ("src/providers.zig", "src/codex_auth.zig", "src/chatgpt_plan_wire.zig",
-                                  "src/ModelLists.zig", *CREDENTIALS)),
-    "chatgpt-login-integration": ((I + "chatgpt_login_integration.py",), (),
-                                  ("src/chatgpt_plan_login.zig", "src/chatgpt_plan_wire.zig", "src/codex_auth.zig",
-                                   "src/codex_credentials.zig", *CREDENTIALS)),
-    "transport-h2-integration": ((I + "transport_h2_integration.py", I + "transport_h2_integration_test.py"), (),
-                                 ("src/providers.zig", "src/model_adapter.zig", *MODEL)),
+    "cli-image-integration": ((I + "cli_image_integration.py",), (), ()),
+    "public-parts-integration": ((I + "public_parts_integration.py",), ("src/store/tests/public_parts.zig",), ()),
+    "read-image-integration": ((I + "read_image_integration.py",), (), ()),
+    "bash-integration": ((I + "bash_integration.py", I + "github_pr_watch_integration.py"), (), ()),
+    "bash-owner-integration": ((I + "bash_owner_integration.py",), (), ()),
+    "bash-lifecycle-integration": ((I + "bash_lifecycle_integration.py",), (), ()),
+    "bash-recovery-integration": ((I + "bash_recovery_integration.py",), (), ()),
+    "bash-environment-integration": ((I + "bash_environment_integration.py",), (), ()),
+    "peer-integration": ((I + "peer_integration.py",), (), ("src/peer_message.txt",)),
+    "codex-integration": ((I + "codex_integration.py",), (), ()),
+    "codex-h2-integration": ((I + "codex_h2_integration.py",), (), ()),
+    "chatgpt-plan-integration": ((I + "chatgpt_plan_integration.py",), (), ()),
+    "chatgpt-login-integration": ((I + "chatgpt_login_integration.py",), (), ()),
+    "transport-h2-integration": ((I + "transport_h2_integration.py", I + "transport_h2_integration_test.py"), (), ()),
     "login-signal-integration": ((I + "login_signal_integration.py",), (), ()),
-    "codex-credential-integration": ((I + "codex_credential_integration.py",), (I + "codex_credential_actor.zig",),
-                                     ("src/providers.zig", "src/api_key.zig", "src/codex_auth.zig", *CREDENTIALS)),
+    "codex-credential-integration": ((I + "codex_credential_integration.py",), (I + "codex_credential_actor.zig",), ("src/providers.zig", "src/api_key.zig", "src/codex_auth.zig", "src/codex_credential_policy.zig", "src/codex_token_wire.zig")),
     "preference-policy-integration": ((I + "preference_policy_integration.py",), (I + "preference_policy.zig",), ()),
     "mysql-wire-integration": ((I + "mysql_wire_integration.py",), (), ()),
-    "skills-integration": ((I + "skills_integration.py",), (), ("src/session_skills.zig",)),
-    "settings-integration": ((I + "settings_integration.py", I + "settings_mysql_integration.py",
-                                  I + "settings_fixture.py", I + "typescript_configure_fixture.py",
-                                  I + "store_rounds_cases.py", I + "attached_creation_cases.py"),
-                                 (I + "mysql_launch_admin.zig",),
-                                 ("src/host_settings.zig", "src/host_start.zig", "src/server_mcp_settings.zig", "src/mysql_url.zig", "src/mcp/Running.zig")),
-    "ts-client": ((I + "host_process.py", "clients/ts/test/settings-host.test.ts",
-                   "clients/ts/test/mcp-stdio-host.test.ts"), (), ("src/host_settings.zig",)),
-    "pause-socket-test": ((I + "pause_socket_test.py", I + "pause_client.py"), ("src/pause_socket_fixture.zig",),
-                          ("src/testing/pause.zig", "src/testing/pause_socket.zig")),
-    "request-wait-integration": ((I + "request_wait_integration.py", I + "attached_creation_cases.py"), (),
-                                 (CALLER, "src/request_wait.zig", "src/command_wait.zig", "src/host_link.zig", "src/line_client.zig", "src/server_host.zig", "src/cli_args.zig", "src/serve_grammar.zig",
-                                  "src/caller_error.zig", "src/caller_exit.zig")),
+    "skills-integration": ((I + "skills_integration.py",), (), ()),
+    "settings-integration": ((I + "settings_integration.py", I + "settings_mysql_integration.py", I + "settings_fixture.py", I + "typescript_configure_fixture.py", I + "store_rounds_cases.py", I + "attached_creation_cases.py"), (I + "mysql_launch_admin.zig",), ()),
+    "ts-client": ((I + "host_process.py", "clients/ts/test/settings-host.test.ts", "clients/ts/test/mcp-stdio-host.test.ts"), (), ()),
+    "pause-socket-test": ((I + "pause_socket_test.py", I + "pause_client.py"), ("src/pause_socket_fixture.zig",), ("src/testing/pause.zig", "src/testing/pause_socket.zig")),
+    "request-wait-integration": ((I + "request_wait_integration.py", I + "attached_creation_cases.py"), (), ()),
     "current-facts-integration": ((I + "current_facts_integration.py",), (), ()),
     "server-delivery-integration": ((I + "server_delivery_integration.py",), (), ()),
-    "control-integration": ((I + "control_integration.py",), (), (CALLER, HOST)),
-    "conversation-page-integration": ((I + "conversation_page_integration.py",), (), (CALLER, HOST)),
-    "session-list-integration": ((I + "session_list_integration.py",), (I + "session_list_client.zig",), (CALLER, HOST)),
-    "activity-integration": ((I + "activity_integration.py",), (I + "activity_client.zig",), (CALLER, HOST)),
-    "host-status-integration": ((I + "host_status_integration.py",), (I + "host_status_actor.zig",), (CALLER, HOST)),
-    "host-stop-integration": ((I + "host_stop_integration.py",), (I + "host_status_actor.zig",),
-                              (CALLER, "src/HostLifecycle.zig", "src/host_activation.zig", "src/server_host.zig")),
-    "host-launch-integration": ((I + "host_launch_integration.py",), (),
-                                ("src/HostLifecycle.zig", "src/host_activation.zig", "src/descriptor_capacity.zig", "src/os/descriptor_limit.zig",
-                                 "src/serve_grammar.zig", "src/host_launch.zig", "src/host_start.zig")),
-    "descriptor-capacity-integration": ((I + "descriptor_capacity_integration.py",), (),
-                                        ("src/descriptor_capacity.zig", "src/os/descriptor_limit.zig")),
-    "host-allocator-integration": ((I + "host_allocator_test.py",), (), ("src/os/process.zig",)),
+    "control-integration": ((I + "control_integration.py",), (), ()),
+    "conversation-page-integration": ((I + "conversation_page_integration.py",), (), ()),
+    "session-list-integration": ((I + "session_list_integration.py",), (I + "session_list_client.zig",), ()),
+    "activity-integration": ((I + "activity_integration.py",), (I + "activity_client.zig",), ()),
+    "host-status-integration": ((I + "host_status_integration.py",), (I + "host_status_actor.zig",), ()),
+    "host-stop-integration": ((I + "host_stop_integration.py",), (I + "host_status_actor.zig",), ()),
+    "host-launch-integration": ((I + "host_launch_integration.py",), (), ()),
+    "descriptor-capacity-integration": ((I + "descriptor_capacity_integration.py",), (), ()),
+    "host-allocator-integration": ((I + "host_allocator_test.py",), (), ()),
     "host-process-test": ((I + "host_process_test.py",), (), ()),
-    "installer-integration": ((I + "installer_integration.py",), (),
-                              ("src/Installation.zig", "src/installation_path.zig", "src/release_candidate.zig")),
+    "installer-integration": ((I + "installer_integration.py",), (), ()),
     "upgrade-integration": ((I + "upgrade_integration.py",), (), (UPGRADE, "src/HostLifecycle.zig", "src/host_activation.zig", "src/Installation.zig")),
-    "terminal-restoration-integration": ((I + "terminal_restoration_integration.py",), ("src/terminal_notice_test.zig",),
-                                         ("src/SessionFrontend.zig", "src/TerminalApp.zig", "src/TerminalEditor.zig")),
-    "canonical-failure-integration": ((I + "canonical_failure_integration.py",), (),
-                                      (CALLER, "src/SessionFrontend.zig", "src/failure_class.zig", "src/model_adapter.zig")),
-    "overview-integration": ((I + "overview_integration.py", I + "overview_fixture.py", I + "overview_groups_cases.py", I + "overview_counts_cases.py",
-                              I + "overview_clicks_cases.py", I + "overview_keyboard_cases.py", I + "overview_tree_keys_cases.py", I + "overview_tree_counts_cases.py"), (),
-                             ("src/Overview.zig", "src/overview_view.zig", "src/OverviewLines.zig", "src/GroupedList.zig",
-                              "src/process_memory.zig", "src/host_identity.zig", "src/host_identity.c")),
-    "model-picker-integration": ((I + "model_picker_integration.py", I + "model_picker_signin_integration.py",
-                                  I + "model_picker_failure_integration.py"), (),
-                                 ("src/Overview.zig", "src/SessionFrontend.zig", "src/model_picker_view.zig")),
-    "human-cli-integration": ((I + "human_cli_integration.py",), ("src/terminal_notice_test.zig",),
-                              (CALLER, "src/SessionFrontend.zig", "src/Overview.zig", "src/request_wait.zig",
-                               "src/cli_invocation.zig", "src/cli_args.zig", "src/slash_commands.zig")),
+    "terminal-restoration-integration": ((I + "terminal_restoration_integration.py",), ("src/terminal_notice_test.zig",), ()),
+    "canonical-failure-integration": ((I + "canonical_failure_integration.py",), (), ()),
+    "overview-integration": ((I + "overview_integration.py", I + "overview_fixture.py", I + "overview_groups_cases.py", I + "overview_counts_cases.py", I + "overview_clicks_cases.py", I + "overview_keyboard_cases.py", I + "overview_tree_keys_cases.py", I + "overview_tree_counts_cases.py"), (), ("src/host_identity.c",)),
+    "model-picker-integration": ((I + "model_picker_integration.py", I + "model_picker_signin_integration.py", I + "model_picker_failure_integration.py"), (), ()),
+    "human-cli-integration": ((I + "human_cli_integration.py",), ("src/terminal_notice_test.zig",), ()),
 }
 FIXTURE_COVERS = {"human-cli-integration": {"canonical-failure-integration", "terminal-restoration-integration"},
                   "dispatch-integration": {"dispatch-retention-integration"}}
@@ -406,12 +369,8 @@ UPGRADE_CHECK_PATHS = (UPGRADE, "src/Installation.zig", "src/installation_path.z
                        ".github/workflows/previous-release-upgrade.yml")
 
 
-def store_format(source):
-    return schema_version(source), digest_rows(source), migration_steps(source)
-
-
 def store_format_changed(path, before, after):
-    return before is None or after is None or store_format(before) != store_format(after)
+    return code_changed(before, after)
 
 
 CACHE_CONFIG = ("build.zig", "build/*.zig", ".github/actions/*", ".github/workflows/*.yml")
@@ -463,7 +422,7 @@ def cache_policy_changed(path, before, after):
 
 
 CONTENT_RULES = {
-    "store_format": ((STORE_SCHEMA,), store_format_changed),
+    "store_format": ((STEPS_OWNER,), store_format_changed),
     "cache_policy": (CACHE_CONFIG, cache_policy_changed),
 }
 
@@ -696,7 +655,7 @@ CI_CODE_INPUTS = ("tests/ci/*", ".github/*")
 POLICY_SELF_CHECKS = (
     ("test_selection.FullCheckPartitionTest",
      ("tests/ci/*", "build.zig", "tests/integration/check.sh", "tests/integration/host_process.py",
-      "tests/integration/live_engines.py", "tests/integration/requirements.txt", "src/wire_version.zig")),
+      "tests/integration/live_engines.py", "tests/integration/requirements.txt", "openapi.json")),
     ("test_admission", ("tests/ci/*", ".github/*", "build.zig")),
     ("test_release_publication", ("tests/ci/*",)),
     ("test_build_artifact", ("tests/ci/*",)),
@@ -1110,11 +1069,20 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
     product = [path for path in changed if path not in bootstrap]
     bootstrap_only = bool(whole_suite_gates and bootstrap) and not (
         product and select(product, phase, available, graph, contents, fixture_literals)["whole_suite_gates"])
-    needs = [need & targets for need in fixture_reach.needs(paths, contents, reach)] if reach is not None else []
+    runnable = FIXTURES.keys() & available
+    if reach is None:
+        needs = []
+    elif reach["fixtures"] is None:
+        # CI could not fetch main's map, so no fixture is known to run an edited function: every fixture runs.
+        needs = [frozenset({fixture}) for fixture in runnable] if any(
+            path.startswith("src/") and path.endswith(".zig") for path in paths) else []
+    else:
+        needs = [need & runnable for need in fixture_reach.needs(paths, contents, reach)]
     if any(needs):
         reasons.add("Fixture reach: at least one fixture that ran each function this change edits (tests/ci/fixture_reach.py)")
     fast_targets = fast_tier(targets, paths, bootstrap_only, linked or set(), unclassified,
                              shared_helper_importers(paths, graph), [need for need in needs if need], reach)
+    targets |= set(fast_targets) & set().union(*needs)
     mysql_legs = mysql_leg_tests(changed, contents)
     mysql_migration = touches_mysql_migration(changed, contents) or bool(mysql_legs)
     if mysql_migration:
@@ -1223,7 +1191,7 @@ def own_patterns(target):
     return tuple(own)
 
 
-def attribute(path, graph, available, contents=None, fixture_literals=None):
+def attribute(path, graph, available, contents=None, fixture_literals=None, reach=None):
     attributes = {}
 
     def record(target, tier):
@@ -1232,8 +1200,13 @@ def attribute(path, graph, available, contents=None, fixture_literals=None):
     for target in available:
         if matches(path, own_patterns(target)):
             record(target, DIRECT)
+    if reach is not None and path.startswith("src/") and path.endswith(".zig"):
+        ran = (set().union(*fixture_reach.needs([path], contents or {}, reach)) if reach["fixtures"] is not None
+               else set(FIXTURES))
+        for target in ran & available:
+            record(target, DIRECT)
     selected = select([path], "review", available, graph=graph, contents=contents or {},
-                      fixture_literals=fixture_literals)["targets"]
+                      fixture_literals=fixture_literals, reach=reach)["targets"]
     reached = graph.targets(path) or set()
     rule_named = {target for patterns, checks, *_ in RULES if matches(path, patterns) for target in checks}
     if path in graph.host:
@@ -1261,12 +1234,12 @@ def main():
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--phase", choices=("development", "review"), default="review")
     parser.add_argument("--pr-screens", action="store_true", help="also classify screen evidence for this checkout")
-    parser.add_argument("--reach", help="main's fixture reach map (tests/ci/fixture_reach.py fetch); absent uses file rules alone")
+    parser.add_argument("--reach", help="main's fixture reach map (tests/ci/fixture_reach.py fetch); default: fetched into the user cache; none runs every fixture")
     args = parser.parse_args()
     available = set(build_files.steps())
     paths, base = changed_paths(args.base, args.head)
     head = subprocess.check_output(["git", "rev-parse", args.head], text=True).strip()
-    reach = json.loads(Path(args.reach).read_text()) if args.reach and Path(args.reach).is_file() else None
+    reach = fixture_reach.load(args.reach)
     result = select(paths, args.phase, available, contents=revision_contents(paths, base, head), reach=reach)
     result["base"] = base
     result["head"] = head

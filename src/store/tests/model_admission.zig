@@ -328,6 +328,21 @@ test "production turn preserves skipped continuation preference through actual S
                 pub fn publishRetryCrossings(_: *@This(), _: u64, _: u64) error{Fence}!turn.DeadlineRead {
                     unreachable;
                 }
+                pub fn appCallWaits(self: *const @This()) u64 {
+                    return self.storage.appCallWaits();
+                }
+                pub fn nextAppCallDue(self: *@This()) error{Fence}!?u64 {
+                    return self.storage.nextAppCallDue() catch |err| {
+                        self.failure = err;
+                        return error.Fence;
+                    };
+                }
+                pub fn expireAppCall(self: *@This(), now_ms: u64) error{Fence}!bool {
+                    return self.storage.expireAppCall(now_ms, self.faults) catch |err| {
+                        self.failure = err;
+                        return error.Fence;
+                    };
+                }
                 pub fn unixMilliseconds(_: *const @This()) ?u64 {
                     return null;
                 }

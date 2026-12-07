@@ -84,7 +84,7 @@ def plan_sources():
     names = ['tests/ci/' + name for name in local_imports((
         'select_tests.py', 'ci_plan.py', 'docs_only.py', 'qualification.py', 'pr_shape.py', 'screens_comment.py'))]
     names += [path.relative_to(ROOT).as_posix() for path in build_files.files()]
-    names += ['src/store/schema.zig']
+    names += ['src/store/schema.zig', 'src/store/migrations.zig']
     return {name: (ROOT / name).read_text() for name in names} | {
         'src/logic_tests.zig': 'const cores = .{\n    .{ "history_memo.zig", @import("history_memo.zig") },\n};\n',
         'src/history_memo.zig': '',
@@ -160,7 +160,7 @@ class AdmissionTest(unittest.TestCase):
         preflight_name = '- name: Require screen evidence before starting Linux'
         preflight = plan.split(preflight_name, 1)[1].split('\n      - ', 1)[0]
         self.assertIn("github.event_name == 'pull_request' && !github.event.pull_request.draft", preflight)
-        self.assertIn("steps.main_red.outputs.main_red == '' && steps.shape.outputs.screens_required == 'true'", preflight)
+        self.assertIn("steps.shape.outputs.screens_required == 'true'", preflight)
         self.assertIn('run: python3 tests/ci/pr_shape.py --screens', preflight)
         self.assertLess(plan.index('- name: Require PR Shape'), plan.index(preflight_name))
         self.assertEqual(admission.count("if: ${{ needs.plan.result == 'success' && needs.plan.outputs.screens_required == 'true' }}"), 1)
@@ -435,7 +435,7 @@ class AdmissionTest(unittest.TestCase):
         calls = ['python3 -B tests/ci/caller_errors.py', 'python3 -B tests/ci/flake_sources.py',
                  'python3 -B tests/ci/client_locality.py', 'python3 -B tests/ci/deep_modules_allowance.py',
                  'python3 -B tests/ci/policy_suite.py --skips ["test_unchanged"]',
-                 'python3 -B tests/ci/rsql_table.py fingerprint', 'python3 -B tests/ci/link_table.py fingerprint',
+                 'python3 -B tests/ci/rsql_table.py fingerprint',
                  'python3 -m ruff check --select F821 tests', 'python3 -B tests/ci/typescript_policy.py',
                  'actionlint -shellcheck= -ignore ^unexpected key "cache-mode" for "workflow" section\\. .github/workflows/check.yml']
         names = ['Check caller error coverage and shrink-only pending causes',
@@ -444,7 +444,6 @@ class AdmissionTest(unittest.TestCase):
                  'Check the deep-modules allowance does not grow past trusted main',
                  'Run tests/ci, less self-checks whose inputs are unchanged',
                  'Check the Store statement table was generated from the current inputs',
-                 "Check the build's link table was generated from the current build inputs",
                  'Reject undefined fixture names before native builds',
                  "Check the TypeScript client's generated wire types and type-check it",
                  'Validate workflows with pinned-linter compatibility exceptions']
@@ -634,7 +633,7 @@ class CandidatePlanTest(unittest.TestCase):
 
     def test_ready_prs_run_the_upgrade_only_for_what_it_exercises(self):
         available = set(build_files.steps())
-        for path, required in (('src/store/schema.zig', True), ('src/upgrade_process.zig', True),
+        for path, required in (('src/store/migrations.zig', True), ('src/upgrade_process.zig', True),
                                ('install.sh', True), ('build.zig', True),
                                ('.github/workflows/previous-release-upgrade.yml', True),
                                ('tests/ci/historical_upgrade_artifact.py', True),
@@ -647,29 +646,28 @@ class CandidatePlanTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(select([path], 'review', available)['upgrade_required'])
 
-    def test_schema_edits_run_the_upgrade_only_when_the_store_format_changes(self):
+    def test_step_edits_run_the_upgrade_only_when_the_store_format_changes(self):
         available = set(build_files.steps())
-        schema = 'src/store/schema.zig'
-        source = (ROOT / schema).read_text()
-        version = int(re.search(r'^pub const schema_version: u32 = (\d+);$', source, re.M)[1])
-        last_row = re.findall(r'\.\{ \.schema_version = \d+, \.digest = 0x[0-9a-f]+ \},\n', source)[-1]
-        bumped = (source.replace(f'schema_version: u32 = {version};', f'schema_version: u32 = {version + 1};')
-                  .replace(last_row, last_row + f'    .{{ .schema_version = {version + 1}, .digest = 0x0123456789abcdef }},\n'))
+        steps = 'src/store/migrations.zig'
+        source = (ROOT / steps).read_text()
+        appended = source.removesuffix('};\n') + '    .{ .sqlite = &.{"SELECT 1"}, .mysql = &.{"SELECT 1"} },\n};\n'
         for after, required in (
-                ('const unused = @import("std");\n' + source, False),
-                (source.replace('/// `digest()` of each', '/// The `digest()` of each'), False),
-                (bumped, True),
-                (source.replace(last_row, last_row.replace('.digest = 0x', '.digest = 0x1')), True),
+                (source + '// a note\n', False),
+                (source.replace('pub const steps', '/// Each step.\npub const steps'), False),
+                (appended, True),
+                (source.replace('"DROP TABLE tool_record_51"', '"DROP TABLE  tool_record_51"'), True),
                 (None, True)):
             with self.subTest(required=required):
-                self.assertEqual(select([schema], 'review', available, contents={schema: (source, after)})
+                self.assertEqual(select([steps], 'review', available, contents={steps: (source, after)})
                                  ['upgrade_required'], required)
+        self.assertFalse(select(['src/store/schema.zig'], 'review', available)['upgrade_required'],
+                         "the Store format moves only with a step")
 
     def test_plan_reads_the_store_format_from_both_revisions(self):
-        schema = 'src/store/schema.zig'
+        schema = 'src/store/migrations.zig'
         source = (ROOT / schema).read_text()
-        for after, upgrade in (('const unused = @import("std");\n' + source, 'false'),
-                               (source.replace('.digest = 0x', '.digest = 0x1', 1), 'true')):
+        for after, upgrade in (('// a note\n' + source, 'false'),
+                               (source.replace('"DROP TABLE tool_record_51"', '"DROP TABLE  tool_record_51"'), 'true')):
             with self.subTest(upgrade=upgrade), PlanFixture() as fixture:
                 fixture.write(schema, after)
                 output = fixture.plan(self, candidate=fixture.commit())
@@ -725,18 +723,13 @@ class CandidatePlanTest(unittest.TestCase):
             'upgrade-integration', 'test-logic', 'test-native'}),
         'slow fixture owner': (['src/Upgrade.zig'], {'deep-modules', 'upgrade-integration'}),
         'core owning no fixture': (['src/request_encoding.zig'], {'deep-modules', 'test-logic', 'test-native'}),
-        'core owning one fixture': (['src/session_skills.zig'], {'deep-modules', 'skills-integration', 'test-native'}),
         'Host source under check': (['src/wire_version.zig'], {'deep-modules', 'test-logic', 'test-native'}),
         'measurement own file': (['tests/qualification/call-classification/main.go'], {'measurement-check'}),
         'measurement non-own file': (['build/measurement.zig'], set()),
         'mysql wire own file': (['tests/integration/mysql_wire_test.zig'], {'mysql-wire-integration', 'test-logic'}),
         'mysql wire non-own file': (['src/store/wire/mysql_connection.zig'],
                                     {'deep-modules', 'test-logic', 'test-native', 'test-store'}),
-        'core owning many fixtures (Mac path)': (['src/client.zig'], {'deep-modules',
-            'activity-integration', 'admission-integration', 'cli-image-integration', 'control-integration',
-            'conversation-page-integration',
-            'host-status-integration', 'host-stop-integration', 'human-cli-integration', 'request-wait-integration',
-            'session-list-integration', 'test-logic', 'test-native'}),
+        'core with no fixture owner (Mac path)': (['src/client.zig'], {'deep-modules', 'test-logic', 'test-native'}),
     }
 
     _vaxis_before = (ROOT / 'build.zig.zon').read_text()
@@ -862,7 +855,7 @@ class CandidatePlanTest(unittest.TestCase):
         with PlanFixture() as fixture:
             fixture.write('tests/ci/ci_plan.py', """from types import SimpleNamespace
 
-def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, full_selection, main_red=False):
+def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, full_selection):
     return SimpleNamespace(outputs=dict(owner='called', event=event_name, draft=draft,
         promotion=promotion, kind=change_kind.value, base=selection['base'], compile_only=compile_only,
         full_selection=full_selection),

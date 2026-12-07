@@ -24,6 +24,8 @@ const change_ring = @import("../change_ring.zig");
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
+const app_call_domain = @import("domain/app_call.zig");
+const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
@@ -319,11 +321,15 @@ pub const Store = struct {
 
     /// The tool set a model call offered, by its digest (a `model_call` row's `tools`), records in offer order.
     pub fn readToolSet(self: *Store, allocator: std.mem.Allocator, digest: [32]u8) !SavedHostToolSet {
-        const head = (try self.queue().run(readToolSetHeadHeld, .{ self, digest })) orelse return error.ContentNotFound;
+        const head = (try self.readToolSetHead(digest)) orelse return error.ContentNotFound;
         return self.readToolSetChecked(allocator, head) catch |err| switch (err) {
             error.CorruptStore => fence(self, error.CorruptStore),
             else => err,
         };
+    }
+
+    pub fn readToolSetHead(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
+        return self.queue().run(readToolSetHeadHeld, .{ self, digest });
     }
 
     fn readToolSetHeadHeld(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
@@ -331,7 +337,7 @@ pub const Store = struct {
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, tool_set_domain.savedToolSetByDigest(&access, digest));
+        return entry.finish(Ordinary.none, tool_set_domain.savedToolSetOf(&access, .{ .digest = digest }));
     }
 
     fn readHostToolSetChecked(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
@@ -405,7 +411,7 @@ pub const Store = struct {
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, tool_set_domain.savedHostToolSetOf(&access));
+        return entry.finish(Ordinary.none, tool_set_domain.savedToolSetOf(&access, .host));
     }
 
     fn readHostToolSetRecordsHeld(self: *Store, set: u64, ordinal: usize, rows: []tool_set_domain.host_tool_records.Row) !usize {
@@ -1172,17 +1178,16 @@ pub const Store = struct {
         return entry.finish(Ordinary.activity_content, reads_domain.openActivityBody(&access, request));
     }
 
+    /// A row's stored content; a model call's row has a tool set instead (`openActivityBody`) and none.
     pub fn openActivityContent(self: *Store, request: *const activity_read.ReadActivityContent) !ContentLocation {
-        return self.queue().run(openActivityContentHeld, .{ self, request });
+        return switch (try self.openActivityBody(request)) {
+            .content => |stored| self.contentAt(stored),
+            .tool_set => error.ContentNotFound,
+        };
     }
 
-    fn openActivityContentHeld(self: *Store, request: *const activity_read.ReadActivityContent) !ContentLocation {
-        if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
-        const entry = try enter(self, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.activity_content, reads_domain.openActivityContent(&access, request));
+    pub fn contentAt(self: *Store, stored: @FieldType(reads_domain.ActivityBody, "content")) ContentLocation {
+        return .{ .store = self, .content_id = stored.content_id, .reference = stored.reference };
     }
 
     pub fn activityTool(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityTool {
@@ -1573,6 +1578,8 @@ pub const Store = struct {
     pub const AttemptResult = struct {
         value: ActionValue,
         agents_md: []const agents_md_domain.Candidate = &.{},
+        /// An app's answer to a call it claimed: it settles only while this handle still holds the call.
+        claimant: ?*const [app_call_domain.handle_bytes]u8 = null,
     };
 
     pub fn settleActionAttempt(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, faults: Faults) !ActionSettlement {
@@ -1601,7 +1608,7 @@ pub const Store = struct {
             .parts => &.{},
         };
         var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
-        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io }, faults);
+        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant }, faults);
     }
 
     /// The server answered this Attempt's call with a task: from this commit on the server holds it.
@@ -1645,6 +1652,37 @@ pub const Store = struct {
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, action_task_domain.readOpen(&access, after, out));
+    }
+
+    /// A count that moves whenever app call waits may have changed; see `nextAppCallDue`.
+    pub fn appCallWaits(self: *const Store) u64 {
+        return self.identities().app_call_waits.load(.acquire);
+    }
+
+    pub fn noteAppCallWaits(self: *const Store) void {
+        _ = self.identities().app_call_waits.fetchAdd(1, .release);
+    }
+
+    /// When the earliest app call wait ends, in Unix milliseconds; null when no call waits. One indexed read.
+    pub fn nextAppCallDue(self: *Store) !?u64 {
+        return self.queue().run(nextAppCallDueHeld, .{self});
+    }
+
+    fn nextAppCallDueHeld(self: *Store) !?u64 {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, app_call_domain.nextDue(&access));
+    }
+
+    /// Ends the oldest app call wait that passed by `now_ms`; see `app_call_steps.ExpireOne`. False when none had.
+    pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
+        return self.queue().write(expireAppCallHeld, .{ self, now_ms, faults });
+    }
+
+    fn expireAppCallHeld(self: *Store, now_ms: u64, faults: Faults) !bool {
+        return transition.apply(self, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
     pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {
@@ -1827,12 +1865,40 @@ pub const Store = struct {
         return transition.apply(self, action_domain.ResolveSelected, .{ .selected = selected, .code = code, .text = text }, faults);
     }
 
+    /// Ends one attempted call whose runner is gone after a start. App calls claimed under this Host
+    /// instance's handles (`claimInstance`) are still held by their apps.
     pub fn recoverOneUncertainAction(self: *Store, active: ActiveOperationFilter) !bool {
         return self.queue().write(recoverOneUncertainActionHeld, .{ self, active });
     }
 
+    /// Names this Host instance's claim handles once, before any line claims a call, so start-up
+    /// recovery never ends a call a live line holds.
+    pub fn claimInstance(self: *const Store, instance: u32) void {
+        self.identities().live_claims = app_call_domain.Claimant.instanceRange(instance);
+    }
+
+    /// Ends one call a closed claimant line held (handles in `line`); false once none is left.
+    pub fn cutOffAppCall(self: *Store, line: app_call_domain.Range) !bool {
+        return self.queue().write(cutOffAppCallHeld, .{ self, line });
+    }
+
+    fn cutOffAppCallHeld(self: *Store, line: app_call_domain.Range) !bool {
+        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .line = line } }, .{});
+    }
+
     fn recoverOneUncertainActionHeld(self: *Store, active: ActiveOperationFilter) !bool {
-        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active }, .{});
+        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = self.identities().live_claims } }, .{});
+    }
+
+    /// The first claim wins: the oldest offered call in `lane` whose record digest is in `served`
+    /// becomes attempted under `handle`. Null when none waits.
+    pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?ActionAttemptBinding {
+        if (served.len == 0 or served.len > app_call_steps.max_served) return error.InvalidAppCallClaim;
+        return self.queue().write(claimAppCallHeld, .{ self, lane, served, handle, now_ms, faults });
+    }
+
+    fn claimAppCallHeld(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?ActionAttemptBinding {
+        return transition.apply(self, app_call_steps.ClaimNext, .{ .lane = lane, .served = served, .handle = handle, .now_ms = now_ms }, faults);
     }
 
     pub fn tryAdmitNextModelRetry(
@@ -2221,7 +2287,7 @@ const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_
 const accepted_settlement_growth = 16248;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 23360 or scratch_bytes != @sizeOf(command_domain.Configuring))
+    if (@sizeOf(command_domain.Configuring) > 23464 or scratch_bytes != @sizeOf(command_domain.Configuring))
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes and the configuring scratch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -2712,6 +2778,11 @@ const HostValues = struct {
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
     admitted_len: u8 = 0,
     survey: Survey = .{},
+    /// Moves whenever a transaction writes an app call's wait, so the Host rereads the next deadline only then.
+    /// Atomic: the Host's execution thread reads it outside the Store queue.
+    app_call_waits: std.atomic.Value(u64) = .init(1),
+    /// This Host instance's claim handles; empty (no handle) until `claimInstance`.
+    live_claims: app_call_domain.Range = .{ .low = @splat('0'), .high = @splat('0') },
     /// The newest recorded generation through which every open Turn's continuation marker read clean; null before the first full check.
     idle_checked: ?u64 = null,
     /// Room for the Sessions an idle check reads; more than this many changed Sessions fall back to every open Turn.

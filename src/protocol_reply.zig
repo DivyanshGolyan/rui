@@ -691,7 +691,7 @@ test "Host information requires complete current-wire facts" {
         defer std.testing.allocator.free(bad);
         try std.testing.expectError(case.failure, parseHostInfo(bad, "/one"));
     }
-    for ([_][]const u8{ "8", protocol.next_wire_version, "09", "unknown", "" }) |wire| {
+    for ([_][]const u8{ "8", protocol.other_wire_version, "09", "unknown", "" }) |wire| {
         const version = try std.fmt.allocPrint(std.testing.allocator, "\"version\":\"{s}\"", .{wire});
         defer std.testing.allocator.free(version);
         const bad = try std.mem.replaceOwned(u8, std.testing.allocator, current_host_info, "\"version\":\"" ++ protocol.wire_version ++ "\"", version);
@@ -724,12 +724,11 @@ test "Host unavailable replies require a known complete error" {
     }) |body| try std.testing.expect(validHostUnavailable(body));
     for ([_][]const u8{
         "{}",
-        "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"dispatch_fenced\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"unknown\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\",\"code\":\"ordinary_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\"}",
-        "{\"version\":\"" ++ protocol.previous_wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\"}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"discovery_capacity_exhausted\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"discovery_capacity_exhausted_other\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"nested\":{\"code\":\"discovery_capacity_exhausted\"}}",
@@ -1006,6 +1005,7 @@ pub const Current = struct {
         reasoning_effort: ?JsonEnum(protocol.ReasoningEffort),
         reasoning_effort_override: ?JsonEnum(protocol.ReasoningEffort),
         label: ?JsonString(protocol.max_label_bytes),
+        compaction_instructions: ?JsonAvailableContent = null,
         created_at: Id,
 
         pub fn jsonStringify(self: Settings, jw: anytype) !void {
@@ -3276,7 +3276,7 @@ test "canonical failure classifier validates complete string-only error envelope
 test "canonical failure classifier uses only authoritative invocation envelope" {
     for ([_][]const u8{
         "{\"code\":\"canonical_store_failure\"}",
-        "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"message_reply\",\"code\":\"canonical_store_failure\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"vers\\u0069on\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"ty\\u0070e\":\"message_reply\",\"code\":\"canonical_store_failure\"}",
@@ -3529,7 +3529,7 @@ fn listValidationCase1() !void {
     defer tmp.cleanup();
     const row = "{\"reference\":\"k7m2qx\",\"archive_seq\":null,\"workspace\":\"/other\",\"connection\":\"codex\",\"model\":\"m\",\"tools\":[],\"permission_mode\":\"ask\"" ++ testing_row_facts ++ "}";
     inline for (.{
-        "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}",
+        "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[]}",
         "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[" ++ testing_list_facts ++ "null}false",
@@ -4120,7 +4120,7 @@ test "keyed observation rejects malformed consequential fields before outcome in
         try std.testing.expectError(error.InvalidResponse, CommandObservation.parse(.{ .status = 200, .body = prefix ++ ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1762329000\"},\"first_action\":\"" ++ id ++ "\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}}" }, "k"));
     inline for (.{ "", ",\"state\":\"queued\"", ",\"state\":\"waiting_for_permission\"", ",\"state\":null", ",\"state\":1", ",\"state\":\"invented\"", ",\"state\":\"processing\"", ",\"state\":\"completed\"", ",\"state\":\"rejected\"" }) |state|
         try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ testing_observation_message ++ state ++ testing_observation_input ++ testing_observation_queue ++ "}}" }, "k"));
-    inline for (.{ "{}", "[]", "{\"version\":\"" ++ protocol.next_wire_version ++ "\"}", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"wrong\"}" }) |body|
+    inline for (.{ "{}", "[]", "{\"version\":\"" ++ protocol.other_wire_version ++ "\"}", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"wrong\"}" }) |body|
         try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = body }, "k"));
     var oversized: [protocol.command_observation_reply.max_bytes + 1]u8 = undefined;
     try std.testing.expectError(error.ResponseTooLarge, CommandObservation.parse(.{ .status = 200, .body = &oversized }, "k"));
@@ -4469,7 +4469,7 @@ test "Current facts retain settings selected empty key and ten recent bindings" 
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"reasoning_effort\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"reasoning_effort_override\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"selected_message\":\"\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"label\":\"Review PR 412\",\"created_at\":\"1792925000\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"label\":\"Review PR 412\",\"compaction_instructions\":null,\"created_at\":\"1792925000\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"peers\":{\"from_person_at\":\"1792925300\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"parent\":\"p33rs1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":null,\"content\":" ++ reference ++ "}") != null);
@@ -4623,6 +4623,7 @@ test "Current reads every field and list the Host writes and writes each back un
         .instructions = text,
         .output_schema = text,
         .label = "label",
+        .compaction_instructions = text,
         .created_at = 1,
         .archive_state = .active,
         .pending_messages = 0,

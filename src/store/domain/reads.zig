@@ -383,7 +383,7 @@ pub fn inspectSession(a: *ReadAccess, session_ref: []const u8, observation: *Ses
         return;
     }
     try configuration_domain.checkSaved(&current);
-    const policy = model_capability.compactionPolicy(current.model.slice(), codecs.compacts(current.codec), current.compaction_trigger, current.output_reservation);
+    const policy = model_capability.compactionPolicy(current.model.slice(), configuration_domain.compacts(&current), current.compaction_trigger, current.output_reservation);
     observation.* = .{
         .found = true,
         .revision = current.revision,
@@ -2023,14 +2023,10 @@ noinline fn readItems(comptime max: usize, a: *ReadAccess, session: []const u8, 
 }
 
 /// A row's body: stored content, or for a model call the tool set it offered, whose definitions the reader assembles.
-pub const ActivityBody = union(enum) { content: ContentLocation, tool_set: activity_facts.Item.ToolSet };
-
-pub fn openActivityContent(a: *ReadAccess, request: *const activity_read.ReadActivityContent) !ContentLocation {
-    return switch (try openActivityBody(a, request)) {
-        .content => |location| location,
-        .tool_set => error.ContentNotFound,
-    };
-}
+pub const ActivityBody = union(enum) {
+    content: struct { content_id: i64, reference: ContentReference },
+    tool_set: activity_facts.Item.ToolSet,
+};
 
 pub fn openActivityBody(a: *ReadAccess, request: *const activity_read.ReadActivityContent) !ActivityBody {
     var guard: activity_sequence_guard.Result = undefined;
@@ -2046,7 +2042,7 @@ pub fn openActivityBody(a: *ReadAccess, request: *const activity_read.ReadActivi
     if (request.field != 0 and item.value != .hosted_call) return error.ContentNotFound;
     if (item.value == .model_call) return .{ .tool_set = item.value.model_call.tools orelse return error.ContentNotFound };
     const content = projection.content orelse return error.ContentNotFound;
-    return .{ .content = .{ .store = a.store, .content_id = content.id, .reference = switch (content.value) {
+    return .{ .content = .{ .content_id = content.id, .reference = switch (content.value) {
         .text => |reference| reference,
         .parts => return error.ContentIsParts,
     } } };

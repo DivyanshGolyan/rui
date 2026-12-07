@@ -20,9 +20,9 @@ import select_tests
 ROOT = prepush.ROOT
 
 SOURCE_CHECKS = {"tests/ci: test_import_architecture.py", "tests/ci: test_provider_locality.py",
-                 "tests/ci: test_wire_version.py", "tests/ci: test_flake_sources.py",
+                 "tests/ci: test_flake_sources.py",
                  "tests/ci: test_platform_boundary.py", "tests/ci: test_fixture_literals.py"}
-FIXTURE_CHECKS = {"tests/ci: test_wire_version.py", "tests/ci: test_flake_sources.py",
+FIXTURE_CHECKS = {"tests/ci: test_flake_sources.py",
                   "tests/ci: test_platform_boundary.py", "tests/ci: test_store_schema_fixtures.py",
                   "tests/ci: test_fixture_literals.py"}
 
@@ -89,7 +89,7 @@ class PrepushTest(unittest.TestCase):
                 commands = dict(prepush.checks(paths, AVAILABLE, "BASE", mode))
                 self.assertFalse({"development selection", "macOS type check", "unfiltered unit compile",
                                   "TypeScript client", "tests/ci"} & commands.keys())
-                self.assertTrue({"whitespace", "zig fmt", "schema number", "undefined Python names"} <= commands.keys())
+                self.assertTrue({"whitespace", "zig fmt", "schema rules", "undefined Python names"} <= commands.keys())
                 self.assertIsInstance(commands["hosted acceptance"], prepush.Skipped)
                 self.assertIn("not evaluated", commands["hosted acceptance"].reason)
 

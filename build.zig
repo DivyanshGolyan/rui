@@ -110,6 +110,7 @@ pub fn build(b: *std.Build) void {
     openapi_emitter.root_module.addImport("http1", product.addHttp1(b));
     openapi_emitter.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     openapi_emitter.root_module.addImport("transport_environment", product.addTransportEnvironment(b));
+    openapi_emitter.root_module.addImport("wire_identity", product.addWireIdentity(b));
     _ = product.useOs(b, openapi_emitter.root_module);
     const emit_openapi = b.addRunArtifact(openapi_emitter);
     const update_openapi = b.addUpdateSourceFiles();
@@ -432,7 +433,7 @@ pub fn build(b: *std.Build) void {
     host_status_step.dependOn(&host_status_integration.step);
 
     var upgrade_identity = product.buildIdentity(b);
-    upgrade_identity.version = b.fmt("0.{d}.10000", .{product.schemaVersion(b)});
+    upgrade_identity.version = b.fmt("0.{d}.10000", .{product.schema_version});
     const upgrade_release = if (pr_actor_core) |core|
         product.linkPrActor(b, core, "rui-upgrade-release-fixture", upgrade_identity)
     else

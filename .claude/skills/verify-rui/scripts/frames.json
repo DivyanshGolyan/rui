@@ -3939,60 +3939,48 @@
     },
     {
       "name": "chat-draft-images",
-      "note": "chat composer holding the most pasted images a draft takes, one label each, after a sixth paste is refused",
+      "note": "chat composer holding the most pasted images a draft takes, one tile and ✕ each, after a sixth paste is refused",
       "open": "Fix retry deadline",
       "clipboard_image": true,
       "steps": [
         {
-          "text": "Compare these screenshots"
+         "text": "Compare these screenshots"
         },
         {
-          "keys": [
-            "C-v"
-          ]
+         "keys": [
+          "C-v"
+         ]
         },
         {
-          "wait": "[Image 1]"
+         "wait": "✕"
         },
         {
-          "keys": [
-            "C-v"
-          ]
+         "keys": [
+          "C-v"
+         ]
         },
         {
-          "wait": "[Image 2]"
+         "keys": [
+          "C-v"
+         ]
         },
         {
-          "keys": [
-            "C-v"
-          ]
+         "keys": [
+          "C-v"
+         ]
         },
         {
-          "wait": "[Image 3]"
+         "keys": [
+          "C-v"
+         ]
         },
         {
-          "keys": [
-            "C-v"
-          ]
+         "keys": [
+          "C-v"
+         ]
         },
         {
-          "wait": "[Image 4]"
-        },
-        {
-          "keys": [
-            "C-v"
-          ]
-        },
-        {
-          "wait": "[Image 5]"
-        },
-        {
-          "keys": [
-            "C-v"
-          ]
-        },
-        {
-          "wait": "A message holds at most 5 images"
+         "wait": "A message holds at most 5 images"
         }
       ],
       "expect": [
@@ -4001,6 +3989,29 @@
       ],
       "absent_sidebar_regex": [
         "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-image-viewer",
+      "note": "a click on a draft image's tile opens it big over the cleared screen; the right arrow shows the next held image",
+      "open": "Fix retry deadline",
+      "clipboard_image": true,
+      "sizes": ["140x40"],
+      "steps": [
+        {"text": "Compare these screenshots"},
+        {"keys": ["C-v"]},
+        {"wait": "\u2715"},
+        {"keys": ["C-v"]},
+        {"wait": "\u2715            \u2715"},
+        {"mouse": {"at": [55, 36], "do": "click"}},
+        {"wait": "Image 1 of 2"},
+        {"keys": ["Right"]},
+        {"wait": "Image 2 of 2"}
+      ],
+      "expect": ["Image 2 of 2", "esc"],
+      "absent": ["Compare these screenshots", "Fix retry deadline"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {

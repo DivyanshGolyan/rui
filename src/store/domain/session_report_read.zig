@@ -341,6 +341,7 @@ const CurrentFacts = struct {
     archive: archive_state.Result = null,
     instructions: content_domain.content_field.Result = null,
     output_schema: content_domain.content_field.Result = null,
+    compaction_instructions: content_domain.content_field.Result = null,
     counts: SessionCounts,
     compaction: model_admission_domain.CompactionRead,
     work: WorkRead,
@@ -384,20 +385,22 @@ fn publicAvailable(content_id: u64, metadata: content_domain.content_field.Resul
 const CurrentScratch = struct { facts: CurrentFacts, tools: ToolNames };
 
 noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
-    const policy = model_capability.compactionPolicy(current.model.slice(), codecs.compacts(current.codec), current.compaction_trigger, current.output_reservation);
+    const compacts = configuration_domain.compacts(current);
+    const policy = model_capability.compactionPolicy(current.model.slice(), compacts, current.compaction_trigger, current.output_reservation);
     const scratch = a.store.reportScratch(CurrentScratch);
     const facts = &scratch.facts;
     facts.* = .{
         .counts = .{ .session = session_ref },
-        .compaction = .init(session_ref, current.next_position, current.provider, current.codec, current.model.slice(), policy),
+        .compaction = .init(session_ref, current.next_position, current.provider, current.codec, current.model.slice(), compacts, policy),
         .work = .{ .session = session_ref },
         .tools = &scratch.tools,
     };
     const instructions_id = current.instructions_id.?;
-    if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0) return error.CorruptStore;
+    if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0 or (current.compaction_instructions_id orelse 1) < 0) return error.CorruptStore;
     const metadata = content_domain.content_field;
     a.read(metadata, .{ .content_id = @intCast(instructions_id) }, &facts.instructions);
     if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.output_schema);
+    if (current.compaction_instructions_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.compaction_instructions);
     a.read(archive_state, .{ .session = session_ref }, &facts.archive);
     facts.counts.queue(a);
     _ = facts.compaction.queue(a);
@@ -462,6 +465,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         .instructions = try publicAvailable(@intCast(instructions_id), facts.instructions),
         .output_schema = if (current.output_schema_id) |content_id| try publicAvailable(@intCast(content_id), facts.output_schema) else null,
         .label = if (current.label) |*label| label.slice() else null,
+        .compaction_instructions = if (current.compaction_instructions_id) |content_id| try publicAvailable(@intCast(content_id), facts.compaction_instructions) else null,
         .created_at = current.created_at,
         .archive_state = if (facts.archive) |row| row.archive_state else .active,
         .pending_messages = counted.pending,

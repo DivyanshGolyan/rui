@@ -91,6 +91,12 @@ pub fn accepts(candidate: Candidate, shape: OutputShape) bool {
     };
 }
 
+/// What a codec decodes an Operation's response as: with compaction instructions the Host writes the summary, an
+/// ordinary assistant response.
+pub fn decodedAs(purpose: Purpose, has_instructions: bool) Purpose {
+    return if (purpose == .compaction and !has_instructions) .compaction else .assistant_response;
+}
+
 pub fn completesTurn(output: OutputFact, pending_messages: u64) bool {
     return output == .answer and pending_messages == 0;
 }
@@ -316,4 +322,10 @@ test "each candidate accepts exactly its own output shape" {
     for (cases) |case| for (std.enums.values(Candidate), case.accepted) |candidate, expected| {
         try std.testing.expectEqual(expected, accepts(candidate, case.shape));
     };
+}
+
+test "a Host summary decodes as a response" {
+    try std.testing.expectEqual(Purpose.compaction, decodedAs(.compaction, false));
+    try std.testing.expectEqual(Purpose.assistant_response, decodedAs(.compaction, true));
+    for ([_]bool{ false, true }) |has_instructions| try std.testing.expectEqual(Purpose.assistant_response, decodedAs(.assistant_response, has_instructions));
 }

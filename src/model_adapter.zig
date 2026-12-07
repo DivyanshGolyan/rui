@@ -1164,7 +1164,14 @@ pub const Preparation = struct {
             },
             .compaction_trigger => {
                 self.state.stage = .tools;
-                if (self.settings.operation == .compaction) return self.loadItemHeader(.compaction_trigger, 0);
+                if (self.settings.operation == .compaction) {
+                    // A Session with compaction instructions asks the model for the summary the Host keeps (#1650).
+                    if (self.settings.compaction_instructions) |instructions| {
+                        self.handles[0] = .{ .content = instructions };
+                        return self.loadItemHeader(.summary_request, 0b1);
+                    }
+                    return self.loadItemHeader(.compaction_trigger, 0);
+                }
             },
             .tools => {
                 self.state.stage = .tool;
@@ -3805,6 +3812,41 @@ fn expectInputTexts(request: []const u8, expected: []const []const u8) !void {
     defer for (texts) |text| std.testing.allocator.free(text);
     try std.testing.expectEqual(expected.len, texts.len);
     for (expected, texts) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "a Session with compaction instructions asks for a summary in place of the provider's compaction" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("summary-prep-config");
+    var update: wire_request.ConfigureCommand = .{};
+    try update.key.set("summary-prep-instructions");
+    try update.session.set(session.slice());
+    update.configuration.compaction_instructions = try store.testingBytesContent(&setup.tmp, "summary-prep-text", "Keep every ledger number.");
+    defer update.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(try setup.storage.configure(&update, .{}) == .accepted);
+    try setup.submit("summary-first", "summary-first-key", session.slice(), "first host input");
+    var first = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const original = try first.permit.consume();
+    try setup.storage.settleModelAttemptFailure(original, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+    var compact = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const binding = try compact.permit.consume();
+    var memo_entries: [1]history_memo.Table.Entry = @splat(.{});
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
+    defer memos.deinit(std.testing.io);
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained: ?named_scratch.Owner = null;
+    var prep: Preparation = undefined;
+    prep.page.open(binding);
+    try prep.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), &memos, .{}, &retained);
+    defer if (prep.state.active) prep.cancel();
+    const request = try drainPreparation(&prep, &setup.storage, 1, 1, 16384);
+    defer std.testing.allocator.free(request.bytes);
+    try std.testing.expect(prep.settings.operation == .compaction and prep.settings.compaction_instructions != null);
+    try std.testing.expect(std.mem.indexOf(u8, request.bytes, "Keep every ledger number.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, request.bytes, ",\"tool_choice\":\"none\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "compaction_trigger"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, request.bytes, "context_management"));
 }
 
 test "a compaction's floor drops whole exchanges and every request on its base respects it" {

@@ -553,7 +553,7 @@ pub const Replies = struct {
             else => return Replies.refuseRead(self, fd, "activity content", err),
         };
         const tools = switch (body) {
-            .content => |location| return Replies.deliverPublicContent(self, fd, location, 0, true),
+            .content => |stored| return Replies.deliverPublicContent(self, fd, self.store.contentAt(stored), 0, true),
             .tool_set => |tools| tools,
         };
         var storage: store_module.SessionReportCapture = undefined;

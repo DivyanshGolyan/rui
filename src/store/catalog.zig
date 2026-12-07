@@ -41,7 +41,7 @@ pub inline fn oneOf(comptime column: []const u8, comptime set: anytype) []const 
 pub const accepted_resolutions = [_]turn_policy.Resolution{ .answer, .compacted, .tool_proposals };
 comptime {
     if (!std.mem.eql(turn_policy.Resolution, &accepted_resolutions, &turn_policy.accepted))
-        @compileError("turn_policy.accepted changed: change accepted_resolutions and bootstrap_digests' last row");
+        @compileError("turn_policy.accepted changed: change accepted_resolutions and append a step to migrations.zig");
 }
 
 pub inline fn resolutionIs(comptime column: []const u8, comptime resolution: turn_policy.Resolution) []const u8 {
@@ -608,6 +608,32 @@ pub const tables = blk: {
             .foreign_keys = &.{references("session_ref", "session", session_reference)},
         },
         .{
+            // Host-written compaction instructions (#1650): one row per revision that set or cleared them (NULL).
+            .name = "session_compaction_instructions",
+            .columns = &.{
+                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "content_id", .type = .int, .nullable = true },
+            },
+            .primary_key = &.{ "session_ref", "revision" },
+            .foreign_keys = &.{
+                references("session_ref", "session", session_reference),
+                references("content_id", "content", content_reference),
+            },
+            .without_rowid = true,
+        },
+        .{
+            .name = "app_call",
+            .columns = &.{
+                .{ .name = "action_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "wait_ms", .type = .int, .range = .{ .min = tool_defs.min_app_wait_ms, .max = tool_defs.max_app_wait_ms } },
+                .{ .name = "wait_until", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+            },
+            .primary_key = &.{"action_id"},
+            .foreign_keys = &.{references("action_id", "action_operation", &.{"action_id"})},
+            .without_rowid = true,
+        },
+        .{
             .name = "session_compaction_choice",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = null } },
@@ -1074,6 +1100,7 @@ pub const indexes = [_]Index{
     .{ .name = "conversation_entry_activity_user", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "source_kind", "session_position" } },
     .{ .name = "conversation_entry_activity_assistant", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "session_position" } },
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },
+    .{ .name = "app_call_due", .table = "app_call", .columns = &.{ "wait_until", "action_id" } },
     .{ .name = "content_part_by_part", .table = "content_part", .columns = &.{"part_content_id"} },
     .{ .name = "session_obligation_parent", .table = "session", .columns = &.{ "parent_ref", "obligation_since", "session_ref" }, .where = "obligation_since IS NOT NULL" },
     .{ .name = "session_forward_owed_message", .table = "session_forward", .columns = &.{ "target_ref", "message_delivered" } },
