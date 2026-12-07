@@ -756,7 +756,7 @@ pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
 }
 
 fn infoMaySave(self: *const Self) !void {
-    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening.owing(), .command = self.commandActive(), .intent = self.submission.intent != null, .saving = info_save.saving(self.panel.saveEffect()) });
+    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening.owing(), .command = self.commandActive(), .intent = self.submission.view() != null, .saving = info_save.saving(self.panel.saveEffect()) });
 }
 
 fn showSubmissionFailure(self: *Self) !void {
@@ -839,13 +839,13 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owing() or !self.firstReady(),
         .preparing = self.app_consent.preparing() or (self.reader.thread != null and self.job.request.phase == .permission),
-        .submitting = self.submission.intent != null or self.submission.messageHeld(),
+        .submitting = self.submission.view() != null or self.submission.messageHeld(),
     };
 }
 
 fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
     const refusal = self.sendFacts().refusal();
-    if (refusal == .submitting and self.submission.messageHeld() and self.submission.intent == null) {
+    if (refusal == .submitting and self.submission.messageHeld() and self.submission.view() == null) {
         self.refreshAcceptedMessage();
         return;
     }
@@ -2225,7 +2225,7 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
     self.followAdmission(admission) catch |err| {
         admission = .{ .failed = .{ .err = err } };
     };
-    if (self.submission.task.thread != null) admission = self.joinAdmission();
+    if (self.submission.running()) admission = self.joinAdmission();
     return .{ .restored = restored, .reader = reader, .admission_error = admission.failure(), .skills_error = skills_error };
 }
 
@@ -3049,7 +3049,7 @@ pub fn admitsUpgrade(self: *const Self) bool {
 }
 
 pub fn atRest(self: *const Self) bool {
-    return self.reader.thread == null and self.submission.task.thread == null and self.skill_task.thread == null;
+    return self.reader.thread == null and !self.submission.running() and self.skill_task.thread == null;
 }
 
 fn quiesceUpgrade(self: *Self) !void {
@@ -3235,7 +3235,7 @@ fn recover(self: *Self, key: ?[]const u8) !void {
         self.notice.update(.{ .post = session_notice.decision(action) });
         return;
     }
-    if (self.submission.intent != null or key != null) {
+    if (self.submission.view() != null or key != null) {
         try self.submission.requestRecovery(key);
     } else if (self.submission.messageHeld()) {
         self.refreshAcceptedMessage();
