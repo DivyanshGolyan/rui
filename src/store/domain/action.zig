@@ -281,7 +281,7 @@ const next_ready_action = rsql.Read(.{
         "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
         "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
-        "LEFT JOIN content arguments ON arguments.content_id=tool_call.arguments_content_id " ++
+        content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
         "WHERE " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " " ++
         "ORDER BY action.action_id LIMIT 1",
     .Args = struct { slot_free: bool, mcp_open: bool, bash_open: bool },
