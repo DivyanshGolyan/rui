@@ -3010,11 +3010,22 @@
                       },
                       "dropped": {
                         "$ref": "#/components/schemas/Decimal"
+                      },
+                      "summary": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/AvailableContent"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       }
                     },
                     "required": [
                       "operation",
-                      "dropped"
+                      "dropped",
+                      "summary"
                     ],
                     "additionalProperties": false
                   }

@@ -1006,6 +1006,45 @@ test "each compaction that succeeds is one compacted row, with the entries its f
     }.run);
 }
 
+test "a Host-written compaction is one compacted row that carries the model's summary" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "summary-row-config");
+            var update: wire_request.ConfigureCommand = .{};
+            try update.key.set("summary-row-instructions");
+            try update.session.set(session.slice());
+            update.configuration.compaction_instructions = try shared_fixtures.testingBytesContent(&tmp, "summary-row-text", "Keep the ledger.");
+            defer update.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+            try submitTestMessage(&storage, &tmp, "summary-row-first", "summary-row-first", session.slice(), "first");
+            const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+            const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(compact));
+            const summary = "the ledger summary";
+            try store_testing.settleItemsForTesting(&storage, &tmp, compact, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.compacted) };
+            try request.session.set(session.slice());
+            const page = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 1), page.count);
+            const compacted = page.items[0].value.compacted;
+            try std.testing.expectEqual(compact.operation_id, compacted.operation);
+            const text = compacted.summary.?.value.text;
+            try std.testing.expectEqual(@as(u64, summary.len), text.length);
+            try std.testing.expectEqualSlices(u8, &protocol.contentDigest(summary), &text.digest);
+            // The summary is the compaction's row, never an assistant answer.
+            var answers: protocol.ActivityPage = .{ .kinds = .initOne(.assistant) };
+            try answers.session.set(session.slice());
+            try std.testing.expectEqual(@as(usize, 0), (try store_core.activityPageForTesting(&storage, answers)).count);
+        }
+    }.run);
+}
+
 test "built-in instructions contribute to unanchored pressure but not eligible usage" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
