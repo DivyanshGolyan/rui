@@ -2050,6 +2050,9 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try std.testing.expect((try replies.keep(storage.claimAppCall(configured.accepted.session.slice(), &served, &handle, due - 1, .{}))) != null);
     try meter.stop(.claimAppCall);
     meter.start();
+    try std.testing.expect((try replies.keep(storage.heldAppCall(&handle))) != null);
+    try meter.stop(.heldAppCall);
+    meter.start();
     try std.testing.expect(try replies.keep(storage.cutOffAppCall(claimant.lineRange())));
     try meter.stop(.cutOffAppCall);
     // The unclaimed call fails at its wait; then the cut-off call's wait only ends.

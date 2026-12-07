@@ -536,6 +536,71 @@ def compaction_cases(state, processes, endpoints, releases):
     stop_endpoint(endpoint, endpoints)
 
 
+def host_compaction_case(state, processes, endpoints):
+    """A Session with compaction instructions asks for a summary, keeps it, and replays it after a model change (#1650)."""
+    overflow = encode_sse([{"type": "response.failed", "response": {
+        "status": "failed", "error": {"code": "context_length_exceeded"},
+    }}], done=False)
+    summary_text = "the ledger summary: 41 + 1 = 42"
+    summary_item = {"type": "message", "id": "host-summary", "status": "completed", "role": "assistant",
+                    "content": [{"type": "output_text", "text": summary_text}]}
+    summary = encode_sse([
+        {"type": "response.output_item.done", "output_index": 0, "item": summary_item},
+        {"type": "response.completed", "response": {"id": "host-summary-response", "status": "completed",
+            "model": "model-a-served", "output": [summary_item], "usage": {"input_tokens": 10, "output_tokens": 9}}},
+    ])
+    covered, _, _ = sse_answer("host-covered", "host-covered-r", "host-covered-m", "covered answer")
+    recovered, _, _ = sse_answer("host-recovered", "host-r", "host-m", "recovered answer")
+    switched, _, _ = sse_answer("host-switched", "host-r2", "host-m2", "answer on the new model")
+    endpoint = SuccessEndpoint([covered, overflow, summary, recovered, switched])
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    endpoints[endpoint] = thread
+    thread.start()
+    url = f"http://127.0.0.1:{endpoint.server_port}/responses"
+    store = state / "compaction-host-written"
+    host = start_host(store, url)
+    processes.append(host)
+    session = configure(state, store, "host-config", None, "gpt-6-sol")
+    instructions = state / "host-compaction-instructions.txt"
+    instructions.write_text("Keep every ledger number.")
+    result = command("session", "configure", "--store", store, "--record", state / "host-instructions.json",
+                     "--session", session, "--key", "host-instructions", "--compaction-instructions", instructions)
+    assert result["answer"]["status"] == "accepted", result
+    message(state, store, "host-covered", session, "covered user input")
+    wait_for(lambda: completed_observation(store, "host-covered"), "answer the summary will cover")
+    message(state, store, "host-overflow", session, "input that overflows")
+    wait_for(lambda: completed_observation(store, "host-overflow"), "answer after the Host-written summary")
+    assert read_result(store, "host-overflow") == b"recovered answer"
+    assert len(endpoint.requests) == 4, endpoint.requests
+
+    def user_texts(request):
+        return texts(request, "user")
+
+    def texts(request, role):
+        return [part["text"] for item in history(request["input"]) if item.get("role") == role for part in item["content"]]
+
+    ask = json.loads(endpoint.requests[2])
+    assert history(ask["input"])[-1] == {"role": "developer", "content": [{"type": "input_text", "text": "Keep every ledger number."}]}, ask
+    assert not any(item.get("type") == "compaction_trigger" for item in history(ask["input"])), ask
+    successor = json.loads(endpoint.requests[3])
+    assert summary_text in texts(successor, "assistant") and "covered answer" not in texts(successor, "assistant"), successor
+    assert user_texts(successor) == ["covered user input", "input that overflows"], successor
+
+    configure(state, store, "host-model-change", session, "gpt-6.1-sol")
+    message(state, store, "host-switched", session, "after the model change")
+    wait_for(lambda: completed_observation(store, "host-switched"), "answer on the new model")
+    assert read_result(store, "host-switched") == b"answer on the new model"
+    after = json.loads(endpoint.requests[4])
+    assert after["model"] == "gpt-6.1-sol", after
+    assert summary_text in texts(after, "assistant") and "covered answer" not in texts(after, "assistant"), after
+    stop_host(host)
+    processes.remove(host)
+    with sqlite3.connect(store / "rui.sqlite3") as database:
+        assert database.execute("SELECT purpose,resolution_code FROM model_operation ORDER BY operation_id").fetchall() == [
+            (0, "answer"), (0, "context_overflow"), (1, "compacted"), (0, "answer"), (0, "answer")]
+    stop_endpoint(endpoint, endpoints)
+
+
 def http_quota_cases(state, processes, endpoints):
     for index, (provider_code, refusal) in enumerate((("usage_limit_reached", "quota"), ("insufficient_quota", "quota"),
                                                      ("usage_not_included", "plan"))):
@@ -1549,6 +1614,11 @@ def main(mode="all", correlation_case="all"):
         if independent or mode == "held-message-denial":
             held_message_denial_cases(state, processes, endpoints)
             if mode == "held-message-denial":
+                completed = True
+                return
+        if independent or mode == "host-compaction":
+            host_compaction_case(state, processes, endpoints)
+            if mode == "host-compaction":
                 completed = True
                 return
         if mode != "core":
@@ -5684,8 +5754,8 @@ if __name__ == "__main__":
     host_process.enter()
     mode = sys.argv[2] if len(sys.argv) >= 3 else "all"
     correlation_case = sys.argv[3] if len(sys.argv) == 4 else "all"
-    if (len(sys.argv) not in (2, 3, 4) or mode not in ("all", "independent", "core", "read-image", "builtin-instructions", "http-quota", "failure-correlation", "phased-messages", "held-message-denial", "failed-response-export", "failed-response-retention", "empty-answers", "stream-failures", "refusals", "sse-framing")
+    if (len(sys.argv) not in (2, 3, 4) or mode not in ("all", "independent", "core", "read-image", "builtin-instructions", "http-quota", "failure-correlation", "phased-messages", "held-message-denial", "failed-response-export", "failed-response-retention", "empty-answers", "stream-failures", "refusals", "sse-framing", "host-compaction")
             or correlation_case not in ("all", "rejected", "correlated", "exhausted")
             or (len(sys.argv) == 4 and mode != "failure-correlation")):
-        raise SystemExit("usage: dispatch_integration.py RUI [all|independent|core|read-image|builtin-instructions|sse-framing|http-quota|stream-failures|empty-answers|refusals|failed-response-export|failed-response-retention|held-message-denial|phased-messages|failure-correlation [all|rejected|correlated|exhausted]]")
+        raise SystemExit("usage: dispatch_integration.py RUI [all|independent|core|read-image|builtin-instructions|sse-framing|host-compaction|http-quota|stream-failures|empty-answers|refusals|failed-response-export|failed-response-retention|held-message-denial|phased-messages|failure-correlation [all|rejected|correlated|exhausted]]")
     main(mode, correlation_case)

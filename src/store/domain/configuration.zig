@@ -1,3 +1,4 @@
+const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
 const operation_effort = @import("operation_effort.zig");
 const session_settings = @import("../../session_settings.zig");
@@ -519,11 +520,6 @@ pub const ConfigurationReads = struct {
     }
 };
 
-/// The compaction instructions content in effect at `revision`: the latest change at or before it, NULL when none or cleared.
-pub fn compactionInstructionsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
-    return "(SELECT ci.content_id FROM session_compaction_instructions ci WHERE ci.session_ref=" ++ session ++ " AND ci.revision<=" ++ revision ++ " ORDER BY ci.revision DESC LIMIT 1)";
-}
-
 /// Whether a Session compacts: the Host writes the summary when it has compaction instructions (#1650), else the
 /// provider does when the pinned codec compacts.
 pub fn compactsWith(codec: provider_name.Codec, has_instructions: bool) bool {
@@ -538,7 +534,7 @@ pub fn compacts(current: *const CurrentConfiguration) bool {
 const saved_session = rsql.Read(.{
     .sql = "SELECT workspace,provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=session.session_ref AND r.revision=session.revision) AS codec,model,instructions_content_id AS instructions_id,tool_set_id,loaded_tool_set_id,permission_mode," ++
         "output_schema_content_id AS output_schema_id,revision,next_position,compaction_trigger,output_reservation," ++
-        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compactionInstructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
+        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = CurrentConfiguration,
     .cardinality = .optional,
