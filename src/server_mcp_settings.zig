@@ -2,7 +2,6 @@ const std = @import("std");
 const hs = @import("host_settings.zig");
 const protocol = @import("protocol.zig");
 const secret_value = @import("secret_value.zig");
-const http1 = @import("http1").request;
 const http = @import("http");
 const post = @import("mcp/post.zig");
 const Transport = @import("mcp/Transport.zig");
@@ -29,7 +28,7 @@ pub const Server = struct {
     } = .{ .http = .{} },
 
     const Http = struct {
-        url: protocol.Bounded(http1.max_url_bytes) = .{},
+        url: protocol.Bounded(hs.Url.max_bytes) = .{},
         token: secret_value.Key = .{},
         /// Set once the Host's MCP client has this server as an endpoint.
         route: ?Route = null,
