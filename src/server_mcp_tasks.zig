@@ -248,14 +248,20 @@ fn step(entry: *Held, running: *Running, parts: action_attempt.Parts, results: t
     switch (answer.ended) {
         // The poll did not reach the server; the task is still its to finish.
         .not_sent, .lost, .timed_out => return retry(entry, now),
-        .outcome => |outcome| if (outcome == .task) switch (outcome.task.status) {
-            .working => {
-                entry.delay_ms = pollDelayMs(outcome.task.poll_interval_ms);
-                if (outcome.task.ttl_ms) |ttl| entry.ttl_ms = ttl;
-                return retry(entry, now);
+        .outcome => |outcome| switch (outcome) {
+            // An answer without the task's state (a proxy's 502, a stray notification) says
+            // nothing about the task; only the server's own error says it is gone.
+            .task_lost => |lost| if (lost == .unreadable) return retry(entry, now),
+            .task => |task| switch (task.status) {
+                .working => {
+                    entry.delay_ms = pollDelayMs(task.poll_interval_ms);
+                    if (task.ttl_ms) |ttl| entry.ttl_ms = ttl;
+                    return retry(entry, now);
+                },
+                .input_required => return abandon(entry, parts, text.question, now),
+                .completed, .failed, .cancelled => {},
             },
-            .input_required => return abandon(entry, parts, text.question, now),
-            .completed, .failed, .cancelled => {},
+            else => {},
         },
         .truncated, .oversized => {},
     }

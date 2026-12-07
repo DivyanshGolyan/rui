@@ -453,11 +453,16 @@ fn run(case: Case) !void {
 const task_created = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"task\",\"taskId\":\"t-1\",\"status\":\"working\",\"ttlMs\":600000,\"pollIntervalMs\":1000}}");
 const task_done = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"completed\",\"ttlMs\":600000,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"task payload\"}]}}}");
 const task_asks = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"input_required\",\"ttlMs\":600000}}");
+const task_proxy_error = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 9\r\n\r\n<h1>503\n";
 const task_cancelled = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
-const TaskCase = enum { completed, restart, stop, question, server_gone };
+const TaskCase = enum { completed, unreadable_poll, restart, stop, question, server_gone };
 
 test "Host MCP task the server holds is polled until its result settles the call once" {
     try runTask(.completed);
+}
+
+test "Host MCP task outlives a poll answered without the task's state" {
+    try runTask(.unreadable_poll);
 }
 
 test "Host MCP task survives a Host restart and is polled from the Store" {
@@ -504,6 +509,7 @@ fn runTask(case: TaskCase) !void {
     defer allocator.destroy(script);
     script.* = .{ .reply = task_created, .more = switch (case) {
         .completed, .restart => &.{task_done},
+        .unreadable_poll => &.{ task_proxy_error, task_done },
         .stop => &.{task_cancelled},
         .question => &.{ task_asks, task_cancelled },
         .server_gone => &.{},
@@ -555,7 +561,7 @@ fn runTask(case: TaskCase) !void {
     };
     const requests: usize = switch (case) {
         .completed, .restart, .stop => 2,
-        .question => 3,
+        .question, .unreadable_poll => 3,
         .server_gone => 1,
     };
     var drive: Drive = .{ .active = &active, .parts = parts, .results = results, .servers = host.mcp_servers, .script = script, .requests = requests };
@@ -580,7 +586,7 @@ fn runTask(case: TaskCase) !void {
         },
         // The server left the settings while it held the task.
         .server_gone => drive.servers = .{ .servers = &.{} },
-        .completed, .question => {},
+        .completed, .unreadable_poll, .question => {},
     }
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), drive, Drive.done);
     try expectHere(@src(), !storage.isFenced());
@@ -591,20 +597,20 @@ fn runTask(case: TaskCase) !void {
     defer parsed.deinit();
     const last = parsed.value.object;
     try std.testing.expectEqualStrings(switch (case) {
-        .completed, .restart => "tasks/get",
+        .completed, .unreadable_poll, .restart => "tasks/get",
         .stop, .question => "tasks/cancel",
         .server_gone => "tools/call",
     }, last.get("method").?.string);
     if (case != .server_gone) try std.testing.expectEqualStrings("t-1", last.get("params").?.object.get("taskId").?.string);
     const code = switch (case) {
-        .completed, .restart => "succeeded",
+        .completed, .unreadable_poll, .restart => "succeeded",
         .stop, .question, .server_gone => "indeterminate",
     };
     try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1", .{code}));
     const report = try store.testingSessionReportWithProfile(storage, &tmp, session.slice(), 1024 * 1024, .full);
     defer allocator.free(report);
     try expectHere(@src(), std.mem.indexOf(u8, report, switch (case) {
-        .completed, .restart => "task payload",
+        .completed, .unreadable_poll, .restart => "task payload",
         .stop => "stopped",
         .question => "asked a question",
         .server_gone => "no longer configured",
