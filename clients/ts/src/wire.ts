@@ -864,6 +864,7 @@ export interface components {
                 compacted: {
                     operation: components["schemas"]["Decimal"];
                     dropped: components["schemas"]["Decimal"];
+                    summary: components["schemas"]["AvailableContent"] | null;
                 };
             };
         } | {

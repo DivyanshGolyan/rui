@@ -28,9 +28,9 @@ class RsqlTableTest(unittest.TestCase):
 
         statement = '    pub const @"select": rsql.TableEntry = .{};\n'
         extra_statement = '    pub const @"insert": rsql.TableEntry = .{};\n'
-        fixture = '    pub const @"fixture": rsql.Template = .{ .parts = &.{ "a" } };\n'
-        changed_fixture = '    pub const @"fixture": rsql.Template = .{ .parts = &.{ "b" } };\n'
-        other_fixture = '    pub const @"other": rsql.Template = .{};\n'
+        fixture = '    pub const @"fixture": rsql.FixtureEntry = .{ .parts = &.{ "a" } };\n'
+        changed_fixture = '    pub const @"fixture": rsql.FixtureEntry = .{ .parts = &.{ "b" } };\n'
+        other_fixture = '    pub const @"other": rsql.FixtureEntry = .{};\n'
         base = table("abc", statement, fixture)
         error = ("src/store/rsql_table.zig differs from what the comptime path renders; "
                  "run `python3 tests/ci/rsql_table.py generate` and commit it")
@@ -43,8 +43,8 @@ class RsqlTableTest(unittest.TestCase):
             ("extra statement", table("abc", statement + extra_statement, fixture), base, (error, 0, 0)),
             ("different inputs", table("def", statement, fixture), base, (error, 0, 0)),
             ("different schema", base + "schema value one\n", base + "schema value two\n", (error, 0, 0)),
-            ("escaped fixture name", table("abc", statement, '    pub const @"x\\"y": rsql.Template = .{};\n'),
-             table("abc", statement, '    pub const @"x\\"y": rsql.Template = .{};\n'), (None, 0, 0)),
+            ("escaped fixture name", table("abc", statement, '    pub const @"x\\"y": rsql.FixtureEntry = .{};\n'),
+             table("abc", statement, '    pub const @"x\\"y": rsql.FixtureEntry = .{};\n'), (None, 0, 0)),
         )
         for name, checked_in, rendered, expected in cases:
             with self.subTest(name):
@@ -53,14 +53,14 @@ class RsqlTableTest(unittest.TestCase):
         def record(*fields):
             return b"\x1f".join(fields) + b"\x1c"
 
-        def schema(name, value, inputs=b"inputs"):
-            return record(b"schema", name, value, inputs)
+        def schema(name, value, key=b"schema-key"):
+            return record(b"schema", name, value, key)
 
-        def statement_record(kind, text, signature=b"sig", sqlite=b"sqlite", parts=b"mysql", inputs=b"inputs"):
-            return record(kind, text, signature, sqlite, parts, b"a0,n,", b"0", b"select_one", b"", inputs)
+        def statement_record(kind, text, signature=b"sig", sqlite=b"sqlite", parts=b"mysql", key=b"checker\x1eturn:7,"):
+            return record(kind, text, signature, sqlite, parts, b"a0,n,", b"0", b"select_one", b"", key)
 
-        def fixture_record(text, parts=b"mysql", inputs=b"inputs"):
-            return record(b"fixture", text, parts, b"a0,n,", inputs)
+        def fixture_record(text, parts=b"mysql", key=b"checker\x1e"):
+            return record(b"fixture", text, parts, b"a0,n,", key)
 
         values = {
             b"sqlite_objects": b"table\x1esqlite_object\x1eCREATE TABLE s",
@@ -77,13 +77,17 @@ class RsqlTableTest(unittest.TestCase):
         fixture_a = fixture_record(b"shared")
         fixture_z = fixture_record(b"z_fixture", b'a\x1e\\b')
         original = [read, write, fixture_a, fixture_z, *schema_records]
-        reference = render(original)
+        reference = render(original, "inputs")
         text, statement_count, fixture_count = reference
         self.assertEqual((statement_count, fixture_count), (2, 2))
         entries = text.split("pub const entries = struct {", 1)[1].split("\n};", 1)[0]
         fixtures = text.split("pub const fixtures = struct {", 1)[1].split("\n};", 1)[0]
         self.assertEqual(re.findall(r'pub const @"([^"]+)"', entries), ["shared", "z_statement"])
         self.assertEqual(re.findall(r'pub const @"([^"]+)"', fixtures), ["shared", "z_fixture"])
+        self.assertIn('.key = .{ .checker = "checker", .tables = &.{ .{ .name = "turn", .digest = 7 } } }', entries)
+        self.assertIn('.key = .{ .checker = "checker", .tables = &.{  } }', fixtures)
+        self.assertIn('pub const key = "schema-key";', text)
+        self.assertIn('pub const inputs = "inputs";', text)
         self.assertIn("sqlite ddl", text.split("pub const schema = struct {", 1)[1])
         self.assertIn("mysql ddl", text.split("pub const schema = struct {", 1)[1])
 
@@ -101,11 +105,11 @@ class RsqlTableTest(unittest.TestCase):
         )
         for name, records in accepted:
             with self.subTest(name):
-                self.assertEqual(render(records), reference)
+                self.assertEqual(render(records, "inputs"), reference)
 
         variants = original + [statement_record(b"read", b"z_statement", b"other", b"other sqlite")]
-        self.assertEqual(render(variants)[1], statement_count)
-        self.assertEqual(render(variants + variants[-1:]), render(variants))
+        self.assertEqual(render(variants, "inputs")[1], statement_count)
+        self.assertEqual(render(variants + variants[-1:], "inputs"), render(variants, "inputs"))
         rejected = [
             ("unknown schema value", original + [schema(b"unexpected", b"value")]),
             ("conflicting statement rendering", original + [statement_record(b"read", b"z_statement", parts=b"different")]),
@@ -129,15 +133,16 @@ class RsqlTableTest(unittest.TestCase):
         rejected.extend((f"missing migration fragment {index}", without_migrations + [item for i, item in enumerate(split) if i != index])
                         for index in range(len(split)))
         rejected.append(("missing multiple final migration fragments", without_migrations + [split[1]]))
-        rejected.extend((f"different inputs for {kind}", original + [record_with_other_inputs]) for kind, record_with_other_inputs in (
-            ("read", statement_record(b"read", b"z_statement", inputs=b"other")),
-            ("write", statement_record(b"write", b"shared", inputs=b"other")),
-            ("fixture", fixture_record(b"shared", inputs=b"other")),
-            ("schema", schema(b"digest", b"42", inputs=b"other")),
+        rejected.extend((f"different key for {kind}", original + [record_with_other_key]) for kind, record_with_other_key in (
+            ("read", statement_record(b"read", b"z_statement", key=b"checker\x1eturn:8,")),
+            ("write", statement_record(b"write", b"shared", key=b"other\x1eturn:7,")),
+            ("fixture", fixture_record(b"shared", key=b"checker\x1eturn:7,")),
+            ("schema", schema(b"digest", b"42", key=b"other")),
+            ("checker of a new statement", statement_record(b"read", b"new", key=b"other\x1e")),
         ))
         for name, records in rejected:
             with self.subTest(name), self.assertRaises(ValueError):
-                render(records)
+                render(records, "inputs")
 
     def tree(self, table_inputs, a="one", b="two", unlisted="x"):
         scratch = tempfile.TemporaryDirectory()
