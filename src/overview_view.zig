@@ -4616,12 +4616,13 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     if (drop != null) {
         taken = hint_at + try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
-    // Each button is a bold icon, then its word one cell later while the row has room for both words.
+    // Each button is a bold icon, then its word one cell later.
     const open = searchPresentation(state) != null;
     // Search keeps one width open or closed, so its icon does not move under the pointer.
     const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
     const new: Button = .{ .icon = if (caps.unicode) "✚" else "+", .word = "New", .room = "New".len };
-    const worded = width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
+    // The sidebar beside a chat keeps the icons alone; the full list says the words when they fit.
+    const worded = state.conversing == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
     const new_at = width -| 1 -| new.cells(worded);
     const search_at = new_at -| @as(usize, if (worded) 3 else 2) -| search.cells(worded);
     const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
@@ -10669,7 +10670,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, text));
         const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, width, caps)).segments);
         try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, tabs, "Chats").?);
-        try std.testing.expect(std.mem.endsWith(u8, tabs, if (width >= 37) (if (caps.unicode) "✚ New " else "+ New ") else if (caps.unicode) "✚ " else "+ "));
+        try std.testing.expect(std.mem.endsWith(u8, tabs, if (!sidebar and width >= 37) (if (caps.unicode) "✚ New " else "+ New ") else if (caps.unicode) "✚ " else "+ "));
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, tabs));
         try std.testing.expect(std.mem.indexOf(u8, tabs, "New chat") == null);
     };

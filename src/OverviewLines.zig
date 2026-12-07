@@ -272,8 +272,8 @@ fn sui45TabsGeometry() !void {
         var screen: vaxis.Screen = try .init(arena.allocator(), .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
         try shown.render(window, controls.widget());
-        // From 39 columns each button's word follows its icon; narrower rows keep the icons alone.
-        const worded = width >= 39;
+        // Beside a chat, or under 39 columns, the buttons keep their icons alone; otherwise each word follows its icon.
+        const worded = !sidebar and width >= 39;
         const new_col: ?usize = if (worded) width - 8 else if (width >= 26) width - 4 else null;
         const search_col: ?usize = if (worded) width - 19 else if (width >= 29) width - 7 else null;
         if (height >= 1) for (0..width) |col| {
