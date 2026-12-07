@@ -88,6 +88,8 @@ pub const Refusal = enum {
     empty_list,
     too_long,
     unsupported_image,
+    /// The bytes are another format than `media_type` names.
+    image_type_mismatch,
     invalid_image_data,
     arguments_not_object,
     repeated_call_id,
@@ -269,7 +271,20 @@ fn lowerImage(arena: std.mem.Allocator, check: *Check, wire: Wire.WirePart) erro
     if (size == 0) return check.fail(.invalid_image_data);
     const bytes = try arena.alloc(u8, size);
     decoder.decode(bytes, encoded) catch return check.fail(.invalid_image_data);
+    scanImage(bytes, format) catch |err| return check.fail(switch (err) {
+        error.UnsupportedImage => .unsupported_image,
+        error.ImageMimeMismatch => .image_type_mismatch,
+        error.MalformedImage, error.TruncatedImage, error.ImageResourceLimit => .invalid_image_data,
+    });
     return .{ .format = format, .bytes = bytes };
+}
+
+/// The same check a Message's image gets, so an imported image is one Rui could have taken.
+fn scanImage(bytes: []const u8, format: input_media.Format) input_media.Error!void {
+    var scanner: input_media.Scanner = try .init(bytes.len, format, .{});
+    var allowance = bytes.len;
+    _ = try scanner.advance(bytes, &allowance);
+    _ = try scanner.finish();
 }
 
 fn formatOf(media_type: []const u8) ?input_media.Format {
@@ -304,16 +319,29 @@ fn expectItem(arena: *std.heap.ArenaAllocator, ordinal: u64, line: []const u8) !
     };
 }
 
+const png_base64 = base64(input_media.png_fixture);
+
+fn base64(comptime bytes: []const u8) *const [std.base64.standard.Encoder.calcSize(bytes.len)]u8 {
+    comptime {
+        var text: [std.base64.standard.Encoder.calcSize(bytes.len)]u8 = undefined;
+        _ = std.base64.standard.Encoder.encode(&text, bytes);
+        const final = text;
+        return &final;
+    }
+}
+
+fn userImage(comptime media_type: []const u8, comptime data: []const u8) []const u8 {
+    return "{\"kind\":\"user\",\"parts\":[{\"kind\":\"image\",\"media_type\":\"" ++ media_type ++ "\",\"data\":\"" ++ data ++ "\"}]}";
+}
+
 test "each item kind parses into its domain value" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
 
-    const user = try expectItem(&arena, 0,
-        \\{"kind":"user","parts":[{"kind":"text","text":"look"},{"kind":"image","media_type":"image/png","data":"iVBORw=="}]}
-    );
+    const user = try expectItem(&arena, 0, "{\"kind\":\"user\",\"parts\":[{\"kind\":\"text\",\"text\":\"look\"},{\"kind\":\"image\",\"media_type\":\"image/png\",\"data\":\"" ++ png_base64 ++ "\"}]}");
     try std.testing.expectEqualStrings("look", user.user[0].text);
     try std.testing.expectEqual(input_media.Format.png, user.user[1].image.format);
-    try std.testing.expectEqualSlices(u8, "\x89PNG", user.user[1].image.bytes);
+    try std.testing.expectEqualSlices(u8, input_media.png_fixture, user.user[1].image.bytes);
 
     const instructions = try expectItem(&arena, 1,
         \\{"kind":"instructions","text":"be brief"}
@@ -375,12 +403,10 @@ test "a line that breaks a hub rule is refused with that rule" {
     try expectRefused(.too_long, 0,
         \\{"kind":"assistant","dialect":"a-dialect-name-that-runs-well-past-the-sixty-four-byte-limit-for-it","model":"m","replies":[{"kind":"text","text":"x"}]}
     );
-    try expectRefused(.unsupported_image, 0,
-        \\{"kind":"user","parts":[{"kind":"image","media_type":"image/gif","data":"R0lG"}]}
-    );
-    try expectRefused(.invalid_image_data, 0,
-        \\{"kind":"user","parts":[{"kind":"image","media_type":"image/png","data":"not base64!"}]}
-    );
+    try expectRefused(.unsupported_image, 0, userImage("image/gif", "R0lG"));
+    try expectRefused(.image_type_mismatch, 0, userImage("image/jpeg", png_base64));
+    try expectRefused(.invalid_image_data, 0, userImage("image/png", "not base64!"));
+    try expectRefused(.invalid_image_data, 0, userImage("image/png", base64(input_media.png_fixture[0 .. input_media.png_fixture.len - 1])));
     try expectRefused(.arguments_not_object, 0,
         \\{"kind":"assistant","dialect":"d","model":"m","replies":[{"kind":"call","call_id":"c","name":"n","arguments":"[1]","result":{"outcome":"failed","parts":[]}}]}
     );
