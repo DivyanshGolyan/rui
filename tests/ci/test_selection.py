@@ -2609,9 +2609,13 @@ if [ "$(basename "${1:-}")" = host_process.py ] && [ "$2" = exec ]; then shift 2
 if [ "$(basename "${1:-}")" = case_deadline.py ]; then shift 2; exec "$@"; fi
 mkdir "$GATE_DIR/running/$$"
 ls "$GATE_DIR/running" | wc -l >> "$GATE_DIR/concurrency"
-sleep 0.05
+mkfifo "$GATE_DIR/release.$$"
+touch "$GATE_DIR/held.$$"
+read -r _ < "$GATE_DIR/release.$$"
 rmdir "$GATE_DIR/running/$$"
 echo "$(basename "$1") $3" >> "$GATE_DIR/invocations"
+rm "$GATE_DIR/held.$$"
+case "$(basename "$1")" in control_integration.py) exit 42 ;; esac
 """
             for name in ("python3", "sh"):
                 (root / name).write_text(stub)
@@ -2620,11 +2624,27 @@ echo "$(basename "$1") $3" >> "$GATE_DIR/invocations"
             (root / "getconf").chmod(0o755)
             env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GATE_DIR=str(root),
                        TEST_PYTHON=sys.executable, RUI_TEST_PAUSE_SOCKET_BINARY="pause-socket")
-            result = subprocess.run(["/bin/sh", "tests/integration/check.sh", "release", "debug", "status", "sessions",
-                                     "activity", "preferences", "parallel-execution-batch", "notice", "mysql-admin"],
-                                    env=env, capture_output=True, text=True, timeout=300)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(len((root / "invocations").read_text().splitlines()), 11, result.stdout)
+            fixtures = 11
+            with subprocess.Popen(["/bin/sh", "tests/integration/check.sh", "release", "debug", "status", "sessions",
+                                   "activity", "preferences", "parallel-execution-batch", "notice", "mysql-admin"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as driver:
+                try:
+                    # Release one held fixture only while two hold slots, so a third start can only be an overrun.
+                    for released in range(fixtures):
+                        held = lambda: sorted(root.glob("held.*"))
+                        wait_for(lambda: len(held()) >= min(2, fixtures - released), "fixtures to fill the slots",
+                                 timeout=60)
+                        marker = held()[0]
+                        with open(root / marker.name.replace("held.", "release."), "w") as release:
+                            release.write("r\n")
+                        wait_for(lambda: not marker.exists(), f"{marker.name} to finish", timeout=60)
+                    output = driver.communicate(timeout=60)[0]
+                finally:
+                    if driver.poll() is None:
+                        driver.kill()
+            self.assertEqual(driver.returncode, 1, output)
+            self.assertEqual(len((root / "invocations").read_text().splitlines()), fixtures, output)
+            self.assertIn("control failed: exit=42", output)
             self.assertLessEqual(max(map(int, (root / "concurrency").read_text().split())), 2)
 
     def test_callers_overlap_private_fixtures_then_drain_before_deadline_cases(self):
