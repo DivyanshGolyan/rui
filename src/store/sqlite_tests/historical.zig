@@ -394,14 +394,10 @@ test "replay answers part damage as a damaged Session and fences only content da
                 // Content bytes are read through the content domain, which still fences the Store.
                 try std.testing.expectError(error.CorruptStore, result);
                 try std.testing.expect(storage.isFenced());
-            } else if (result) |_| {
-                return error.MissingCorruptionFailure;
-            } else |err| switch (err) {
-                // History reads answer damage with SessionDamaged and leave the Store open.
-                error.SessionDamaged => try std.testing.expect(!storage.isFenced()),
-                // A text-length change may surface in a content read instead, which fences.
-                error.CorruptStore => try std.testing.expect(storage.isFenced()),
-                else => return err,
+            } else {
+                // History reads answer part damage with SessionDamaged and leave the Store open.
+                try std.testing.expectError(error.SessionDamaged, result);
+                try std.testing.expect(!storage.isFenced());
             }
             break;
         } else return error.MissingCorruptionFailure;
@@ -507,7 +503,8 @@ test "historical accepted output damage reads as a damaged Session on both read 
                     try std.testing.expectError(error.SessionDamaged, view.nextEntry(0));
                 }
                 try std.testing.expect(!storage.isFenced());
-                if (testSettings(&view)) |_| {} else |err| try std.testing.expect(err != error.StoreFenced);
+                // The Store stays open, so the Session's settings still read.
+                _ = try testSettings(&view);
             }
         }
     }
