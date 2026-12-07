@@ -179,11 +179,14 @@ pub const FinishError = error{
 };
 
 /// Redeems the browser's callback (`received`: the request target or the whole
-/// address) and stores the sign-in at `path`, replacing any there.
+/// address) and stores the sign-in at `path`, replacing any there. Only this
+/// attempt's callback ends `pending`; anything else is refused and it waits on.
 pub fn finish(io: std.Io, pending: *Pending, received: []const u8, path: []const u8, net: Net, room: *Room, now_seconds: i64) FinishError!void {
     defer room.wipe();
-    defer pending.wipe();
+    // Text that is not this attempt's callback (a stray request to the listener,
+    // a wrong paste) leaves the attempt waiting; its own callback ends it.
     const query = try authorize.callbackQuery(pending.port, &pending.state, received);
+    defer pending.wipe();
     const callback = try grant.readCallback(query, pending.record.issuer.slice(), pending.promised_iss, &room.decoded);
     const code = switch (callback) {
         .code => |code| code,
@@ -300,9 +303,10 @@ test "a sign-in finds the authorization server, registers, links the browser and
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/mcp/record", .{root[0..root_len]});
 
-    // A callback for another attempt is refused before anything is sent.
-    var stray = pending.*;
-    try std.testing.expectError(error.StateMismatch, finish(io, &stray, "/auth/callback?code=c&state=other", path, .{}, room, 1_000));
+    // Text that is not this attempt's callback is refused before anything is
+    // sent, and the attempt still takes its own.
+    try std.testing.expectError(error.StateMismatch, finish(io, pending, "/auth/callback?code=c&state=other", path, .{}, room, 1_000));
+    try std.testing.expectError(error.NotCallbackAddress, finish(io, pending, "/favicon.ico", path, .{}, room, 1_000));
 
     var callback: [512]u8 = undefined;
     const received = try std.fmt.bufPrint(&callback, "/auth/callback?code=code-1&state={s}&iss=http%3A%2F%2F127.0.0.1%3A{d}", .{ &pending.state, port });
