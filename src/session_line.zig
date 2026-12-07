@@ -8,6 +8,8 @@ const unicode = @import("terminal_unicode");
 const gwidth = @import("terminal_width");
 const protocol = @import("protocol.zig");
 const connection = @import("connection.zig");
+const connection_names = @import("connection_names.zig");
+const model_catalog = @import("model_catalog.zig");
 const content_value = @import("content_value.zig");
 
 pub const Method = gwidth.Method;
@@ -97,6 +99,27 @@ pub const Facts = struct {
     /// Running background Actions; the bottom edge counts them.
     background: u64 = 0,
 };
+
+/// Whether the footer names a connection: more than one is served, or the served ones leave it out.
+fn draftFacts(draft: Line.Draft, at: Line.Footer) Facts {
+    const ready = draft.pending or draft.ready;
+    const names = namesConnection(at.served, draft.connection.*);
+    const capability = model_catalog.find(model_catalog.shipped, draft.model);
+    return .{
+        .connection = if (names) draft.connection.slice() else null,
+        .choose_connection = names and !draft.pending,
+        .choose_settings = !draft.pending,
+        .model = if (draft.model.len == 0) "Choose model" else draft.model,
+        .effort = if (ready) draft.effort orelse model_capability.startEffort(model_catalog.shipped, draft.saved_effort, draft.model) else null,
+        .show_default_effort = ready and (capability == null or capability.?.efforts.count() != 0),
+        .folder = draft.folder,
+        .home = at.home,
+    };
+}
+
+fn namesConnection(served: *const connection_names.NameSet, provider: connection.Name) bool {
+    return served.len > 1 or (served.len != 0 and !served.contains(provider));
+}
 
 pub const max_name_bytes = max_line_bytes;
 
@@ -195,6 +218,38 @@ pub const Line = struct {
         if (self.read == null) return reference;
         const label: ?[]const u8 = if (self.label) |*text| text.slice() else null;
         return name(label, hint, reference).text;
+    }
+
+    /// A chat not yet created. `pending` while its creation is under way; `ready` once its model
+    /// is chosen and its connection served.
+    pub const Draft = struct {
+        connection: *const connection.Name,
+        model: []const u8,
+        effort: ?ReasoningEffort,
+        saved_effort: ?ReasoningEffort,
+        folder: []const u8,
+        pending: bool,
+        ready: bool,
+    };
+
+    /// `updating` while a saved change is not yet read back; `draft` for a chat not yet created.
+    pub const Footer = struct { home: []const u8, served: *const connection_names.NameSet, updating: bool, draft: ?Draft = null };
+
+    /// The footer's facts. A draft's effort shows once its creation can go ahead, falling back to
+    /// the effort its model starts at. A created chat's show once a read or its creation named its
+    /// route, and say "Updating…" while a saved change is unread. Each names its connection when
+    /// the served ones call for it.
+    pub fn footer(self: *const Line, at: Footer) ?Facts {
+        if (at.draft) |draft| return draftFacts(draft, at);
+        var shown = self.facts(at.home) orelse if (self.provider != null) Facts{ .model = self.model.slice(), .effort = self.effort } else return null;
+        if (self.provider) |provider| if (namesConnection(at.served, provider)) {
+            shown.connection = self.provider.?.slice();
+        };
+        if (at.updating) {
+            shown.model = "Updating…";
+            shown.effort = null;
+        }
+        return shown;
     }
 
     pub fn facts(self: *const Line, home: []const u8) ?Facts {
@@ -361,4 +416,64 @@ test "a first Message names its Session by its first physical line, and a leadin
     try std.testing.expectEqualStrings("", firstLine("\nFix CI"));
     try std.testing.expectEqualStrings("", firstLine("\r\nFix CI"));
     try std.testing.expectEqualStrings("Fix CI", firstLine("  Fix CI \r\nmore"));
+}
+
+test "a draft's footer offers choices until its creation is under way, and shows an effort once it can go ahead" {
+    const no_efforts = "@cf/aisingapore/gemma-sea-lion-v4-27b-it";
+    const efforts = "@cf/deepseek-ai/deepseek-v4-flash-0731";
+    const codex = connection.Name.parse("codex").?;
+    const Case = struct { model: []const u8, names: bool, effort: ?ReasoningEffort, pending: bool, ready: bool, facts: Facts };
+    const cases = [_]Case{
+        .{ .model = "", .names = false, .effort = null, .pending = false, .ready = false, .facts = .{ .model = "Choose model", .folder = "/w", .home = "/h" } },
+        .{ .model = "custom", .names = false, .effort = .high, .pending = false, .ready = false, .facts = .{ .model = "custom", .folder = "/w", .home = "/h" } },
+        .{ .model = efforts, .names = false, .effort = .high, .pending = false, .ready = true, .facts = .{ .model = efforts, .effort = .high, .show_default_effort = true, .folder = "/w", .home = "/h" } },
+        .{ .model = efforts, .names = true, .effort = .low, .pending = true, .ready = false, .facts = .{ .connection = "codex", .choose_settings = false, .model = efforts, .effort = .low, .show_default_effort = true, .folder = "/w", .home = "/h" } },
+        .{ .model = "custom", .names = true, .effort = null, .pending = false, .ready = false, .facts = .{ .connection = "codex", .choose_connection = true, .model = "custom", .folder = "/w", .home = "/h" } },
+        .{ .model = no_efforts, .names = false, .effort = .low, .pending = false, .ready = true, .facts = .{ .model = no_efforts, .effort = .low, .folder = "/w", .home = "/h" } },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        const served: connection_names.NameSet = if (case.names) .of(&.{connection.Name.parse("claude").?}) else .{};
+        const line: Line = .{};
+        const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false, .draft = .{ .connection = &codex, .model = case.model, .effort = case.effort, .saved_effort = null, .folder = "/w", .pending = case.pending, .ready = case.ready } }).?;
+        try std.testing.expectEqualDeep(case.facts, shown);
+    }
+}
+
+test "the footer names a connection when more than one is served or the served ones leave it out" {
+    const codex = connection.Name.parse("codex").?;
+    const claude = connection.Name.parse("claude").?;
+    const Case = struct { served: []const connection.Name, named: bool };
+    const cases = [_]Case{
+        .{ .served = &.{}, .named = false },
+        .{ .served = &.{codex}, .named = false },
+        .{ .served = &.{claude}, .named = true },
+        .{ .served = &.{ codex, claude }, .named = true },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        const served: connection_names.NameSet = .of(case.served);
+        try std.testing.expectEqual(case.named, namesConnection(&served, codex));
+        var model: Bounded(protocol.max_model_bytes) = .{};
+        try model.set("gpt");
+        var line: Line = .{};
+        line.update(.{ .created = .{ .provider = codex, .model = model, .effort = .high } });
+        const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false }).?;
+        try std.testing.expectEqualStrings("gpt", shown.model);
+        try std.testing.expectEqual(@as(?ReasoningEffort, .high), shown.effort);
+        if (case.named) try std.testing.expectEqualStrings("codex", shown.connection.?) else try std.testing.expectEqual(@as(?[]const u8, null), shown.connection);
+    }
+}
+
+test "a created chat's footer waits for its route, and says Updating while a saved change is unread" {
+    const served: connection_names.NameSet = .{};
+    const unnamed: Line = .{};
+    try std.testing.expectEqual(@as(?Facts, null), unnamed.footer(.{ .home = "/h", .served = &served, .updating = false }));
+    var model: Bounded(protocol.max_model_bytes) = .{};
+    try model.set("gpt");
+    var line: Line = .{};
+    line.update(.{ .created = .{ .provider = connection.Name.parse("codex").?, .model = model, .effort = .high } });
+    const updating = line.footer(.{ .home = "/h", .served = &served, .updating = true }).?;
+    try std.testing.expectEqualStrings("Updating…", updating.model);
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), updating.effort);
 }

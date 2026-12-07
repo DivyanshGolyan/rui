@@ -603,34 +603,17 @@ fn firstReady(self: *const Self) bool {
 fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
-        const pending = self.firstPending();
-        const ready = pending or self.firstReady();
-        const show_connection = served.len > 1 or (served.len != 0 and !served.contains(draft.route.connection));
-        const capability = @import("model_catalog.zig").find(@import("model_catalog.zig").shipped, draft.route.model.slice());
-        return .{
-            .connection = if (show_connection) draft.route.connection.slice() else null,
-            .choose_connection = show_connection and !pending,
-            .choose_settings = !pending,
-            .model = if (draft.route.model.len == 0) "Choose model" else draft.route.model.slice(),
-            .effort = if (ready) draft.route.effort orelse @import("model_capability.zig").startEffort(@import("model_catalog.zig").shipped, draft.preferences.reasoning_effort, draft.route.model.slice()) else null,
-            .show_default_effort = ready and (capability == null or capability.?.efforts.count() != 0),
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = .{
+            .connection = &draft.route.connection,
+            .model = draft.route.model.slice(),
+            .effort = draft.route.effort,
+            .saved_effort = draft.preferences.reasoning_effort,
             .folder = draft.workspace.slice(),
-            .home = self.home,
-        };
+            .pending = self.firstPending(),
+            .ready = self.firstReady(),
+        } });
     }
-    const route = self.line.route();
-    var facts = self.line.facts(self.home) orelse if (self.line.connectionName() != null)
-        @as(@import("session_line.zig").Facts, .{ .model = route.model, .effort = route.effort })
-    else
-        return null;
-    if (self.line.connectionName()) |provider| {
-        if (served.len > 1 or (served.len != 0 and !served.contains(provider.*))) facts.connection = provider.slice();
-    }
-    if (info_save.currentUnknown(self.panel.saveEffect())) {
-        facts.model = "Updating…";
-        facts.effort = null;
-    }
-    return facts;
+    return self.line.footer(.{ .home = self.home, .served = &served, .updating = info_save.currentUnknown(self.panel.saveEffect()) });
 }
 
 fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
