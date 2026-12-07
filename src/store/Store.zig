@@ -25,6 +25,7 @@ const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
 const app_call_domain = @import("domain/app_call.zig");
+const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
@@ -1639,25 +1640,25 @@ pub const Store = struct {
     }
 
     /// The unanswered call `handle` holds, so the app's answer finds its Attempt.
-    pub fn heldAppCall(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_domain.Claimed {
+    pub fn heldAppCall(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
         return self.queue().run(heldAppCallHeld, .{ self, handle });
     }
 
-    fn heldAppCallHeld(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_domain.Claimed {
+    fn heldAppCallHeld(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, app_call_domain.heldBy(&access, handle));
+        return entry.finish(Ordinary.none, app_call_steps.heldBy(&access, handle));
     }
 
-    /// Ends the oldest app call wait that passed by `now_ms`; see `app_call.ExpireOne`. False when none had.
+    /// Ends the oldest app call wait that passed by `now_ms`; see `app_call_steps.ExpireOne`. False when none had.
     pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
         return self.queue().write(expireAppCallHeld, .{ self, now_ms, faults });
     }
 
     fn expireAppCallHeld(self: *Store, now_ms: u64, faults: Faults) !bool {
-        return transition.apply(self, app_call_domain.ExpireOne, .{ .now_ms = now_ms }, faults);
+        return transition.apply(self, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
     pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {
@@ -1868,13 +1869,13 @@ pub const Store = struct {
     /// The first claim wins: the oldest offered call in `lane` whose record digest is in `served`
     /// becomes attempted under `handle`; a handle that already holds a call answers it again.
     /// Null when none waits.
-    pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_domain.Claimed {
-        if (served.len == 0 or served.len > app_call_domain.max_served) return error.InvalidAppCallClaim;
+    pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
+        if (served.len == 0 or served.len > app_call_steps.max_served) return error.InvalidAppCallClaim;
         return self.queue().write(claimAppCallHeld, .{ self, lane, served, handle, now_ms, faults });
     }
 
-    fn claimAppCallHeld(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_domain.Claimed {
-        return transition.apply(self, app_call_domain.ClaimNext, .{ .lane = lane, .served = served, .handle = handle, .now_ms = now_ms }, faults);
+    fn claimAppCallHeld(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
+        return transition.apply(self, app_call_steps.ClaimNext, .{ .lane = lane, .served = served, .handle = handle, .now_ms = now_ms }, faults);
     }
 
     pub fn tryAdmitNextModelRetry(
