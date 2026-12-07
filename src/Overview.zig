@@ -11359,6 +11359,37 @@ test "overview search box shows the terminal cursor at the caret and its hint on
     }
 }
 
+test "overview search lists a chat found by its name first, its matched word bold and \"Chat name\" under it" {
+    for ([_]u16{ 46, 140 }) |width| {
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        {
+            var frame = try rig.shown(width, 24);
+            defer frame.deinit();
+        }
+        try std.testing.expect(try rig.press("\x13schema") == null);
+        const pending = overview.takeSearchWork().?;
+        const name: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 7, .ordinal = 0 }, .label = try overview_search.Label.from("Schema cleanup"), .snippet = try overview_search.Snippet.from("Schema cleanup"), .highlight = .{ .offset = 0, .length = 6 }, .kind = .label, .archived = false };
+        const said: overview_search.Row = .{ .target = .{ .session = "bbbbbb".*, .position = 3, .ordinal = 0 }, .label = try overview_search.Label.from("Fix login"), .snippet = try overview_search.Snippet.from("check the schema"), .highlight = .{ .offset = 10, .length = 6 }, .archived = false };
+        try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{ name, said }, .next = null, .catching_up = false }));
+        var frame = try rig.shown(width, 24);
+        defer frame.deinit();
+        const all = try frame.text();
+        const named = std.mem.indexOf(u8, all, "Schema cleanup").?;
+        const under = std.mem.indexOf(u8, all, "Chat name").?;
+        const other = std.mem.indexOf(u8, all, "Fix login").?;
+        try std.testing.expect(named < under and under < other);
+        try std.testing.expect(std.mem.indexOf(u8, all, "User · check the schema") != null);
+        var row: u16 = 0;
+        while (std.mem.indexOf(u8, try frame.line(row), "Schema cleanup") == null) row += 1;
+        const line = try frame.line(row);
+        const col: u16 = @intCast(try std.unicode.utf8CountCodepoints(line[0..std.mem.indexOf(u8, line, "Schema").?]));
+        try std.testing.expect(frame.screen.readCell(col, row).?.style.bold);
+        try std.testing.expect(!frame.screen.readCell(col + @as(u16, "Schema ".len), row).?.style.bold);
+    }
+}
+
 test "overview search edits its query with the chat box's keys" {
     const cases = [_]struct { typed: []const u8, query: []const u8, cursor: usize }{
         .{ .typed = "first second\x1b\x7fZ", .query = "first Z", .cursor = 7 },

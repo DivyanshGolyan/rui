@@ -1,4 +1,4 @@
-//! Host corpus search requests and exact public Activity hits.
+//! Host corpus search requests: Sessions found by their label, and exact public Activity hits.
 const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
 const session_id = @import("session_id.zig");
@@ -9,7 +9,8 @@ pub const max_hits = 16;
 pub const max_snippet_bytes = 160;
 pub const max_terms = 8;
 
-pub const Kind = enum { user, assistant, call };
+/// `label` finds a Session by its current label and points at its newest Activity; the rest are Activity publications.
+pub const Kind = enum { user, assistant, call, label };
 pub const Kinds = std.enums.EnumSet(Kind);
 pub const Archive = enum { all, active, archived };
 pub const Query = Bounded(max_query_bytes);
@@ -45,7 +46,7 @@ pub const Arguments = struct {
     }
 };
 
-pub const Field = enum { text, name, description };
+pub const Field = enum { text, name, description, label };
 
 pub const Highlight = struct {
     offset: u16,

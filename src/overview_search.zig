@@ -4,7 +4,7 @@ const Bounded = @import("bounded.zig").Bounded;
 const Reference = @import("change_ring.zig").Id;
 
 pub const Query = Bounded(256);
-pub const placeholder = "Search messages and tool descriptions";
+pub const placeholder = "Search chat names, messages and tools";
 pub const Cursor = Bounded(512);
 pub const Label = Bounded(@import("tool_presentation.zig").max_label_bytes);
 pub const Snippet = Bounded(160);
@@ -22,7 +22,8 @@ pub const Row = struct {
     label: ?Label,
     snippet: Snippet,
     highlight: struct { offset: u16, length: u16 } = .{ .offset = 0, .length = 0 },
-    kind: enum { user, assistant, call } = .user,
+    /// `label`: the chat's own name matched, and `snippet` is that name.
+    kind: enum { user, assistant, call, label } = .user,
     archived: bool,
 };
 

@@ -442,10 +442,10 @@ const search = @import("session_search.zig");
 const search_sessions_record: Record = .{
     .name = "search_sessions",
     .owner = .rui,
-    .description = "Search public Activity across this Store's active and archived Sessions, newest first. Give query with optional kinds, archive and limit, or give a previous page's next cursor alone. A ready page has hits with session, position, ordinal, snippet and per-term witnesses. Use read_transcript with id=session and full=position.ordinal to open a hit. Even an empty page can have a next cursor. Retry an initial query later for building, start it again for restart, and check unsupported for Stores without search.",
+    .description = "Search Session labels and public Activity across this Store's active and archived Sessions; label matches come first, then Activity newest first. Give query with optional kinds, archive and limit, or give a previous page's next cursor alone. A ready page has hits with session, position, ordinal, snippet and per-term witnesses. Use read_transcript with id=session and full=position.ordinal to open a hit. Even an empty page can have a next cursor. Retry an initial query later for building, start it again for restart, and check unsupported for Stores without search.",
     .input_schema = "{\"type\":\"object\",\"properties\":{" ++
-        std.fmt.comptimePrint("\"query\":{{\"type\":\"string\",\"minLength\":1,\"maxLength\":{d},\"description\":\"Words to find within one Activity entry (up to {d} UTF-8 bytes).\"}},", .{ search.max_query_bytes, search.max_query_bytes }) ++
-        "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"user\",\"assistant\",\"call\"]},\"minItems\":1,\"uniqueItems\":true}," ++
+        std.fmt.comptimePrint("\"query\":{{\"type\":\"string\",\"minLength\":1,\"maxLength\":{d},\"description\":\"Words to find within one Session label or Activity entry (up to {d} UTF-8 bytes).\"}},", .{ search.max_query_bytes, search.max_query_bytes }) ++
+        "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"user\",\"assistant\",\"call\",\"label\"]},\"minItems\":1,\"uniqueItems\":true}," ++
         "\"archive\":{\"type\":\"string\",\"enum\":[\"all\",\"active\",\"archived\"]}," ++
         std.fmt.comptimePrint("\"limit\":{{\"type\":\"integer\",\"minimum\":1,\"maximum\":{d}}},", .{search.max_hits}) ++
         std.fmt.comptimePrint("\"cursor\":{{\"type\":\"string\",\"minLength\":1,\"maxLength\":{d}}}", .{search.max_cursor_bytes}) ++

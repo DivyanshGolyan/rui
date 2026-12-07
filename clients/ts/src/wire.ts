@@ -404,7 +404,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Search public Session Activity, or continue from an opaque cursor. */
+        /** Search Session labels and public Session Activity, or continue from an opaque cursor. */
         post: operations["sessionSearch"];
         delete?: never;
         options?: never;
@@ -3223,7 +3223,7 @@ export interface components {
             position: components["schemas"]["Decimal"];
             ordinal: components["schemas"]["Decimal"];
             /** @enum {string} */
-            kind: "user" | "assistant" | "call";
+            kind: "user" | "assistant" | "call" | "label";
             session_label: string | null;
             archived: boolean;
             snippet: string;
@@ -3235,7 +3235,7 @@ export interface components {
         };
         SearchWitness: {
             /** @enum {string} */
-            field: "text" | "name" | "description";
+            field: "text" | "name" | "description" | "label";
             part: components["schemas"]["Decimal"] | null;
             byte_offset: components["schemas"]["Decimal"];
             snippet: string;
@@ -3442,7 +3442,7 @@ export interface components {
             store: string;
             query: string;
             /** @description Each at most once, in the order the enum lists them. */
-            kinds?: ("user" | "assistant" | "call")[];
+            kinds?: ("user" | "assistant" | "call" | "label")[];
             /** @enum {string} */
             archive?: "all" | "active" | "archived";
             limit?: components["schemas"]["Decimal"];

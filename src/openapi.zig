@@ -258,7 +258,7 @@ pub const routes = [_]Route{
     .{
         .path = "/v1/session-search",
         .kind = .session_search,
-        .summary = "Search public Session Activity, or continue from an opaque cursor.",
+        .summary = "Search Session labels and public Session Activity, or continue from an opaque cursor.",
         .variants = &.{
             variant(protocol.session_search_request.head ++ protocol.session_search_request.query ++ .{
                 Optional(protocol.session_search_request.kinds),

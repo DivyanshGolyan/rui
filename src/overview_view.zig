@@ -4372,7 +4372,12 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
         const badge_width = built.measure(badge);
         const available = width -| 4;
         const show_badge = badge_width + 3 <= available;
-        const used = try built.put(3, name, available -| (if (show_badge) badge_width else 0), .{ .colour = .strong });
+        const room = available -| (if (show_badge) badge_width else 0);
+        // A name match marks the matched word in the name itself; its snippet is that name.
+        const used = if (row.kind == .label)
+            try putMarked(&built, arena, caps, 3, row.snippet.slice(), room, row.highlight, .strong)
+        else
+            try built.put(3, name, room, .{ .colour = .strong });
         if (show_badge) _ = try built.put(3 + used, badge, badge_width, .{ .colour = .quiet });
     } else {
         var column: usize = 3;
@@ -4380,22 +4385,26 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
             .user => "User · ",
             .assistant => "Assistant · ",
             .call => "Tool · ",
+            .label => "Chat name",
         };
         column += try built.put(column, kind, width -| column -| 1, .{ .colour = .quiet });
-        const mark: ?ByteSpan = .{ .start = row.highlight.offset, .len = row.highlight.length };
-        const excerpt = try fittedMarked(arena, caps, row.snippet.slice(), width -| column -| 1, .head, mark);
-        if (excerpt.span) |span| {
-            const before = excerpt.piece.bytes[0..span.start];
-            const matched = excerpt.piece.bytes[span.start..][0..span.len];
-            const after = excerpt.piece.bytes[span.start + span.len ..];
-            column += try built.put(column, before, built.measure(before), .{ .colour = .ink });
-            column += try built.put(column, matched, built.measure(matched), .{ .colour = .strong, .bold = true });
-            _ = try built.put(column, after, built.measure(after), .{ .colour = .ink });
-        } else {
-            _ = try built.put(column, excerpt.piece.bytes, excerpt.piece.cells, .{ .colour = .ink });
-        }
+        if (row.kind != .label) _ = try putMarked(&built, arena, caps, column, row.snippet.slice(), width -| column -| 1, row.highlight, .ink);
     }
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .target = .{ .search_result = .{ .generation = search.generation, .target = row.target } } };
+}
+
+/// Puts `text` fitted to `room` cells from `column`, its highlighted bytes bold; returns the cells used.
+fn putMarked(built: *Spans, arena: Allocator, caps: Caps, column: usize, text: []const u8, room: usize, highlight: @FieldType(@import("overview_search.zig").Row, "highlight"), colour: @FieldType(Style, "colour")) error{OutOfMemory}!usize {
+    const mark: ?ByteSpan = .{ .start = highlight.offset, .len = highlight.length };
+    const excerpt = try fittedMarked(arena, caps, text, room, .head, mark);
+    const span = excerpt.span orelse return built.put(column, excerpt.piece.bytes, excerpt.piece.cells, .{ .colour = colour });
+    const before = excerpt.piece.bytes[0..span.start];
+    const matched = excerpt.piece.bytes[span.start..][0..span.len];
+    const after = excerpt.piece.bytes[span.start + span.len ..];
+    var used = try built.put(column, before, built.measure(before), .{ .colour = colour });
+    used += try built.put(column + used, matched, built.measure(matched), .{ .colour = .strong, .bold = true });
+    used += try built.put(column + used, after, built.measure(after), .{ .colour = colour });
+    return used;
 }
 
 pub const SearchField = struct { query: []const u8, cursor: usize };
