@@ -29,6 +29,7 @@ import time
 
 from git_command import git
 import build_files
+import fixture_reach
 from promotion_lines import BISECT_PREFIX, EXCERPT_PREFIX, SUSPECT_PREFIX
 import select_tests
 import steps
@@ -205,7 +206,8 @@ def attribute_paths(paths, root, names, read, contents):
     graph = select_tests.Graph(names, read)
     available = set(build_files.steps(root))
     literals = select_tests.fixture_literals_of(graph, read)
-    return {path: select_tests.attribute(path, graph, available, contents=contents, fixture_literals=literals)
+    reach = fixture_reach.load()
+    return {path: select_tests.attribute(path, graph, available, contents=contents, fixture_literals=literals, reach=reach)
             for path in paths}
 
 

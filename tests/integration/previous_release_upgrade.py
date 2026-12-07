@@ -400,7 +400,7 @@ def main():
         previous_artifact = binary.resolve()
         previous_hash = hashlib.sha256(previous_artifact.read_bytes()).digest()
         fixture.RUI = binary
-        dialect = previous_cli = Dialect(binary)
+        dialect = previous_cli = Dialect(binary, newest=previous == candidate)
         expected = "Saved before reinstall: café\nsecond line remains intact".encode()
         fresh = b"Fresh work after upgrade uses the retained endpoint."
         endpoint = fixture.SuccessEndpoint([
