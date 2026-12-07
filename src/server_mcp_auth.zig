@@ -104,14 +104,7 @@ pub const SignIn = struct {
 const io = std.Io.Threaded.global_single_threaded.io();
 
 fn testRecord(access_token: []const u8, expires_at: i64) !auth_record.Record {
-    var record: auth_record.Record = .{ .generation = 0, .expires_at = expires_at };
-    try record.resource.set("https://mcp.example.test/mcp");
-    try record.issuer.set("https://auth.example.test");
-    try record.client_id.set("rui-test");
-    try record.token_endpoint.set("https://auth.example.test/token");
-    try record.access_token.set(access_token);
-    try record.refresh_token.set("refresh-one");
-    return record;
+    return auth_record.testing(access_token, "refresh-one", expires_at);
 }
 
 test "a server's sign-in follows its record file: token, refusal, refresh and sign-out" {
