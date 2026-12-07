@@ -1,4 +1,5 @@
 const std = @import("std");
+const authorize_core = @import("oauth/authorize.zig");
 const policy = @import("codex_credential_policy.zig");
 const Text = @import("json_scalar.zig").Text;
 
@@ -220,19 +221,11 @@ fn parseWire(json: []const u8, arena: *[wire_arena_bytes]u8) !TokenWire {
 
 fn formEncode(buffer: []u8, code: []const u8, verifier: []const u8) ![]const u8 {
     var stream = std.Io.Writer.fixed(buffer);
-    try stream.writeAll("grant_type=authorization_code&client_id=" ++ client_id ++ "&code=");
-    try percentEncode(&stream, code);
-    try stream.writeAll("&redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback&code_verifier=");
-    try percentEncode(&stream, verifier);
+    try stream.writeAll("grant_type=authorization_code&client_id=" ++ client_id);
+    try authorize_core.param(&stream, "&code=", code);
+    try stream.writeAll("&redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback");
+    try authorize_core.param(&stream, "&code_verifier=", verifier);
     return stream.buffered();
-}
-
-pub fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
-    const hex = "0123456789ABCDEF";
-    for (value) |byte| switch (byte) {
-        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => try writer.writeByte(byte),
-        else => try writer.writeAll(&.{ '%', hex[byte >> 4], hex[byte & 15] }),
-    };
 }
 
 fn writeJsonStringContent(writer: *std.Io.Writer, value: []const u8) !void {

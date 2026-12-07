@@ -597,6 +597,34 @@ test "ADM-31 Message replay fences when stored content disagrees with the accept
     }.run);
 }
 
+test "a Message replay whose input a database team deleted answers with the accepted input and keeps the Store open" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "replay-deleted-config");
+            var message: wire_request.MessageCommand = .{};
+            try message.key.set("replay-deleted");
+            try message.session.set(session.slice());
+            message.text = try testingBytesContent(&tmp, "replay-deleted", "accepted input #2371");
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
+
+            const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{message.key.slice()});
+            if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+            const replay = storage.submitMessageWithModel(&message, null, .{});
+            try std.testing.expect(replay == .accepted);
+            try std.testing.expect(replay.accepted.replayed);
+            try std.testing.expectEqualSlices(u8, &protocol.contentDigest("accepted input #2371"), &replay.accepted.content.text.digest);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "ADM-32 accepted Message observation leaves manifest certification to the parts list" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
