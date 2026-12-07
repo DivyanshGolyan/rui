@@ -1992,6 +1992,13 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try storage.readActionExecutionInput(.mcp, binding, &input);
     try meter.stop(.readMcpExecutionInput);
     _ = replies.keep(&input);
+    meter.start();
+    try storage.handActionToServer(binding, .{ .server = "docs", .task_id = "budget-task", .ttl_ms = null, .poll_interval_ms = 1000 }, .{});
+    try meter.stop(.handActionToServer);
+    var open: [1]@import("domain/action_task.zig").Open = undefined;
+    meter.start();
+    try std.testing.expectEqual(@as(usize, 1), try storage.readServerTasks(0, &open));
+    try meter.stop(.readServerTasks);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);
     try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);

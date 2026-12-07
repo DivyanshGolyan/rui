@@ -182,7 +182,7 @@ fn run(case: Case) !void {
     host_parts.attach(host, undefined);
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(custody[0..(if (case == .concurrent) 2 else 1)], null, &host_parts.lifecycle, &host.scratch_used, null);
-    const parts: action_attempt.Parts = .{ .store = storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody };
+    const parts: action_attempt.Parts = .{ .store = storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
     if (case == .retention_settlement_failure or case == .retention_settlement_unlink_failure) host.probes.arm(.result_before_commit);
     var active: mcp.Calls = .{};
     defer {

@@ -1450,6 +1450,7 @@ export interface components {
                         } | null;
                         /** @description The longest one tool call may run. */
                         callTimeoutMs?: number;
+                        backgroundAfterMs?: number | null;
                     };
                 };
             };
