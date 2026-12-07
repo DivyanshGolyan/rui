@@ -2427,13 +2427,11 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
     }
     const ticket = slot.bash_preparing.awaiting_sync;
     if (ticket != 0) {
-        if (!run.shared.store.durable(ticket)) {
-            // A failed sync fences the Store, and that ticket never lands.
-            if (!run.shared.store.isFenced()) return false;
-            run.shared.lifecycle.fenceDispatch("Bash dispatch handoff", error.StoreFenced);
-            return true;
+        switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+            .wait => return false,
+            .launch => startDurableBash(run, slot, &workspace.bash_prepared, ticket),
+            .discard => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
         }
-        startDurableBash(run, slot, &workspace.bash_prepared, ticket);
         return true;
     }
     var progress = preparation.advance(&workspace.bash_prepared);
@@ -2497,16 +2495,54 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
-    const ticket = run.shared.store.durableTicket() catch |err| {
-        run.shared.lifecycle.fenceDispatch("Bash dispatch handoff", err);
+    const ticket = launchTicket(run, "Bash dispatch handoff") orelse {
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
-    if (!run.shared.store.durable(ticket)) {
-        slot.bash_preparing.awaiting_sync = ticket;
-        return;
+    switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+        .wait => slot.bash_preparing.awaiting_sync = ticket,
+        .launch => startDurableBash(run, slot, prepared, ticket),
+        .discard => discardBashResources(run, slot, prepared.takeCleanup()),
     }
-    startDurableBash(run, slot, prepared, ticket);
+}
+
+/// Asks for the commits a launch depends on to become durable; null once dispatch is fenced.
+fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
+    return run.shared.store.durableTicket() catch |err| {
+        run.shared.lifecycle.fenceDispatch(phase, err);
+        return null;
+    };
+}
+
+const ParkedStep = enum { launch, wait, discard };
+
+/// What a launch waiting on `ticket` does now. A ticket that will never land fences dispatch.
+fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8) ParkedStep {
+    const allowed = run.shared.lifecycle.launchAllowed();
+    const state = run.shared.store.ticketState(ticket);
+    if (allowed and state == .lost) run.shared.lifecycle.fenceDispatch(phase, error.StoreFenced);
+    return parkedStep(allowed, state);
+}
+
+fn parkedStep(allowed: bool, state: store_module.TicketState) ParkedStep {
+    if (!allowed) return .discard;
+    return switch (state) {
+        .durable => .launch,
+        .pending => .wait,
+        .lost => .discard,
+    };
+}
+
+test "a parked launch starts only while launching is allowed and its ticket is durable" {
+    const cases = .{
+        .{ true, .durable, .launch },
+        .{ true, .pending, .wait },
+        .{ true, .lost, .discard },
+        .{ false, .durable, .discard },
+        .{ false, .pending, .discard },
+        .{ false, .lost, .discard },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(@as(ParkedStep, case[2]), parkedStep(case[0], case[1]));
 }
 
 fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
@@ -3094,18 +3130,19 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
-    const ticket = run.shared.store.durableTicket() catch |err| {
+    const ticket = launchTicket(run, "dispatch handoff") orelse {
         active.transfer.deinit();
-        stderr.print("rui: provider launch failed for operation {d}: {s}\n", .{ binding.operation_id, @errorName(err) });
-        run.shared.lifecycle.fenceDispatch("dispatch handoff", err);
         finishCustodyNow(run, slot);
         return;
     };
-    if (!run.shared.store.durable(ticket)) {
-        active.awaiting_sync = ticket;
-        return;
+    switch (parkedLaunch(run, ticket, "dispatch handoff")) {
+        .wait => active.awaiting_sync = ticket,
+        .launch => handOffRequest(run, reactor, slot, ticket),
+        .discard => {
+            active.transfer.deinit();
+            finishCustodyNow(run, slot);
+        },
     }
-    handOffRequest(run, reactor, slot, ticket);
 }
 
 /// Launches each request whose commits are now durable; the rest keep waiting while the loop serves others.
@@ -3115,14 +3152,11 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     while (walk.next()) |slot| {
         const ticket = slot.provider.awaiting_sync;
         if (ticket == 0) continue;
-        const durable = run.shared.store.durable(ticket);
-        // A failed sync fences the Store, and that ticket never lands.
-        if (!durable and run.shared.store.isFenced()) run.shared.lifecycle.fenceDispatch("dispatch handoff", error.StoreFenced);
-        const allowed = run.shared.lifecycle.launchAllowed();
-        if (!durable and allowed) continue;
+        const next = parkedLaunch(run, ticket, "dispatch handoff");
+        if (next == .wait) continue;
         slot.provider.awaiting_sync = 0;
         launched = true;
-        if (allowed) {
+        if (next == .launch) {
             handOffRequest(run, reactor.?, slot, ticket);
         } else {
             slot.provider.transfer.deinit();

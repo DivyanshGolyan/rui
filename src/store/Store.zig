@@ -98,6 +98,8 @@ const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
 const Syncer = @import("syncer.zig").Syncer;
 pub const Ticket = @import("syncer.zig").Ticket;
+/// Whether an effect waiting on a ticket may start, must wait, or never will.
+pub const TicketState = enum { durable, pending, lost };
 
 pub const Observed = command_reply.Observed;
 
@@ -2147,6 +2149,12 @@ pub const Store = struct {
 
     pub fn durable(self: *Store, ticket: Ticket) bool {
         return self.syncer().durable(ticket);
+    }
+
+    /// A fenced Store lands no more tickets.
+    pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
+        if (self.durable(ticket)) return .durable;
+        return if (self.isFenced()) .lost else .pending;
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {
