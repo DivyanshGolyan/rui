@@ -312,6 +312,7 @@ noinline fn outlineHeader(store: *storage.Store, arena: std.mem.Allocator, sessi
         .hosted_call => |*hosted| if (hosted.presentation.line) |*line| {
             note = try arena.dupe(u8, (line.description() orelse return error.CorruptStore).slice());
         },
+        .reasoning => |reasoning| try out.print(" {s}", .{@tagName(reasoning.part)}),
         .assistant, .instruction, .skill, .agents_md, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call => {},
     }
     return note;

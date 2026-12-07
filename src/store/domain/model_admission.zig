@@ -7,7 +7,6 @@ const attempt = @import("../../attempt.zig");
 const outcome_code = @import("../../outcome_code.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const provider_name = @import("../../provider_name.zig");
-const codecs = @import("../../codecs.zig");
 const model_catalog = @import("../../model_catalog.zig");
 const model_capability = @import("../../model_capability.zig");
 const output_format = @import("../../output_format.zig");
@@ -1232,7 +1231,7 @@ pub const AdmitModel = struct {
         t.input.scratch.model = facts.model;
         t.input.scratch.wire = replay_wire.wireOf(facts.provider, facts.codec);
         if (facts.session.next_position != selection.session.next_position) return error.SelectionChanged;
-        const compacts = turn_policy.compactionWriter(codecs.compacts(facts.codec), facts.host_compacts) != null;
+        const compacts = configuration_domain.compactsWith(facts.codec, facts.host_compacts);
         const policy = model_capability.compactionPolicy(facts.model.slice(), compacts, if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
         var compaction: turn_policy.CompactionFacts = .{
             .trigger = policy.compaction_trigger,

@@ -27,7 +27,6 @@ const model_list = @import("model_list.zig");
 const named_scratch = @import("named_scratch.zig");
 const output_decode = @import("output_decode.zig");
 const output_format = @import("output_format.zig");
-const turn_policy = @import("turn_policy.zig");
 const output_retention = @import("output_retention.zig");
 const platform = @import("platform.zig");
 const process = @import("os/process.zig");
@@ -295,8 +294,8 @@ const AttemptOwner = struct {
     token: execution.CustodyToken = undefined,
     binding: store_module.AttemptBinding = undefined,
     purpose: store_module.ModelOperationKind = undefined,
-    /// Who writes a compaction this Operation runs; a Host summary decodes as an assistant response.
-    writer: turn_policy.Writer = .provider,
+    /// What the response decodes as; a Host summary is an assistant response.
+    decoded: store_module.ModelOperationKind = .assistant_response,
     model: model_refusals.Model = .{},
 };
 
@@ -447,7 +446,7 @@ const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
     purpose: ?store_module.ModelOperationKind = null,
-    writer: turn_policy.Writer = .provider,
+    decoded: store_module.ModelOperationKind = .assistant_response,
     model: model_refusals.Model = .{},
 };
 
@@ -775,8 +774,6 @@ const Workspace = struct {
     listings: listing_slot.ListingArray(ListingWork),
     image_calls: server_read_image.Calls,
     turn_state: execution_turn.State,
-    /// The child exit count when live Bash was last swept for exits.
-    bash_exits_seen: u64,
 };
 
 const OriginalBashOutcome = struct {
@@ -998,7 +995,6 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer timers.shutdown(run.shared.allocator);
 
     workspace.turn_state = .{ .capacity_was_full = call_capacity == 0 };
-    workspace.bash_exits_seen = 0;
     var measurement: LifecycleMeasurement = .{};
     var heap_release: HeapRelease = .{};
     var drain: host_drain.Watch = .{};
@@ -1924,18 +1920,15 @@ fn bashScratch(run: *Run) bash.Scratch {
 
 /// A running Bash whose pipes are quiet and whose leader has not exited costs one shared
 /// poll entry per pass instead of its own reads and waitid: with hundreds of commands
-/// running, per-command probing every pass was a fifth of the loop.
+/// running, per-command probing every pass was a fifth of the loop. A child's exit wakes
+/// only its own command, through its exit watch.
 fn advanceBash(run: *Run, workspace: *Workspace) bool {
-    const exits = child_exit_wake.exitCount();
-    const child_exited = if (exits) |count| count != workspace.bash_exits_seen else true;
-    if (exits) |count| workspace.bash_exits_seen = count;
     const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     var quiet: QuietBash = .{};
     var made_progress = false;
     var walk = run.slots.each(.bash);
     while (walk.next()) |slot| {
-        const pipes = if (child_exited) null else slot.bash.execution.quietPipes(now);
-        if (pipes) |descriptors| {
+        if (slot.bash.execution.quietDescriptors(now)) |descriptors| {
             if (!quiet.fits(descriptors)) made_progress = quiet.serviceReady(run, workspace) or made_progress;
             quiet.add(slot, descriptors);
         } else {
@@ -1985,20 +1978,20 @@ fn answerBashGroupChecks(run: *Run) bool {
     return gathered.answer() or made_progress;
 }
 
-/// Quiet Bash slots gathered for one poll; each slot's pipes sit next to each other.
+/// Quiet Bash slots gathered for one poll; each slot's descriptors sit next to each other.
 const QuietBash = struct {
     descriptors: [64]std.posix.pollfd = undefined,
     owners: [64]*ExecutionSlot = undefined,
     len: usize = 0,
 
-    fn fits(self: *const QuietBash, pipes: [2]?std.posix.fd_t) bool {
+    fn fits(self: *const QuietBash, watched: [3]?std.posix.fd_t) bool {
         var needed: usize = 0;
-        for (pipes) |pipe| needed += @intFromBool(pipe != null);
+        for (watched) |descriptor| needed += @intFromBool(descriptor != null);
         return self.len + needed <= self.descriptors.len;
     }
 
-    fn add(self: *QuietBash, slot: *ExecutionSlot, pipes: [2]?std.posix.fd_t) void {
-        for (pipes) |pipe| if (pipe) |fd| {
+    fn add(self: *QuietBash, slot: *ExecutionSlot, watched: [3]?std.posix.fd_t) void {
+        for (watched) |descriptor| if (descriptor) |fd| {
             self.descriptors[self.len] = std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
             self.owners[self.len] = slot;
             self.len += 1;
@@ -2795,7 +2788,7 @@ fn advanceModelPreparation(
         },
         .prepared => |request| {
             owner.purpose = preparation.settings.operation;
-            owner.writer = preparation.settings.compactionWriter() orelse .provider;
+            owner.decoded = preparation.settings.decodedAs();
             owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
@@ -2990,7 +2983,7 @@ fn launchPreparedRequest(
         return;
     };
     moveSlot(run, slot, .provider, .{
-        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .writer = owner.writer, .model = owner.model },
+        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .decoded = owner.decoded, .model = owner.model },
         .rejection = served.credential.rejection(lease),
         .refusals = if (served.policy) |own| own.refusals else &.{},
     });
@@ -3338,7 +3331,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     };
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
-    const operation = turn_policy.decodedAs(owner.purpose, owner.writer);
+    const operation = owner.decoded;
     output_decode.interpret(&workspace.interpret, codec, run.shared.io, response.file, response.length, &metadata, event_data, operation, .{
         .openai = openai_model.slice(),
         .alternate = x_openai_model.slice(),

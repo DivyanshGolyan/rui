@@ -30,7 +30,7 @@ pub const Item = struct {
     ordinal: u64 = 0,
     at: u64,
     value: Value,
-    pub const Value = union(activity_read.Kind) { admission: Message, user: Message, assistant: Assistant, call: Call, tool_result: ToolResult, hosted_call: Hosted, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd };
+    pub const Value = union(activity_read.Kind) { admission: Message, user: Message, assistant: Assistant, call: Call, tool_result: ToolResult, hosted_call: Hosted, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning };
     pub const Kind = std.meta.Tag(Value);
 
     pub const Body = union(enum) {
@@ -68,6 +68,7 @@ pub const Item = struct {
             .instruction => |instruction| .available(instruction.content),
             .skill => |skill| .available(skill.content),
             .agents_md => |agents_md| .available(agents_md.content),
+            .reasoning => |reasoning| .available(reasoning.content),
             .call => |call| .{ .call = .{ .name = call.fields[@backingInt(tool_proposal.Field.name)], .arguments = call.fields[@backingInt(tool_proposal.Field.arguments)] } },
             .tool_result => |result| .available(result.content),
             .turn_ended => |*ended| if (ended.content) |content| .available(content) else if (!ended.report.isEmpty()) .{ .report = &ended.report } else .none,
@@ -172,6 +173,9 @@ pub const Item = struct {
     pub const AgentsMd = struct { turn: u64, content: content_value.Available };
     /// `content` is the skill's text, or `unavailable` once a database team deleted it (#2371).
     pub const Skill = struct { admission: u64, turn: u64, ordinal: u64, name: Bounded(skill_reference.max_name_bytes), content: content_value.Available };
+    /// One readable part of a model's reasoning in Operation `operation`: a summary the provider wrote or the reasoning text itself, or `unavailable` once a database team deleted it (#2371). Encrypted reasoning has no row.
+    pub const Reasoning = struct { operation: u64, part: ReasoningPart, content: content_value.Available };
+    pub const ReasoningPart = enum { summary, text };
     pub const Compacted = struct { operation: u64, dropped: u64 };
     pub const ModelCall = struct {
         /// The model Operation, which names the request in a request read.

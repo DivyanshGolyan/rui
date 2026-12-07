@@ -29,7 +29,6 @@ const model_settlement_domain = @import("model_settlement.zig");
 const skills_domain = @import("skills.zig");
 const history_floor_domain = @import("history_floor.zig");
 const turn_policy = @import("../../turn_policy.zig");
-const codecs = @import("../../codecs.zig");
 const reads_domain = @import("reads.zig");
 const sourced_input = @import("sourced_input.zig");
 const rsql = @import("../rsql.zig");
@@ -71,7 +70,8 @@ pub const HistoricalContent = struct {
         }, .verified = true, .stand_in = stand_in };
     }
 
-    fn of(view: *RequestPage, field: content_domain.Field, private: bool, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
+    /// `private` null accepts either flag.
+    fn of(view: *RequestPage, field: content_domain.Field, private: ?bool, comptime stand_in: []const u8) error{CorruptStore}!HistoricalContent {
         return switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, private),
             .unavailable => unavailable(view, stand_in),
@@ -112,8 +112,9 @@ pub const HistoricalSettings = struct {
     compaction_instructions: ?HistoricalContent = null,
     tool_count: u64,
 
-    pub fn compactionWriter(settings: *const HistoricalSettings) ?turn_policy.Writer {
-        return turn_policy.compactionWriter(codecs.compacts(settings.codec), settings.compaction_instructions != null);
+    /// What the response to this Operation decodes as.
+    pub fn decodedAs(settings: *const HistoricalSettings) ModelOperationKind {
+        return turn_policy.decodedAs(settings.operation, settings.compaction_instructions != null);
     }
 };
 
@@ -2443,7 +2444,8 @@ fn nextPart(view: *RequestPage) error{CorruptStore}!?HistoricalPart {
         .summary_text, .reasoning_text => if (row.text_length != null) return error.CorruptStore else try HistoricalContent.of(
             view,
             try content_domain.Field.maybe(row, "own") orelse return error.CorruptStore,
-            true,
+            // Readable reasoning is public; a Store written before #1656 holds it private.
+            null,
             "",
         ),
     };
@@ -2557,7 +2559,7 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
     return .{ .call_id = call_id, .output = output, .input = input };
 }
 
-fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata.Row, private: bool) error{CorruptStore}!HistoricalContent {
-    if (row.private != private) return error.CorruptStore;
+fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata.Row, private: ?bool) error{CorruptStore}!HistoricalContent {
+    if (private) |want| if (row.private != want) return error.CorruptStore;
     return .{ .view = view, .content_id = @intCast(content_id), .length = row.byte_length, .digest = row.digest };
 }
