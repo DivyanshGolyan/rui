@@ -25,6 +25,7 @@ const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
 const app_call_domain = @import("domain/app_call.zig");
+const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
@@ -1636,13 +1637,13 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, app_call_domain.nextDue(&access));
     }
 
-    /// Ends the oldest app call wait that passed by `now_ms`; see `app_call.ExpireOne`. False when none had.
+    /// Ends the oldest app call wait that passed by `now_ms`; see `app_call_steps.ExpireOne`. False when none had.
     pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
         return self.queue().write(expireAppCallHeld, .{ self, now_ms, faults });
     }
 
     fn expireAppCallHeld(self: *Store, now_ms: u64, faults: Faults) !bool {
-        return transition.apply(self, app_call_domain.ExpireOne, .{ .now_ms = now_ms }, faults);
+        return transition.apply(self, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
     pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {
