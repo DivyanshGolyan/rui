@@ -1200,7 +1200,7 @@ test "a host tool whose description and schema a database team deleted reads bac
             try std.testing.expectEqual(store_core.SavedHostToolSet.Unavailable{}, saved.unavailable[kept]);
             try std.testing.expectEqualSlices(u8, &tool_record.recordDigest(&stand_in), &saved.digests[at]);
 
-            const set = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM host_tool_set WHERE slot=1", .{});
+            const set = try store_testing.queryU64(&storage, "SELECT host_tool_set_id FROM store WHERE slot=1", .{});
             const names = try command_input.ToolsField.of(&.{"gone_tool"});
             var offer: tool_offer_domain.Freeze = .{};
             var selection: tool_set_domain.SavedSelection = .of(&names);
