@@ -2280,7 +2280,7 @@ test "message observation renders Host state binding live work and persistent re
     const content = store_module.ContentReference{ .length = 3, .digest = @splat(0) };
     const bound = store_module.AttemptBinding{ .turn_id = 2, .operation_id = 3, .attempt_ordinal = 4 };
     var observation = store_module.CommandObservation{ .status = .accepted, .kind = .{ .message = .{
-        .content = .{ .text = content },
+        .content = .{ .value = .{ .text = content } },
         .queue = .{ .admission_id = 1, .state = .queued },
         .admitted_at = 11,
         .work = .{ .state = .{ .pending = .{ .since = 10 } } },
@@ -2297,6 +2297,11 @@ test "message observation renders Host state binding live work and persistent re
     try Expect.rendered(&observation, accepted ++ "processing\"" ++ input ++ queue ++ binding ++ ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"10\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" ++ recovery ++ "}}");
     message.queue.?.state = .{ .completed = .{ .binding = bound, .answer = .{ .length = 6, .digest = @splat(0xff) } } };
     try Expect.rendered(&observation, accepted ++ "completed\"" ++ input ++ queue ++ binding ++ ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"text\",\"bytes\":\"6\",\"sha256\":\"" ++ full_digest ++ "\"}}" ++ recovery ++ "}}");
+    // An input and an answer a database team deleted (#2371) render as unavailable.
+    message.content = .unavailable;
+    message.queue.?.state = .{ .completed = .{ .binding = bound, .answer = null } };
+    try Expect.rendered(&observation, accepted ++ "completed\",\"input\":{\"type\":\"unavailable\"}" ++ queue ++ binding ++ ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"unavailable\"}}" ++ recovery ++ "}}");
+    message.content = .{ .value = .{ .text = content } };
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     try code.set("provider_http_422");
     message.queue.?.state = .{ .failed = .{ .binding = bound, .code = code } };
@@ -2418,10 +2423,10 @@ test "Message observation work and recovery fit their exchange-owned response bo
     var bash_description: protocol.Bounded(protocol.session_work.max_description_bytes) = .{};
     try bash_description.set(&@as([protocol.session_work.max_description_bytes]u8, @splat(1)));
     var observation = store_module.CommandObservation{ .status = .accepted, .kind = .{ .message = .{
-        .content = .{ .parts = .{
+        .content = .{ .value = .{ .parts = .{
             .identity = .{ .length = max, .digest = @splat(0xff) },
             .owner = .{ .message = max },
-        } },
+        } } },
         .queue = .{ .admission_id = max, .state = .{ .processing = .{ .turn_id = max, .operation_id = max, .attempt_ordinal = max } } },
         .admitted_at = max,
         .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },

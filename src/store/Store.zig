@@ -2442,7 +2442,7 @@ pub const Ordinary = struct {
     pub const action_read = action || error{InvalidCursor};
     /// A call field a database team deleted (#2371) is not found, not corrupt.
     const action_content = action || content;
-    const result = error{ ResultNotFound, ResultNotReady, ResultFailed };
+    const result = error{ ResultNotFound, ResultNotReady, ResultFailed, ResultDeleted };
     pub const attempt_binding = error{ StaleAttemptBinding, SupersededByControl };
     pub const historical_entry = error{ HistoricalPending, InputPartsNotSupported };
     pub const model_success = attempt_binding || error{InvalidProviderEnvelope};
