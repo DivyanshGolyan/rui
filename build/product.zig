@@ -12,12 +12,10 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
     const options = b.addOptions();
     options.addOption(bool, "test_pauses", enabled);
     options.addOption([]const u8, "fixture_reach_prefix", reach_prefix);
-    const statements = rsqlTable(b);
-    options.addOption([]const u8, "rsql_inputs", statements.inputs);
     const keys = rsqlKeys(b);
     options.addOption([]const u8, "rsql_checker", keys.checker);
     options.addOption([]const u8, "rsql_schema", keys.schema);
-    options.addOption(bool, "rsql_collect", statements.collect);
+    options.addOption(bool, "rsql_collect", rsqlCollect(b));
     compile.root_module.addOptions("build_options", options);
 }
 
@@ -45,9 +43,8 @@ fn wireVersion(b: *std.Build) []const u8 {
     return wire_version.?;
 }
 
-/// The files the comptime statement checks and schema rendering read: rsql.zig, schema.zig and their
-/// direct imports. Their contents fingerprint the generated table (src/store/rsql_table.zig): an edit
-/// to any of them makes every statement and schema value miss until tests/ci/rsql_table.py regenerates it.
+/// The files whose contents tests/ci/rsql_table.py fingerprints into the table's `inputs` line, which
+/// policy still requires current. The build serves entries by their keys (rsqlKeys), not by this list.
 pub const rsql_table_inputs = [_][]const u8{
     "src/store/rsql.zig",          "src/store/schema.zig",        "src/store/migrations.zig", "src/provider_name.zig", "src/change_ring.zig",
     "src/session_settings.zig",    "src/store_path.zig",          "src/store_id.zig",         "src/tool_name.zig",     "src/bounded.zig",
@@ -57,9 +54,9 @@ pub const rsql_table_inputs = [_][]const u8{
 };
 
 /// The statement table's keys. `checker` digests the code the comptime statement check runs: rsql.zig,
-/// schema.zig and every file they import outside tests, less catalog.zig (each table a statement reads keys
-/// that statement itself) and migrations.zig (only the schema block renders steps). `schema` digests the
-/// same walk through both, for the rendered schema.
+/// schema.zig and every file they import outside tests, less catalog.zig's `tables` and `indexes` values
+/// (each table a statement reads keys that statement itself, through rsql.tableDigest) and migrations.zig
+/// (only the schema block renders steps). `schema` digests the whole walk, for the rendered schema.
 /// Comments and tests move neither (src/code_digest.zig).
 const RsqlKeys = struct { checker: []const u8, schema: []const u8 };
 var rsql_keys: ?RsqlKeys = null;
@@ -68,16 +65,17 @@ fn rsqlKeys(b: *std.Build) RsqlKeys {
     if (rsql_keys) |known| return known;
     const roots = [_][]const u8{ "src/store/rsql.zig", "src/store/schema.zig" };
     rsql_keys = .{
-        .checker = codeKey(b, &roots, &.{ "src/store/rsql_table.zig", "src/store/catalog.zig", "src/store/migrations.zig" }),
-        .schema = codeKey(b, &roots, &.{"src/store/rsql_table.zig"}),
+        .checker = codeKey(b, &roots, &.{ "src/store/rsql_table.zig", "src/store/migrations.zig" }, &.{.{ "src/store/catalog.zig", &.{ "tables", "indexes" } }}),
+        .schema = codeKey(b, &roots, &.{"src/store/rsql_table.zig"}, &.{}),
     };
     return rsql_keys.?;
 }
 
 /// Digests the code of `roots` and everything they use outside tests: the `.zig` files they import, the
-/// files they embed and the named modules in `modules`, leaving out `stops` and what only they import.
-/// Any other named module fails the build, so a new input cannot leave the key unchanged.
-fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8) []const u8 {
+/// files they embed and the named modules in `modules`, leaving out `stops` and what only they import, and
+/// the values of the top-level constants `data` names in a file. Any other named module fails the build,
+/// so a new input cannot leave the key unchanged.
+fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8, data: []const Data) []const u8 {
     const Files = struct {
         b: *std.Build,
         stops: []const []const u8,
@@ -115,7 +113,7 @@ fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8) 
     for (order) |at| {
         hash.update(files.paths.keys()[at]);
         hash.update(&.{0});
-        if (files.paths.values()[at]) code_digest.hashCode(&hash, sources.items[at]) else hash.update(sources.items[at]);
+        if (files.paths.values()[at]) code_digest.hashCode(&hash, sources.items[at], dataOf(files.paths.keys()[at], data)) else hash.update(sources.items[at]);
         hash.update(&.{0});
     }
     const digest = hash.finalResult();
@@ -132,6 +130,13 @@ const rsql_key_modules = [_]struct { []const u8, []const u8, bool }{
     .{ "url", "src/url.zig", true },
     .{ "sqlite", "build.zig.zon", false },
 };
+
+const Data = struct { []const u8, []const []const u8 };
+
+fn dataOf(path: []const u8, data: []const Data) []const []const u8 {
+    for (data) |each| if (std.mem.eql(u8, each[0], path)) return each[1];
+    return &.{};
+}
 
 fn isStop(path: []const u8, stops: []const []const u8) bool {
     for (stops) |stop| if (std.mem.eql(u8, path, stop)) return true;
@@ -158,35 +163,12 @@ const store_migrations = @import("../src/store/migrations.zig");
 /// migrations.zig is plain data, so importing it here compiles none of the Store's comptime schema.
 pub const schema_version: u32 = store_migrations.baseline + store_migrations.steps.len;
 
-const RsqlTable = struct { inputs: []const u8, collect: bool };
-var rsql_table: ?RsqlTable = null;
-
-fn rsqlTable(b: *std.Build) RsqlTable {
-    if (rsql_table) |known| return known;
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    for (rsql_table_inputs) |path| {
-        const contents = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, path }), b.allocator, .limited(64 * 1024 * 1024)) catch
-            std.debug.panic("cannot read statement table input {s}", .{path});
-        hash.update(path);
-        hash.update(&.{0});
-        hash.update(contents);
-        hash.update(&.{0});
-    }
-    const digest = hash.finalResult();
-    const inputs = b.fmt("{x}", .{digest[0..16]});
-    const table = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "src/store/rsql_table.zig" }), b.allocator, .limited(64 * 1024 * 1024)) catch "";
-    if (std.mem.indexOf(u8, table, b.fmt("pub const inputs = \"{s}\";", .{inputs})) == null)
-        std.log.warn("src/store/rsql_table.zig was generated from other inputs, so every Store statement compiles on the slow comptime path; run python3 tests/ci/rsql_table.py generate", .{});
-    rsql_table = .{
-        .inputs = inputs,
-        .collect = b.option(bool, "rsql-collect", "Build Store statements on the comptime path and export them for tests/ci/rsql_table.py") orelse false,
-    };
-    return rsql_table.?;
-}
+var rsql_collect: ?bool = null;
 
 /// Whether this is a collect build (-Drsql-collect=true), which exports every Store statement.
 pub fn rsqlCollect(b: *std.Build) bool {
-    return rsqlTable(b).collect;
+    if (rsql_collect == null) rsql_collect = b.option(bool, "rsql-collect", "Build Store statements on the comptime path and export them for tests/ci/rsql_table.py") orelse false;
+    return rsql_collect.?;
 }
 
 pub fn configureUnitRoot(
