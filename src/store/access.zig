@@ -474,7 +474,15 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             if (mode != .single and a.obligation_count != 0) {
                 try a.reconcileObligations();
             }
-            if (mode != .single) if (store_core.identityMarks(a.store)) |marks| a.write(store_core.IdentityMarks, marks);
+            if (mode != .single) {
+                // The open transaction saves the highest identity of each column it issued (IdentityMarks).
+                const values = a.store.identities();
+                if (values.taken.count() != 0) {
+                    var marks: store_core.IdentityMarks.Args = undefined;
+                    inline for (comptime std.enums.values(store_core.Identity)) |column| @field(marks, @tagName(column)) = values.next.get(column) - 1;
+                    a.write(store_core.IdentityMarks, marks);
+                }
+            }
             const commits = a.bindCommit();
             if (commits and transacts) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;

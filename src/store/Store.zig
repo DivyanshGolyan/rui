@@ -2734,15 +2734,6 @@ pub const IdentityMarks = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// The marks the open transaction must save, or null when it issued no identity.
-pub fn identityMarks(self: *Store) ?IdentityMarks.Args {
-    const values = self.identities();
-    if (values.taken.count() == 0) return null;
-    var marks: IdentityMarks.Args = undefined;
-    inline for (comptime std.enums.values(Identity)) |column| @field(marks, @tagName(column)) = values.next.get(column) - 1;
-    return marks;
-}
-
 /// Sets each column's next identity past its table's highest row and past its mark, giving back what a rolled-back
 /// transaction took and nothing a committed one issued.
 fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
