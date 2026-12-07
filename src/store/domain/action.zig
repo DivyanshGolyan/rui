@@ -137,16 +137,26 @@ pub fn mcpServerForNameSql(comptime operation_alias: []const u8, comptime name_c
     return "(" ++ mcpToolSelectSql(operation_alias, name_content, "tool.server") ++ ")";
 }
 
-fn mcpOfferJoinsSql(comptime operation_alias: []const u8) []const u8 {
-    return "JOIN tool_set_member member ON member.tool_set_id=" ++ operation_alias ++ ".tool_set_id " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id ";
+const offered_tool_join = "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id ";
+
+fn offerMemberSql(comptime operation_alias: []const u8) []const u8 {
+    return "member.tool_set_id=" ++ operation_alias ++ ".tool_set_id ";
 }
 
-const mcp_name_sql = "AND @bytes(tool.name)=" ++ content_domain.Field.bytes("name") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp);
+fn mcpOfferJoinsSql(comptime operation_alias: []const u8) []const u8 {
+    return "JOIN tool_set_member member ON " ++ offerMemberSql(operation_alias) ++ offered_tool_join;
+}
+
+/// An offered MCP tool named by `name_bytes`, an SQL expression for a name's bytes.
+fn mcpNameSql(comptime name_bytes: []const u8) []const u8 {
+    return "AND @bytes(tool.name)=" ++ name_bytes ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp);
+}
+
+const mcp_name_sql = mcpNameSql(content_domain.Field.bytes("name"));
 
 fn mcpToolSelectSql(comptime operation_alias: []const u8, comptime name_content: []const u8, comptime selected: []const u8) []const u8 {
-    return "SELECT " ++ selected ++ " FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "WHERE member.tool_set_id=" ++ operation_alias ++ ".tool_set_id AND @bytes(tool.name)=" ++ content_domain.Field.bytesOf(name_content) ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp);
+    return "SELECT " ++ selected ++ " FROM tool_set_member member " ++ offered_tool_join ++
+        "WHERE " ++ offerMemberSql(operation_alias) ++ mcpNameSql(content_domain.Field.bytesOf(name_content));
 }
 
 fn mcpCallSelectSql(comptime action_alias: []const u8, comptime operation_alias: []const u8, comptime selected: []const u8) []const u8 {
@@ -1280,7 +1290,7 @@ const mcp_input = rsql.Read(.{
         "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
         content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
         "JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id AND @bytes(tool.name)=" ++ content_domain.Field.bytes("name") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp) ++ " " ++
+        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++ mcp_name_sql ++ " " ++
         content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
         "LEFT JOIN model_output_item item ON item.operation_id=tool_call.operation_id AND item.item_ordinal=tool_call.item_ordinal " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
