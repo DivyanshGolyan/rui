@@ -91,7 +91,29 @@ extern fn rui_bash_groups_alone(pgids: [*]const c_int, leaders: [*]const c_int, 
 /// Group checks one loop pass hands to a single `groupsAlone` call.
 pub const group_check_batch = 64;
 
-pub const GroupCheckState = enum { none, owed, asked };
+/// Where an exited leader's group check stands: `owed` once the leader is seen to exit, `asked`
+/// once a scanner on another thread has it, `none` again once answered.
+pub const GroupCheckState = enum {
+    none,
+    owed,
+    asked,
+
+    pub const Event = enum { leader_exited, asked, answered };
+
+    pub fn apply(self: *GroupCheckState, event: Event) void {
+        self.* = switch (event) {
+            .leader_exited => .owed,
+            .asked => asked: {
+                std.debug.assert(self.* == .owed);
+                break :asked .asked;
+            },
+            .answered => answered: {
+                std.debug.assert(self.* != .none);
+                break :answered .none;
+            },
+        };
+    }
+};
 
 pub const GroupCheck = struct {
     pgid: std.process.Child.Id,
@@ -833,7 +855,7 @@ pub const Execution = struct {
             },
         };
         self.sendSignal(self.lifecycle.apply(.{ .leader = .{ .term = term, .at = now } }).signal);
-        if (source == .live and self.lifecycle.view().awaits_group) self.group_check = .owed;
+        if (source == .live and self.lifecycle.view().awaits_group) self.group_check.apply(.leader_exited);
         return true;
     }
 
@@ -845,8 +867,7 @@ pub const Execution = struct {
 
     /// Records that the owed check went to a scanner, so this Execution stops answering it itself.
     pub fn askedGroupCheck(self: *Execution) void {
-        std.debug.assert(self.group_check == .owed);
-        self.group_check = .asked;
+        self.group_check.apply(.asked);
     }
 
     /// The check a scanner is answering, if this Execution still waits for it.
@@ -858,8 +879,7 @@ pub const Execution = struct {
     /// Takes the batch's answer. An alone group ends the grace as `group_only_leader` does, unless
     /// the lifecycle has moved on since the check was owed. Returns true when a signal was applied.
     pub fn answerGroupCheck(self: *Execution, alone: bool) bool {
-        std.debug.assert(self.group_check != .none);
-        self.group_check = .none;
+        self.group_check.apply(.answered);
         if (!alone or !self.lifecycle.view().awaits_group) return false;
         self.sendSignal(self.lifecycle.apply(.group_only_leader).signal);
         return true;
