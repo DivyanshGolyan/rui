@@ -1247,15 +1247,20 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
         .peer => |sender| return peerLine(sink, sender, value.admitted_at),
         .person, .action, .server_event => {},
     }
+    const display: ?value_reads.Display = switch (value.content) {
+        .value => |shown| try open(reads, scratch, item, shown, tiles),
+        .unavailable => null,
+    };
     if (comptime std.meta.hasMethod(@TypeOf(sink), "userMessage")) try sink.userMessage(true);
+    if (display) |opened| if (opened.tiled) try sink.feed(Text.tiles_on);
     try userPrefix(sink, value.admitted_at);
     switch (value.content) {
         .value => |shown| {
             const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = shown, .row = item.value == .user };
-            const display = try open(reads, scratch, item, shown, tiles);
+            const opened = display orelse unreachable;
             var body: UserBody(@TypeOf(sink)) = undefined;
-            try body.init(sink, display.length, false);
-            try stream(reads, &display, &body);
+            try body.init(sink, opened.length, false);
+            try stream(reads, &opened, &body);
             if (try body.finishMessage(block)) {
                 try sink.feed("\n");
             } else try Text.writeBody(sink, "\n");

@@ -8286,7 +8286,7 @@ test "a sweep keeps the images of held history rows and deletes the rest" {
     frontend.input.init();
     defer frontend.input.deinit();
     var pictured: feed_window.Entry = .{ .key = .{ .position = 20 }, .text = .{ .bytes = "a" } };
-    pictured.images.add(held);
+    pictured.images.add(.{ .digest = held, .media = .{ .format = .png, .width = 4, .height = 3 } });
     try rig.screen.feed.append(&.{pictured});
     overview.app_session = .{ .session = @splat(0), .frontend = &frontend, .files = null, .ended = .detached };
     defer overview.app_session = null;

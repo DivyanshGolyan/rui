@@ -4,6 +4,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Editor = @import("DraftEditor.zig");
 const layout = @import("draft_layout.zig");
+const image_tiles = @import("image_tiles.zig");
 const Self = @This();
 const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
@@ -394,11 +395,11 @@ fn thumbnailAt(self: *const Self, index: usize) ?vaxis.Image {
 }
 
 /// Rows a tile takes above the typing rows.
-const thumbnail_rows: u16 = 3;
+const thumbnail_rows = image_tiles.thumbnail_rows;
 /// The most columns a tile's thumbnail may take.
-const tile_cols: u16 = 16;
+const tile_cols = image_tiles.tile_cols;
 /// Columns after a tile's image: its ✕ and two cells of ground.
-const tile_gap: u16 = 3;
+const tile_gap = image_tiles.tile_gap;
 
 /// The columns a tile's image takes: the fitted thumbnail, or the label of image `number` when it has none.
 fn tileWidth(thumbnail: ?vaxis.Image, number: usize, cell: vxfw.Size) u16 {

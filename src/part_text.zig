@@ -52,6 +52,14 @@ pub fn displayLength(source: anytype, labels: Labels) !u64 {
     return total;
 }
 
+/// True when any part of the list is an image: the reader draws such a message's images as tiles.
+pub fn hasImage(source: anytype) !bool {
+    while (try source.next()) |part| {
+        if (part.kind == .image) return true;
+    }
+    return false;
+}
+
 pub fn write(source: anytype, range: ?Range, sink: anytype) !?Stop(@TypeOf(source)) {
     return streamDisplay(source, .detailed, range, sink);
 }
@@ -190,6 +198,14 @@ test "hidden labels write and count no image part" {
     }
     var out: [max_placeholder_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("", displayPlaceholder(.hidden, 1, png.kind.image, 1000, &out));
+}
+
+test "hasImage is true only when a part is an image" {
+    const png = imagePart(0, .png, 2, 3, "shot.png", 1000);
+    var with: Fixture = .{ .parts = &.{ textPart(0, "ab"), withOrdinal(png, 1) }, .texts = &.{ "ab", "" } };
+    try std.testing.expect(try hasImage(&with));
+    var without: Fixture = .{ .parts = &.{textPart(0, "ab")}, .texts = &.{"ab"} };
+    try std.testing.expect(!try hasImage(&without));
 }
 
 test "SUI-59 parts display layout" {
