@@ -77,7 +77,7 @@ function narrowed(entry: FeedEntry): void {
 			break;
 		}
 		case "session_changed": {
-			const field: "provider" | "model" | "instructions" | "tools" | "loaded_tools" | "permission_mode" | "output_schema" | "compaction_trigger" | "output_reservation" | "reasoning_effort" | "reasoning_effort_refused" | "label" | "app_tools" = entry.field;
+			const field: "provider" | "model" | "instructions" | "tools" | "loaded_tools" | "permission_mode" | "output_schema" | "compaction_trigger" | "output_reservation" | "reasoning_effort" | "reasoning_effort_refused" | "label" | "app_tools" | "compaction_instructions" = entry.field;
 			const report: { code: string | null; message: string | null; code_cut: boolean; message_cut: boolean } | null = entry.report;
 			const provider: string | null = entry.provider;
 			void [field, report, provider];

@@ -827,7 +827,7 @@ export interface components {
                 session_changed: {
                     revision: components["schemas"]["Decimal"];
                     /** @enum {string} */
-                    field: "provider" | "model" | "instructions" | "tools" | "loaded_tools" | "permission_mode" | "output_schema" | "compaction_trigger" | "output_reservation" | "reasoning_effort" | "label" | "reasoning_effort_refused" | "app_tools";
+                    field: "provider" | "model" | "instructions" | "tools" | "loaded_tools" | "permission_mode" | "output_schema" | "compaction_trigger" | "output_reservation" | "reasoning_effort" | "label" | "reasoning_effort_refused" | "app_tools" | "compaction_instructions";
                     report: components["schemas"]["FailureReport"] | null;
                     provider: string | null;
                 };
@@ -989,6 +989,7 @@ export interface components {
             /** @enum {string|null} */
             effort?: null | "none" | "low" | "medium" | "high" | "xhigh" | "max";
             label?: string | null;
+            compactionInstructions?: string | null;
             preferences?: {
                 /** @enum {string} */
                 reasoning_effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -1069,6 +1070,7 @@ export interface components {
                 restart_limit?: number;
                 wait_ms?: number;
             }[] | null;
+            compactionInstructions?: string | null;
             parent?: string;
             preferences?: components["schemas"]["PreferencesShape"];
         };
@@ -3807,6 +3809,7 @@ export interface components {
             instructions: components["schemas"]["AvailableContent"];
             output_schema: components["schemas"]["AvailableContent"] | null;
             label: string | null;
+            compaction_instructions: components["schemas"]["AvailableContent"] | null;
             created_at: components["schemas"]["Decimal"];
         };
         domainreportCurrentJsonUnresolved: {
