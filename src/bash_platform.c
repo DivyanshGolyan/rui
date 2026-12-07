@@ -128,18 +128,15 @@ static int darwin_group_holds_only(pid_t pgid, pid_t leader) {
 #endif
 
 /* alone[i] is 1 when group pgids[i] holds no process other than leaders[i]. Linux reads /proc
- * once for the whole batch; Darwin asks proc_listpids once per group. Every answer is 0 when the
- * call fails. */
+ * once for the whole batch; Darwin asks proc_listpids once per group. Every answer is 0 when
+ * /proc cannot be read. */
 int rui_bash_groups_alone(const pid_t *pgids, const pid_t *leaders, size_t count, uint8_t *alone) {
     for (size_t i = 0; i < count; i++) alone[i] = 0;
 #ifdef __APPLE__
     for (size_t i = 0; i < count; i++) {
+        /* A failed probe leaves only its own group not alone, as the single probe did. */
         int holds = darwin_group_holds_only(pgids[i], leaders[i]);
-        if (holds < 0) {
-            for (size_t j = 0; j < count; j++) alone[j] = 0;
-            return holds;
-        }
-        alone[i] = (uint8_t)holds;
+        alone[i] = holds == 1 ? 1 : 0;
     }
     return 0;
 #else

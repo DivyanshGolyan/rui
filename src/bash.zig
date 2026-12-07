@@ -533,6 +533,13 @@ pub const Execution = struct {
             self.requestInfrastructureShutdown(now);
         }
         var made_progress = false;
+        // A check still owed here was not answered by a pass's shared batch (a caller that services
+        // this Execution alone), so it answers its own and never waits on someone else to reap.
+        if (self.owedGroupCheck()) |check| {
+            var alone: [1]bool = undefined;
+            groupsAlone(&.{check}, &alone);
+            made_progress = self.answerGroupCheck(alone[0]) or made_progress;
+        }
         const timeout_action = self.applyDueDeadline(now);
         if (timeout_action != null) made_progress = true;
         const leader_observed = self.observeLeader(scratch, now, source) catch |err| observed: {
