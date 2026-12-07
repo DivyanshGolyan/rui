@@ -46,9 +46,39 @@ pub const FirstCreation = struct {
         };
     }
 
+    /// Picks the draft's connection. A new connection clears the model, and the result says so,
+    /// so the person is asked for one next.
+    pub fn chooseConnection(self: *FirstCreation, connection: Connection, served: ?*const NameSet) error{ConnectionUnavailable}!enum { kept, model_cleared } {
+        if (!offered(served, connection)) return error.ConnectionUnavailable;
+        if (self.route.connection.eql(connection)) return .kept;
+        self.route = .{ .connection = connection, .model = .{} };
+        return .model_cleared;
+    }
+
+    /// Picks the draft's model on its connection. A new model clears the chosen effort.
+    pub fn chooseModel(self: *FirstCreation, model: []const u8, served: ?*const NameSet) !void {
+        if (!self.servedBy(served)) return error.ConnectionUnavailable;
+        if (!@import("model_catalog.zig").validModelSyntax(model)) return error.InvalidModel;
+        if (self.route.model.eql(model)) return;
+        try self.route.model.set(model);
+        self.route.effort = null;
+    }
+
+    /// Picks the draft's effort once it is ready; clearing it also drops the saved default.
+    pub fn chooseEffort(self: *FirstCreation, effort: ?@import("model_capability.zig").ReasoningEffort, served: ?*const NameSet) error{ModelRequired}!void {
+        if (!self.ready(served)) return error.ModelRequired;
+        self.route.effort = effort;
+        if (effort == null) self.preferences.reasoning_effort = null;
+    }
+
     fn servedBy(self: *const FirstCreation, served: ?*const NameSet) bool {
+        return offered(served, self.route.connection);
+    }
+
+    /// The one rule for a draft's connection: served when the chat cannot tell.
+    fn offered(served: ?*const NameSet, connection: Connection) bool {
         const names = served orelse return true;
-        return names.contains(self.route.connection);
+        return names.contains(connection);
     }
 
     fn configuration(self: *const FirstCreation, store: []const u8) ConfigureInput {
@@ -1384,4 +1414,30 @@ test "a draft is ready once a model is chosen and its connection is served, and 
         try std.testing.expectEqualStrings(case.model, footer.model);
         try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), footer.saved_effort);
     }
+}
+
+test "a draft's choices refuse an unserved connection, clear what a new pick outdates, and need a model before effort" {
+    const codex = Connection.parse("codex").?;
+    const claude = Connection.parse("claude").?;
+    const only_codex: NameSet = .of(&.{codex});
+    var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+
+    try std.testing.expectError(error.ModelRequired, draft.chooseEffort(.high, &only_codex));
+    try std.testing.expectError(error.ConnectionUnavailable, draft.chooseConnection(claude, &only_codex));
+    try std.testing.expect(try draft.chooseConnection(codex, &only_codex) == .kept);
+    try std.testing.expectError(error.InvalidModel, draft.chooseModel("", &only_codex));
+    try draft.chooseModel("gpt", &only_codex);
+    try draft.chooseEffort(.high, &only_codex);
+    try draft.chooseModel("gpt", &only_codex);
+    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .high), draft.route.effort);
+    try draft.chooseModel("gpt-mini", &only_codex);
+    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, null), draft.route.effort);
+    try draft.chooseEffort(null, &only_codex);
+    try std.testing.expectEqual(@as(?protocol.ReasoningEffort, null), draft.preferences.reasoning_effort);
+
+    // The chat cannot tell what is served: every connection counts as served.
+    try std.testing.expect(try draft.chooseConnection(claude, null) == .model_cleared);
+    try std.testing.expectEqualStrings("", draft.route.model.slice());
+    // The draft's own connection stops being served: its model can no longer be picked.
+    try std.testing.expectError(error.ConnectionUnavailable, draft.chooseModel("gpt", &only_codex));
 }
