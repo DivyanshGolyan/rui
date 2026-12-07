@@ -58,6 +58,16 @@ pub const Field = union(enum) {
         return "NOT EXISTS(SELECT 1 FROM content private_check WHERE private_check.content_id=" ++ reference ++ " AND private_check.private=1)";
     }
 
+    /// True when `reference` names content that is still stored; false once a database team deleted it.
+    pub fn stored(comptime reference: []const u8) []const u8 {
+        return "EXISTS(SELECT 1 FROM content present_check WHERE present_check.content_id=" ++ reference ++ ")";
+    }
+
+    /// True when `reference` names stored parts; deleted content reads as not parts, like its stand-in text.
+    pub fn isParts(comptime reference: []const u8) []const u8 {
+        return "EXISTS(SELECT 1 FROM content parts_check WHERE parts_check.content_id=" ++ reference ++ " AND parts_check.form<>0)";
+    }
+
     pub fn columns(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
         return reference ++ " AS " ++ alias ++ "_ref," ++ alias ++ ".byte_length AS " ++ alias ++ "_length," ++ alias ++ ".digest AS " ++ alias ++ "_digest," ++
             alias ++ ".private AS " ++ alias ++ "_private," ++ alias ++ ".form AS " ++ alias ++ "_form";
