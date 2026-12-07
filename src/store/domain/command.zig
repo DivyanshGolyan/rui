@@ -857,7 +857,7 @@ pub const DeliverChildEnding = struct {
     key: []const u8 = &.{},
     outcome: TurnOutcome = undefined,
     text: []const u8 = &.{},
-    retained: bool = false,
+    answer: turn_domain.TurnOutcome.Answer = .none,
     receiver: target_session.Result = null,
     message: content_domain.Import = undefined,
     skills: skills_domain.SavingBound = .{},
@@ -879,10 +879,13 @@ pub const DeliverChildEnding = struct {
                 var line: [outcome_code.max_report_bytes]u8 = undefined;
                 t.text = endingText(&t.input.ending.text_buffer, t.outcome.ending(found.stopped), if (report.isEmpty()) null else report.joined(&line));
                 readTarget(r, found.parent.slice(), &t.receiver);
+                t.answer = try t.outcome.answer(found.byte_length, found.digest);
                 // An answer a database team deleted (#2371) reaches the parent as a note that it is unavailable.
-                if (t.outcome == .completed and found.byte_length == null) t.text = unavailable_answer_text;
-                t.retained = t.outcome == .completed and found.byte_length != null;
-                t.message = if (t.retained) .{ .length = found.byte_length.?, .digest = found.digest orelse return error.CorruptStore, .private = false } else .ofBytes(t.text, false);
+                if (t.answer == .unavailable) t.text = unavailable_answer_text;
+                t.message = switch (t.answer) {
+                    .present => |answer| .{ .length = answer.length, .digest = answer.digest, .private = false },
+                    .none, .unavailable => .ofBytes(t.text, false),
+                };
                 content_domain.lookup(r, &t.message);
                 return .{ .round = .parent };
             },
@@ -891,10 +894,10 @@ pub const DeliverChildEnding = struct {
                 const parent = if (t.receiver) |*row| row else return error.CorruptStore;
                 if (parent.archive_state != .active) return finish(r);
                 const found = &t.input.ending.owed.?;
-                const content_id: u64, const content_digest: [32]u8 = if (t.retained)
-                    .{ try content_parts.Saving.saveRetained(&t.message, @intCast(t.outcome.completed), r.faults()), found.digest.? }
-                else
-                    .{ try content_parts.Saving.saveBytes(r, &t.message, t.text, r.faults()), content_string.digest(t.text) };
+                const content_id: u64, const content_digest: [32]u8 = switch (t.answer) {
+                    .present => |answer| .{ try content_parts.Saving.saveRetained(&t.message, answer.id, r.faults()), answer.digest },
+                    .none, .unavailable => .{ try content_parts.Saving.saveBytes(r, &t.message, t.text, r.faults()), content_string.digest(t.text) },
+                };
                 const digest = sentDigest("rui/core/child_ending/v1", &content_digest);
                 const admission_id = try admitFromSession(r, &found.child, &parent.session, t.key, content_id, &digest, null, &.{ .accepted = true });
                 t.skills = .of(admission_id, &parent.session, boundOf(t.input.captured));

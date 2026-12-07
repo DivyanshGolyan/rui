@@ -367,7 +367,7 @@ pub const ending_stop_sql = "EXISTS(SELECT 1 FROM session_stop st WHERE st.selec
 const owed_ending = rsql.Read(.{
     .sql = "SELECT e.source_id AS turn_id,t.session_ref,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.byte_length,c.digest," ++ ending_stop_sql ++ " " ++
         "FROM session_forward e @index(session_forward_message) JOIN turn t ON t.turn_id=e.source_id JOIN session child ON child.session_ref=t.session_ref " ++
-        "LEFT JOIN content c ON c.content_id=t.outcome_content_id " ++
+        content_domain.Field.join("c", "t.outcome_content_id") ++
         "WHERE e.message_delivered=0 AND " ++ session_link.forwardPresent("e") ++ " ORDER BY e.source_id LIMIT 1",
     .Args = struct {},
     .Row = struct {
@@ -468,7 +468,10 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
             .child = owed.session_ref,
             .parent = owed.parent,
             .ending = outcome.ending(owed.stopped),
-            .answer = if (outcome == .completed) .{ .length = owed.byte_length orelse return error.CorruptStore, .digest = owed.digest orelse return error.CorruptStore } else null,
+            .answer = switch (try outcome.answer(owed.byte_length, owed.digest)) {
+                .present => |found| .{ .length = found.length, .digest = found.digest },
+                .none, .unavailable => null,
+            },
             .quiet = owed.quiet,
         } };
     }

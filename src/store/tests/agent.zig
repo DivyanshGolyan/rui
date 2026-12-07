@@ -609,6 +609,9 @@ test "child ending Message includes bounded provider report done answer and quie
                         const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
                         if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{answer});
                         try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{answer});
+                        const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?;
+                        try std.testing.expectEqual(model.turn_id, owed.ending.turn_id);
+                        try std.testing.expectEqual(null, owed.ending.answer);
                     }
                 } else if (ending == .stopped) {
                     var stop = try completeSessionStop("report-child-stop", child.slice());
