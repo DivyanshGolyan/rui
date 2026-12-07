@@ -84,7 +84,7 @@ def plan_sources():
     names = ['tests/ci/' + name for name in local_imports((
         'select_tests.py', 'ci_plan.py', 'docs_only.py', 'qualification.py', 'pr_shape.py', 'screens_comment.py'))]
     names += [path.relative_to(ROOT).as_posix() for path in build_files.files()]
-    names += ['src/store/schema.zig']
+    names += ['src/store/schema.zig', 'src/store/migrations.zig']
     return {name: (ROOT / name).read_text() for name in names} | {
         'src/logic_tests.zig': 'const cores = .{\n    .{ "history_memo.zig", @import("history_memo.zig") },\n};\n',
         'src/history_memo.zig': '',
