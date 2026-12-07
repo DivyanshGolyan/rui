@@ -608,6 +608,21 @@ pub const tables = blk: {
             .foreign_keys = &.{references("session_ref", "session", session_reference)},
         },
         .{
+            // Host-written compaction instructions (#1650): one row per revision that set or cleared them (NULL).
+            .name = "session_compaction_instructions",
+            .columns = &.{
+                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "content_id", .type = .int, .nullable = true },
+            },
+            .primary_key = &.{ "session_ref", "revision" },
+            .foreign_keys = &.{
+                references("session_ref", "session", session_reference),
+                references("content_id", "content", content_reference),
+            },
+            .without_rowid = true,
+        },
+        .{
             .name = "session_compaction_choice",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = null } },
@@ -1135,6 +1150,7 @@ pub const indexes = [_]Index{
     .{ .name = "model_output_call_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=3" },
     .{ .name = "model_output_hosted_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=5" },
     .{ .name = "model_output_compaction_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=4" },
+    .{ .name = "model_output_reasoning_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=1" },
     .{ .name = "model_output_compaction_anchor", .table = "model_output_item", .columns = &.{ "operation_id", "item_ordinal" }, .where = "item_kind=4" },
     .{ .name = "turn_session_latest", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" } },
     .{ .name = "turn_unpositioned", .table = "turn", .columns = &.{"session_ref"}, .where = "(outcome_code IS NULL)!=(outcome_position IS NULL)" },
