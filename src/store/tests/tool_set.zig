@@ -2235,8 +2235,8 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
             var buffer: [128]u8 = undefined;
             const call = try appCall(&storage, &tmp, "sh193", "bypass", two_app_tools, &buffer);
             const now = (try waitUntil(&storage, call.action_id)).? - 1;
-            const first = (app_call_domain.Claimant{ .instance = 1, .line = 1 }).handle(1);
-            const second = (app_call_domain.Claimant{ .instance = 1, .line = 2 }).handle(1);
+            const first = (app_call_domain.Claimant{ .instance = hostId(1), .line = 1 }).handle(1);
+            const second = (app_call_domain.Claimant{ .instance = hostId(1), .line = 2 }).handle(1);
             // A claimant serving another declaration of the tool gets nothing.
             const other = tool_record.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask differently.", .input_schema = "{\"type\":\"object\"}" });
             try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.claimAppCall(call.root, &.{other}, &first, now, .{}));
@@ -2287,9 +2287,9 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
             var calls: [4]@typeInfo(@typeInfo(@TypeOf(appCall)).@"fn".return_type.?).error_union.payload = undefined;
             for (keys, &calls, &buffers) |key, *call, *buffer| call.* = try appCall(&storage, &tmp, key, "bypass", two_app_tools, buffer);
             const now = (try waitUntil(&storage, calls[0].action_id)).? - 1;
-            const live: app_call_domain.Claimant = .{ .instance = 7, .line = 1 };
-            const neighbour: app_call_domain.Claimant = .{ .instance = 7, .line = 2 };
-            const gone: app_call_domain.Claimant = .{ .instance = 6, .line = 1 };
+            const live: app_call_domain.Claimant = .{ .instance = hostId(7), .line = 1 };
+            const neighbour: app_call_domain.Claimant = .{ .instance = hostId(7), .line = 2 };
+            const gone: app_call_domain.Claimant = .{ .instance = hostId(6), .line = 1 };
             const handles = [_][32]u8{ live.handle(1), neighbour.handle(1), gone.handle(1), neighbour.handle(2) };
             for (calls, handles) |call, handle| try std.testing.expectEqual(call.action_id, (try storage.claimAppCall(call.root, &.{askDigest()}, &handle, now, .{})).?.binding.action_id);
             // Line 1 closes while line 2 stays open: only line 1's claim ends, and no other instance's.
@@ -2323,6 +2323,11 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
 
 const safe_ask_tool = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":1}]";
 
+/// A Host instance id whose claimant number is `number`.
+fn hostId(number: u8) [16]u8 {
+    return .{ 0, 0, 0, number } ++ @as([12]u8, @splat(0));
+}
+
 fn safeAskDigest() [32]u8 {
     return tool_record.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}", .app = .{ .replay = .safe, .restart_limit = 1 } });
 }
@@ -2342,8 +2347,8 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT restarts_left FROM app_call WHERE action_id=?1", .{call.action_id}));
             const now = (try waitUntil(&storage, call.action_id)).? - 1;
             storage.instance[0..4].* = .{ 0, 0, 0, 7 };
-            const first = (app_call_domain.Claimant{ .instance = 7, .line = 1 }).handle(1);
-            const second = (app_call_domain.Claimant{ .instance = 7, .line = 2 }).handle(1);
+            const first = (app_call_domain.Claimant{ .instance = hostId(7), .line = 1 }).handle(1);
+            const second = (app_call_domain.Claimant{ .instance = hostId(7), .line = 2 }).handle(1);
             const binding = (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &first, now, .{})).?.binding;
             // Its line closes: the call is offered again, with one restart spent and its wait started over.
             const NoLine = struct {
@@ -2368,7 +2373,7 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             // A claimed safe call in a stopped Session ends as before and is never offered again.
             var stopped_buffer: [128]u8 = undefined;
             const stopped = try appCall(&storage, &tmp, "sh195-stopped", "bypass", safe_ask_tool, &stopped_buffer);
-            const held = (app_call_domain.Claimant{ .instance = 8, .line = 3 }).handle(1);
+            const held = (app_call_domain.Claimant{ .instance = hostId(8), .line = 3 }).handle(1);
             _ = (try storage.claimAppCall(stopped.root, &.{safeAskDigest()}, &held, now, .{})).?;
             var stop = try shared_fixtures.completeSessionStop("sh195-stop", stopped.root);
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);

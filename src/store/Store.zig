@@ -1886,7 +1886,7 @@ pub const Store = struct {
 
     /// The claimant for `line` of this Host instance: its handles fall in the range start-up recovery spares.
     pub fn appClaimant(self: *const Store, line: u32) app_call_domain.Claimant {
-        return .{ .instance = app_call_domain.instanceNumber(self.instance), .line = line };
+        return .{ .instance = self.instance, .line = line };
     }
 
     /// Ends one call held by a line of this Host instance that `open` no longer names; false once none is left.
@@ -1895,12 +1895,12 @@ pub const Store = struct {
     }
 
     fn cutOffAppCallHeld(self: *Store, open: app_call_domain.OpenLine) !bool {
-        const instance = app_call_domain.Claimant.instanceRange(app_call_domain.instanceNumber(self.instance));
+        const instance = app_call_domain.Claimant.instanceRange(self.instance);
         return transition.apply(self, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } }, .{});
     }
 
     fn recoverOneUncertainActionHeld(self: *Store, active: ActiveOperationFilter) !bool {
-        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(app_call_domain.instanceNumber(self.instance)) } }, .{});
+        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } }, .{});
     }
 
     /// The first claim wins: the oldest offered call in `lane` whose record digest is in `served`

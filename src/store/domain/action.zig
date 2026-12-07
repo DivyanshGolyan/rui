@@ -1062,8 +1062,7 @@ const UncertainChoice = struct {
         if (choice.active.contains(row.action_id.get())) return true;
         if (choice.open) |open| {
             const handle = row.sender_handle orelse return true;
-            const line = app_call.lineOf(handle.slice()) orelse return true;
-            if (open.contains(open.context, line)) return true;
+            if (open.holds(handle.slice())) return true;
         }
         choice.chosen = row.action_id.get();
         return false;
@@ -1072,7 +1071,7 @@ const UncertainChoice = struct {
 
 pub const RecoverUncertain = struct {
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
-    pub const round_budget = 4;
+    pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
     /// Which held calls have lost their runner: after a start, every attempted call except the app
@@ -1116,10 +1115,9 @@ pub const RecoverUncertain = struct {
             .facts => {
                 const found = t.facts orelse return error.ActionSelectionChanged;
                 // A stopped call is never offered again, so a stop still wins.
-                t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(found.restarts_left);
+                t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(r, action_id, found.restarts_left);
                 if (t.cut == .offer_again) {
                     r.write(offer_again, .{ .action_id = action_id, .session = found.session });
-                    app_call.restarted(r, action_id);
                     return .commit;
                 }
                 t.content = if (found.direct_stop) .ofBytes(stopped_text, false) else if (t.cut == .restart_limit) comptime blk: {
