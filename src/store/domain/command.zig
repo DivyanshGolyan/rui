@@ -2782,11 +2782,11 @@ const recovery_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolved_at," ++ reads_domain.call_line_columns("c", "call_name", "call_subject", "call_") ++ " " ++
         "FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id JOIN turn t ON t.turn_id=demand.turn_id " ++
         "JOIN action_operation a @index(action_operation_indeterminate) ON a.session_ref=m.session_ref " ++
-        "JOIN model_tool_call c ON c.operation_id=a.parent_operation_id AND c.call_ordinal=a.call_ordinal " ++ reads_domain.call_line_joins("JOIN", "c", "call_name", "call_subject") ++ " " ++
+        "JOIN model_tool_call c ON c.operation_id=a.parent_operation_id AND c.call_ordinal=a.call_ordinal " ++ reads_domain.call_line_joins("c", "call_name", "call_subject") ++ " " ++
         "WHERE demand.command_key=?1 AND " ++ recovery_range_sql ++ " " ++
         "ORDER BY a.parent_operation_id DESC,a.call_ordinal DESC LIMIT 5",
     .Args = struct { key: []const u8 },
-    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, call_tool: ?reads_domain.CallTool, call_rejection: ?tool_proposal.Rejection, call_label: ?Bounded(tool_presentation.max_description_bytes), call_subject: ?reads_domain.CallSubject, call_subject_label: ?Bounded(tool_presentation.max_label_bytes) },
+    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, call_tool: ?reads_domain.CallTool, call_name_gone: bool, call_rejection: ?tool_proposal.Rejection, call_label: ?Bounded(tool_presentation.max_description_bytes), call_subject: ?reads_domain.CallSubject, call_subject_label: ?Bounded(tool_presentation.max_label_bytes) },
     .cardinality = .{ .at_most = 5 },
 });
 
@@ -2802,7 +2802,7 @@ fn readRecovery(a: anytype, key: []const u8, out: *reads_domain.Recovery) !void 
             .action_id = row.action_id.get(),
             .operation_id = row.parent_operation_id.get(),
             .call = row.call_ordinal,
-            .description = try (reads_domain.StoredCall{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label }).text(),
+            .description = try reads_domain.StoredCall.of(row, "call_").text(),
             .at = row.resolved_at.get(),
         };
     }

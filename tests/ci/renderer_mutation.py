@@ -87,7 +87,7 @@ MUTATIONS = (
              ".code, .output => base.bg,",
              logic("one line band owner covers adjacent code, selected tool, output and plain rows")),
     Mutation("tool-fold-rebuild", "an open row reloads open after it left the window", "c1-fold-owner",
-             "src/session_reads.zig", "one.open else job.opened.has(key);",
+             "src/session_reads.zig", "one.open else job.request.opened.has(key);",
              "one.open else false;",
              native("SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, closes it, and reloads it open")),
     Mutation("tool-fold-failure", "a superseded toggle read leaves the row as it was", "c1-fold-owner",

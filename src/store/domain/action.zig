@@ -463,12 +463,15 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
         .read_image => .{ .read_image = readyAction(found) },
         .github_pr_watch => .{ .github_pr_watch = readyAction(found) },
         .timer => .{ .timer = readyAction(found) },
-        .core => .{ .action = .{
-            .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
-            .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
-            .session = try .from(&found.session.ref),
-            .arguments = try actionContent(a, &found.session.ref, found.action_id.get(), .arguments),
-        } },
+        .core => .{
+            .action = .{
+                .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
+                .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
+                .session = try .from(&found.session.ref),
+                // Running a call whose arguments a database team deleted (#2371) is not yet settled; it still fences.
+                .arguments = actionContent(a, &found.session.ref, found.action_id.get(), .arguments) catch |err| return if (err == error.ContentNotFound) error.CorruptStore else err,
+            },
+        },
         .provider, .app => error.CorruptStore,
     };
 }
@@ -574,7 +577,8 @@ pub fn actionContent(a: anytype, session_ref: []const u8, action_id: u64, field:
     a.read(action_call_position, .{ .action_id = action_id, .session = session_ref }, &found);
     try a.run();
     const position = (found orelse return error.ActionNotFound).position.get();
-    const reference = (try reads_domain.proposal(a, session_ref, position)).fields[@backingInt(field)];
+    // A field a database team deleted (#2371) has no content to read.
+    const reference = (try reads_domain.proposal(a, session_ref, position)).fields[@backingInt(field)] orelse return error.ContentNotFound;
     return .{ .length = reference.length, .digest = reference.digest };
 }
 
@@ -663,7 +667,8 @@ pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bi
     const position = (row.position orelse return error.CorruptStore).get();
     const proposal = try reads_domain.proposal(a, out.session.slice(), position);
     if (!row.runner_matches) return error.StaleActionAttemptBinding;
-    const reference = proposal.fields[@backingInt(tool_proposal.Field.arguments)];
+    // Running a call whose arguments a database team deleted (#2371) is not yet settled; it still fences.
+    const reference = proposal.fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
     out.arguments = .{ .length = reference.length, .digest = reference.digest };
     out.timeout_ms = row.timeout_ms.get();
 }
@@ -1199,7 +1204,8 @@ pub fn readMcpExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *Ac
     specific.bash_offered = row.bash_offered;
     out.timeout_ms = row.timeout_ms.get();
     const position = (row.position orelse return error.CorruptStore).get();
-    const reference = (try reads_domain.proposal(a, out.session.slice(), position)).fields[@backingInt(tool_proposal.Field.arguments)];
+    // Running a call whose arguments a database team deleted (#2371) is not yet settled; it still fences.
+    const reference = (try reads_domain.proposal(a, out.session.slice(), position)).fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
     out.arguments = .{ .length = reference.length, .digest = reference.digest };
     specific.root = out.session;
     specific.parent = null;

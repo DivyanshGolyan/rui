@@ -76,9 +76,9 @@ pub const Unresolved = struct {
     tool: []const u8,
     permission_revision: u64,
     authorization: Authorization,
-    call_id: Content,
+    call_id: Available,
     server: ?[]const u8,
-    arguments: Content,
+    arguments: Available,
     presentation: tool_presentation.ToolPresentation,
 };
 
@@ -88,7 +88,7 @@ pub const Resolved = struct {
     call_ordinal: u64,
     code: []const u8,
     acceptance_position: u64,
-    result: @import("content_value.zig").Value,
+    result: Available,
     presentation: tool_presentation.ToolPresentation,
 };
 
@@ -97,10 +97,10 @@ pub const Rejected = struct {
     call_ordinal: u64,
     code: []const u8,
     acceptance_position: u64,
-    result: Content,
-    name: Content,
-    call_id: Content,
-    arguments: Content,
+    result: Available,
+    name: Available,
+    call_id: Available,
+    arguments: Available,
     presentation: tool_presentation.ToolPresentation,
 };
 
@@ -120,7 +120,7 @@ pub const Background = struct {
     latest_value: ?Value,
 
     /// `line` is the value's first line, cut to `first_line.max_line_bytes`, so a list can name it without reading the value.
-    pub const Value = struct { ordinal: u64, published_at: u64, text: Content, line: Bounded(first_line.max_line_bytes) };
+    pub const Value = struct { ordinal: u64, published_at: u64, text: Available, line: Bounded(first_line.max_line_bytes) };
 };
 
 pub const FullList = enum {
@@ -244,10 +244,10 @@ pub const Call = struct {
     item_ordinal: u64,
     rejection: ?[]const u8,
     acceptance_position: ?u64,
-    name: Text,
-    call_id: Text,
-    arguments: Text,
-    rejection_result: ?Text,
+    name: AvailableText,
+    call_id: AvailableText,
+    arguments: AvailableText,
+    rejection_result: ?AvailableText,
 };
 
 pub const Permission = enum { denied, authorized, requested };
@@ -293,7 +293,7 @@ pub const Result = struct {
     operation: u64,
     call_ordinal: u64,
     acceptance_position: u64,
-    call_id: Text,
+    call_id: AvailableText,
     code: []const u8,
     result: Stored,
 };

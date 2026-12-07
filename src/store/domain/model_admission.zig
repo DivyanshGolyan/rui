@@ -99,7 +99,7 @@ const batch_end = "CASE WHEN m.retry_turn_id IS NULL THEN " ++ std.fmt.comptimeP
 
 fn runnableCandidateSql(comptime eligibility: []const u8) []const u8 {
     return "SELECT m.session_ref," ++ batch_end ++ " AS batch_end FROM session_admission m @index(session_admission_pending) WHERE " ++
-        "@served((SELECT provider FROM session WHERE session_ref=m.session_ref))" ++ " AND " ++ eligibility ++
+        "@admits((SELECT provider FROM session WHERE session_ref=m.session_ref))" ++ " AND " ++ eligibility ++
         " ORDER BY m.admission_id LIMIT 1";
 }
 
@@ -127,7 +127,7 @@ pub const runnable_selection_sql = runnable_selection.sql;
 pub const tool_continuation_selection = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,0 AS selected,0 AS session_retry,0 AS skills,active.turn_id " ++
         "FROM turn active @index(turn_tool_continuation) JOIN session s ON s.session_ref=active.session_ref " ++
-        "WHERE active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id AND " ++ "@served(s.provider)" ++
+        "WHERE active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id AND " ++ "@admits(s.provider)" ++
         " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
         " AND NOT EXISTS(SELECT 1 FROM session_admission m " ++
         "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++
@@ -142,7 +142,7 @@ const retry_admission_select_text = std.fmt.comptimePrint(
     "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms," ++ rsql.session_head_columns ++ " " ++
         "FROM model_operation o @index(model_operation_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
-        "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ "@served(s.provider)" ++
+        "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ "@admits(s.provider)" ++
         " ORDER BY o.operation_id LIMIT {d}",
     .{retry_admission_page_rows},
 );
@@ -1502,7 +1502,7 @@ const due_retries = rsql.Read(.{
 const next_scheduled_retry = rsql.Read(.{
     .sql = "SELECT o.retry_due_at_ms FROM model_operation o @index(model_operation_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
-        "AND o.retry_due_at_ms>?1 AND " ++ "@served(s.provider)" ++
+        "AND o.retry_due_at_ms>?1 AND " ++ "@admits(s.provider)" ++
         " ORDER BY o.retry_due_at_ms LIMIT 1",
     .Args = struct { now_ms: u64 },
     .Row = struct { retry_due_at_ms: u64 },

@@ -20,6 +20,8 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
         reveal: union(enum) { none, queued: Key, reading: Asked } = .none,
         /// Counts the page's asks to open or reveal; a read answers only the ask it was made for.
         generation: u64 = 0,
+        /// Messages sent so far: an ask made before a send no longer shows its answer.
+        sent: u64 = 0,
 
         pub const Event = union(enum) {
             /// A newer ask supersedes the queued open and reveal.
@@ -33,8 +35,10 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
             opened: Request,
             frame_drawn,
             /// The reader is free. `covered` says something (an opening, an action or a consent)
-            /// covers the feed, so a reveal waits; `sent` is the messages sent so far.
-            reader_idle: struct { covered: bool, sent: u64 },
+            /// covers the feed, so a reveal waits.
+            reader_idle: struct { covered: bool },
+            /// The chat sent a message.
+            message_sent,
             /// The read for a message or tool ended, with the page's ask when it completed.
             read_settled: ?Asked,
             /// The read for a reveal ended, with the page's ask when it completed.
@@ -52,9 +56,9 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
             show_reveal,
         };
 
-        /// The page's ask now, over `place` after `sent` messages.
-        pub fn asked(self: *const Self, place: reader_policy.Place, sent: u64) Asked {
-            return .{ .place = place, .sent = sent, .generation = self.generation };
+        /// The page's ask now, over `place`.
+        pub fn asked(self: *const Self, place: reader_policy.Place) Asked {
+            return .{ .place = place, .sent = self.sent, .generation = self.generation };
         }
 
         pub fn update(self: *Self, event: Event) Effect {
@@ -70,6 +74,7 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
             }
             switch (event) {
                 .dropped, .scrolled => {},
+                .message_sent => self.sent += 1,
                 .reveal => |key| self.reveal = .{ .queued = key },
                 .expand_key => self.queued = .after_frame,
                 .opened => |request| self.queued = .{ .ready = request },
@@ -80,7 +85,7 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
                 .reader_idle => |idle| {
                     if (self.reveal == .queued and !idle.covered) {
                         const key = self.reveal.queued;
-                        self.reveal = .{ .reading = self.asked(.feed, idle.sent) };
+                        self.reveal = .{ .reading = self.asked(.feed) };
                         return .{ .reveal = key };
                     }
                     if (self.queued == .ready) {
@@ -112,8 +117,8 @@ const Open = Opening(TestTarget, u64);
 
 test "an open request waits for its frame or an idle reader, and shows only an answer to the current ask" {
     var open: Open = .{};
-    const idle: Open.Event = .{ .reader_idle = .{ .covered = false, .sent = 1 } };
-    const asked = open.asked(.feed, 1);
+    const idle: Open.Event = .{ .reader_idle = .{ .covered = false } };
+    const asked = open.asked(.feed);
     const tool: Open.Request = .{ .target = .{ .tool = .{ .key = 4, .open = true } }, .asked = asked };
     try std.testing.expect(open.update(.frame_drawn) == .none);
     try std.testing.expect(open.update(idle) == .none);
@@ -128,7 +133,7 @@ test "an open request waits for its frame or an idle reader, and shows only an a
     _ = open.update(.dropped);
     try std.testing.expect(open.update(.frame_drawn) == .none);
 
-    const current = open.asked(.feed, 1);
+    const current = open.asked(.feed);
     const opened: Open.Request = .{ .target = tool.target, .asked = current };
     _ = open.update(.{ .opened = opened });
     try std.testing.expect(open.update(.frame_drawn) == .none);
@@ -139,10 +144,12 @@ test "an open request waits for its frame or an idle reader, and shows only an a
     _ = open.update(.expand_key);
     try std.testing.expect(open.update(.frame_drawn) == .expand_in_view);
 
-    const now = open.asked(.feed, 1);
-    const newer: Asked = .{ .place = .feed, .sent = 1, .generation = now.generation + 1 };
-    const elsewhere = open.asked(.elsewhere, 1);
-    for ([_]?Asked{ null, newer, elsewhere, open.asked(.feed, 2) }) |completed| {
+    const now = open.asked(.feed);
+    const newer: Asked = .{ .place = .feed, .sent = now.sent, .generation = now.generation + 1 };
+    const elsewhere = open.asked(.elsewhere);
+    var after_send = open;
+    _ = after_send.update(.message_sent);
+    for ([_]?Asked{ null, newer, elsewhere, after_send.asked(.feed) }) |completed| {
         _ = open.update(.{ .opened = .{ .target = tool.target, .asked = now } });
         _ = open.update(idle);
         try std.testing.expect(open.update(.{ .read_settled = completed }) == .none);
@@ -154,14 +161,14 @@ test "every newer ask moves the generation, so an older read's answer no longer 
     const asks = [_]Open.Event{ .dropped, .{ .reveal = 9 }, .expand_key };
     for (asks) |ask| {
         var open: Open = .{};
-        const before = open.asked(.feed, 0);
+        const before = open.asked(.feed);
         _ = open.update(ask);
-        try std.testing.expect(!reader_policy.messageShows(before, open.asked(.feed, 0)));
+        try std.testing.expect(!reader_policy.messageShows(before, open.asked(.feed)));
     }
     var open: Open = .{};
-    const before = open.asked(.feed, 0);
+    const before = open.asked(.feed);
     _ = open.update(.scrolled);
-    try std.testing.expect(reader_policy.messageShows(before, open.asked(.feed, 0)));
+    try std.testing.expect(reader_policy.messageShows(before, open.asked(.feed)));
 }
 
 test "a reveal waits until nothing covers the feed and the reader is free, and shows only for the current ask" {
@@ -172,15 +179,16 @@ test "a reveal waits until nothing covers the feed and the reader is free, and s
         .{ .name = "scrolled during the read", .between = .scrolled, .settled = .complete, .shows = false },
         .{ .name = "another ask during the read", .between = .dropped, .settled = .complete, .shows = false },
         .{ .name = "an open during the read", .between = .expand_key, .settled = .complete, .shows = false },
+        .{ .name = "a message sent during the read", .between = .message_sent, .settled = .complete, .shows = false },
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
         var open: Open = .{};
         _ = open.update(.{ .reveal = 7 });
-        try std.testing.expect(open.update(.{ .reader_idle = .{ .covered = true, .sent = 2 } }) == .none);
-        try std.testing.expectEqual(@as(u64, 7), open.update(.{ .reader_idle = .{ .covered = false, .sent = 2 } }).reveal);
+        try std.testing.expect(open.update(.{ .reader_idle = .{ .covered = true } }) == .none);
+        try std.testing.expectEqual(@as(u64, 7), open.update(.{ .reader_idle = .{ .covered = false } }).reveal);
         if (case.between) |event| _ = open.update(event);
-        const now = open.asked(.feed, 2);
+        const now = open.asked(.feed);
         const effect = open.update(.{ .reveal_settled = if (case.settled == .complete) now else null });
         try std.testing.expectEqual(case.shows, effect == .show_reveal);
         try std.testing.expect(open.reveal == .none or open.reveal == .queued);
@@ -251,9 +259,9 @@ test "which read goes ahead when the reader is free, and what a scroll cancels" 
             errdefer std.debug.print("step {d}\n", .{at});
             const effect = open.update(switch (expect.step) {
                 .event => |event| event,
-                .open => .{ .opened = .{ .target = .{ .message = 5 }, .asked = open.asked(.feed, 0) } },
-                .idle => |covered| .{ .reader_idle = .{ .covered = covered, .sent = 0 } },
-                .settled => .{ .read_settled = open.asked(.feed, 0) },
+                .open => .{ .opened = .{ .target = .{ .message = 5 }, .asked = open.asked(.feed) } },
+                .idle => |covered| .{ .reader_idle = .{ .covered = covered } },
+                .settled => .{ .read_settled = open.asked(.feed) },
             });
             try std.testing.expectEqual(expect.effect, std.meta.activeTag(effect));
         }
