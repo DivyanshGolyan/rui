@@ -64,7 +64,11 @@ pub const Environment = struct {
     }
 
     fn knownTerminal(self: Environment) ?Known {
-        for (known, self.recognised) |entry, value| if (entry.matches(value, self.version)) return entry;
+        const multiplexed = if (self.term) |term| std.mem.startsWith(u8, term, "screen") or std.mem.startsWith(u8, term, "tmux") else false;
+        for (known, self.recognised) |entry, value| {
+            if (entry.outer and multiplexed) continue;
+            if (entry.matches(value, self.version)) return entry;
+        }
         return null;
     }
 };
@@ -82,6 +86,9 @@ const Known = struct {
     value: Value = .set,
     /// The lowest leading number of `TERM_PROGRAM_VERSION` the entry covers.
     since: ?u32 = null,
+    /// The variable names the terminal outside a multiplexer, which passes it on unchanged
+    /// (screen 4, tmux before 3.2) without drawing RGB colours itself, so a multiplexer's `TERM` overrides it.
+    outer: bool = false,
     depth: Caps.Depth,
 
     const Value = union(enum) { set, equals: []const u8, ends_with: []const u8 };
@@ -112,12 +119,12 @@ const known = [_]Known{
     .{ .name = "Ghostty", .variable = "TERM", .value = .{ .equals = "xterm-ghostty" }, .depth = .direct },
     .{ .name = "WezTerm", .variable = "TERM", .value = .{ .equals = "wezterm" }, .depth = .direct },
     .{ .name = "Alacritty", .variable = "TERM", .value = .{ .equals = "alacritty" }, .depth = .direct },
-    .{ .name = "iTerm2", .variable = "TERM_PROGRAM", .value = .{ .equals = "iTerm.app" }, .depth = .direct },
-    .{ .name = "WezTerm", .variable = "TERM_PROGRAM", .value = .{ .equals = "WezTerm" }, .depth = .direct },
-    .{ .name = "Ghostty", .variable = "TERM_PROGRAM", .value = .{ .equals = "ghostty" }, .depth = .direct },
-    .{ .name = "VS Code", .variable = "TERM_PROGRAM", .value = .{ .equals = "vscode" }, .depth = .direct },
+    .{ .name = "iTerm2", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "iTerm.app" }, .depth = .direct },
+    .{ .name = "WezTerm", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "WezTerm" }, .depth = .direct },
+    .{ .name = "Ghostty", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "ghostty" }, .depth = .direct },
+    .{ .name = "VS Code", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "vscode" }, .depth = .direct },
     // Terminal on macOS 26 (version 470) is the first to draw RGB colours; older ones misread them.
-    .{ .name = "Terminal", .variable = "TERM_PROGRAM", .value = .{ .equals = "Apple_Terminal" }, .since = 470, .depth = .direct },
+    .{ .name = "Terminal", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "Apple_Terminal" }, .since = 470, .depth = .direct },
 };
 
 pub const Caps = struct {
@@ -196,6 +203,10 @@ test "colour depth follows the TERM and TERM_PROGRAM of terminals that draw RGB 
         .{ &.{ .{ "TERM_PROGRAM", "Apple_Terminal" }, .{ "TERM_PROGRAM_VERSION", "471.2" } }, .direct },
         .{ &.{ .{ "TERM_PROGRAM", "Apple_Terminal" }, .{ "TERM_PROGRAM_VERSION", "beta" } }, .indexed },
         .{ &.{ .{ "TERM_PROGRAM", "iTerm.app" }, .{ "TERM_PROGRAM_VERSION", "1" } }, .direct },
+        .{ &.{ .{ "TERM", "xterm-256color" }, .{ "TERM_PROGRAM", "iTerm.app" } }, .direct },
+        .{ &.{ .{ "TERM", "screen-256color" }, .{ "TERM_PROGRAM", "iTerm.app" } }, .indexed },
+        .{ &.{ .{ "TERM", "tmux-256color" }, .{ "TERM_PROGRAM", "ghostty" } }, .indexed },
+        .{ &.{ .{ "TERM", "screen" }, .{ "TERM_PROGRAM", "Apple_Terminal" }, .{ "TERM_PROGRAM_VERSION", "470" } }, .indexed },
     }) |case| try std.testing.expectEqual(case[1], Environment.read(Pairs{ .pairs = case[0] }).caps().depth);
 }
 
