@@ -103,6 +103,15 @@ pub fn apply(record: *Record, expected_generation: u64, event: Event, now_second
     }
 }
 
+/// Makes `fresh`, a whole new sign-in (perhaps with a new client), the record that
+/// replaces `current`: ready, one generation past it so an older writer is refused.
+pub fn replacing(current: ?*const Record, fresh: *Record) Error!void {
+    const after = if (current) |record| record.generation else 0;
+    fresh.generation = std.math.add(u64, after, 1) catch return error.GenerationExhausted;
+    fresh.state = .ready;
+    try validate(fresh);
+}
+
 /// Whether `take` can store every token as `encode` will write it.
 fn fits(tokens: grant.Tokens) Error!void {
     if (tokens.access_token.len > max_token_bytes) return error.InvalidRecord;
@@ -329,4 +338,20 @@ test "new tokens replace the old, keeping a refresh token and scope the answer l
     try std.testing.expectEqualStrings("refresh-two", record.refresh_token.slice());
     try std.testing.expectEqualStrings("files:read", record.scope.slice());
     try std.testing.expectEqual(@as(i64, 0), record.expires_at);
+}
+
+test "a new sign-in replaces any record one generation past it" {
+    var fresh = try testRecord();
+    try replacing(null, &fresh);
+    try std.testing.expectEqual(@as(u64, 1), fresh.generation);
+    var current = try testRecord();
+    current.generation = 7;
+    current.state = .refresh_pending;
+    try replacing(&current, &fresh);
+    try std.testing.expectEqual(@as(u64, 8), fresh.generation);
+    try std.testing.expectEqual(State.ready, fresh.state);
+    current.generation = std.math.maxInt(u64);
+    try std.testing.expectError(error.GenerationExhausted, replacing(&current, &fresh));
+    fresh.access_token.len = 0;
+    try std.testing.expectError(error.InvalidRecord, replacing(null, &fresh));
 }
