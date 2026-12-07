@@ -126,6 +126,10 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             if (writer.transactionOpen()) try writer.store.registerCorpusPublication(session, position, search_kind);
         }
 
+        pub fn noteAppCallWaits(r: *Self) void {
+            r.get().writer.store.noteAppCallWaits();
+        }
+
         pub fn obligationsChanged(r: *Self, head: rsql.SessionHead) void {
             transacts("changes obligations");
             r.get().writer.obligationsChanged(head);

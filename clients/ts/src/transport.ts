@@ -1,10 +1,24 @@
 import { isUtf8 } from "node:buffer";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { request, type IncomingMessage } from "node:http";
 
 import { RuiRequestError, type RequestAnswer } from "./errors.ts";
 import type { components } from "./wire.ts";
 
-export const WIRE_VERSION = "52";
+/** The first 8 hex digits of SHA-256 over openapi.json (src/wire_version.zig). A packed release carries the value
+ * scripts/pack.mjs computed; a checkout hashes the document itself. */
+export const WIRE_VERSION = wireVersion();
+
+function wireVersion(): string {
+	const packed = new URL("./wire-version.json", import.meta.url);
+	if (existsSync(packed)) return JSON.parse(readFileSync(packed, "utf8")).wire_version;
+	return wireVersionOf(readFileSync(new URL("../../../openapi.json", import.meta.url)));
+}
+
+export function wireVersionOf(contract: Uint8Array): string {
+	return createHash("sha256").update(contract).digest("hex").slice(0, 8);
+}
 
 const MAX_REPLY_BYTES = 64 * 1024 * 1024;
 

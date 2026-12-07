@@ -168,16 +168,25 @@ def assert_running_upgrade(dialect, binary, store, seed, ready, previous, versio
     print(f"Running Host upgraded to {version}, instance {previous['instance']} → {current['instance']}", flush=True)
 
 
-def supported_format(checkout):
-    path = checkout / "src/store/schema.zig"
-    source = (path if path.exists() else checkout / "src/store.zig").read_text()
-    return int(re.search(r"pub const schema_version: u32 = (\d+);", source)[1])
-
-
 def supported_range(checkout):
+    """The oldest Store format `checkout` migrates and the format it writes. Since the steps moved to
+    migrations.zig, the format is the baseline plus one per step; earlier checkouts declared both in schema.zig."""
+    steps = checkout / "src/store/migrations.zig"
+    if steps.exists():
+        source = steps.read_text()
+        baseline = int(re.search(r"^pub const baseline: u32 = (\d+);$", source, re.MULTILINE)[1])
+        return baseline, baseline + len(re.findall(r"^    \.\{", source, re.MULTILINE))
     source = (checkout / "src/store/schema.zig").read_text()
     baseline = re.search(r"pub const migration_baseline: u32 = (\d+);", source)
     return int(baseline[1]), supported_format(checkout)
+
+
+def supported_format(checkout):
+    if (checkout / "src/store/migrations.zig").exists():
+        return supported_range(checkout)[1]
+    path = checkout / "src/store/schema.zig"
+    source = (path if path.exists() else checkout / "src/store.zig").read_text()
+    return int(re.search(r"pub const schema_version: u32 = (\d+);", source)[1])
 
 
 
