@@ -54,9 +54,9 @@ pub const rsql_table_inputs = [_][]const u8{
 };
 
 /// The statement table's keys. `checker` digests the code the comptime statement check runs: rsql.zig,
-/// schema.zig and every file they import outside tests, less catalog.zig (each table a statement reads keys
-/// that statement itself) and migrations.zig (only the schema block renders steps). `schema` digests the
-/// same walk through both, for the rendered schema.
+/// schema.zig and every file they import outside tests, less catalog.zig's `tables` and `indexes` values
+/// (each table a statement reads keys that statement itself, through rsql.tableDigest) and migrations.zig
+/// (only the schema block renders steps). `schema` digests the whole walk, for the rendered schema.
 /// Comments and tests move neither (src/code_digest.zig).
 const RsqlKeys = struct { checker: []const u8, schema: []const u8 };
 var rsql_keys: ?RsqlKeys = null;
@@ -65,16 +65,17 @@ fn rsqlKeys(b: *std.Build) RsqlKeys {
     if (rsql_keys) |known| return known;
     const roots = [_][]const u8{ "src/store/rsql.zig", "src/store/schema.zig" };
     rsql_keys = .{
-        .checker = codeKey(b, &roots, &.{ "src/store/rsql_table.zig", "src/store/catalog.zig", "src/store/migrations.zig" }),
-        .schema = codeKey(b, &roots, &.{"src/store/rsql_table.zig"}),
+        .checker = codeKey(b, &roots, &.{ "src/store/rsql_table.zig", "src/store/migrations.zig" }, &.{.{ "src/store/catalog.zig", &.{ "tables", "indexes" } }}),
+        .schema = codeKey(b, &roots, &.{"src/store/rsql_table.zig"}, &.{}),
     };
     return rsql_keys.?;
 }
 
 /// Digests the code of `roots` and everything they use outside tests: the `.zig` files they import, the
-/// files they embed and the named modules in `modules`, leaving out `stops` and what only they import.
-/// Any other named module fails the build, so a new input cannot leave the key unchanged.
-fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8) []const u8 {
+/// files they embed and the named modules in `modules`, leaving out `stops` and what only they import, and
+/// the values of the top-level constants `data` names in a file. Any other named module fails the build,
+/// so a new input cannot leave the key unchanged.
+fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8, data: []const Data) []const u8 {
     const Files = struct {
         b: *std.Build,
         stops: []const []const u8,
@@ -112,7 +113,7 @@ fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8) 
     for (order) |at| {
         hash.update(files.paths.keys()[at]);
         hash.update(&.{0});
-        if (files.paths.values()[at]) code_digest.hashCode(&hash, sources.items[at]) else hash.update(sources.items[at]);
+        if (files.paths.values()[at]) code_digest.hashCode(&hash, sources.items[at], dataOf(files.paths.keys()[at], data)) else hash.update(sources.items[at]);
         hash.update(&.{0});
     }
     const digest = hash.finalResult();
@@ -129,6 +130,13 @@ const rsql_key_modules = [_]struct { []const u8, []const u8, bool }{
     .{ "url", "src/url.zig", true },
     .{ "sqlite", "build.zig.zon", false },
 };
+
+const Data = struct { []const u8, []const []const u8 };
+
+fn dataOf(path: []const u8, data: []const Data) []const []const u8 {
+    for (data) |each| if (std.mem.eql(u8, each[0], path)) return each[1];
+    return &.{};
+}
 
 fn isStop(path: []const u8, stops: []const []const u8) bool {
     for (stops) |stop| if (std.mem.eql(u8, path, stop)) return true;
