@@ -4079,10 +4079,11 @@
           "served": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/ServedDigest"
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
             },
-            "maxItems": 64,
-            "uniqueItems": false
+            "minItems": 1,
+            "maxItems": 64
           }
         },
         "required": [
@@ -14065,10 +14066,6 @@
           "highlights"
         ],
         "additionalProperties": false
-      },
-      "ServedDigest": {
-        "type": "string",
-        "pattern": "^[0-9a-f]{64}$"
       },
       "SessionArchiveConflictReply": {
         "type": "object",

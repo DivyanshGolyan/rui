@@ -1046,7 +1046,7 @@ export interface components {
             lane: string;
             line: components["schemas"]["Decimal"];
             claim: components["schemas"]["Decimal"];
-            served: components["schemas"]["ServedDigest"][];
+            served: string[];
         };
         AppCallResultReply: {
             settled: boolean;
@@ -3231,7 +3231,6 @@ export interface components {
                 length: components["schemas"]["Decimal"];
             }[];
         };
-        ServedDigest: string;
         SessionArchiveConflictReply: {
             version: components["schemas"]["WireVersion"];
             /** @constant */

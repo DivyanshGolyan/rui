@@ -177,14 +177,14 @@ pub const routes = [_]Route{
         .path = "/v1/app-call-claim",
         .kind = .app_call_claim,
         .summary = "Claims the oldest ready call in a lane made against a tool the app serves, for the app's open line. A retry with the same line and claim answers the call that claim holds; read its arguments with /v1/read-action-arguments.",
-        .variants = &.{variant(protocol.app_call_claim_request_head ++ .{BoundedListOf(ServedDigest, protocol.max_app_call_served, false)} ++ .{"]}"}, .{})},
+        .variants = &.{variant(protocol.app_call_claim_request_head ++ .{ServedDigests} ++ .{"]}"}, .{.{ 1, "\"k7m2qx\"" }})},
         .reply = jsonReply(.{protocol.app_call_claim_reply}),
     },
     .{
         .path = "/v1/app-call-result",
         .kind = .app_call_result,
         .summary = "Answers a claimed call. `settled` is false when the handle no longer holds the call.",
-        .variants = &.{variant(protocol.app_call_result_request, .{})},
+        .variants = &.{variant(protocol.app_call_result_request, .{.{ 1, "\"0000000100000001000000000000000a\"" }})},
         .reply = jsonReply(.{protocol.app_call_result_reply}),
     },
     .{
@@ -378,8 +378,17 @@ const SearchHit = struct {
     pub const openapi_shape = search_wire.hit_head ++ .{BoundedListOf(search_wire.highlight_shape, 1, false)} ++ .{"],\"witnesses\":["} ++ .{BoundedListOf(SearchWitness, @import("session_search.zig").max_terms, false)} ++ .{"]}"};
 };
 
-const ServedDigest = struct {
-    pub const openapi_shape = protocol.app_call_served_digest;
+/// The record digests a claim serves: at least one, since an app that serves nothing has nothing to claim.
+const ServedDigests = struct {
+    pub const is_list = true;
+    pub fn openapi_inline(d: *Document) !Value {
+        return d.object(.{ .type = Value{ .string = "array" }, .items = try d.shapeSchema(protocol.app_call_served_digest), .minItems = Value{ .integer = 1 }, .maxItems = Value{ .integer = protocol.max_app_call_served } });
+    }
+    pub fn openapi_example(out: *std.Io.Writer) !void {
+        try out.writeByte('"');
+        try writeHoleExample(out, protocol.app_call_served_digest[1], true);
+        try out.writeByte('"');
+    }
 };
 
 const PublicPart = struct {
