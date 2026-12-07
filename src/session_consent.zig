@@ -1,6 +1,7 @@
 const std = @import("std");
 
-pub const Choice = enum { allow_once, deny };
+/// The person's answer to one Action, as the Host records it.
+pub const Choice = @import("mutation_answer.zig").PermissionDecision;
 pub const Decision = struct { action: u64, choice: Choice };
 pub const Presentation = enum { complete, preview };
 
@@ -16,6 +17,16 @@ pub const Pending = struct {
 
     pub fn decision(self: Pending) Decision {
         return .{ .action = self.action, .choice = self.highlight };
+    }
+
+    /// Whether the Host still waits on this Action; once it does not, the card is stale.
+    pub fn awaited(self: Pending, awaited_action: ?u64) bool {
+        return awaited_action == self.action;
+    }
+
+    /// Whether the card shows only a preview, before the Action's request is complete.
+    pub fn previewed(self: Pending) bool {
+        return self.presentation == .preview;
     }
 };
 
