@@ -160,7 +160,7 @@ panel: chat_panel.Panel = .{},
 queue: QueueHorizon = .{},
 live: struct {
     calls: protocol.CallActivity = .{},
-    work: protocol.SessionWork = .{},
+    work: protocol.session_work.Work = .idle,
 } = .{},
 unseen: feed_reads.Unseen = .{},
 open_group: @import("activity_group.zig").OpenGroup = .{},
@@ -1009,7 +1009,7 @@ fn follow(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
 }
 
 fn leaveFacts(self: *const Self) departure.Presence.Facts {
-    const action = self.screen.action_view != null or self.live.work.first_action != null or self.app_consent.preparing();
+    const action = self.screen.action_view != null or self.live.work.awaited() != null or self.app_consent.preparing();
     return .{
         .held = if (self.submission.view()) |submission| submission.state else null,
         .published = !self.firstPending() and self.submission.published(),
@@ -1492,7 +1492,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
     if (updated.changed) ctx.redraw = true;
     const held = self.upgradeHeld() or self.hostHeld();
     if (held) self.app_consent.apply(.held);
-    if (self.app_consent.request) |request| if (held or self.live.work.first_action != request) {
+    if (self.app_consent.request) |request| if (held or self.live.work.awaited() != request) {
         self.app_consent.apply(.withdraw);
         self.screen.withdrawAction();
         self.app_input.permission = null;
@@ -1611,7 +1611,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         palette = self.app_palette.widget();
     }
     const now_ms = self.nowMs();
-    const said = self.lender.line(self.lender.context, self.live.work.actions.stop);
+    const said = self.lender.line(self.lender.context, self.live.work.stoppable());
     const browsing = screen.view != .feed or !screen.anchor.following();
     self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
     const chrome = &self.chrome;
@@ -1625,11 +1625,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .welcome = (self.prospective != null or (self.line.empty() and self.line.firstMessage() == null)) and self.submission.messageText() == null,
         .message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null,
         .tail = chrome.activityWidget(),
-        .retry = if (self.canSubmitRetry()) retry: {
-            const offer = self.live.work.actions.retry_offer orelse break :retry null;
-            const turn = self.live.work.turn orelse break :retry null;
-            break :retry .{ .turn = turn, .offer = offer };
-        } else null,
+        .retry = if (self.canSubmitRetry()) self.live.work.retry() else null,
     });
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
@@ -1638,7 +1634,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
         .activity = .{
             .live = View.Live.init(self.live.calls),
-            .work = if (self.app_consent.asking()) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
+            .work = if (self.app_consent.asking()) null else work_line.ofWork(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work, now_ms),
             .queued = self.queue.waiting(presentation.durable),
             .local_queued = local_waiting,
             .queued_note = if (local_preview) message_note else null,
@@ -2170,7 +2166,7 @@ fn leaving(self: *const Self) departure.Leaving {
     return .{
         .unresolved = self.submission.view() != null,
         .action_view = self.screen.action_view != null,
-        .first_action = self.live.work.first_action,
+        .first_action = self.live.work.awaited(),
         .guidance = self.reading.diagnostic.owing() != null or self.inspection.running(),
     };
 }
@@ -3176,7 +3172,7 @@ test "archive badges keep submission status and whole instructions beside oversi
 
 fn withdrawDecided(self: *Self) void {
     const pending = self.screen.consent orelse return;
-    if (self.live.work.first_action == pending.action) return;
+    if (self.live.work.awaited() == pending.action) return;
     self.screen.withdrawAction();
 }
 
@@ -3410,7 +3406,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         .recover => try self.recover(null),
         .stop => if (self.reading.opening.owing()) {
             self.notice.update(.{ .post = Say.quiet("Session is opening.") });
-        } else try self.converse(.{ .stop = self.live.work.actions.stop }),
+        } else try self.converse(.{ .stop = self.live.work.stoppable() }),
         .archive => _ = try self.archive(),
     }
 }
@@ -3443,7 +3439,7 @@ fn converseAdmission(self: *Self, input: overview_view.ConversationInput) !overv
 
 fn shownWork(self: *const Self) protocol.session_work.Kind {
     const now_ms: u64 = @intCast(@max(std.Io.Clock.real.now(self.init.io).toMilliseconds(), 0));
-    return self.live.work.state.asOf(now_ms);
+    return self.live.work.shown(now_ms);
 }
 
 fn scroll(self: *Self, down: bool, rows: usize) !void {
@@ -3474,7 +3470,7 @@ fn showRecalled(self: *Self) !void {
 
 fn settledView(self: *const Self) bool {
     const screen = self.screen;
-    return screen.view == .feed and screen.anchor.following() and screen.action_view == null and self.live.work.first_action == null and
+    return screen.view == .feed and screen.anchor.following() and screen.action_view == null and self.live.work.awaited() == null and
         !self.app_consent.preparing() and !self.commandActive();
 }
 
@@ -3585,7 +3581,7 @@ fn feedState(self: *Self) FeedPolicy.State {
         .selection_held = self.app_content.selectionHeld(),
         .fills = self.reading.fills,
         .choice_open = screen.consent != null or self.app_consent.asking(),
-        .action_named = self.live.work.first_action != null,
+        .action_named = self.live.work.awaited() != null,
         .submission = self.submission.view() != null,
     };
 }
@@ -4257,7 +4253,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
     if (result.adopt) {
         const adopted = &self.job.result;
         observed = .{ .read_version = adopted.work.read_version, .work = adopted.work.work };
-        self.live.work = .fromCore(adopted.work.work);
+        self.live.work = adopted.work.work;
         self.queue.update(.{ .landed = .{ .cutoff = adopted.queue_cutoff, .queued = adopted.queued, .line = adopted.queued_line } });
         if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
             _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queue.facts() } });

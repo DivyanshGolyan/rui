@@ -66,6 +66,11 @@ pub const stopping: Line = line: {
     break :line .{ .mark = markOf(.stopping, look), .tone = look.tone, .words = look.words, .clock = .ellipsis };
 };
 
+/// The line for a Session's work: a running bash call also names its operation.
+pub fn ofWork(words: *[max_words_bytes]u8, work: *const session_work.Work, now_ms: u64) ?Line {
+    return of(words, &work.state, work.operation, now_ms);
+}
+
 pub fn of(words: *[max_words_bytes]u8, state: *const WorkState, operation: ?u64, now_ms: u64) ?Line {
     if (state.* == .retrying and state.retrying.due_at_ms <= now_ms) return of(words, &state.asOf(now_ms), null, now_ms);
     if (state.* == .stopping) return stopping;
