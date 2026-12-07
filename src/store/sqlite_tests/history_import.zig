@@ -10,6 +10,7 @@ const command_domain = @import("../domain/command.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const tool_record = @import("../../tool_record.zig");
 const import_open = @import("../domain/import_open.zig");
+const opening = @import("../opening.zig");
 
 const pi_durable_release = "1.6.0";
 const source: history_import.Source = .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/conversation-1" };
@@ -270,8 +271,8 @@ test "user items of an import land in order, once each, only while it is open" {
 fn importedSet(storage: *Store) !u64 {
     const record: tool_record.Record = .{ .name = "read_file", .owner = .imported };
     const set: tool_record.HostToolSet = .{ .records = &.{record}, .digests = &.{tool_record.recordDigest(&record)} };
-    const saved = try storage.saveImportedToolSet(&set);
-    try std.testing.expectEqual(saved, try storage.saveImportedToolSet(&set));
+    const saved = try opening.saveImportedToolSet(storage, &set);
+    try std.testing.expectEqual(saved, try opening.saveImportedToolSet(storage, &set));
     return saved;
 }
 

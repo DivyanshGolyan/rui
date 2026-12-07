@@ -2024,9 +2024,9 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     const imported_record: @import("../tool_record.zig").Record = .{ .name = "read_file", .owner = .imported };
     const imported_set: @import("../tool_record.zig").HostToolSet = .{ .records = &.{imported_record}, .digests = &.{@import("../tool_record.zig").recordDigest(&imported_record)} };
     // The common path: an item names tools an earlier item already saved.
-    _ = try storage.saveImportedToolSet(&imported_set);
+    _ = try @import("opening.zig").saveImportedToolSet(&storage, &imported_set);
     meter.start();
-    const imported_tools = try storage.saveImportedToolSet(&imported_set);
+    const imported_tools = try @import("opening.zig").saveImportedToolSet(&storage, &imported_set);
     try meter.stop(.saveImportedToolSet);
     meter.start();
     _ = try replies.keep(storage.openImportedOperation(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 1 }, imported_tools, .{}));

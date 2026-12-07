@@ -38,9 +38,20 @@ pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !v
     _ = try saveToolSet(self, offered, saveHostToolSetHeld);
 }
 
+/// Saves `offered`, a set of imported tool records, without making it the Host's set; answers its id.
+pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
+    if (!offered.valid()) return error.InvalidHostToolSet;
+    for (offered.records) |*record| if (record.owner != .imported) return error.InvalidHostToolSet;
+    return saveToolSet(self, offered, saveImportedToolSetHeld);
+}
+
+fn saveImportedToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
+    return transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
+}
+
 /// Saves `offered` through `held`, which applies `tool_set_domain.SaveHostToolSet` at one start:
 /// a lookup by digest first, then its records a transaction's worth at a time, then the set. Answers the set id.
-pub fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype) !u64 {
+fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype) !u64 {
     const digest = tool_set_domain.toolSetDigest(offered);
     if (try self.queue().write(held, .{ self, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
     var start: usize = 0;
