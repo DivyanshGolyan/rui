@@ -63,3 +63,29 @@ test "a Session that has taken input refuses an import" {
     try store_testing.submitTestMessage(&storage, &tmp, "import-used", "import-used-message", session.slice(), "hello");
     try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .session_not_fresh }, try storage.beginHistoryImport(session.slice(), source, 1, .{}));
 }
+
+fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configure(&storage, "import-busy");
+    const import = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+
+    const file = try tmp.dir.createFile(std.testing.io, "import-busy-message", .{ .read = true });
+    try file.writeStreamingAll(std.testing.io, "hello");
+    try file.sync(std.testing.io);
+    var early = try store_testing.completeMessage("import-busy-message", session.slice(), file, "hello");
+    defer early.removeTemporaryContent(std.testing.io) catch unreachable;
+    const refused = storage.submitMessageWithModel(&early, null, .{});
+    try std.testing.expect(refused == .rejected);
+    try std.testing.expectEqual(protocol.MessageRejection.session_importing, refused.rejected.code);
+
+    try std.testing.expect(try storage.sealHistoryImport(import.import_id, 0, .{}) == .sealed);
+    try store_testing.submitTestMessage(&storage, &tmp, "import-busy-later", "import-busy-later", session.slice(), "hello");
+}
+
+test "a Session refuses Messages while its import runs and takes them once it is sealed" {
+    try store_testing.forEachEngine(sessionTakesMessagesOnlyOnceItsImportIsSealed);
+}

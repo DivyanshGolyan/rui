@@ -425,6 +425,8 @@ pub const SubmitMessage = struct {
             .unknown_session
         else if (target.?.archive_state == .archiving)
             .session_archiving
+        else if (target.?.importing)
+            .session_importing
         else if (command.require_model and !target.?.served)
             .model_capability_unavailable
         else
@@ -2103,9 +2105,10 @@ const selected_model = rsql.Read(.{
 });
 
 const target_session = rsql.Read(.{
-    .sql = "SELECT session_ref,workspace_key,next_position,@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state FROM session WHERE session_ref=?1",
+    .sql = "SELECT session_ref,workspace_key,next_position,@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
+        "EXISTS(SELECT 1 FROM history_import i WHERE i.session_ref=session.session_ref AND i.sealed_at IS NULL) AS importing FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State },
+    .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,
 });
 
