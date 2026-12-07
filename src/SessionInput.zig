@@ -336,12 +336,16 @@ fn changed(self: *Self) void {
     _ = self.recall.update(.edited);
 }
 
-pub fn press(self: *Self, older: bool) enum { queued, typed } {
-    return switch (self.recall.update(.{ .pressed = .{ .older = older, .typing = self.isPasting(), .draft_empty = self.draftEmpty() } })) {
-        .typed => .typed,
-        .queued => .queued,
-        else => unreachable,
-    };
+/// Up (older) or Down was pressed on a draft that browses sent messages: the caller has decided
+/// it is empty or a recalled Message and no paste is running (see session_keys.recallAt).
+pub fn press(self: *Self, older: bool) void {
+    const outcome = self.recall.update(.{ .pressed = .{ .older = older, .typing = self.isPasting(), .draft_empty = self.draftEmpty() } });
+    std.debug.assert(outcome == .queued);
+}
+
+/// The draft shows a sent message the person has not edited.
+pub fn recalled(self: *const Self) bool {
+    return self.recall.shown != null;
 }
 
 pub fn nextStep(self: *Self) ?Step {
@@ -435,7 +439,7 @@ test "SessionInput snapshot restore keeps recall anchor and submitted loan indep
     const bytes = try gpa.dupe(u8, saved.bytes);
     defer gpa.free(bytes);
     saved.bytes = bytes;
-    _ = input.press(true);
+    input.press(true);
     const step = input.nextStep().?;
     input.clear();
     _ = input.typed("discarded");
@@ -447,7 +451,7 @@ test "SessionInput snapshot restore keeps recall anchor and submitted loan indep
     try std.testing.expectEqualStrings("original", try input.message(ticket));
     try input.release(ticket);
     try std.testing.expectEqualStrings("aéZ", input.composition().bytes);
-    try std.testing.expectEqual(.queued, input.press(true));
+    input.press(true);
     try std.testing.expectEqual(found.at, input.nextStep().?.from.?);
     try std.testing.expectEqual(.redraw, input.typed("\t").editor);
     try std.testing.expectEqualStrings("aé\tZ", input.composition().bytes);
@@ -536,22 +540,23 @@ test "a recall step lands only on the draft it began from, one at a time" {
     var input: Self = undefined;
     input.init();
 
-    try std.testing.expectEqual(.queued, input.press(true));
+    input.press(true);
     var step = input.nextStep().?;
     try std.testing.expectEqual(@as(?Recalled, null), step.from);
     try std.testing.expect(input.nextStep() == null);
     _ = input.typed("a");
-    try std.testing.expectEqual(.typed, input.press(true));
     try std.testing.expectEqual(Landing.stale, input.land(step, newest));
     try std.testing.expectEqualStrings("a", input.composition().bytes);
     try std.testing.expectEqual(@as(i32, 0), input.recall.pending);
 
     input.clear();
-    _ = input.press(true);
+    try std.testing.expect(!input.recalled());
+    input.press(true);
     step = input.nextStep().?;
     try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
     try input.fill(io, file, newest);
-    _ = input.press(true);
+    try std.testing.expect(input.recalled());
+    input.press(true);
     step = input.nextStep().?;
     try std.testing.expectEqual(@as(?Recalled, newest.at), step.from);
     const ticket = input.typed("\r").message;
@@ -560,17 +565,17 @@ test "a recall step lands only on the draft it began from, one at a time" {
     try std.testing.expectEqualStrings("newest", try input.message(ticket));
     try input.release(ticket);
 
-    _ = input.press(true);
-    _ = input.press(false);
+    input.press(true);
+    input.press(false);
     try std.testing.expect(input.nextStep() == null);
-    _ = input.press(true);
+    input.press(true);
     step = input.nextStep().?;
-    for (0..2) |_| _ = input.press(true);
-    _ = input.press(false);
+    for (0..2) |_| input.press(true);
+    input.press(false);
     try input.fill(io, file, input.land(step, newest).show);
     step = input.nextStep().?;
     try std.testing.expect(step.older and input.nextStep() == null);
-    _ = input.press(false);
+    input.press(false);
     try std.testing.expectEqual(Landing.oldest, input.land(step, null));
     try std.testing.expectEqualStrings("newest", input.composition().bytes);
     step = input.nextStep().?;
@@ -578,7 +583,7 @@ test "a recall step lands only on the draft it began from, one at a time" {
     try std.testing.expectEqual(Landing.emptied, input.land(step, null));
     try std.testing.expectEqualStrings("", input.composition().bytes);
     try std.testing.expect(input.recall.shown == null);
-    _ = input.press(false);
+    input.press(false);
     try std.testing.expect(input.nextStep() == null);
 
     const Ending = enum { empty, text, blurred, overflow };
@@ -587,16 +592,15 @@ test "a recall step lands only on the draft it began from, one at a time" {
         if (ending == .empty and arrival == .after_fragment) continue;
         errdefer std.debug.print("paste ending={s}, recall arrival={s}\n", .{ @tagName(ending), @tagName(arrival) });
         input.restore(.{ .bytes = "abc", .cursor = 1, .anchor = newest.at });
-        try std.testing.expectEqual(.queued, input.press(true));
+        input.press(true);
         step = input.nextStep().?;
-        try std.testing.expectEqual(.queued, input.press(true));
+        input.press(true);
         _ = input.appEvent(keymap.every, .paste_start, true, false);
         if (arrival != .before_fragment) _ = input.appEvent(keymap.every, .paste_start, true, false);
         try std.testing.expectEqualStrings("abc", input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 1), input.composition().cursor);
         try std.testing.expectEqual(@as(?Recalled, newest.at), input.snapshot().anchor);
         if (arrival == .before_fragment) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
-        try std.testing.expectEqual(.typed, input.press(false));
         try std.testing.expect(input.nextStep() == null);
 
         switch (ending) {
@@ -623,14 +627,14 @@ test "a recall step lands only on the draft it began from, one at a time" {
         const recall_again = ending == .empty and arrival == .after_end;
         if (recall_again) {
             try std.testing.expectEqual(@as(?Recalled, newest.at), input.snapshot().anchor);
-            try std.testing.expectEqual(.queued, input.press(true));
+            input.press(true);
             try std.testing.expect(input.nextStep() == null);
         }
         if (arrival == .after_end) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
         if (!recall_again) {
             try std.testing.expect(input.nextStep() == null);
             input.clear();
-            try std.testing.expectEqual(.queued, input.press(true));
+            input.press(true);
         }
         const fresh = input.nextStep().?;
         try std.testing.expectEqual(Landing{ .show = newest }, input.land(fresh, newest));

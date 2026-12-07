@@ -128,15 +128,15 @@ pub const Action = enum {
     expand_tree,
     next_question,
     search,
+    new_session,
 };
 
 pub const keys: keymap.Keymap(Action) = .init(.{
     .escape = .clear,
     .ctrl_c = .exit,
     .ctrl_d = .exit,
-    .ctrl_n = null,
+    .ctrl_n = .new_session,
     .ctrl_o = null,
-    .ctrl_p = null,
     .ctrl_r = null,
     .ctrl_s = .search,
     .ctrl_x = .stop,
@@ -3623,6 +3623,11 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
             .select_next => select(state, .next),
             .previous_session => try adjacentSession(state, .previous, effects),
             .next_session => try adjacentSession(state, .next, effects),
+            // The same path as a click on New: select it, then enter it.
+            .new_session => {
+                selectCursor(state, .new_session);
+                try enterSelected(state, effects);
+            },
             else => {
                 state.notice = null;
                 select(state, action);
@@ -9916,6 +9921,13 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
             try std.testing.expect(std.meta.eql(before_notice, state.notice));
             try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
             try std.testing.expectEqual(before_requests, state.request_count);
+        } else if (key == .action and key.action == .new_session) {
+            // Ctrl-N takes the path of Enter on the New row, which the cursor already holds.
+            if (phase.held) {
+                try expectEffects(&.{}, effects);
+                try expectNotice(&state, state_marks.attention_sign ++ upgrade_recovery);
+            } else try expectEffects(if (sidebar) &.{.new_session} else &.{.{ .compose = null }}, effects);
+            try std.testing.expectEqual(before_requests, state.request_count);
         } else switch (key) {
             .ignored => unreachable,
             .left => {
@@ -9937,7 +9949,7 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
                 try expectEffects(&.{}, effects);
                 try std.testing.expectEqual(before_requests, state.request_count);
                 switch (action) {
-                    .exit, .search => unreachable,
+                    .exit, .search, .new_session => unreachable,
                     .open_session, .collapse_tree, .expand_tree => {
                         try std.testing.expect(std.meta.eql(before_notice, state.notice));
                         try std.testing.expectEqual(Selection.new_session, state.cursor.selected);

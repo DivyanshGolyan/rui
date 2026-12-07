@@ -32,6 +32,11 @@ pub const Menu = struct {
         content: union(enum) { pick: Pick, waiting: u64 },
     };
 
+    /// The menu is on screen, as a pick list or a pending search, so Up and Down move it.
+    pub fn onScreen(self: *const Menu) bool {
+        return self.painted != null;
+    }
+
     pub fn drawnPick(self: *const Menu) ?Pick {
         const painted = self.painted orelse return null;
         return switch (painted.content) {

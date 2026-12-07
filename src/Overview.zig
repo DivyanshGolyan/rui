@@ -9091,7 +9091,6 @@ const key_encodings = std.enums.EnumArray(keymap.Key, []const []const u8).init(.
     .ctrl_d = &.{ "\x04", "\x1b[100;5u", "\x1b[27;5;100~" },
     .ctrl_n = &.{ "\x0e", "\x1b[110;5u", "\x1b[27;5;110~" },
     .ctrl_o = &.{ "\x0f", "\x1b[111;5u", "\x1b[27;5;111~" },
-    .ctrl_p = &.{ "\x10", "\x1b[112;5u", "\x1b[27;5;112~" },
     .ctrl_r = &.{ "\x12", "\x1b[114;5u", "\x1b[27;5;114~" },
     .ctrl_s = &.{ "\x13", "\x1b[115;5u", "\x1b[27;5;115~" },
     .ctrl_x = &.{ "\x18", "\x1b[120;5u", "\x1b[27;5;120~" },
@@ -9188,6 +9187,67 @@ test "new and clear retire the old chat through the lender and open a prospectiv
         try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
         try std.testing.expect(overview.app_session.?.frontend.?.submission.intent == null);
     }
+}
+
+test "Ctrl-N starts a new chat from the list and from an open chat, as the New button does" {
+    {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "codex", .model = "gpt-5.5" }, fake_operations, &cancellation);
+        defer rig.close();
+        try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
+        try std.testing.expect(try rig.settle() == null);
+        try std.testing.expect(try rig.press("\x0e") == null);
+        try std.testing.expectEqual(view.Selection.new_session, rig.overview.state.cursor.selected);
+        try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
+        try std.testing.expect(try rig.settle() == null);
+        try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
+        try std.testing.expectEqual(@as(usize, 0), rig.overview.state.request_count);
+    }
+    const Files = struct {
+        var dir: std.Io.Dir = undefined;
+        var count: u8 = 0;
+        fn scratch(init: std.process.Init) !std.Io.File {
+            count += 1;
+            return dir.createFile(init.io, &.{'a' + count}, .{ .read = true });
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    Files.dir = tmp.dir;
+    Files.count = 0;
+    var ops = fake_operations;
+    ops.open = openSession;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-5.5" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.hooks.scratch = Files.scratch;
+    try std.testing.expect(try rig.next(.{ .open = .{ .reference = "k7m2qx".* } }) == null);
+    defer {
+        if (overview.app_session) |left| {
+            left.frontend.?.stop();
+            overview.disposeSession(left);
+            overview.app_session = null;
+        }
+        for (overview.retired.items) |retired| overview.disposeSession(retired.left);
+        overview.retired.deinit(std.testing.allocator);
+        overview.retired = .empty;
+    }
+    try std.testing.expect(try rig.settle() == null);
+    const frontend = overview.app_session.?.frontend.?;
+    frontend.reading.opening.on(.{ .landed = .opening });
+    frontend.pace.update(.hold);
+    try std.testing.expect(!frontend.isDraft());
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try app_events.send(&ctx, "\x0e", overview.root.widget(), frontend.widget());
+    try std.testing.expect(!ctx.quit);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
+    try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
+    try std.testing.expect(overview.app_session.?.frontend.?.submission.intent == null);
 }
 
 const EmptySessionOwner = struct {

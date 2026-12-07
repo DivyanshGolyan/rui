@@ -69,7 +69,6 @@ pub const keys: keymap.Keymap(Move) = .init(.{
     .ctrl_d = null,
     .ctrl_n = null,
     .ctrl_o = null,
-    .ctrl_p = null,
     .ctrl_r = null,
     .ctrl_s = null,
     .ctrl_x = null,

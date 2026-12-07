@@ -1146,7 +1146,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
     const previous = self.app_consent.row;
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
-    const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
+    const facts: session_keys.Facts = .{
         .quote_held = quote_held,
         .tools_open = self.tools.open,
         .info_open = self.panel.open,
@@ -1155,6 +1155,9 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .has_effort = self.hasEffort(),
         .saving = self.app_info.pending != null,
         .draft_empty = self.input.draftEmpty(),
+        .recalled = self.input.recalled(),
+        .menu_open = self.menu.onScreen(),
+        .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
         .first_pending = self.firstPending(),
@@ -1162,7 +1165,8 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .caret_at_start = self.input.composition().cursor == 0,
         .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
-    }, input);
+    };
+    const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, facts, input);
     if (take != .quote_ended) self.notice.update(.dismiss);
     switch (take) {
         .quote_ended => {
@@ -1234,7 +1238,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
                 .command => try self.runLine(),
                 .busy => self.sayBusy(null, false),
                 .editor => |outcome| switch (outcome) {
-                    .action => |action| try self.perform(action),
+                    .action => |action| if (session_keys.recallAt(action, facts)) |older| self.input.press(older) else try self.perform(action),
                     .refused => |why| if (why != .unbound) {
                         self.notice.update(.{ .post = refusedNotice(why) });
                     },
@@ -2286,7 +2290,7 @@ test "Root paste delivery keeps a pending recall from replacing the pasted draft
         defer if (action_file) |file| file.close(std.testing.io);
         const input = &held.self.input;
         input.restore(.{ .bytes = "original", .cursor = 4, .anchor = found.at });
-        try std.testing.expectEqual(.queued, input.press(true));
+        input.press(true);
         const loading = input.nextStep().?;
         switch (route) {
             .composer, .approval => {
@@ -3350,9 +3354,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
             shown.move(action == .scroll_down);
         } else try self.scroll(action == .scroll_down, session_chrome.halfScreen(screen.height)),
         .page_up, .page_down => try self.scroll(action == .page_down, session_chrome.halfScreen(screen.height)),
-        .older, .newer => if (self.input.press(action == .older) == .typed) {
-            self.notice.update(.{ .post = Say.quiet("Draft is not empty.") });
-        },
+        .new_chat => try self.newChat(),
         .latest, .close => {
             if (action == .close and self.lender.upgrade(self.lender.context).takesEscape()) {
                 try self.converse(.cancel_upgrade);
@@ -6806,10 +6808,10 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
             try std.testing.expect(held.root.input.layer.settingsOpen());
             try std.testing.expect(held.root.settings_page.reference_open);
             try std.testing.expect(!held.self.panel.open);
-            try std.testing.expect(std.mem.indexOf(u8, shown, "earlier message") != null);
+            try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+n") != null and std.mem.indexOf(u8, shown, "new chat") != null);
             const info_count = std.mem.count(u8, shown, " · info");
             try std.testing.expectEqual(@intFromBool(std.mem.indexOf(u8, shown, "open chat · info actions") != null), info_count);
-            for ([_][]const u8{ "Copy last answer", "/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "ctrl+g", "ctrl+d", "ctrl+n", "ctrl+end", "ctrl+c/d", "pgup/pgdn", "first session", "latest / last", "scroll / select" }) |stale|
+            for ([_][]const u8{ "Copy last answer", "/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "ctrl+g", "ctrl+d", "ctrl+end", "ctrl+c/d", "pgup/pgdn", "first session", "latest / last", "scroll / select" }) |stale|
                 try std.testing.expect(std.mem.indexOf(u8, shown, stale) == null);
             return shown;
         }

@@ -14,8 +14,6 @@ pub const Action = enum {
     next,
     scroll_up,
     scroll_down,
-    older,
-    newer,
     latest,
     close,
     expand,
@@ -23,15 +21,15 @@ pub const Action = enum {
     recover,
     stop,
     archive,
+    new_chat,
 };
 
 pub const keys: keymap.Keymap(Action) = .init(.{
     .escape = .close,
     .ctrl_c = .detach,
     .ctrl_d = .detach,
-    .ctrl_n = .newer,
+    .ctrl_n = .new_chat,
     .ctrl_o = .expand,
-    .ctrl_p = .older,
     .ctrl_r = .recover,
     .ctrl_s = null,
     .ctrl_x = .stop,
@@ -90,7 +88,7 @@ pub fn atChoice(selected: Selection, command_holds: bool) AtChoice {
         .none => .nothing,
         .action => |action| switch (action) {
             .recover => .{ .say = .attention("Action needs a decision; nothing to retry.") },
-            .older, .newer => .nothing,
+            .new_chat => .nothing,
             else => .{ .perform = action },
         },
         .left => .{ .pick = .allow_once },
@@ -110,14 +108,14 @@ test "at the choice only the arrows and Enter act; typing moves to the draft unl
     try say_text.expect("! Key combination not recognized; nothing authorized.", atChoice(.refused, false).say);
     try say_text.expect("! Action needs a decision; nothing to retry.", atChoice(.{ .action = .recover }, false).say);
     try std.testing.expectEqual(AtChoice.nothing, atChoice(.none, false));
-    try std.testing.expectEqual(AtChoice.nothing, atChoice(.{ .action = .older }, false));
-    try std.testing.expectEqual(AtChoice.nothing, atChoice(.{ .action = .newer }, false));
+    try std.testing.expectEqual(AtChoice.nothing, atChoice(.{ .action = .new_chat }, false));
     for ([_]Action{ .stop, .detach, .close, .page_up, .expand }) |action| {
         try std.testing.expectEqual(AtChoice{ .perform = action }, atChoice(.{ .action = action }, false));
     }
 }
 
-test "the conversation binds Ctrl-X to stop and Esc to close, and leaves Home unbound" {
+test "the conversation binds Ctrl-N to a new chat, Ctrl-X to stop and Esc to close, and leaves Home unbound" {
+    try std.testing.expectEqual(@as(?Action, .new_chat), keys.get(.ctrl_n));
     try std.testing.expectEqual(@as(?Action, .stop), keys.get(.ctrl_x));
     try std.testing.expectEqual(@as(?Action, .close), keys.get(.escape));
     try std.testing.expectEqual(@as(?Action, null), keys.get(.home));
@@ -171,6 +169,12 @@ pub const Facts = struct {
     has_effort: bool = false,
     saving: bool = false,
     draft_empty: bool = true,
+    /// The draft shows a sent message that no edit has changed yet.
+    recalled: bool = false,
+    /// The slash menu is open, so Up and Down move it.
+    menu_open: bool = false,
+    /// A paste is running in the draft, so Up and Down stay with the paste.
+    pasting: bool = false,
     host_startable: bool = false,
     shown_row: bool = false,
     /// The chat's first message is still being saved, so only recover, close and leave act.
@@ -324,6 +328,48 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
         .paste_start => .paste,
         .backspace, .other, .paste_end, .paste_image => .other,
     };
+}
+
+/// Up and Down step through sent messages only when the draft is empty or shows one of them, and
+/// never over an open slash menu or a paste. Otherwise they keep their own meaning: the menu moves
+/// or the chat scrolls. Returns true to step toward older messages and false toward newer ones.
+pub fn recallAt(action: Action, facts: Facts) ?bool {
+    if (facts.menu_open or facts.pasting) return null;
+    return switch (action) {
+        .previous => if (facts.draft_empty or facts.recalled) true else null,
+        .next => if (facts.recalled) false else null,
+        else => null,
+    };
+}
+
+test "Up and Down browse sent messages only from an empty draft or a recalled one, and keep their meaning otherwise" {
+    const empty: Facts = .{ .draft_empty = true };
+    const typed: Facts = .{ .draft_empty = false };
+    const recalled: Facts = .{ .draft_empty = false, .recalled = true };
+    const menu: Facts = .{ .draft_empty = false, .menu_open = true };
+    const menu_empty: Facts = .{ .draft_empty = true, .menu_open = true };
+    const menu_recalled: Facts = .{ .draft_empty = false, .recalled = true, .menu_open = true };
+    const pasting: Facts = .{ .draft_empty = true, .pasting = true };
+    const rows = [_]struct { name: []const u8, facts: Facts, action: Action, want: ?bool }{
+        .{ .name = "empty draft, Up recalls older", .facts = empty, .action = .previous, .want = true },
+        .{ .name = "empty draft, Down keeps scrolling", .facts = empty, .action = .next, .want = null },
+        .{ .name = "typed draft, Up keeps moving", .facts = typed, .action = .previous, .want = null },
+        .{ .name = "typed draft, Down keeps moving", .facts = typed, .action = .next, .want = null },
+        .{ .name = "recalled draft, Up recalls older", .facts = recalled, .action = .previous, .want = true },
+        .{ .name = "recalled draft, Down recalls newer", .facts = recalled, .action = .next, .want = false },
+        .{ .name = "open menu over a typed draft, Up moves the menu", .facts = menu, .action = .previous, .want = null },
+        .{ .name = "open menu over a typed draft, Down moves the menu", .facts = menu, .action = .next, .want = null },
+        .{ .name = "open menu over an empty draft, Up moves the menu", .facts = menu_empty, .action = .previous, .want = null },
+        .{ .name = "open menu over a recalled draft, Up moves the menu", .facts = menu_recalled, .action = .previous, .want = null },
+        .{ .name = "open menu over a recalled draft, Down moves the menu", .facts = menu_recalled, .action = .next, .want = null },
+        .{ .name = "paste in an empty draft, Up stays with the paste", .facts = pasting, .action = .previous, .want = null },
+        .{ .name = "empty draft, another action is not recall", .facts = empty, .action = .page_up, .want = null },
+        .{ .name = "recalled draft, another action is not recall", .facts = recalled, .action = .scroll_up, .want = null },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("case: {s}\n", .{row.name});
+        try std.testing.expectEqual(row.want, recallAt(row.action, row.facts));
+    }
 }
 
 pub const FooterTake = enum {

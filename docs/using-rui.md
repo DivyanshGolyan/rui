@@ -69,7 +69,9 @@ For CLI inspection and progress updates, see [Read an Action](scripting.md#read-
 ## Input
 
 You can edit and paste multiline text at the prompt.
-On an empty prompt, Ctrl-P brings back the last message you sent, for editing, and Ctrl-P again goes further back; Ctrl-N goes forward, and past your newest message the prompt is empty again.
+On an empty prompt, ↑ brings back the last message you sent, for editing, and ↑ again goes further back; ↓ goes forward, and past your newest message the prompt is empty again.
+In a brought-back message you have not edited, ↑ and ↓ step the same way from its top and bottom lines; once you type in it, or when the prompt holds other text, ↑ and ↓ move the caret, and at the prompt's edge they scroll the chat.
+Ctrl-N starts a new chat from the overview or from an open chat.
 Messages from other Sessions never come back this way.
 When a command or skill row is highlighted above a nonempty draft, Tab accepts that drawn row through the same path as Enter.
 A complete command can run immediately; a command that needs an argument fills its name and a space.
