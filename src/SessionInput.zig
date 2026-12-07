@@ -51,7 +51,7 @@ pub const Images = struct {
     }
 };
 
-pub const capacity = 65_536;
+pub const capacity = @import("pending_command.zig").command_capacity;
 pub const Ticket = struct { owner: *const Self, serial: u64 };
 pub fn Event(comptime A: type) type {
     return union(enum) { editor: keymap.Outcome(A), message: Ticket, command, busy };
@@ -66,6 +66,8 @@ pub const Snapshot = struct {
 pub const Recalled = draft_recall.Recalled;
 pub const Step = struct { from: ?Recalled, older: bool, revision: u64 };
 pub const Found = struct { at: Recalled, length: usize, slash: bool };
+/// What a submit may start: a message to the selected chat, and a slash command.
+pub const Admits = struct { message: bool, command: bool };
 pub const Landing = union(enum) {
     stale,
     oldest,
@@ -76,8 +78,6 @@ pub const Landing = union(enum) {
 banks: [2][capacity]u8 = undefined,
 editors: [2]Editor = undefined,
 attachments: [2]Images = @splat(.{}),
-command_buffer: [capacity]u8 = undefined,
-command_length: ?usize = null,
 active: u1 = 0,
 submitted: ?struct { bank: u1, literal: bool, length: usize, cursor: usize } = null,
 serial: u64 = 0,
@@ -182,19 +182,19 @@ pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void
     _ = self.recall.update(.{ .shows = draft.anchor });
 }
 
-pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, selected: bool) Event(@TypeOf(keys).Action) {
+pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, admits: Admits) Event(@TypeOf(keys).Action) {
     if (event == .paste_start) _ = self.recall.update(.paste_started);
     const outcome = self.tracked(keymap.Outcome(@TypeOf(keys).Action), Editor.appEvent, .{ keys, event, pasting });
     if (outcome == .action and self.images().len != 0 and event == .key_press and @import("keypress.zig").named(event.key_press) == .ctrl_d)
         return .{ .editor = .none };
-    return self.accept(@TypeOf(keys).Action, outcome, selected);
+    return self.accept(@TypeOf(keys).Action, outcome, admits);
 }
 
 pub fn typed(self: *Self, bytes: []const u8) Event(keymap.Key) {
     var events: @import("testing/app_events.zig").Events = .init(bytes);
     var last: Event(keymap.Key) = .{ .editor = .none };
     while (events.next()) |input| {
-        const event = self.appEvent(keymap.every, input, events.pasting, true);
+        const event = self.appEvent(keymap.every, input, events.pasting, .{ .message = true, .command = true });
         if (!(event == .editor and event.editor == .none)) last = event;
     }
     return last;
@@ -216,37 +216,17 @@ test "Ctrl-J inserts at the caret without submitting, in every encoding" {
     }
 }
 
-fn accept(self: *Self, comptime Action: type, outcome: keymap.Outcome(Action), selected: bool) Event(Action) {
+fn accept(self: *Self, comptime Action: type, outcome: keymap.Outcome(Action), admits: Admits) Event(Action) {
     if (outcome == .refused and outcome.refused.endsLine()) self.clear();
     if (outcome != .submit) return .{ .editor = outcome };
     const bytes = self.composition().bytes;
     if (self.draftEmpty()) return .{ .editor = outcome };
     if (self.images().len == 0) switch (slash_commands.draftOf(bytes)) {
-        .command => return if (self.admitsCommand()) .command else .busy,
+        .command => return if (admits.command) .command else .busy,
         .message, .word => {},
     };
-    if (!selected or self.submitted != null) return .busy;
+    if (!admits.message or self.submitted != null) return .busy;
     return .{ .message = self.seal(false, bytes.len) };
-}
-
-pub fn admitsCommand(self: *const Self) bool {
-    return self.command_length == null;
-}
-
-pub fn queueCommand(self: *Self, text: []const u8) void {
-    std.debug.assert(self.admitsCommand());
-    @memcpy(self.command_buffer[0..text.len], text);
-    self.command_length = text.len;
-}
-
-pub fn queuedCommand(self: *const Self) ?[]const u8 {
-    return self.command_buffer[0 .. self.command_length orelse return null];
-}
-
-pub fn takeCommand(self: *Self) ?[]const u8 {
-    const text = self.queuedCommand();
-    self.command_length = null;
-    return text;
 }
 
 pub fn submitText(self: *Self, text: []const u8) Ticket {
@@ -613,8 +593,8 @@ test "a recall step lands only on the draft it began from, one at a time" {
         try std.testing.expectEqual(.queued, input.press(true));
         step = input.nextStep().?;
         try std.testing.expectEqual(.queued, input.press(true));
-        _ = input.appEvent(keymap.every, .paste_start, true, false);
-        if (arrival != .before_fragment) _ = input.appEvent(keymap.every, .paste_start, true, false);
+        _ = input.appEvent(keymap.every, .paste_start, true, .{ .message = false, .command = true });
+        if (arrival != .before_fragment) _ = input.appEvent(keymap.every, .paste_start, true, .{ .message = false, .command = true });
         try std.testing.expectEqualStrings("abc", input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 1), input.composition().cursor);
         try std.testing.expectEqual(@as(?Recalled, newest.at), input.snapshot().anchor);
@@ -625,18 +605,18 @@ test "a recall step lands only on the draft it began from, one at a time" {
         switch (ending) {
             .empty => {},
             .text, .blurred => {
-                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "é" } }, true, false);
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "é" } }, true, .{ .message = false, .command = true });
                 if (arrival == .after_fragment) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
-                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "y" } }, true, false);
-                if (ending == .blurred) _ = input.appEvent(keymap.every, .focus_out, true, false);
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "y" } }, true, .{ .message = false, .command = true });
+                if (ending == .blurred) _ = input.appEvent(keymap.every, .focus_out, true, .{ .message = false, .command = true });
             },
             .overflow => {
                 const too_much: [capacity]u8 = @splat('x');
-                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = &too_much } }, true, false);
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = &too_much } }, true, .{ .message = false, .command = true });
                 if (arrival == .after_fragment) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
             },
         }
-        const end = input.appEvent(keymap.every, .paste_end, false, false);
+        const end = input.appEvent(keymap.every, .paste_end, false, .{ .message = false, .command = true });
         if (ending == .overflow) try std.testing.expectEqual(keymap.Refusal.paste_overflow, end.editor.refused);
         const inserted = ending == .text or ending == .blurred;
         try std.testing.expectEqualStrings(if (inserted) "aéybc" else "abc", input.composition().bytes);

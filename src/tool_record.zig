@@ -522,6 +522,16 @@ pub const Runner = enum {
     timer,
     imported,
 
+    /// A tool Rui does not run itself (an MCP server's or the app's): its arguments must be one JSON object,
+    /// and its call's line is the saved words of the description argument Rui adds to an MCP
+    /// tool's schema, or else its name.
+    pub fn takesForeignArguments(self: Runner) bool {
+        return switch (self) {
+            .mcp, .app => true,
+            .bash, .read_image, .github_pr_watch, .core, .provider, .timer, .imported => false,
+        };
+    }
+
     /// The offer comes from the frozen tool set of the model operation.
     pub fn resultProfile(self: Runner, bash_offered: bool) Profile {
         return switch (self) {
