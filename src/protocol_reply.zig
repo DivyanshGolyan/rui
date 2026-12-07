@@ -781,7 +781,43 @@ pub const ReadFailure = struct {
     pub fn err(self: ReadFailure) error{ CanonicalStoreFailure, HostInvocationFailed } {
         return if (self.diagnostic.code.eql("canonical_store_failure")) error.CanonicalStoreFailure else error.HostInvocationFailed;
     }
+
+    /// Whether the Host fenced this client's dispatch, because another client now owns the Store.
+    pub fn fenced(self: ReadFailure) bool {
+        return self.status == 503 and self.diagnostic.code.eql("dispatch_fenced");
+    }
+
+    /// The status, type and code, with the Host's text escaped onto one line.
+    pub fn write(self: ReadFailure, out: *std.Io.Writer) !void {
+        try out.print("HTTP {d}; type: ", .{self.status});
+        var text: @import("TerminalText.zig") = .{ .mode = .line };
+        try text.feed(out, self.diagnostic.type.slice());
+        try text.finish(out);
+        try out.writeAll("; code: ");
+        try text.feed(out, self.diagnostic.code.slice());
+        try text.finish(out);
+    }
 };
+
+test "a read failure writes the Host's type and code as escaped line text, and knows a fenced dispatch" {
+    var failure: ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
+    try failure.diagnostic.type.set("busy");
+    var bytes: [1024]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "classification_capacity_exhausted", "HTTP 503; type: busy; code: classification_capacity_exhausted" },
+        .{ "other\x1b\n", "HTTP 503; type: busy; code: other\\x1b\\n" },
+    }) |case| {
+        try failure.diagnostic.code.set(case[0]);
+        var out = std.Io.Writer.fixed(&bytes);
+        try failure.write(&out);
+        try std.testing.expectEqualStrings(case[1], out.buffered());
+        try std.testing.expect(!failure.fenced());
+    }
+    try failure.diagnostic.code.set("dispatch_fenced");
+    try std.testing.expect(failure.fenced());
+    failure.status = 500;
+    try std.testing.expect(!failure.fenced());
+}
 
 pub const ReportReply = union(enum) {
     report: struct { bytes: u64 },
