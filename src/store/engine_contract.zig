@@ -1062,7 +1062,8 @@ fn sh106_a_success_settlement_sends_its_rows_twenty(case: *store_testing.Case) !
     try settleMessagesForTesting(&storage, &tmp, binding, 16, false, null);
     const shape = RoundMeter.QueryShape.snapshot(&storage).since(before);
     try std.testing.expectEqual(@as(u16, 2), storage.testing_content_work.rounds - rounds);
-    try std.testing.expectEqual(@as(u64, 7), shape.access_passes);
+    // The commit pass carries the IdentityMarks write, so it counts as a pass (same round trip).
+    try std.testing.expectEqual(@as(u64, 8), shape.access_passes);
     try std.testing.expectEqual(shape.expected(), shape.queries);
     try std.testing.expect(!storage.isFenced());
 }
@@ -3031,6 +3032,85 @@ test "SH-117 an admission closes the request's view it opened when its COMMIT an
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh117_an_admission_closes_the_request_s_view(case);
+        }
+    }.run);
+}
+
+test "a Store never issues an identity again after a database team deletes each table's newest row, through a rollback, a reload and a reopen" {
+    try store_testing.forEachEngine(struct {
+        const Identity = store_core.Identity;
+        const Issued = std.EnumArray(Identity, u64);
+
+        /// Takes one identity of every column, and saves them, or refuses after taking them.
+        const Issue = struct {
+            pub const Guards = error{Refused};
+            refuse: bool,
+            issued: Issued = .initFill(0),
+
+            pub fn step(b: *@This(), r: anytype, _: u32) !TestingAsk {
+                inline for (comptime std.enums.values(Identity)) |column| b.issued.set(column, try r.identity(column));
+                if (b.refuse) return error.Refused;
+                return .commit;
+            }
+        };
+
+        fn issue(storage: *Store, refuse: bool) !Issued {
+            const entry = try store_core.enter(storage, .none);
+            defer entry.release();
+            var body: Issue = .{ .refuse = refuse };
+            try entry.finishTransaction(error{Refused}, .{}, TestingScript(Issue).run(&entry, &body));
+            return body.issued;
+        }
+
+        /// Each identity issued now lies above every identity the Store issued before.
+        fn expectAbove(storage: *Store, highest: *Issued) !void {
+            const issued = try issue(storage, false);
+            for (std.enums.values(Identity)) |column| {
+                try std.testing.expect(issued.get(column) > highest.get(column));
+                highest.set(column, issued.get(column));
+            }
+        }
+
+        fn deleteNewestRows(storage: *Store) !void {
+            inline for (store_schema.issued_identities) |issued| {
+                const newest = try store_testing.queryU64(storage, "SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table, .{});
+                if (newest != 0) try store_testing.withoutForeignKeys(storage, "DELETE FROM " ++ issued.table ++ " WHERE " ++ issued.column ++ "=?1", .{newest});
+            }
+        }
+
+        fn reopen(case: *store_testing.Case, storage: *Store, tmp: *std.testing.TmpDir) !void {
+            try storage.close();
+            try store_testing.testingStore(case, storage, tmp, std.testing.io);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "marks-config");
+            try submitTestMessage(&storage, &tmp, "marks-input", "marks-key", session.slice(), "marks");
+            _ = (try storage.admitNextModelAttempt(.{})).?;
+
+            // The Session's rows hold the highest identities issued so far.
+            var highest: Issued = .initFill(0);
+            inline for (store_schema.issued_identities, 0..) |issued, index|
+                highest.set(@fromBackingInt(@intCast(index)), try store_testing.queryU64(&storage, "SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table, .{}));
+            try std.testing.expect(highest.get(.content_id) != 0 and highest.get(.turn_id) != 0 and highest.get(.operation_id) != 0);
+            try deleteNewestRows(&storage);
+            try reopen(case, &storage, &tmp);
+            try expectAbove(&storage, &highest);
+            try deleteNewestRows(&storage);
+            // A refused transaction rolls back and reloads what it took.
+            try std.testing.expectError(error.Refused, issue(&storage, true));
+            try expectAbove(&storage, &highest);
+            // A MySQL reconnect reloads every identity, as this does.
+            try store_core.reloadIdentitiesForTesting(&storage);
+            try expectAbove(&storage, &highest);
+            try reopen(case, &storage, &tmp);
+            try expectAbove(&storage, &highest);
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

@@ -143,6 +143,27 @@ const meta_keys = blk: {
 };
 pub const content_chunk_bytes = 128 * 1024;
 
+/// Each identity the Host issues, with the table whose key it is. identity_mark holds, under the same column name, the
+/// highest one ever issued, so a row a database team deleted never lends its identity to a new row (#2371).
+pub const IssuedIdentity = struct { column: []const u8, table: []const u8 };
+pub const issued_identities = [_]IssuedIdentity{
+    .{ .column = "turn_id", .table = "turn" },
+    .{ .column = "operation_id", .table = "model_operation" },
+    .{ .column = "action_id", .table = "action_operation" },
+    .{ .column = "content_id", .table = "content" },
+    .{ .column = "created_seq", .table = "session" },
+    .{ .column = "command_seq", .table = "core_command" },
+    .{ .column = "admission_id", .table = "session_admission" },
+    .{ .column = "tool_record_id", .table = "tool_record" },
+    .{ .column = "tool_set_id", .table = "tool_set" },
+    .{ .column = "forward_id", .table = "session_forward" },
+};
+const identity_mark_columns = blk: {
+    var columns: []const Column = &.{.{ .name = "slot", .type = .int, .range = .{ .min = 1, .max = 1 } }};
+    for (issued_identities) |issued| columns = columns ++ .{Column{ .name = issued.column, .type = .int, .range = .{ .min = 0 } }};
+    break :blk columns;
+};
+
 pub const tables = blk: {
     @setEvalBranchQuota(200_000);
     break :blk [_]Table{
@@ -288,6 +309,11 @@ pub const tables = blk: {
                 .{ .name = "output_limit", .type = .int, .nullable = true, .range = .{ .min = 0, .max = 4294967295 } },
             },
             .primary_key = &.{"model_id"},
+        },
+        .{
+            .name = "identity_mark",
+            .columns = identity_mark_columns,
+            .primary_key = &.{"slot"},
         },
         .{
             .name = "model_catalog_source",
