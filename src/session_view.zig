@@ -1744,7 +1744,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             }
         },
         .session_changed => |change| try switched(sink, change, colour),
-        inline .call, .approval_requested, .compacted, .model_call, .instruction, .skill, .agents_md => |_, kind| comptime std.debug.assert(activity_read.roleOf(kind) == .detail),
+        inline .call, .approval_requested, .compacted, .model_call, .instruction, .skill, .agents_md, .reasoning => |_, kind| comptime std.debug.assert(activity_read.roleOf(kind) == .detail),
     }
     return row;
 }
