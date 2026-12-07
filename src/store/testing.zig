@@ -1542,6 +1542,29 @@ pub fn settleAnswerTestTurn(
     comptime name: []const u8,
     parts: []const TestingAnswerPart,
 ) !void {
+    return settleAnswerForTesting(storage, tmp, binding, name, parts, null);
+}
+
+/// Settles an imported assistant item's Operation with an answer of `parts`; see `Store.settleImportedOperation`.
+pub fn settleImportedAnswerForTesting(
+    storage: *Store,
+    tmp: *std.testing.TmpDir,
+    binding: AttemptBinding,
+    comptime name: []const u8,
+    parts: []const TestingAnswerPart,
+    item: @import("domain/model_settlement.zig").ImportedItem,
+) !void {
+    return settleAnswerForTesting(storage, tmp, binding, name, parts, item);
+}
+
+fn settleAnswerForTesting(
+    storage: *Store,
+    tmp: *std.testing.TmpDir,
+    binding: AttemptBinding,
+    comptime name: []const u8,
+    parts: []const TestingAnswerPart,
+    imported: ?@import("domain/model_settlement.zig").ImportedItem,
+) !void {
     var capacity: usize = 128;
     for (parts) |part| capacity += part.encoded.len + 32;
     const source_buffer = try std.testing.allocator.alloc(u8, capacity);
@@ -1583,6 +1606,7 @@ pub fn settleAnswerTestTurn(
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
     };
+    if (imported) |item| return storage.settleImportedOperation(binding, &output, item, .{});
     try storage.settleModelSuccess(binding, &output, .{});
 }
 

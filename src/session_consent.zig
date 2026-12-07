@@ -1,6 +1,7 @@
 const std = @import("std");
 
-pub const Choice = enum { allow_once, deny };
+/// The person's answer to one Action, as the Host records it.
+pub const Choice = @import("mutation_answer.zig").PermissionDecision;
 pub const Decision = struct { action: u64, choice: Choice };
 pub const Presentation = enum { complete, preview };
 
@@ -16,6 +17,16 @@ pub const Pending = struct {
 
     pub fn decision(self: Pending) Decision {
         return .{ .action = self.action, .choice = self.highlight };
+    }
+
+    /// Whether the Host still waits on this Action; once it does not, the card is stale.
+    pub fn awaited(self: Pending, awaited_action: ?u64) bool {
+        return awaited_action == self.action;
+    }
+
+    /// Whether the card shows only a preview, before the Action's request is complete.
+    pub fn previewed(self: Pending) bool {
+        return self.presentation == .preview;
     }
 };
 
@@ -114,4 +125,14 @@ test "a frame offers the highlighted option at the choice, Deny for a reason, an
 test "only a draft of exactly one choice letter is refused as a reason" {
     for ([_][]const u8{ "a", "d", "y", "n", "A", "D", "Y", "N", " y ", "\tn\n", "  a\r\n" }) |draft| try std.testing.expect(choiceLetter(draft));
     for ([_][]const u8{ "", " ", "b", "aa", "no", "yes", "a d", "é", "/a", "x" }) |draft| try std.testing.expect(!choiceLetter(draft));
+}
+
+test "a consent card is awaited only while the Host waits on its own Action, and previews until the request is complete" {
+    for ([_]Presentation{ .complete, .preview }) |presentation| {
+        const pending: Pending = .{ .action = 7, .presentation = presentation, .row = .selector };
+        try std.testing.expect(pending.awaited(7));
+        try std.testing.expect(!pending.awaited(8));
+        try std.testing.expect(!pending.awaited(null));
+        try std.testing.expectEqual(presentation == .preview, pending.previewed());
+    }
 }

@@ -264,9 +264,9 @@ fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
 }
 
-/// Each call's runner must be ready for it: provider and app calls are not the Host's to start, an MCP call
+/// Each call's runner must be ready for it: provider, app and imported calls are not the Host's to start, an MCP call
 /// waits for an open MCP lane, a Bash call for the Bash preparation lane, and a built-in stop_action for its targets.
-const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ ") " ++
+const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ " OR " ++ runnerIs(.imported) ++ ") " ++
     "AND (?2=1 OR NOT " ++ runnerIs(.mcp) ++ ") AND (?3=1 OR NOT " ++ runnerIs(.bash) ++ ") " ++
     "AND (NOT " ++ runnerIs(.core) ++ " OR NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
     "WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL))";
@@ -367,7 +367,7 @@ pub const ending_stop_sql = "EXISTS(SELECT 1 FROM session_stop st WHERE st.selec
 const owed_ending = rsql.Read(.{
     .sql = "SELECT e.source_id AS turn_id,t.session_ref,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.byte_length,c.digest," ++ ending_stop_sql ++ " " ++
         "FROM session_forward e @index(session_forward_message) JOIN turn t ON t.turn_id=e.source_id JOIN session child ON child.session_ref=t.session_ref " ++
-        "LEFT JOIN content c ON c.content_id=t.outcome_content_id " ++
+        content_domain.Field.join("c", "t.outcome_content_id") ++
         "WHERE e.message_delivered=0 AND " ++ session_link.forwardPresent("e") ++ " ORDER BY e.source_id LIMIT 1",
     .Args = struct {},
     .Row = struct {
@@ -468,7 +468,10 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
             .child = owed.session_ref,
             .parent = owed.parent,
             .ending = outcome.ending(owed.stopped),
-            .answer = if (outcome == .completed) .{ .length = owed.byte_length orelse return error.CorruptStore, .digest = owed.digest orelse return error.CorruptStore } else null,
+            .answer = switch (try outcome.answer(owed.byte_length, owed.digest)) {
+                .present => |found| .{ .length = found.length, .digest = found.digest },
+                .none, .unavailable => null,
+            },
             .quiet = owed.quiet,
         } };
     }
