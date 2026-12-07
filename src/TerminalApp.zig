@@ -89,6 +89,17 @@ pub const Attention = struct {
         try self.vx.copyToSystemClipboard(self.out, bytes, gpa);
     }
 
+    /// Sends a PNG to the terminal's image store (kitty graphics), or returns null when the terminal did not answer the graphics query.
+    pub fn upload(self: *Attention, gpa: std.mem.Allocator, png: []const u8, width: u16, height: u16) !?vaxis.Image {
+        if (!self.vx.caps.kitty_graphics) return null;
+        return try self.vx.transmitImage(gpa, self.out, png, width, height, .png);
+    }
+
+    /// Deletes an uploaded image from the terminal's store.
+    pub fn forget(self: *Attention, id: u32) void {
+        self.vx.freeImage(self.out, id);
+    }
+
     /// Paints the terminal's cursor or ground colour with `colour`.
     pub fn paint(self: *Attention, target: enum { cursor, ground }, colour: [3]u8) !void {
         switch (target) {
@@ -237,6 +248,27 @@ test "SUI-256 a rendered frame leaves no colour or attribute set on the terminal
     captured.clearRetainingCapacity();
     try vx.render(&captured.writer);
     try std.testing.expect(std.mem.endsWith(u8, captured.written(), "\x1b[m\x1b[?2026l"));
+}
+
+test "TerminalApp Attention sends thumbnails only to a terminal that answered the graphics query" {
+    const allocator = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(allocator);
+    defer environment.deinit();
+    var discard_bytes: [4096]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_bytes);
+    var vx = try vaxis.init(std.testing.io, allocator, &environment, .{});
+    defer vx.deinit(allocator, &discard.writer);
+    var bytes: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    var attention: Attention = .{ .vx = &vx, .out = &out };
+    try std.testing.expectEqual(null, try attention.upload(allocator, "png", 3, 2));
+    try std.testing.expectEqualStrings("", out.buffered());
+    vx.caps.kitty_graphics = true;
+    const sent = (try attention.upload(allocator, "png", 3, 2)).?;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&discard_bytes, "\x1b_Gf=100,s=3,v=2,i={d};cG5n\x1b\\", .{sent.id}), out.buffered());
+    out.end = 0;
+    attention.forget(sent.id);
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&discard_bytes, "\x1b_Ga=d,d=I,i={d};\x1b\\", .{sent.id}), out.buffered());
 }
 
 test "TerminalApp Attention paints, queries and copies through the terminal's bytes" {

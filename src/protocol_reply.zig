@@ -1258,7 +1258,7 @@ pub const Current = struct {
         var reader = std.json.Reader.init(scanner_allocator.allocator(), &body.interface);
         defer reader.deinit();
         var source: CurrentSource(Attention) = .{ .reader = &reader, .visitor = visitor };
-        const wire = try std.json.parseFromTokenSourceLeaky(Wire, token_allocator.allocator(), &source, .{ .ignore_unknown_fields = true });
+        const wire = try std.json.parseFromTokenSourceLeaky(Wire, token_allocator.allocator(), &source, .{ .ignore_unknown_fields = false });
         if (body.remaining != .nothing or !wire.version.eql(protocol.wire_version) or wire.since != null) return error.InvalidObservation;
         const execution = wire.execution;
         const settings = wire.session orelse {
@@ -4521,6 +4521,178 @@ test "Current background actions decode their values and latest value and re-enc
         try file.writePositionalAll(io, bad, 0);
         try std.testing.expectError(error.InvalidObservation, CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = bad.len } }));
     }
+}
+
+/// Collects a Host report in memory, as the Store's capture does in a scratch file.
+const TestingReportCapture = struct {
+    bytes: std.Io.Writer.Allocating,
+
+    pub fn append(self: *TestingReportCapture, bytes: []const u8) !void {
+        try self.bytes.writer.writeAll(bytes);
+    }
+
+    pub fn sink(self: *TestingReportCapture, buffer: []u8) Sink {
+        return .{ .capture = self, .interface = .{ .vtable = &.{ .drain = Sink.drain }, .buffer = buffer } };
+    }
+
+    pub const Sink = struct {
+        capture: *TestingReportCapture,
+        failure: ?anyerror = null,
+        interface: std.Io.Writer,
+
+        fn drain(interface: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *Sink = @alignCast(@fieldParentPtr("interface", interface));
+            try self.put(interface.buffer[0..interface.end]);
+            interface.end = 0;
+            var written: usize = 0;
+            for (data[0 .. data.len - 1]) |bytes| {
+                try self.put(bytes);
+                written += bytes.len;
+            }
+            for (0..splat) |_| {
+                try self.put(data[data.len - 1]);
+                written += data[data.len - 1].len;
+            }
+            return written;
+        }
+
+        fn put(self: *Sink, bytes: []const u8) std.Io.Writer.Error!void {
+            self.capture.append(bytes) catch |err| {
+                self.failure = err;
+                return error.WriteFailed;
+            };
+        }
+    };
+};
+
+/// Fails when a field of `value` that may be null is null, so a sample shows every field the Host can write.
+fn expectEveryOptionalSet(value: anytype) !void {
+    inline for (comptime std.meta.fieldNames(@TypeOf(value))) |name| {
+        if (@typeInfo(@TypeOf(@field(value, name))) == .optional and @field(value, name) == null) {
+            std.debug.print("{s}.{s} is null\n", .{ @typeName(@TypeOf(value)), name });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+/// Objects compare by member, in any order; arrays and scalars compare exactly.
+fn sameJson(a: std.json.Value, b: std.json.Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .null => true,
+        .bool => |x| x == b.bool,
+        .integer => |x| x == b.integer,
+        .float => |x| x == b.float,
+        .number_string => |x| std.mem.eql(u8, x, b.number_string),
+        .string => |x| std.mem.eql(u8, x, b.string),
+        .array => |x| x.items.len == b.array.items.len and for (x.items, b.array.items) |l, r| {
+            if (!sameJson(l, r)) break false;
+        } else true,
+        .object => |x| x.count() == b.object.count() and for (x.keys(), x.values()) |key, l| {
+            const r = b.object.get(key) orelse break false;
+            if (!sameJson(l, r)) break false;
+        } else true,
+    };
+}
+
+test "Current reads every field and list the Host writes and writes each back unchanged" {
+    const session_report = @import("session_report.zig");
+    const report_reply = @import("session_report_reply.zig");
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const text: content_value.Available = .{ .value = .{ .text = .{ .length = 13, .digest = @splat(0xab) } } };
+    const line = try protocol.ToolLine.plain("Run parser tests");
+    const current: session_report.Current = .{
+        .reference = "k7m2qx",
+        .parent = "09azvw",
+        .workspace = "/w",
+        .provider = connection.Name.parse("codex").?,
+        .model = "m",
+        .compaction_trigger = 9000,
+        .context_estimate = 400,
+        .output_reservation = 100,
+        .compaction_trigger_override = 9000,
+        .output_reservation_override = 100,
+        .reasoning_effort = .high,
+        .reasoning_effort_override = .high,
+        .revision = 17,
+        .tools = &.{"bash"},
+        .loaded_tools = &.{"bash"},
+        .app_tools = &.{"notify"},
+        .permission_mode = .ask,
+        .instructions = text,
+        .output_schema = text,
+        .label = "label",
+        .created_at = 1,
+        .archive_state = .active,
+        .pending_messages = 0,
+        .work = .{ .state = .{ .approval = .{ .since = 1792925300 } }, .turn = 7, .operation = 19, .first_action = 31 },
+        .latest_outcome = .{ .code = "completed", .content = text },
+        .peers = .{ .from_person_at = 1792925200 },
+        .first_message = .{ .position = 1, .admission = 1, .admitted_at = 1792925100, .sender = null, .content = text },
+        .selected_message = "k",
+        .actions = 2,
+        .rejected_calls = 1,
+    };
+    try expectEveryOptionalSet(current);
+    const rows = [_]session_report.Row{
+        .{ .recent_messages = .{ .turn = 7, .message = "k", .outcome = "completed" } },
+        .{ .unresolved_actions = .{ .action = 31, .parent_operation = 19, .call_ordinal = 0, .tool = "fetch_page", .permission_revision = 23, .authorization = .pending, .call_id = text, .server = "docs", .arguments = text, .presentation = .{ .line = line, .code = .pending_permission, .sign = .needs_you, .publication_position = null } } },
+        .{ .resolved_actions = .{ .action = 32, .parent_operation = 19, .call_ordinal = 1, .code = "indeterminate", .acceptance_position = 71, .result = text, .presentation = .{ .line = line, .code = .indeterminate, .sign = .failed, .publication_position = 72 } } },
+        .{ .rejected_calls = .{ .parent_operation = 19, .call_ordinal = 2, .code = "unknown_tool", .acceptance_position = 73, .result = text, .name = text, .call_id = text, .arguments = text, .presentation = .{ .line = null, .code = .unknown_tool, .sign = .failed, .publication_position = 74 } } },
+        .{ .actionable_permissions = .{ .action = 31, .permission_revision = 23 } },
+        .{ .background_actions = .{ .action = 33, .tool = "fetch_page", .server = "docs", .presentation = .{ .line = line, .code = .background, .sign = .finished, .publication_position = 75 }, .attempted_at = 1792925400, .background_at = 1792925300, .values = 2, .latest_value = .{ .ordinal = 2, .published_at = 1792925450, .text = text, .line = try .from("watching") } } },
+    };
+    inline for (comptime std.meta.tags(session_report.List)) |list| {
+        const present = for (rows) |row| {
+            if (row == list) break true;
+        } else false;
+        if (!present) {
+            std.debug.print("no {s} row\n", .{@tagName(list)});
+            return error.TestExpectedEqual;
+        }
+    }
+    for (rows) |row| switch (row) {
+        inline else => |values| try expectEveryOptionalSet(values),
+    };
+
+    var capture: TestingReportCapture = .{ .bytes = .init(gpa) };
+    defer capture.bytes.deinit();
+    var reply: report_reply.Reply(TestingReportCapture) = undefined;
+    reply.init(&capture, .{ .dispatch_fenced = false, .custody_occupied = 3, .scratch_used_bytes = 987 });
+    try reply.current(.current, &current);
+    for (&rows) |*row| {
+        try reply.open(row.*);
+        try reply.row(row);
+    }
+    try reply.end();
+    try reply.tail();
+    const host = capture.bytes.written();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "current", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, host, 0);
+    const decoded = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = host.len } });
+    var cli: std.Io.Writer.Allocating = .init(gpa);
+    defer cli.deinit();
+    try decoded.writeJson(io, file, &cli.writer);
+
+    const host_json = try std.json.parseFromSlice(std.json.Value, gpa, host, .{});
+    defer host_json.deinit();
+    const cli_json = try std.json.parseFromSlice(std.json.Value, gpa, cli.written(), .{});
+    defer cli_json.deinit();
+    if (!sameJson(host_json.value, cli_json.value)) {
+        std.debug.print("Host wrote:\n{s}\nCLI wrote back:\n{s}\n", .{ host, cli.written() });
+        return error.TestExpectedEqual;
+    }
+
+    // A member the CLI does not know is refused, not dropped from what it writes back (#2683).
+    const extended = try std.mem.concat(gpa, u8, &.{ host[0 .. host.len - 1], ",\"extension\":null}" });
+    defer gpa.free(extended);
+    try file.writePositionalAll(io, extended, 0);
+    try std.testing.expectError(error.InvalidObservation, CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = extended.len } }));
 }
 
 test "a hosted call travels as its presentation alone, in the activity" {

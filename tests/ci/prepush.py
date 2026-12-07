@@ -62,7 +62,7 @@ SOURCE_POLICY = (
      (("test_previous_release_upgrade.py", "*"),)),
     (("tests/integration/upgrade_integration.py",), (("test_upgrade_fixture.py", "*"),)),
     (("src/*.zig", "tests/*.zig"), (("test_import_architecture.py", "*"),)),
-    (("src/*.zig",), (("test_provider_locality.py", "*"), ("test_wire_version.py", "*"))),
+    (("src/*.zig",), (("test_provider_locality.py", "*"), ("test_wire_version.py", "*"), ("test_content_owner.py", "*"))),
     (("src/*.zig", "tests/*.zig", "tests/integration/*.py", "tests/ci/test_*.py", "tests/ci/*_test.py"),
      (("test_flake_sources.py", "SleepOrderingTest.test_tree_matches_the_shrink_only_allowlist"),)),
     (PLATFORM_SCANNED, (("test_platform_boundary.py", "*"),)),
@@ -183,6 +183,16 @@ def as_fixture_user(command, euid=None):
     if euid != 0 or command[:3] != ["zig", "build", "-j1"] or command[3] not in FIXTURES:
         return command
     return [str(ROOT / fixture_user.COMMAND), FIXTURE_LANE, "--ref", "HEAD", "--", *command]
+
+
+def policy_unittest(euid=None):
+    """The unittest command for policy tests. Some launch fixtures, which refuse root, so root runs them as the fixture user."""
+    euid = os.geteuid() if euid is None else euid
+    if euid != 0:
+        pythonpath = os.pathsep.join(filter(None, (str(ROOT / "tests/integration"), os.environ.get("PYTHONPATH"))))
+        return ["env", f"PYTHONPATH={pythonpath}", sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests/ci"]
+    return [str(ROOT / fixture_user.COMMAND), FIXTURE_LANE, "--ref", "HEAD", "--",
+            "env", "PYTHONPATH=tests/integration", "python3", "-B", "-m", "unittest", "discover", "-s", "tests/ci"]
 
 
 def local_red_checks(planned, mysql, euid=None):
@@ -450,14 +460,13 @@ def checks(paths, available, base, mode="default", mysql=False):
     if generation.intersection(paths):
         yield "generated files", [sys.executable, "-B", "tests/ci/prepush.py", "--regenerate"]
     pythonpath = os.pathsep.join(filter(None, (str(ROOT / "tests/integration"), os.environ.get("PYTHONPATH"))))
-    unittest = ["env", f"PYTHONPATH={pythonpath}", sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests/ci"]
     if mode == "full":
         skips = select(paths, "development", available)["policy_skips"]
         yield "tests/ci (CI policy suite)", ["env", f"PYTHONPATH={pythonpath}", sys.executable, "-B",
                                              "tests/ci/policy_suite.py", "--skips", json.dumps(skips)]
     else:
         for module, filters in sorted(policy_tests(paths).items()):
-            command = [*unittest, "-p", module]
+            command = [*policy_unittest(), "-p", module]
             if "*" not in filters:
                 for test in sorted(filters):
                     command.extend(["-k", test])

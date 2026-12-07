@@ -9,6 +9,8 @@ const content_string = @import("../../content_string.zig");
 const change_ring = @import("../../change_ring.zig");
 const rsql = @import("../rsql.zig");
 const content = @import("content.zig");
+const content_parts = @import("content_parts.zig");
+const content_value = @import("../../content_value.zig");
 const store_core = @import("../Store.zig");
 const workspace_path = @import("../../workspace_path.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
@@ -44,34 +46,49 @@ pub const captured = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// Whether a directory's latest capture holds a candidate's text: the writer's check for one candidate.
+/// Whether a directory's latest capture holds a candidate's text: the writer's check for one candidate. A capture whose
+/// text a database team deleted (#2371) holds none; `private` lets a private row fence. The row stays two flags, since
+/// a Message's transition holds it.
 const holds = rsql.Read(.{
-    .sql = "SELECT (body.digest=?3 AND body.byte_length=?4) AS same FROM agents_md_capture c JOIN content body ON body.content_id=c.content_id " ++
+    .sql = "SELECT coalesce(body.digest=?3 AND body.byte_length=?4,0) AS same,body.private FROM agents_md_capture c " ++ content.Field.join("body", "c.content_id") ++
         "WHERE c.session_ref=?1 AND c.directory_digest=?2 ORDER BY c.sequence DESC LIMIT 1",
     .Args = struct { session: []const u8, directory_digest: [32]u8, digest: [32]u8, length: u64 },
-    .Row = struct { same: bool },
+    .Row = struct { same: bool, private: ?bool },
     .cardinality = .optional,
 });
 
-/// Each captured directory's latest capture, oldest first, with its text's digest and length: what a reload re-reads
-/// and compares.
+/// A capture's text, or unavailable when a database team deleted it (#2371). A private row is damage and fences.
+fn captureText(row: anytype) error{CorruptStore}!content_value.Available {
+    return content_parts.publicAvailable(try content.Field.of(row, "body"), null);
+}
+
+/// Whether a reload's capture holds a text of `length` bytes and `digest`. As in `holds`, a deleted capture holds none,
+/// so the reload captures the file again.
+fn same(text: content_value.Available, length: u64, digest: *const [32]u8) bool {
+    const value = switch (text) {
+        .value => |value| value.identity(),
+        .unavailable => return false,
+    };
+    return value.length == length and std.mem.eql(u8, &value.digest, digest);
+}
+
+/// Each captured directory's latest capture, oldest first, with its text's metadata: what a reload re-reads and compares.
 pub const latest = rsql.Read(.{
-    .sql = "SELECT c.directory, body.digest, body.byte_length FROM agents_md_capture c JOIN content body ON body.content_id=c.content_id " ++
+    .sql = "SELECT c.directory," ++ content.Field.columns("body", "c.content_id") ++ " FROM agents_md_capture c " ++ content.Field.join("body", "c.content_id") ++
         "WHERE c.session_ref=?1 AND c.sequence=(SELECT max(x.sequence) FROM agents_md_capture x WHERE x.session_ref=c.session_ref AND x.directory_digest=c.directory_digest) " ++
         "ORDER BY c.sequence",
     .Args = struct { session: []const u8 },
-    .Row = struct { directory: Bounded(workspace_path.max_bytes), digest: [32]u8, byte_length: u64 },
+    .Row = struct { directory: Bounded(workspace_path.max_bytes), body_ref: rsql.Positive, body_length: ?u64, body_digest: ?[32]u8, body_private: ?bool, body_form: ?u8 },
     .cardinality = .each,
 });
 
-/// A captured directory's latest text, as a reload compares it: its digest and length.
+/// A captured directory's latest text, as a reload compares it.
 pub const Latest = struct {
     directory: []const u8,
-    digest: [32]u8,
-    length: u64,
+    text: content_value.Available,
 
     pub fn holds(capture: *const Latest, text: []const u8) bool {
-        return capture.length == text.len and std.mem.eql(u8, &capture.digest, &content_string.digest(text));
+        return same(capture.text, text.len, &content_string.digest(text));
     }
 };
 
@@ -80,18 +97,26 @@ pub const LatestList = struct {
     arena: std.mem.Allocator,
     decoded: latest.Row = undefined,
     items: std.ArrayList(Latest) = .empty,
-    failed: bool = false,
+    failed: ?error{ OutOfMemory, CorruptStore } = null,
 
     pub fn visit(list: *LatestList, row: *const latest.Row) bool {
-        const directory = list.arena.dupe(u8, row.directory.slice()) catch {
-            list.failed = true;
-            return false;
-        };
-        list.items.append(list.arena, .{ .directory = directory, .digest = row.digest, .length = row.byte_length }) catch {
-            list.failed = true;
+        list.append(row) catch |err| {
+            list.failed = err;
             return false;
         };
         return true;
+    }
+
+    fn append(list: *LatestList, row: *const latest.Row) error{ OutOfMemory, CorruptStore }!void {
+        const text = try captureText(row);
+        const directory = try list.arena.dupe(u8, row.directory.slice());
+        try list.items.append(list.arena, .{ .directory = directory, .text = text });
+    }
+
+    /// The captures, once the read has run.
+    pub fn result(list: *const LatestList) error{ OutOfMemory, CorruptStore }![]const Latest {
+        if (list.failed) |err| return err;
+        return list.items.items;
     }
 };
 
@@ -132,7 +157,7 @@ pub const Saving = struct {
         if (faults.content_import) return error.InjectedContentImportFailure;
         const candidate = &saving.candidates[saving.next];
         saving.next += 1;
-        if (!admits(saving.found)) return;
+        if (!try admits(saving.found)) return;
         const content_id = try content.importSequential(a, &saving.body, candidate.text);
         a.write(insert_capture, .{ .session = saving.session, .directory = candidate.directory, .directory_digest = candidate.digest(), .content_id = content_id });
     }
@@ -140,8 +165,9 @@ pub const Saving = struct {
 
 /// The one rule for whether a candidate is new to its Session: its directory has no capture, or the latest one holds
 /// other text, so a reload appends a replacement and a door repeating the shown text appends nothing.
-fn admits(found: holds.Result) bool {
+fn admits(found: holds.Result) error{CorruptStore}!bool {
     const capture = found orelse return true;
+    if (capture.private == true) return error.CorruptStore;
     return !capture.same;
 }
 

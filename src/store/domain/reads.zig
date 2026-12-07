@@ -234,7 +234,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             "WHERE session_ref=?1 AND item_kind=5 AND " ++ on(10) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT approval_position,1,12,action_id FROM action_operation @index(action_operation_approval) " ++
             "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++
-            " UNION ALL SELECT item.session_position,part.part_ordinal,19,item.operation_id FROM model_output_item item " ++
+            " UNION ALL SELECT item.session_position,part.part_ordinal,19,item.operation_id FROM model_output_item item @index(model_output_reasoning_history) " ++
             "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
             "WHERE item.session_ref=?1 AND item.item_kind=1 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND " ++ on(19) ++ " AND " ++ range("item.session_position", "part.part_ordinal") ++ order,
         "SELECT position,ordinal,13 AS kind,revision AS id FROM session_change WHERE session_ref=?1 AND " ++ on(13) ++ " AND " ++ range("position", "ordinal") ++
@@ -1338,7 +1338,7 @@ const compaction_row = rsql.Read(.{
 });
 
 /// A Store written before #1656 holds reasoning text private, and private content is never shown; deleted text still has its row.
-const reasoning_public = "NOT EXISTS(SELECT 1 FROM content c WHERE c.content_id=part.text_content_id AND c.private=1)";
+const reasoning_public = content_domain.Field.notPrivate("part.text_content_id");
 
 /// A readable reasoning part: summary text (3) or reasoning text (4). Encrypted reasoning lives only in the extras bag and has no row.
 const reasoning_part = rsql.Read(.{

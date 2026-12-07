@@ -33,7 +33,7 @@ def cases():
         "peer": [answer("Completion received")],
         "restore middle": [answer("Middle restored")],
     })
-    with world("tree-counts", replies, active_capacity=4) as w:
+    with world("tree-counts", replies, call_ceiling=4) as w:
         root = w.session("--label", "Rollup parent", "--permission-mode", "bypass", "--tools", "start_agent")
         send(w, root, "create middle")
         wait_state(w, root, "finished")

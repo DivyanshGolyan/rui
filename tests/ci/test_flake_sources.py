@@ -92,6 +92,19 @@ class FlakeSourcesTest(unittest.TestCase):
             ('clients/ts/test/x.test.ts', '// retries: 2\nconst s = "retries: 2";', 0),
         ])
 
+    def test_unfenced_keys(self):
+        self.assert_rule_table('unfenced_keys', [
+            ('tests/x.py', 'os.write(master, b"\\r")\nos.write(self.master, keys)', 2),
+            ('tests/x.py', 'os.write(master, keys + fence_key(fence))', 0),
+            ('tests/x.py', 'os.write(writer, b"x")\n# os.write(master, b"x")', 0),
+        ])
+
+    def test_screen_wait(self):
+        self.assert_rule_table('screen_wait', [
+            ('tests/x.py', 'keyed_frame(master, b"x", accept)\nhuman.read_terminal(master, "done")', 2),
+            ('tests/x.py', 'settled_frame(master, b"x")\ndef keyed_frame(master): pass', 0),
+        ])
+
     def test_test_double(self):
         self.assert_rule_table('test_double', [
             ('tests/x.py', 'unittest.mock.patch("rui.module.value")', 1),
@@ -219,6 +232,26 @@ class FlakeSourcesTest(unittest.TestCase):
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
             with self.assertRaises(ValueError):
                 flake.trusted_allowance(root)
+
+    def test_a_rule_the_base_allowance_never_names_starts_from_the_base_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test',
+                                '-c', 'user.email=test@example.invalid', *args], check=True, capture_output=True)
+            git('init', '-q')
+            (root / 'tests/ci').mkdir(parents=True)
+            (root / 'tests/x.py').write_text('os.write(master, b"x")\nos.write(master, b"y")\nmock.patch("a")\n')
+            (root / flake.ALLOWANCE).write_text(json.dumps({'tests/x.py': {'test_double': 1}}))
+            git('add', '.')
+            git('commit', '-qm', 'base')
+            git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            self.assertEqual(flake.trusted_allowance(root), {'tests/x.py': {'test_double': 1, 'unfenced_keys': 2}})
+            (root / flake.ALLOWANCE).write_text(json.dumps({'tests/x.py': {'test_double': 1, 'unfenced_keys': 1}}))
+            git('add', '.')
+            git('commit', '-qm', 'named')
+            git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            self.assertEqual(flake.trusted_allowance(root), {'tests/x.py': {'test_double': 1, 'unfenced_keys': 1}})
 
 
 class SleepOrderingTest(unittest.TestCase):

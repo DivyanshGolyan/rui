@@ -6281,12 +6281,6 @@
           "execution": {
             "type": "object",
             "properties": {
-              "activeCapacity": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 18446744073709551615,
-                "description": "How many Turns may run at once."
-              },
               "backgroundAfterMs": {
                 "type": "integer",
                 "minimum": 1,

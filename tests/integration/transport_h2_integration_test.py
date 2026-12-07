@@ -332,7 +332,7 @@ class ManagedDescriptorTests(unittest.TestCase):
                             if limit >= required:
                                 return SimpleNamespace(returncode=0, stdout="ready ", stderr="")
                             return SimpleNamespace(returncode=1, stdout="", stderr=(
-                                "descriptor capacity insufficient: active_capacity=1 "
+                                "descriptor capacity insufficient: "
                                 f"required={required} soft_limit={limit} inherited={inherited} fixed_host={fixed} "
                                 f"clients={codex_h2.DEFAULT_CLIENT_DESCRIPTORS} execution=10 authentication={authentication} self_wake=2 lines={codex_h2.LINE_DESCRIPTORS}"))
                         clock[0] += 5.2 if late == "read" else 4.95
@@ -384,7 +384,7 @@ class ManagedDescriptorTests(unittest.TestCase):
         for inherited, required in ((3, 3 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + codex_h2.LINE_DESCRIPTORS), (4, 4 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + codex_h2.LINE_DESCRIPTORS)):
             with self.subTest(inherited=inherited):
                 rejected = SimpleNamespace(returncode=1, stdout="", stderr=(
-                    "rui: descriptor capacity insufficient: active_capacity=1 "
+                    "rui: descriptor capacity insufficient: "
                     f"required={required} soft_limit=84 inherited={inherited} "
                     f"fixed_host=10 clients={codex_h2.DEFAULT_CLIENT_DESCRIPTORS} execution=10 authentication=7 self_wake=2 lines={codex_h2.LINE_DESCRIPTORS}\n"))
                 with os_semantics.simulate("darwin"):
@@ -392,7 +392,7 @@ class ManagedDescriptorTests(unittest.TestCase):
 
     def test_wrong_owner_populations_cannot_be_accepted_as_inherited_variation(self):
         required = 4 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + codex_h2.LINE_DESCRIPTORS
-        correct = ("rui: descriptor capacity insufficient: active_capacity=1 "
+        correct = ("rui: descriptor capacity insufficient: "
                    f"required={required} soft_limit=85 inherited=4 fixed_host=10 clients={codex_h2.DEFAULT_CLIENT_DESCRIPTORS} "
                    f"execution=10 authentication=7 self_wake=2 lines={codex_h2.LINE_DESCRIPTORS}\n")
         for before, after in ((f"required={required}", f"required={required - 1}"), ("authentication=7", "authentication=6"),
