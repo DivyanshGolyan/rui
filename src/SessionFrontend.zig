@@ -637,11 +637,7 @@ fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overv
 fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Completion) !void {
     if (self.panel.saveEffect() != .configure) return;
     _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = completion } });
-    self.toPanel(.{ .save = .{ .edit_done = switch (completion.outcome) {
-        .accepted => .saved,
-        .rejected, .not_sent => .failed,
-        .unconfirmed => .unconfirmed,
-    } } });
+    self.toPanel(.{ .save = .{ .edit_done = completion.settled() } });
 }
 
 fn configureJob(self: *const Self) bool {
@@ -4361,7 +4357,7 @@ fn queuedProjection() !void {
 fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
     if (self.job.request.phase == .inspection and self.inspection.kind() == .command) {
-        if (size == 0 and self.job.result.configure.outcome == .accepted) {
+        if (size == 0 and self.job.result.configure.accepted()) {
             // An empty accepted Configure has no output to show over an Overview warning.
             const line = self.lender.line(self.lender.context, false);
             if (line.notice) |notice| if (notice.tone == .attention) {
