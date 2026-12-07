@@ -6,7 +6,7 @@ import { WIRE_VERSION } from "./transport.ts";
 import type { components } from "./wire.ts";
 
 type Schemas = components["schemas"];
-export type SessionSearchKind = "user" | "assistant" | "call";
+export type SessionSearchKind = "user" | "assistant" | "call" | "label";
 
 export type SessionSearchRequest =
 	| { query: string; kinds?: readonly SessionSearchKind[]; archive?: "all" | "active" | "archived"; limit?: number; cursor?: never }
@@ -19,7 +19,7 @@ export interface SessionSearchHighlight {
 }
 
 export interface SessionSearchWitness {
-	field: "text" | "name" | "description";
+	field: "text" | "name" | "description" | "label";
 	part: number | null;
 	/** Decimal byte offset of the snippet within its source field or Text part. */
 	byteOffset: string;
@@ -43,7 +43,7 @@ export type SessionSearchPage =
 	| { status: "ready"; hits: SessionSearchHit[]; next: string | null; catchingUp: boolean }
 	| { status: "building" | "restart" | "unsupported" };
 
-const kindOrder = ["user", "assistant", "call"] as const satisfies readonly SessionSearchKind[];
+const kindOrder = ["user", "assistant", "call", "label"] as const satisfies readonly SessionSearchKind[];
 
 function body(store: string, request: SessionSearchRequest): string {
 	const envelope = { version: WIRE_VERSION, kind: "session_search", store } as const;
@@ -101,7 +101,7 @@ function excerpt(row: Record<string, unknown>) {
 
 function toWitness(value: unknown): SessionSearchWitness {
 	const row = record(value);
-	if (row.field !== "text" && row.field !== "name" && row.field !== "description") invalid();
+	if (row.field !== "text" && row.field !== "name" && row.field !== "description" && row.field !== "label") invalid();
 	const part = row.part === null ? null : Number(decimal(row.part));
 	if (part !== null && part > 0xffffffff) invalid();
 	return { field: row.field, part, byteOffset: decimal(row.byte_offset), ...excerpt(row) };
@@ -110,7 +110,7 @@ function toWitness(value: unknown): SessionSearchWitness {
 function toHit(value: unknown): SessionSearchHit {
 	const hit = record(value);
 	if (typeof hit.session !== "string" || !SESSION_ID.test(hit.session) ||
-		(hit.kind !== "user" && hit.kind !== "assistant" && hit.kind !== "call") ||
+		(hit.kind !== "user" && hit.kind !== "assistant" && hit.kind !== "call" && hit.kind !== "label") ||
 		typeof hit.archived !== "boolean" || (hit.session_label !== null && !boundedText(hit.session_label, 100)) ||
 		!Array.isArray(hit.witnesses) || hit.witnesses.length < 1 || hit.witnesses.length > 8) invalid();
 	const position = decimal(hit.position);

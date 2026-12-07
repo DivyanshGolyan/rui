@@ -454,6 +454,7 @@ const Corpus = struct {
 
     fn register(self: *Sqlite, session: []const u8, position: u64, kind: api.Kind) !void {
         std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
+        std.debug.assert(kind != .label);
         const stmt = try self.cachedStatic("INSERT INTO corpus_publication(session_ref,position,kind) VALUES(?1,?2,?3)");
         defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
@@ -505,7 +506,7 @@ const Corpus = struct {
             state.generation.set(generation) catch return error.InvalidCursor;
             state.before = std.fmt.parseInt(i64, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
             if (state.before < 1 or state.before > std.math.maxInt(i64) / stride) return error.InvalidCursor;
-            const kinds = std.fmt.parseInt(u3, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
+            const kinds = std.fmt.parseInt(@FieldType(@FieldType(api.Kinds, "bits"), "mask"), fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
             const archive = std.meta.stringToEnum(api.Archive, fields.next() orelse return error.InvalidCursor) orelse return error.InvalidCursor;
             const limit = std.fmt.parseInt(u8, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
             state.start = .{ .query = .{}, .kinds = .{ .bits = .{ .mask = kinds } }, .archive = archive, .limit = limit };
@@ -581,6 +582,8 @@ const Corpus = struct {
         out.catching_up = current.indexed < current.latest;
         if (request.* == .start) cursor.before = current.indexed + 1;
         const words = terms.words[0..terms.count];
+        if (request.* == .start and cursor.start.kinds.contains(.label)) try labelled(db, words, &cursor.start, out);
+        if (cursor.start.kinds.count() == @intFromBool(cursor.start.kinds.contains(.label))) return;
         const include_linked = cursor.start.kinds.contains(.call);
         var candidate_query_buffer: [max_match_query_bytes]u8 = undefined;
         const candidate_query = try matchQuery(&candidate_query_buffer, words[0], include_linked);
@@ -781,6 +784,34 @@ const Corpus = struct {
         return true;
     }
 
+    /// Sessions whose current label holds every word, newest Session first, ahead of Activity
+    /// on a query's first page. Labels are few and short, so this reads them all.
+    fn labelled(db: *c.sqlite3, words: []const []const u8, filter: *const api.Start, out: *api.Page) !void {
+        const stmt = try sqlite.prepare(db, "SELECT session_ref,label,next_position-1,archive_seq IS NOT NULL FROM session WHERE label IS NOT NULL AND next_position>1 ORDER BY created_seq DESC");
+        defer _ = c.sqlite3_finalize(stmt);
+        while (out.count < filter.limit and try row(stmt)) {
+            const archived = c.sqlite3_column_int(stmt, 3) != 0;
+            if ((filter.archive == .active and archived) or (filter.archive == .archived and !archived)) continue;
+            const text = c.sqlite3_column_text(stmt, 1) orelse return error.CorruptStore;
+            const label = text[0..@intCast(c.sqlite3_column_bytes(stmt, 1))];
+            const hit = &out.hits[out.count];
+            hit.witness_count = 0;
+            for (words) |word| {
+                if (!try matchText(&hit.witnesses[hit.witness_count], .label, null, 0, label, word)) break;
+                hit.witness_count += 1;
+            }
+            if (hit.witness_count != words.len) continue;
+            hit.kind = .label;
+            try sqlite.readText(stmt, 0, &hit.session);
+            hit.position = try positive(stmt, 2);
+            hit.ordinal = 0;
+            hit.archived = archived;
+            hit.session_label = .{};
+            try sqlite.readText(stmt, 1, &hit.session_label.?);
+            out.count += 1;
+        }
+    }
+
     fn witness(db: *c.sqlite3, key: i64, word: []const u8, out: *api.Witness) !bool {
         const stmt = try sqlite.prepare(db, "SELECT body,field,part,byte_offset FROM corpus_fts WHERE corpus_fts MATCH ?1 AND rowid>=?2 AND rowid<?3 ORDER BY rowid LIMIT 1");
         defer _ = c.sqlite3_finalize(stmt);
@@ -902,7 +933,8 @@ const Corpus = struct {
 
     fn kindAt(stmt: *c.sqlite3_stmt, column: c_int) !api.Kind {
         const n = c.sqlite3_column_int(stmt, column);
-        return std.enums.fromInt(api.Kind, n - 1) orelse error.CorruptStore;
+        const kind = std.enums.fromInt(api.Kind, n - 1) orelse return error.CorruptStore;
+        return if (kind == .label) error.CorruptStore else kind;
     }
 
     fn positive(stmt: *c.sqlite3_stmt, column: c_int) !u64 {

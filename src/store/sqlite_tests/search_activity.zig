@@ -773,3 +773,61 @@ test "corpus search bounds dense linked calls on pages with no hits" {
     try std.testing.expect(page.status == .ready and page.count == 0 and page.next == null);
     try std.testing.expectEqual(@as(u16, 16 * 3), storage.testing_content_work.rounds - before_next);
 }
+
+test "corpus search lists Sessions whose label holds every word ahead of Activity, on the first page only" {
+    const api = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const named = try configureTestSession(&storage, "label-named");
+    const other = try configureTestSession(&storage, "label-other");
+    const archived = try configureTestSession(&storage, "label-archived");
+    try setCorpusPeerLabel(&storage, named.slice(), "label-named-name", "Schema cleanup");
+    try setCorpusPeerLabel(&storage, other.slice(), "label-other-name", "Release notes");
+    try setCorpusPeerLabel(&storage, archived.slice(), "label-archived-name", "Old schema CLEANUP");
+    var archive: protocol.SessionArchiveCommand = .{ .archived = true };
+    try archive.key.set("label-archive");
+    try archive.session.set(archived.slice());
+    try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
+    try submitTestMessage(&storage, &tmp, "label-message", "label-message", other.slice(), "the schema cleanup plan");
+    while (try storage.catchUpCorpus()) {}
+
+    const out = try arena.create(api.Page);
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("cleanup schema") } }, out);
+    try std.testing.expect(out.status == .ready);
+    try std.testing.expectEqual(@as(u8, 3), out.count);
+    // Newest Session first among names, then the Activity hit.
+    const kinds = [_]api.Kind{ .label, .label, .user };
+    const sessions = [_][]const u8{ archived.slice(), named.slice(), other.slice() };
+    for (kinds, sessions, out.hits[0..3]) |kind, session, *hit| {
+        try std.testing.expectEqual(kind, hit.kind);
+        try std.testing.expect(hit.session.eql(session));
+    }
+    const name = &out.hits[1];
+    try std.testing.expectEqualStrings("Schema cleanup", name.session_label.?.slice());
+    try std.testing.expectEqual(@as(u8, 2), name.witness_count);
+    try std.testing.expectEqual(api.Field.label, name.witnesses[0].field);
+    try std.testing.expectEqualStrings("Schema cleanup", name.witnesses[0].snippet.slice());
+    try std.testing.expectEqual(@as(u16, 7), name.witnesses[0].highlights[0].offset);
+    try std.testing.expectEqual(@as(u16, 7), name.witnesses[0].highlights[0].length);
+    // A name hit opens at the Session's newest Activity.
+    const activity = try arena.create(protocol.ActivityFacts);
+    try storage.activityPage(&.{ .session = named, .direction = .backward, .limit = 1 }, activity);
+    try std.testing.expectEqual(activity.items[0].position, name.position);
+
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema"), .archive = .active, .kinds = .initOne(.label) } }, out);
+    try std.testing.expect(out.count == 1 and out.hits[0].session.eql(named.slice()) and out.next == null);
+
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema cleanup"), .limit = 1 } }, out);
+    try std.testing.expect(out.count == 1 and out.hits[0].kind == .label and out.next != null);
+    try storage.searchSessions(&.{ .continue_from = out.next.? }, out);
+    try std.testing.expect(out.count == 1 and out.hits[0].kind == .user);
+
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema"), .kinds = .initOne(.user) } }, out);
+    try std.testing.expect(out.count == 1 and out.hits[0].kind == .user);
+}

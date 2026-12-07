@@ -21,8 +21,8 @@ A keyed result read never streams private provider items.
 #### Search Session history
 
 `rui session search QUERY` reads public Activity across the selected SQLite Store, including archived Sessions and every Workspace.
-It searches a person's Messages, assistant messages, and tool call names and descriptions.
-`--kind user|assistant|call` limits results to one kind, and `--limit N` sets the page size from 1 to 16.
+It searches Session labels, a person's Messages, assistant messages, and tool call names and descriptions; label matches come first.
+`--kind user|assistant|call|label` limits results to one kind, and `--limit N` sets the page size from 1 to 16.
 `--json` writes one search page with exact Activity addresses and the continuation cursor.
 Pass that cursor as `rui session search --cursor TOKEN --json` to continue the same query and filters.
 The command uses the running Host and does not admit work or start a Host.

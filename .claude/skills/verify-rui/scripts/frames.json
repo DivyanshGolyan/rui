@@ -5474,9 +5474,9 @@
         {"gone": "What shall we work on?"},
         {"wait": "Schema migration"},
         {"mouse": {"at": "⌕", "do": "click"}},
-        {"wait": "Search messages and tool descriptions"}
+        {"wait": "Search chat names, messages and tools"}
       ],
-      "expect": ["Search messages and tool descriptions", "Settings"],
+      "expect": ["Search chat names, messages and tools", "Settings"],
       "absent": ["What shall we work on?", "No matching sessions"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
@@ -5490,13 +5490,13 @@
         {"gone": "What shall we work on?"},
         {"wait": "Schema migration"},
         {"mouse": {"at": "⌕", "do": "click"}},
-        {"wait": "Search messages and tool descriptions"},
+        {"wait": "Search chat names, messages and tools"},
         {"text": "schema migration"},
         {"keys": ["M-Left"]},
         {"wait": "schema migration"}
       ],
       "expect": ["schema migration", "Settings"],
-      "absent": ["What shall we work on?", "Search messages and tool descriptions"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent": ["What shall we work on?", "Search chat names, messages and tools"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "overview-printable-ignored",

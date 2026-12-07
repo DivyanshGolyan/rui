@@ -64,6 +64,7 @@ fn project(page: *const host_search.Page) Answer {
                 .user => .user,
                 .assistant => .assistant,
                 .call => .call,
+                .label => .label,
             },
             .archived = hit.archived,
         };

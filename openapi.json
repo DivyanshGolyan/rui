@@ -14013,7 +14013,8 @@
             "enum": [
               "user",
               "assistant",
-              "call"
+              "call",
+              "label"
             ]
           },
           "session_label": {
@@ -14087,7 +14088,8 @@
             "enum": [
               "text",
               "name",
-              "description"
+              "description",
+              "label"
             ]
           },
           "part": {
@@ -14963,7 +14965,8 @@
                   "enum": [
                     "user",
                     "assistant",
-                    "call"
+                    "call",
+                    "label"
                   ]
                 },
                 "uniqueItems": true,

@@ -47,7 +47,7 @@ pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storag
         error.InvalidCursor => fail(store, input, "Give a nonempty cursor alone to continue a search.", faults),
         error.InvalidLimit => fail(store, input, "Use an integer limit from 1 to 16.", faults),
         error.InvalidArchive => fail(store, input, "Use all, active or archived for archive.", faults),
-        error.InvalidKinds => fail(store, input, "Use a nonempty set of user, assistant or call kinds.", faults),
+        error.InvalidKinds => fail(store, input, "Use a nonempty set of user, assistant, call or label kinds.", faults),
         error.InvalidQuery => fail(store, input, "Give a query with optional kinds, archive and a limit from 1 to 16.", faults),
         error.InvalidUtf8, error.ValueTooLong => fail(store, input, "The query or cursor exceeds its UTF-8 text bound.", faults),
         error.InvalidArguments => fail(store, input, "Give one JSON object containing query and optional filters, or cursor alone.", faults),

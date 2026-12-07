@@ -71,14 +71,14 @@ Batches share one queued write transaction with source publication last, because
 
 ### Search Session history
 
-`POST /v1/session-search` searches public Activity across the selected SQLite Store. The request supplies `query` with optional `kinds`, `archive`, and `limit`, or it supplies `cursor` to continue a page.
-The query accepts up to eight words in 256 UTF-8 bytes. ASCII letters match without regard to case. Every word must occur within the same Activity entry.
+`POST /v1/session-search` searches Session labels and public Activity across the selected SQLite Store. The request supplies `query` with optional `kinds`, `archive`, and `limit`, or it supplies `cursor` to continue a page.
+The query accepts up to eight words in 256 UTF-8 bytes. ASCII letters match without regard to case. Every word must occur within the same Session label or the same Activity entry.
 The search includes a person's Message at its admission, each assistant message, and each public tool call name or description. Only Text parts of a multipart Message contribute to matches.
 A Session Retry keeps the original Message at the same admission address. New assistant messages and calls from the Retry have their own addresses.
 Each hit carries the Session reference, exact decimal-string `position` and `ordinal`, kind, current Session label and archive state, and matching excerpts. A witness names its field and Text part when present, with byte offsets and highlight lengths.
 Open the hit through the existing public Activity reader for its Session. A tool call's exact content is its original arguments. The Activity row has its description.
 
-The Host returns the newest matching publications first. A continuation resumes below the last examined publication and excludes newer publications. A bounded search page can carry a continuation even when it has no hits.
+A query's first page lists Sessions whose current label matches (kind `label`, newest Session first, pointing at the Session's newest Activity) ahead of Activity hits. The Host returns the newest matching publications first. A continuation resumes below the last examined publication and excludes newer publications. A bounded search page can carry a continuation even when it has no hits.
 A call that names a linked Session uses that Session’s current label, or its reference if it has no label. The index marks such calls and each candidate uses one exact Activity read at its existing publication address. A call-inclusive page can examine up to 128 candidates, including linked calls whose current description does not match. Label changes affect calls reached on later pages without moving the cursor’s publication ceiling.
 `building` means the Host is indexing the initial history. `catching_up` on a ready page means newer Activity is still being indexed. `restart` asks the caller to start the query again after an index generation change. `unsupported` is the result on a MySQL Store.
 
