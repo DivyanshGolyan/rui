@@ -59,6 +59,9 @@ pub const Ended = union(enum) {
     unsent: Loaded,
     /// The server refused the refresh token (invalid_grant).
     refused,
+    /// The record file could not be read or written: what happened is unknown here,
+    /// and the next read of the file says.
+    unknown,
 };
 
 pub const Event = union(enum) {
@@ -122,6 +125,9 @@ pub fn step(slot: *Slot, event: Event, now_seconds: i64) Effect {
             slot.own_claim = false;
             const record = switch (ended) {
                 .refused => break :ended needsSignIn(slot, .refused),
+                // The claim is now like any other Host's: the next read of the file
+                // says whether it still stands.
+                .unknown => break :ended .none,
                 .refreshed => |record| if (record.state == .ready) record else break :ended needsSignIn(slot, .refused),
                 // An unsent claim is tried again at the next request, not in a loop here.
                 .unsent => |record| record,
@@ -248,6 +254,7 @@ test "every phase answers every event by one table" {
         .{ .from = mine, .event = .{ .refresh_ended = .refused }, .phase = .needs_sign_in, .reason = .refused },
         .{ .from = mine, .event = .{ .refresh_ended = .{ .unsent = testLoaded(3, .ready, 1_000, true) } }, .phase = .ready },
         .{ .from = mine, .event = .{ .refresh_ended = .{ .unsent = testLoaded(2, .refresh_pending, 1_000, true) } }, .phase = .claimed },
+        .{ .from = mine, .event = .{ .refresh_ended = .unknown }, .phase = .claimed },
         .{ .from = fresh, .event = .{ .refresh_ended = .refused }, .phase = .ready },
         .{ .from = theirs, .event = .{ .refresh_ended = .refused }, .phase = .claimed },
         .{ .from = .{}, .event = .{ .refresh_ended = .{ .refreshed = ready } }, .phase = .signed_out },
