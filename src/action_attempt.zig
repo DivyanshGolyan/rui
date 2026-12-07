@@ -244,7 +244,7 @@ const Fixture = struct {
     }
 
     fn parts(self: *Fixture) Parts {
-        return .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody };
+        return .{ .store = &self.storage, .lifecycle = &self.lifecycle, .probes = &self.probes, .custody = &self.custody, .background_after_ms = 30_000 };
     }
 
     fn close(self: *Fixture) void {

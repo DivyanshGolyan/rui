@@ -632,10 +632,11 @@ pub const testing_parts = if (@import("builtin").is_test) struct {
 
 fn testAttempt(shared: Shared, custody: *execution.CustodyPool, token: execution.CustodyToken, binding: store_module.ActionAttemptBinding) action_attempt.Attempt {
     return .{
-        .parts = .{ .store = shared.store, .lifecycle = shared.lifecycle, .probes = shared.probes, .custody = custody },
+        .parts = .{ .store = shared.store, .lifecycle = shared.lifecycle, .probes = shared.probes, .custody = custody, .background_after_ms = 30_000 },
         .token = token,
         .labels = bash_labels,
         .binding = binding,
+        .background_after_ms = 30_000,
     };
 }
 
@@ -4662,7 +4663,7 @@ test "execution slots agree with custody across the complete population" {
     var slots = testEntries(2, .{
         .{ .provider = .{ .owner = .{ .token = model_token, .binding = model_binding } } },
         .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .binding = action_binding },
+            .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding },
             .execution = undefined,
         } },
     });
@@ -5107,7 +5108,7 @@ test "closed Bash delivery retains its payload with detached custody" {
     const second_binding = try execution_state.custody.attach(second, &second_permit);
     const bad = testEntries(2, .{
         .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = second, .labels = undefined, .binding = second_binding },
+            .attempt = .{ .parts = undefined, .token = second, .labels = undefined, .background_after_ms = null, .binding = second_binding },
             .execution = undefined,
             .delivery = .{ .closed = .{
                 .closing = .{ .custody = &execution_state.custody, .token = second },
@@ -5149,12 +5150,12 @@ test "closed Bash payloads keep their typed binding identity" {
 
     var slots = testEntries(2, .{
         .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = first_token, .labels = undefined, .binding = first_binding },
+            .attempt = .{ .parts = undefined, .token = first_token, .labels = undefined, .background_after_ms = null, .binding = first_binding },
             .execution = undefined,
             .delivery = .{ .closed = .{ .closing = .{ .custody = &custody, .token = first_token }, .reclaim_at = now } },
         } },
         .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = second_token, .labels = undefined, .binding = second_binding },
+            .attempt = .{ .parts = undefined, .token = second_token, .labels = undefined, .background_after_ms = null, .binding = second_binding },
             .execution = undefined,
             .delivery = .{ .closed = .{ .closing = .{ .custody = &custody, .token = second_token }, .reclaim_at = now } },
         } },
@@ -5271,7 +5272,7 @@ test "preparing slots belong to their live preparations" {
         .source = undefined,
     };
     var bash_matched = testEntries(1, .{
-        .{ .bash_preparing = .{ .attempt = .{ .parts = undefined, .token = retoken, .labels = undefined, .binding = .{
+        .{ .bash_preparing = .{ .attempt = .{ .parts = undefined, .token = retoken, .labels = undefined, .background_after_ms = null, .binding = .{
             .turn_id = 1,
             .parent_operation_id = 1,
             .action_id = 7,
@@ -6487,7 +6488,7 @@ test "aggregate custody reconciles MCP and slots and rejects tokens shared acros
     const action_token = custody.reserve().?;
     var action_permit: store_module.ActionDispatchPermit = .{ .binding = .{ .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } };
     const action_binding = try custody.attach(action_token, &action_permit);
-    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .binding = action_binding }, .arena = .init(std.testing.allocator) };
+    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding }, .arena = .init(std.testing.allocator) };
     defer active.arena.deinit();
     var mcp: server_mcp.Calls = .{};
     mcp.entries[0] = &active;
@@ -6843,7 +6844,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     try script.start();
     defer script.stop();
     var url: [128]u8 = undefined;
-    var server: server_mcp_settings.Server = .{};
+    var server: server_mcp_settings.Server = .{ .background_after_ms = null };
     try server.label.set("docs");
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;

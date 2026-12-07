@@ -373,12 +373,12 @@ test "a re-list of one server decides every server's names from the lists now in
     defer notes_script.stop();
     var docs_url: [128]u8 = undefined;
     var notes_url: [128]u8 = undefined;
-    var docs: server_mcp_settings.Server = .{};
+    var docs: server_mcp_settings.Server = .{ .background_after_ms = null };
     try docs.label.set("docs");
     @memcpy(docs.transport.http.token.bytes[0..6], "secret");
     docs.transport.http.token.len = 6;
     try docs.transport.http.url.set(try std.fmt.bufPrint(&docs_url, "http://127.0.0.1:{d}/mcp", .{docs_script.port}));
-    var notes: server_mcp_settings.Server = .{};
+    var notes: server_mcp_settings.Server = .{ .background_after_ms = null };
     try notes.label.set("notes");
     @memcpy(notes.transport.http.token.bytes[0..6], "secret");
     notes.transport.http.token.len = 6;
@@ -432,7 +432,7 @@ test "re-list folds asks made during a list into one more list" {
     try script.start();
     defer script.stop();
     var url: [128]u8 = undefined;
-    var server: server_mcp_settings.Server = .{};
+    var server: server_mcp_settings.Server = .{ .background_after_ms = null };
     try server.label.set("docs");
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
@@ -470,7 +470,7 @@ test "a list in flight keeps its generation: an ask made mid-list waits for the 
     try script.start();
     defer script.stop();
     var url: [128]u8 = undefined;
-    var server: server_mcp_settings.Server = .{};
+    var server: server_mcp_settings.Server = .{ .background_after_ms = null };
     try server.label.set("docs");
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
@@ -527,7 +527,7 @@ test "published status follows each list and keeps its tool count through a fail
     try script.start();
     defer script.stop();
     var url: [128]u8 = undefined;
-    var server: server_mcp_settings.Server = .{};
+    var server: server_mcp_settings.Server = .{ .background_after_ms = null };
     try server.label.set("docs");
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
@@ -591,7 +591,7 @@ fn serviceUntilFinished(owner: *Relist, storage: *store_module.Store, generation
 }
 
 fn oneServer(name: []const u8, port: u16) !server_mcp_settings.Server {
-    var server: server_mcp_settings.Server = .{};
+    var server: server_mcp_settings.Server = .{ .background_after_ms = null };
     try server.label.set(name);
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;

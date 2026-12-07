@@ -368,7 +368,7 @@ fn settleStop(active: *Active, sent: bool) void {
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
 test "MCP Host call bound refuses admission before touching the Store" {
-    var active: Active = .{ .attempt = .{ .parts = undefined, .token = undefined, .labels = undefined, .binding = .{ .action_id = 1, .parent_operation_id = 1, .turn_id = 1 } }, .arena = .init(std.testing.allocator) };
+    var active: Active = .{ .attempt = .{ .parts = undefined, .token = undefined, .labels = undefined, .background_after_ms = null, .binding = .{ .action_id = 1, .parent_operation_id = 1, .turn_id = 1 } }, .arena = .init(std.testing.allocator) };
     defer active.arena.deinit();
     var calls: Calls = .{ .entries = @splat(&active) };
     try std.testing.expect(calls.full());
