@@ -32,6 +32,10 @@ fn importBindsOneFreshSessionPerSource(case: *store_testing.Case) !void {
     try std.testing.expectEqual(history_import.Begun{ .import_id = first.import_id, .next_ordinal = 0, .sealed = false }, first);
     try std.testing.expectEqual(first, try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{})));
 
+    var upgraded = source;
+    upgraded.version = "pi-durable-next";
+    try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .source_format_changed }, try storage.beginHistoryImport(session.slice(), upgraded, 1, .{}));
+    try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .source_format_changed }, try storage.beginHistoryImport(session.slice(), source, 2, .{}));
     try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .source_in_other_session }, try storage.beginHistoryImport(other.slice(), source, 1, .{}));
     var second_source = source;
     second_source.id = "maps/conversation-2";

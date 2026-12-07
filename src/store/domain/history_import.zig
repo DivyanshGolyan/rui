@@ -35,6 +35,9 @@ pub const Refusal = enum {
     source_in_other_session,
     /// This Session already holds another source's import.
     session_holds_other_source,
+    /// The import began under another source version or transcript version; its items so
+    /// far would not match what this reader writes.
+    source_format_changed,
 };
 
 pub const Begun = struct {
@@ -59,14 +62,15 @@ const session_facts = rsql.Read(.{
 });
 
 const by_source = rsql.Read(.{
-    .sql = "SELECT import_id,session_ref=?3 AS same_session,next_ordinal,sealed_at IS NOT NULL AS sealed FROM history_import WHERE source_system=?1 AND source_id=?2",
-    .Args = struct { system: []const u8, id: []const u8, session: []const u8 },
+    .sql = "SELECT import_id,session_ref=?3 AS same_session,source_version=?4 AND transcript_version=?5 AS same_format,next_ordinal,sealed_at IS NOT NULL AS sealed " ++
+        "FROM history_import WHERE source_system=?1 AND source_id=?2",
+    .Args = struct { system: []const u8, id: []const u8, session: []const u8, version: []const u8, transcript_version: u32 },
     .Row = Bound,
     .cardinality = .optional,
 });
 
 const by_session = rsql.Read(.{
-    .sql = "SELECT import_id,1 AS same_session,next_ordinal,sealed_at IS NOT NULL AS sealed FROM history_import WHERE session_ref=?1",
+    .sql = "SELECT import_id,1 AS same_session,1 AS same_format,next_ordinal,sealed_at IS NOT NULL AS sealed FROM history_import WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = Bound,
     .cardinality = .optional,
@@ -75,6 +79,7 @@ const by_session = rsql.Read(.{
 const Bound = struct {
     import_id: rsql.Positive,
     same_session: bool,
+    same_format: bool,
     next_ordinal: u64,
     sealed: bool,
 
@@ -112,13 +117,14 @@ pub const Begin = struct {
         const input = t.input;
         if (ran == null) {
             r.read(session_facts, .{ .session = input.session }, &t.session);
-            r.read(by_source, .{ .system = input.source.system, .id = input.source.id, .session = input.session }, &t.source_bound);
+            r.read(by_source, .{ .system = input.source.system, .id = input.source.id, .session = input.session, .version = input.source.version, .transcript_version = input.transcript_version }, &t.source_bound);
             r.read(by_session, .{ .session = input.session }, &t.session_bound);
             return .{ .round = .facts };
         }
         const found = t.session orelse return .{ .done = .{ .refused = .session_not_found } };
         if (t.source_bound) |bound| {
             if (!bound.same_session) return .{ .done = .{ .refused = .source_in_other_session } };
+            if (!bound.same_format) return .{ .done = .{ .refused = .source_format_changed } };
             return .{ .done = .{ .begun = bound.begun() } };
         }
         if (t.session_bound != null) return .{ .done = .{ .refused = .session_holds_other_source } };
