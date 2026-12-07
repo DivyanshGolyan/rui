@@ -186,7 +186,7 @@ provider.queue(
 	{ text: "done" },
 );
 const rui = await Rui.connect({ store: { sqlite: { dir: "/tmp/app-test" } }, ...provider.settings });
-const session = await rui.sessions.create({ connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, workspace: "/tmp", tools: ["bash"], permissionMode: "bypass" }, { idempotencyKey: "test" });
+const session = await rui.sessions.create({ connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, workspace: "/tmp", tools: ["bash"], loadedTools: ["bash"], permissionMode: "bypass" }, { idempotencyKey: "test" });
 // ... send a message and follow the feed to the Turn's end, then:
 provider.requests[1]!.input; // the history the second request carried, including the bash output
 ```
