@@ -356,41 +356,75 @@ pub const Store = struct {
             if (read == 0) return error.CorruptStore;
             filled += read;
         }
+        const texts = try allocator.alloc([2]StoredToolText, count);
+        defer allocator.free(texts);
         var text_bytes: usize = 0;
-        for (rows, 0..) |*row, ordinal| {
-            if (row.ordinal != ordinal or row.description_private or row.schema_private) return error.CorruptStore;
+        for (rows, texts, 0..) |*row, *text, ordinal| {
+            if (row.ordinal != ordinal) return error.CorruptStore;
+            text.* = .{ try .of(row, .description), try .of(row, .input_schema) };
             text_bytes += row.name.slice().len + row.remote_name.slice().len + row.server.slice().len;
-            text_bytes += std.math.cast(usize, row.description_length) orelse return error.CorruptStore;
-            text_bytes += std.math.cast(usize, row.schema_length) orelse return error.CorruptStore;
+            for (text) |each| text_bytes += try each.length();
         }
         var saved: SavedHostToolSet = .{
             .records = try allocator.alloc(tool_record.Record, count),
             .digests = &.{},
+            .unavailable = &.{},
             .texts = &.{},
         };
         errdefer saved.deinit(allocator);
         saved.digests = try allocator.alloc([32]u8, count);
+        saved.unavailable = try allocator.alloc(SavedHostToolSet.Unavailable, count);
         saved.texts = try allocator.alloc(u8, text_bytes);
         var used: usize = 0;
-        for (rows, saved.records, saved.digests) |*row, *out, *digest| {
+        for (rows, texts, saved.records, saved.digests, saved.unavailable) |*row, text, *out, *digest, *unavailable| {
             const name = take(saved.texts, &used, row.name.slice().len);
             @memcpy(name, row.name.slice());
             const remote = take(saved.texts, &used, row.remote_name.slice().len);
             @memcpy(remote, row.remote_name.slice());
             const server = take(saved.texts, &used, row.server.slice().len);
             @memcpy(server, row.server.slice());
-            const description = take(saved.texts, &used, @intCast(row.description_length));
-            const schema = take(saved.texts, &used, @intCast(row.schema_length));
-            try self.readHostToolSetText(row.description_id.get(), description);
-            try self.readHostToolSetText(row.schema_id.get(), schema);
-            if (!std.mem.eql(u8, &content_string.digest(description), &row.description_digest) or
-                !std.mem.eql(u8, &content_string.digest(schema), &row.schema_digest)) return error.CorruptStore;
+            const description = take(saved.texts, &used, try text[0].length());
+            const schema = take(saved.texts, &used, try text[1].length());
+            try self.readToolText(text[0], description);
+            try self.readToolText(text[1], schema);
+            unavailable.* = .{ .description = text[0] == .unavailable, .input_schema = text[1] == .unavailable };
             const app = (try tool_set_domain.storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms)) orelse tool_record.AppPolicy{};
             out.* = .{ .name = name, .remote_name = remote, .owner = row.owner, .server = server, .description = description, .input_schema = schema, .app = app };
             digest.* = tool_record.recordDigest(out);
         }
         if (!saved.toolSet().valid()) return error.CorruptStore;
         return saved;
+    }
+
+    /// A tool record's description or input schema: stored, or the stand-in for one a database team
+    /// deleted (#2371). Private text in a tool set is corruption.
+    const StoredToolText = union(enum) {
+        stored: content_domain.Field.Present,
+        unavailable: []const u8,
+
+        fn of(row: *const tool_set_domain.host_tool_records.Row, comptime text: tool_record.Text) error{CorruptStore}!StoredToolText {
+            return switch (try content_domain.Field.of(row, @tagName(text))) {
+                .present => |found| if (found.metadata.private) error.CorruptStore else .{ .stored = found },
+                .unavailable => .{ .unavailable = tool_record.unavailable(row.owner, text) },
+            };
+        }
+
+        fn length(self: StoredToolText) error{CorruptStore}!usize {
+            return switch (self) {
+                .stored => |found| std.math.cast(usize, found.metadata.byte_length) orelse error.CorruptStore,
+                .unavailable => |stand_in| stand_in.len,
+            };
+        }
+    };
+
+    fn readToolText(self: *Store, text: StoredToolText, destination: []u8) !void {
+        switch (text) {
+            .stored => |found| {
+                try self.readHostToolSetText(found.content_id, destination);
+                if (!std.mem.eql(u8, &content_string.digest(destination), &found.metadata.digest)) return error.CorruptStore;
+            },
+            .unavailable => |stand_in| @memcpy(destination, stand_in),
+        }
     }
 
     fn take(texts: []u8, used: *usize, length: usize) []u8 {
@@ -2768,7 +2802,11 @@ comptime {
 pub const SavedHostToolSet = struct {
     records: []tool_record.Record,
     digests: [][32]u8,
+    /// Per record, which texts a database team deleted (#2371); the record holds their stand-ins.
+    unavailable: []Unavailable,
     texts: []u8,
+
+    pub const Unavailable = packed struct { description: bool = false, input_schema: bool = false };
 
     pub fn toolSet(self: *const SavedHostToolSet) tool_record.HostToolSet {
         return .{ .records = self.records, .digests = self.digests };
@@ -2777,6 +2815,7 @@ pub const SavedHostToolSet = struct {
     pub fn deinit(self: *SavedHostToolSet, allocator: std.mem.Allocator) void {
         allocator.free(self.records);
         allocator.free(self.digests);
+        allocator.free(self.unavailable);
         allocator.free(self.texts);
         self.* = undefined;
     }
