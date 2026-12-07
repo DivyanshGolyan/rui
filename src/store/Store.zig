@@ -23,6 +23,7 @@ const retry_policy = @import("../retry_policy.zig");
 const change_ring = @import("../change_ring.zig");
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
+const history_import_domain = @import("domain/history_import.zig");
 const action_control_domain = @import("domain/action_control.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
@@ -1577,6 +1578,26 @@ pub const Store = struct {
 
     fn handActionToServerHeld(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
         return transition.apply(self, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
+    }
+
+    /// Bind a Session that has taken no input to the foreign conversation `source`, or answer
+    /// the import already bound to it; see `history_import.Begin`.
+    pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
+        if (!source.valid() or transcript_version == 0) return error.InvalidHistoryImport;
+        return self.queue().write(beginHistoryImportHeld, .{ self, session, source, transcript_version, faults });
+    }
+
+    fn beginHistoryImportHeld(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
+        return transition.apply(self, history_import_domain.Begin, .{ .session = session, .source = source, .transcript_version = transcript_version }, faults);
+    }
+
+    /// End import `import_id` once `items` items have landed; see `history_import.Seal`.
+    pub fn sealHistoryImport(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
+        return self.queue().write(sealHistoryImportHeld, .{ self, import_id, items, faults });
+    }
+
+    fn sealHistoryImportHeld(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
+        return transition.apply(self, history_import_domain.Seal, .{ .import_id = import_id, .items = items }, faults);
     }
 
     /// The unresolved Actions servers hold after Action `after`, oldest first; see `action_task.readOpen`.
