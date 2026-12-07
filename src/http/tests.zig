@@ -58,6 +58,7 @@ const Harness = struct {
         url: ?[]const u8 = null,
         trust: ?http.Trust = null,
         io: std.Io = std.testing.io,
+        cleartext: http.Cleartext = .h2_prior_knowledge,
     };
 
     fn create(config: Config) !*Harness {
@@ -74,6 +75,7 @@ const Harness = struct {
             .connect_timeout_ns = config.connect_timeout_ns,
             .liveness = config.liveness,
             .trust = config.trust orelse if (config.peer.tls == .none) .system else .{ .ca_file = self.peer.caPath() },
+            .cleartext = config.cleartext,
         });
         errdefer self.client.deinit();
         self.endpoint = try self.client.addEndpoint(config.url orelse self.peer.url());
@@ -883,6 +885,44 @@ test "EXR-124 a cleartext peer that answers the h2c preface in HTTP/1 is rediall
         }
         try std.testing.expectEqual(row.connections, harness.peer.seen.connections);
     }
+}
+
+test "a cleartext-HTTP/1.1 client speaks HTTP/1.1 from the first connection" {
+    const keep_alive = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const harness = try Harness.create(.{ .peer = .{ .tls = .none, .http1_reply = keep_alive }, .cleartext = .http1 });
+    defer harness.destroy();
+    for (0..2) |_| {
+        var stream: http.Stream = .idle;
+        var sink: [8]u8 = undefined;
+        try harness.launch(&stream, bytesRequest(harness.endpoint, "1", &sink));
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+        try std.testing.expect(stream.requestSent());
+        try std.testing.expectEqualStrings("ok", sink[0..@intCast(stream.responseLength())]);
+        stream.deinit();
+    }
+    try std.testing.expectEqual(@as(u32, 1), harness.peer.seen.connections);
+}
+
+test "take drops a buffer sink's read bytes, so later bytes land at its start" {
+    const harness = try Harness.create(.{});
+    defer harness.destroy();
+    var stream: http.Stream = .idle;
+    var sink: [8]u8 = undefined;
+    try harness.client.prepare(&stream, bytesRequest(harness.endpoint, "", &sink));
+    defer {
+        harness.client.cancel(&stream);
+        stream.deinit();
+    }
+    try std.testing.expect(!stream.requestSent());
+    const record = http.test_access.recordOf(&stream);
+    @memcpy(sink[0..6], "abcdef");
+    record.sink_written = 6;
+    harness.client.take(&stream, 4);
+    try std.testing.expectEqual(@as(u64, 2), stream.responseLength());
+    try std.testing.expectEqualStrings("ef", sink[0..2]);
+    harness.client.take(&stream, 2);
+    try std.testing.expectEqual(@as(u64, 0), stream.responseLength());
 }
 
 test "a refused connection fails its streams as never sent" {
