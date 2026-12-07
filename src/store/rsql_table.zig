@@ -3,7 +3,7 @@
 //! its signature and `inputs` match, so a stale line costs compile time, never a different render.
 const rsql = @import("rsql.zig");
 
-pub const inputs = "514088f7df43ebd80f719aaa8ad136ce";
+pub const inputs = "0bf11c03bcd406e250ea58d08143c035";
 
 pub const entries = struct {
     pub const @"INSERT INTO action_control_command(command_key,action_id,selected_action_id,selection,selection_position) VALUES(?1,?2,?3,?4,?5)": rsql.TableEntry = .{ .variants = &.{.{ .signature = "w0:.....", .sqlite = "INSERT INTO action_control_command(command_key,action_id,selected_action_id,selection,selection_position) VALUES(?1,?2,?3,?4,?5)" }}, .mysql = .{ .parts = &.{ "INSERT INTO action_control_command(command_key,action_id,selected_action_id,selection,selection_position) VALUES(", ",", ",", ",", ",", ")" }, .slots = &.{ .{ .argument = 0 }, .{ .argument = 1 }, .{ .argument = 2 }, .{ .argument = 3 }, .{ .argument = 4 } } }, .facts = .{ .uses_now = false, .shape = .insert_row, .single_row = false, .bound = &.{ .{ .arg = 1, .table = "action_control_command", .column = "command_key" }, .{ .arg = 2, .table = "action_control_command", .column = "action_id" }, .{ .arg = 3, .table = "action_control_command", .column = "selected_action_id" }, .{ .arg = 4, .table = "action_control_command", .column = "selection" }, .{ .arg = 5, .table = "action_control_command", .column = "selection_position" } } } };
@@ -1087,6 +1087,7 @@ pub const fixtures = struct {
     pub const @"SELECT count(*) FROM content WHERE content_id IN (9000004,9000005,9000006)": rsql.Template = .{ .parts = &.{"SELECT count(*) FROM content WHERE content_id IN (9000004,9000005,9000006)"}, .slots = &.{} };
     pub const @"SELECT count(*) FROM content WHERE content_id NOT IN (SELECT description_content_id FROM tool_record) AND content_id NOT IN (SELECT input_schema_content_id FROM tool_record)": rsql.Template = .{ .parts = &.{"SELECT count(*) FROM content WHERE content_id NOT IN (SELECT description_content_id FROM tool_record) AND content_id NOT IN (SELECT input_schema_content_id FROM tool_record)"}, .slots = &.{} };
     pub const @"SELECT count(*) FROM content WHERE content_id=9000003": rsql.Template = .{ .parts = &.{"SELECT count(*) FROM content WHERE content_id=9000003"}, .slots = &.{} };
+    pub const @"SELECT count(*) FROM content WHERE content_id=?1": rsql.Template = .{ .parts = &.{ "SELECT count(*) FROM content WHERE content_id=", "" }, .slots = &.{.{ .argument = 0 }} };
     pub const @"SELECT count(*) FROM content WHERE content_id=?1 AND form=1": rsql.Template = .{ .parts = &.{ "SELECT count(*) FROM content WHERE content_id=", " AND form=1" }, .slots = &.{.{ .argument = 0 }} };
     pub const @"SELECT count(*) FROM content WHERE digest=?1": rsql.Template = .{ .parts = &.{ "SELECT count(*) FROM content WHERE digest=", "" }, .slots = &.{.{ .argument = 0 }} };
     pub const @"SELECT count(*) FROM content WHERE digest=?1 AND byte_length=?2": rsql.Template = .{ .parts = &.{ "SELECT count(*) FROM content WHERE digest=", " AND byte_length=", "" }, .slots = &.{ .{ .argument = 0 }, .{ .argument = 1 } } };
@@ -1376,6 +1377,7 @@ pub const fixtures = struct {
     pub const @"SELECT max(action_id)-1 FROM action_operation": rsql.Template = .{ .parts = &.{"SELECT max(action_id)-1 FROM action_operation"}, .slots = &.{} };
     pub const @"SELECT max(admission_id) FROM message_admission": rsql.Template = .{ .parts = &.{"SELECT max(admission_id) FROM message_admission"}, .slots = &.{} };
     pub const @"SELECT max(approval_position) FROM action_operation WHERE session_ref=?1": rsql.Template = .{ .parts = &.{ "SELECT max(approval_position) FROM action_operation WHERE session_ref=", "" }, .slots = &.{.{ .argument = 0 }} };
+    pub const @"SELECT max(content_id) FROM content": rsql.Template = .{ .parts = &.{"SELECT max(content_id) FROM content"}, .slots = &.{} };
     pub const @"SELECT max(created_at) FROM session": rsql.Template = .{ .parts = &.{"SELECT max(created_at) FROM session"}, .slots = &.{} };
     pub const @"SELECT max(member_count) FROM tool_set": rsql.Template = .{ .parts = &.{"SELECT max(member_count) FROM tool_set"}, .slots = &.{} };
     pub const @"SELECT max(operation_id) FROM model_output_item": rsql.Template = .{ .parts = &.{"SELECT max(operation_id) FROM model_output_item"}, .slots = &.{} };
