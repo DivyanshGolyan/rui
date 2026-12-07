@@ -422,6 +422,13 @@ pub const SubmitMessage = struct {
                 return .{ .round = .replay };
             },
         }
+        if (t.input.import_step) |own| {
+            // An import item is judged against the import's count each time it is sent, so its
+            // refusal is not saved under its key: the same item lands once it is next.
+            const importing = if (t.target) |target| target.importing else false;
+            if (command.configuration != null or !history_import_domain.Step.admits(own, command.key.slice(), importing, t.import_next.fits))
+                return t.done(t.rejectedReply(.session_importing, false));
+        }
         if (command.configuration != null) return t.decideCreation(r);
         const session = command.session.slice();
         const target = t.target;

@@ -245,11 +245,19 @@ fn userItemsLandInOrderOnce(case: *store_testing.Case) !void {
     try std.testing.expectEqual(protocol.MessageRejection.session_importing, storage.appendImportedMessage(&miskeyed, second, .{}).rejected.code);
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
 
+    // A refused item lands once it is next: its refusal was not saved under its key.
+    var next = try importedMessage(&tmp, "import-user-1", second.key(&key), session.slice(), "next");
+    defer next.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&next, second, .{}) == .accepted);
+    try std.testing.expect(storage.appendImportedMessage(&gap, third, .{}) == .accepted);
+    try std.testing.expectEqual(@as(u64, 3), try landedCount(&storage, session.slice()));
+
     // Once sealed, the import takes no more items.
-    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(import.import_id, 1, .{}));
-    var late = try importedMessage(&tmp, "import-user-1", second.key(&key), session.slice(), "late");
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(import.import_id, 3, .{}));
+    const fourth: history_import.Step = .{ .import_id = import.import_id, .ordinal = 3 };
+    var late = try importedMessage(&tmp, "import-user-3", fourth.key(&key), session.slice(), "late");
     defer late.removeTemporaryContent(std.testing.io) catch unreachable;
-    try std.testing.expectEqual(protocol.MessageRejection.session_importing, storage.appendImportedMessage(&late, second, .{}).rejected.code);
+    try std.testing.expectEqual(protocol.MessageRejection.session_importing, storage.appendImportedMessage(&late, fourth, .{}).rejected.code);
     try std.testing.expect(!storage.isFenced());
 }
 
