@@ -3129,7 +3129,8 @@ export interface components {
                     ordinal: components["schemas"]["Decimal"];
                     key: string;
                     published_at: components["schemas"]["Decimal"];
-                    text: string;
+                    content: components["schemas"]["AvailableContent"];
+                    text: string | null;
                 }[];
                 next: components["schemas"]["Decimal"];
                 more: boolean;
@@ -3158,7 +3159,8 @@ export interface components {
                     ordinal: components["schemas"]["Decimal"];
                     key: string;
                     published_at: components["schemas"]["Decimal"];
-                    text: string;
+                    content: components["schemas"]["AvailableContent"];
+                    text: string | null;
                 }[];
                 next: components["schemas"]["Decimal"];
                 more: boolean;
@@ -3174,7 +3176,7 @@ export interface components {
             final: {
                 position: components["schemas"]["Decimal"];
                 code: string;
-                content: components["schemas"]["ContentValue"];
+                content: components["schemas"]["AvailableContent"];
                 window: null;
             };
             values: {
@@ -3182,7 +3184,8 @@ export interface components {
                     ordinal: components["schemas"]["Decimal"];
                     key: string;
                     published_at: components["schemas"]["Decimal"];
-                    text: string;
+                    content: components["schemas"]["AvailableContent"];
+                    text: string | null;
                 }[];
                 next: components["schemas"]["Decimal"];
                 more: boolean;
