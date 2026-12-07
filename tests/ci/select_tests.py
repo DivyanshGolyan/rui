@@ -52,6 +52,8 @@ MODULES = {
     "openapi.json": "openapi.json", "rejections.ts": "clients/ts/src/rejections.ts",
     "host-environment.ts": "clients/ts/src/host-environment.ts", "turn-endings.ts": "clients/ts/src/turn-endings.ts",
     "transport_environment": "src/tls_client/environment.zig",
+    # The wire identity is the hash of openapi.json (build/product.zig addWireIdentity).
+    "wire_identity": "openapi.json",
 }
 PACKAGES = {"std", "builtin", "vaxis", "terminal_width", "terminal_unicode", "h2_c", "openssl_c", "posix",
             "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition"}
@@ -653,7 +655,7 @@ CI_CODE_INPUTS = ("tests/ci/*", ".github/*")
 POLICY_SELF_CHECKS = (
     ("test_selection.FullCheckPartitionTest",
      ("tests/ci/*", "build.zig", "tests/integration/check.sh", "tests/integration/host_process.py",
-      "tests/integration/live_engines.py", "tests/integration/requirements.txt", "src/wire_version.zig")),
+      "tests/integration/live_engines.py", "tests/integration/requirements.txt", "openapi.json")),
     ("test_admission", ("tests/ci/*", ".github/*", "build.zig")),
     ("test_release_publication", ("tests/ci/*",)),
     ("test_build_artifact", ("tests/ci/*",)),

@@ -4530,7 +4530,7 @@ const MutationWitness = server_replies.MutationWitness;
 
 test "mutation decoder preserves base bytes and the entire command domain" {
     var version_probe = MutationWitness.Hash.init(.{});
-    try std.testing.expectError(error.TestUnexpectedResult, MutationWitness.hashResponse(&version_probe, "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"configuration_reply\"}"));
+    try std.testing.expectError(error.TestUnexpectedResult, MutationWitness.hashResponse(&version_probe, "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"configuration_reply\"}"));
     try MutationWitness.hashResponse(&version_probe, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"configuration_reply\"}");
     var frozen_probe = MutationWitness.Hash.init(.{});
     frozen_probe.update("{\"version\":\"" ++ MutationWitness.frozen_wire_version ++ "\",\"type\":\"configuration_reply\"}");
