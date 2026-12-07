@@ -31,11 +31,24 @@ pub const Waker = struct {
 /// under its line's token, and only while that line is open. One cell per line slot; zero is free.
 pub const OpenLines = struct {
     cells: []std.atomic.Value(u64),
+    /// Moves after each close clears its cell, so a reader that saw a count before sweeping the
+    /// closed lines' claims sweeps again for any line that closed since.
+    closes: std.atomic.Value(u64) = .init(0),
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize) !OpenLines {
         const cells = try allocator.alloc(std.atomic.Value(u64), capacity);
         @memset(cells, .init(0));
         return .{ .cells = cells };
+    }
+
+    /// The Store's view: which of this Host's claimant lines are still open.
+    pub fn openLine(self: *const OpenLines) store.AppCallOpenLine {
+        return .{ .context = self, .contains = containsContext };
+    }
+
+    fn containsContext(context: *const anyopaque, token: u64) bool {
+        const self: *const OpenLines = @ptrCast(@alignCast(context));
+        return self.contains(token);
     }
 
     pub fn deinit(self: *OpenLines, allocator: std.mem.Allocator) void {
@@ -65,6 +78,7 @@ pub const Pool = struct {
     view: ?*change_ring.Ring.View = null,
     /// Shared with request workers; sized to `capacity`.
     open_lines: ?*OpenLines = null,
+    closes_seen: u64 = 0,
 
     pub fn attach(self: *Pool, pipe: std.posix.fd_t, capacity: usize, open_lines: ?*OpenLines) void {
         if (open_lines) |lines| std.debug.assert(lines.cells.len == capacity);
@@ -130,6 +144,14 @@ pub const Pool = struct {
             .background => self.capacity / 4,
         };
         return self.count + reserve < self.capacity;
+    }
+
+    /// True once after lines closed since the last call, so the owner wakes the sweep of their claims.
+    pub fn takeCloses(self: *Pool) bool {
+        const lines = self.open_lines orelse return false;
+        const closes = lines.closes.load(.acquire);
+        defer self.closes_seen = closes;
+        return closes != self.closes_seen;
     }
 
     pub fn capture(self: *Pool, ring: *const change_ring.Ring) void {
@@ -221,7 +243,10 @@ pub const Pool = struct {
 
     fn close(self: *Pool, maybe: *?Slot) void {
         const slot = maybe.* orelse return;
-        if (self.open_lines) |lines| lines.cells[(@intFromPtr(maybe) - @intFromPtr(self.slots.ptr)) / @sizeOf(?Slot)].store(0, .release);
+        if (self.open_lines) |lines| {
+            lines.cells[(@intFromPtr(maybe) - @intFromPtr(self.slots.ptr)) / @sizeOf(?Slot)].store(0, .release);
+            _ = lines.closes.fetchAdd(1, .release);
+        }
         _ = std.c.close(slot.fd);
         self.allocator.?.destroy(slot.line);
         maybe.* = null;

@@ -776,6 +776,7 @@ const Intake = struct {
             }
             self.retireExchanges();
             self.lines.reap(nowNs(self.facts.io) / std.time.ns_per_ms);
+            if (self.lines.takeCloses()) self.lifecycle.wakeDispatch();
             if (!listener_open.* and self.exchanges.items.len == 0 and self.lines.count == 0) return failure orelse error.EffectAwareShutdown;
             if (!listener_open.* or self.polls.items[0].revents == 0) continue;
             for (0..16) |_| {
@@ -1240,6 +1241,7 @@ fn serveOpened(
         .environments = environments,
         .allowance_diagnostic = &allowance_diagnostic,
         .github_environment = github_environment,
+        .open_lines = &open_lines,
     };
     const execution_settings: server_execution.Settings = .{
         .bash_path = bash_path,

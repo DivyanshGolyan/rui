@@ -2291,14 +2291,20 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
             const gone: app_call_domain.Claimant = .{ .instance = 6, .line = 1 };
             const handles = [_][32]u8{ live.handle(1), neighbour.handle(1), gone.handle(1), neighbour.handle(2) };
             for (calls, handles) |call, handle| try std.testing.expectEqual(call.action_id, (try storage.claimAppCall(call.root, &.{askDigest()}, &handle, now, .{})).?.binding.action_id);
-            // The line closes: only its own claim ends.
-            try std.testing.expect(try storage.cutOffAppCall(live.lineRange()));
-            try std.testing.expect(!try storage.cutOffAppCall(live.lineRange()));
+            // Line 1 closes while line 2 stays open: only line 1's claim ends, and no other instance's.
+            storage.instance[0..4].* = .{ 0, 0, 0, 7 };
+            const OnlyLineTwo = struct {
+                fn contains(_: *const anyopaque, line: u64) bool {
+                    return line == 2;
+                }
+            };
+            const open: app_call_domain.OpenLine = .{ .context = &storage, .contains = OnlyLineTwo.contains };
+            try std.testing.expect(try storage.cutOffAppCall(open));
+            try std.testing.expect(!try storage.cutOffAppCall(open));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{calls[0].action_id}));
             try resolutionText(&storage, calls[0].action_id, app_call_domain.cut_off_text);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, claimed_text, .{ calls[1].action_id, @as([]const u8, &handles[1]) }));
             // A Host start ends the earlier instance's claim and spares this instance's lines.
-            storage.instance[0..4].* = .{ 0, 0, 0, 7 };
             try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
             try resolutionText(&storage, calls[2].action_id, tool_record.Runner.app.indeterminateText());

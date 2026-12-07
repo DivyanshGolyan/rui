@@ -1851,13 +1851,14 @@ pub const Store = struct {
         return .{ .instance = app_call_domain.instanceNumber(self.instance), .line = line };
     }
 
-    /// Ends one call a closed claimant line held (handles in `line`); false once none is left.
-    pub fn cutOffAppCall(self: *Store, line: app_call_domain.Range) !bool {
-        return self.queue().write(cutOffAppCallHeld, .{ self, line });
+    /// Ends one call held by a line of this Host instance that `open` no longer names; false once none is left.
+    pub fn cutOffAppCall(self: *Store, open: app_call_domain.OpenLine) !bool {
+        return self.queue().write(cutOffAppCallHeld, .{ self, open });
     }
 
-    fn cutOffAppCallHeld(self: *Store, line: app_call_domain.Range) !bool {
-        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .line = line } }, .{});
+    fn cutOffAppCallHeld(self: *Store, open: app_call_domain.OpenLine) !bool {
+        const instance = app_call_domain.Claimant.instanceRange(app_call_domain.instanceNumber(self.instance));
+        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } }, .{});
     }
 
     fn recoverOneUncertainActionHeld(self: *Store, active: ActiveOperationFilter) !bool {

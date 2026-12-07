@@ -423,7 +423,7 @@ pub const Replies = struct {
             return Replies.refuseRead(self, fd, "app call claim", err);
         const call = claimed orelse return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_claim_reply), renderAppCallClaim, .{@as(?protocol.ClaimedAppCall, null)});
         if (!lines.contains(command.line)) {
-            while (self.store.cutOffAppCall(claimant.lineRange()) catch |err| return Replies.refuseRead(self, fd, "app call cut-off", err)) {}
+            while (self.store.cutOffAppCall(lines.openLine()) catch |err| return Replies.refuseRead(self, fd, "app call cut-off", err)) {}
             self.lifecycle.wakeDispatch();
             return refuse(fd, 409, .invocation_error, "line_closed");
         }
