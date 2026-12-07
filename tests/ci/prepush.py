@@ -571,7 +571,9 @@ def receipt_covers(receipt, pushes):
     return bool(ran) and all(result.get("exit") == 0 for result in ran)
 
 
-def run(planned, mode, base, red=None):
+def run(planned, mode, base, red=None, reusable=True):
+    """reusable=False (a merge-scoped run) writes a receipt that covers no later push, since it judged only the
+    merge's own paths."""
     before = clean_tree()
     results = []
     for name, command in planned:
@@ -582,10 +584,10 @@ def run(planned, mode, base, red=None):
         print(f"== {name}: {' '.join(command)}", flush=True)
         code = subprocess.run(command, cwd=ROOT).returncode
         results.append({"name": name, "command": command, "exit": code})
-    tree = before if clean_tree() == before else None
+    tree = before if clean_tree() == before and reusable else None
     path = receipt_path()
     path.write_text(json.dumps({"tree": tree, "base": base, "mode": mode, "scope": "local-feedback", "red": red, "results": results}, indent=2) + "\n")
-    if tree is None:
+    if tree is None and reusable:
         print(f"The working tree differs from HEAD, so {path} matches no push.")
     return results
 
@@ -718,7 +720,7 @@ def main():
             for name, command in planned]}, indent=2))
         raise SystemExit(0)
     print("Local feedback only. Hosted acceptance is not evaluated.", flush=True)
-    results = run(planned, mode, base, red)
+    results = run(planned, mode, base, red, reusable=merged is None)
     failed = [result["name"] for result in results if result.get("exit")]
     print(json.dumps({"failed": failed, "skipped": [result["name"] for result in results if "skipped" in result]}))
     raise SystemExit(1 if failed else 0)
