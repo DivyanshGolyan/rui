@@ -56,16 +56,20 @@ pub const Handed = struct {
 };
 
 pub const Tasks = struct {
-    held: std.ArrayList(Held) = .empty,
+    /// Each entry has its own allocation: a running request borrows its task id.
+    held: std.ArrayList(*Held) = .empty,
     loaded: bool = false,
 
     pub fn any(self: *const Tasks) bool {
         return self.held.items.len != 0;
     }
 
-    /// A call the server just took as a task; the Store already holds its handle.
+    /// A call the server just took as a task; the Store already holds its handle, so an
+    /// entry this list cannot keep is read back from the Store on the next pass.
     pub fn adopt(self: *Tasks, results: tool_result.Results, handed: Handed) void {
-        self.push(results, handed, .poll) catch return;
+        self.push(results, handed, .poll) catch {
+            self.loaded = false;
+        };
     }
 
     /// A call already settled after its task started: send one best-effort `tasks/cancel`.
@@ -87,7 +91,7 @@ pub const Tasks = struct {
         try entry.server.set(handed.server);
         try entry.task_id.set(handed.task.id);
         entry.due_ms = if (want == .cancel) 0 else server_settings.nowMs(results.io) +| entry.delay_ms;
-        try self.held.append(results.allocator, entry);
+        try self.add(results.allocator, entry);
     }
 
     /// Every task the Store still records, read once when the Host starts. Each is polled at once.
@@ -110,11 +114,18 @@ pub const Tasks = struct {
                 };
                 try entry.server.set(found.server.slice());
                 try entry.task_id.set(found.task_id.slice());
-                try self.held.append(results.allocator, entry);
+                try self.add(results.allocator, entry);
                 after = found.binding.action_id;
             }
             if (count < page.len) return;
         }
+    }
+
+    fn add(self: *Tasks, allocator: std.mem.Allocator, entry: Held) !void {
+        const owned = try allocator.create(Held);
+        errdefer allocator.destroy(owned);
+        owned.* = entry;
+        try self.held.append(allocator, owned);
     }
 
     fn holds(self: *const Tasks, action_id: u64) bool {
@@ -134,7 +145,7 @@ pub const Tasks = struct {
         var index = self.held.items.len;
         while (index > 0) {
             index -= 1;
-            const entry = &self.held.items[index];
+            const entry = self.held.items[index];
             const now = server_settings.nowMs(results.io);
             const next = if (entry.running) |running| step(entry, running, parts, results, now) else if (now >= entry.due_ms) begin(entry, parts, results, servers, now) else continue;
             if (next == .wait) continue;
@@ -144,16 +155,19 @@ pub const Tasks = struct {
                 running.deinit();
                 results.allocator.destroy(running);
             }
-            _ = self.held.swapRemove(index);
+            results.allocator.destroy(self.held.swapRemove(index));
         }
         return progress;
     }
 
     pub fn shutdown(self: *Tasks, results: tool_result.Results) void {
-        for (self.held.items) |entry| if (entry.running) |running| {
-            running.deinit();
-            results.allocator.destroy(running);
-        };
+        for (self.held.items) |entry| {
+            if (entry.running) |running| {
+                running.deinit();
+                results.allocator.destroy(running);
+            }
+            results.allocator.destroy(entry);
+        }
         self.held.deinit(results.allocator);
         self.* = .{};
     }
@@ -307,4 +321,25 @@ test "a task's time to live passes only when it has one and it has run out" {
     try std.testing.expect(!expired(100, 5_000, 104_999));
     try std.testing.expect(expired(100, 5_000, 105_000));
     try std.testing.expect(expired(std.math.maxInt(u64), 1, std.math.maxInt(u64)));
+}
+
+test "a held task keeps its address while other tasks join and leave" {
+    const allocator = std.testing.allocator;
+    const results: tool_result.Results = .{ .allocator = allocator, .io = std.testing.io, .retention = undefined };
+    var tasks: Tasks = .{};
+    defer tasks.shutdown(results);
+    var ids: [40][8]u8 = undefined;
+    for (&ids, 0..) |*id, index| {
+        const text_id = try std.fmt.bufPrint(id, "t-{d}", .{index});
+        tasks.adopt(results, .{ .binding = .{ .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .server = "docs", .task = .{ .id = text_id, .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    }
+    const first = tasks.held.items[0];
+    const borrowed = first.task_id.slice();
+    // Removal moves the last pointer into the hole; the entries themselves stay put.
+    allocator.destroy(tasks.held.swapRemove(1));
+    for (0..20) |index| tasks.adopt(results, .{ .binding = .{ .action_id = 100 + index, .parent_operation_id = 1, .turn_id = 1 }, .server = "docs", .task = .{ .id = "late", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    try std.testing.expectEqual(first, tasks.held.items[0]);
+    try std.testing.expectEqual(borrowed.ptr, first.task_id.slice().ptr);
+    try std.testing.expectEqualStrings("t-0", borrowed);
+    try std.testing.expectEqual(@as(usize, 59), tasks.held.items.len);
 }
