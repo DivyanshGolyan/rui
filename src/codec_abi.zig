@@ -73,11 +73,29 @@ pub const Dialect = enum(u8) { openai_responses, anthropic_messages };
 /// one this codec's provider sends, so the importer drops it and frames the item again.
 pub const FrameError = std.Io.Writer.Error || error{ ForeignReasoning, OutOfMemory };
 
-/// Maps a bag's parse failure: running out of memory stays itself, anything else means the bag
-/// is not this codec's.
-pub fn foreignBag(err: anyerror) FrameError {
-    return if (err == error.OutOfMemory) error.OutOfMemory else error.ForeignReasoning;
-}
+/// A reasoning bag read for framing: its members, and its `type`. Writing `value` back with
+/// `std.json.Stringify` keeps it on one line, so a bag can never split an event.
+pub const Bag = struct {
+    value: std.json.Value,
+    type: []const u8,
+
+    pub fn read(arena: std.mem.Allocator, bytes: []const u8) FrameError!Bag {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.ForeignReasoning;
+        if (value != .object) return error.ForeignReasoning;
+        return .{ .value = value, .type = try member(value, "type") orelse return error.ForeignReasoning };
+    }
+
+    /// The string member `name`, or null when it is absent.
+    pub fn text(bag: Bag, name: []const u8) FrameError!?[]const u8 {
+        return member(bag.value, name);
+    }
+
+    fn member(value: std.json.Value, name: []const u8) FrameError!?[]const u8 {
+        const found = value.object.get(name) orelse return null;
+        return if (found == .string) found.string else error.ForeignReasoning;
+    }
+};
 
 pub const Item = union(ItemKind) {
     settings: Settings,

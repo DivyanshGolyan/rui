@@ -146,7 +146,13 @@ test "an imported item keeps its reasoning only for the provider and model that 
         .{ .codec = .@"openai-responses/1", .dialect = "openai_responses", .model = "model-b", .bag = responses_bag, .dropped = 1 },
         .{ .codec = .@"openai-responses/1", .dialect = "anthropic_messages", .model = "model-a", .bag = responses_bag, .dropped = 1 },
         .{ .codec = .@"anthropic-messages/1", .dialect = "openai_responses", .model = "model-a", .bag = responses_bag, .dropped = 1 },
+        // A bag laid out over lines is still the provider's own and stays.
+        .{ .codec = .@"openai-responses/1", .dialect = "openai_responses", .model = "model-a", .bag = "{\"type\":\"reasoning\",\n\n\"id\":\"rs_1\",\r\n\"summary\":[],\"encrypted_content\":\"opaque\"}", .dropped = 0 },
+        .{ .codec = .@"anthropic-messages/1", .dialect = "anthropic_messages", .model = "model-a", .bag = "{\"type\":\"thinking\",\n\n\"thinking\":\"plan\",\r\n\"signature\":\"sig\"}", .dropped = 0 },
+        .{ .codec = .@"anthropic-messages/1", .dialect = "anthropic_messages", .model = "model-a", .bag = "{\"type\":\"redacted_thinking\",\n\n\"data\":\"sealed\"}", .dropped = 0 },
         // Bags the Session's codec does not know are dropped even from the same model.
+        .{ .codec = .@"openai-responses/1", .dialect = "openai_responses", .model = "model-a", .bag = "{\"type\":\"reasoning\",\"type\":\"reasoning\"}", .dropped = 1 },
+        .{ .codec = .@"anthropic-messages/1", .dialect = "anthropic_messages", .model = "model-a", .bag = "{\"type\":\"thinking\",\"thinking\":\"t\",\"signature\":7}", .dropped = 1 },
         .{ .codec = .@"openai-responses/1", .dialect = "openai_responses", .model = "model-a", .bag = "{\"type\":\"message\",\"id\":\"m\"}", .dropped = 1 },
         .{ .codec = .@"openai-responses/1", .dialect = "openai_responses", .model = "model-a", .bag = "not json", .dropped = 1 },
         .{ .codec = .@"anthropic-messages/1", .dialect = "anthropic_messages", .model = "model-a", .bag = "{\"type\":\"thinking\",\"thinking\":\"no signature\"}", .dropped = 1 },

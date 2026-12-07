@@ -1513,14 +1513,13 @@ pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []co
                 try blockDeltaFrame(writer, index, "text_delta", "text", text);
             },
             .reasoning => |bag| {
-                const Bag = struct { type: []const u8, thinking: ?[]const u8 = null, signature: ?[]const u8 = null };
-                const parsed = std.json.parseFromSliceLeaky(Bag, arena, bag, .{ .ignore_unknown_fields = true }) catch |err| return codec_abi.foreignBag(err);
-                if (std.mem.eql(u8, parsed.type, "redacted_thinking")) {
-                    try writer.writeAll(bag);
+                const read: codec_abi.Bag = try .read(arena, bag);
+                if (std.mem.eql(u8, read.type, "redacted_thinking")) {
+                    try std.json.Stringify.value(read.value, .{}, writer);
                     try writer.writeAll("}\n\n");
-                } else if (std.mem.eql(u8, parsed.type, "thinking")) {
-                    const thinking = parsed.thinking orelse return error.ForeignReasoning;
-                    const signature = parsed.signature orelse return error.ForeignReasoning;
+                } else if (std.mem.eql(u8, read.type, "thinking")) {
+                    const thinking = try read.text("thinking") orelse return error.ForeignReasoning;
+                    const signature = try read.text("signature") orelse return error.ForeignReasoning;
                     try writer.writeAll("{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n");
                     if (thinking.len != 0) try blockDeltaFrame(writer, index, "thinking_delta", "thinking", thinking);
                     try blockDeltaFrame(writer, index, "signature_delta", "signature", signature);

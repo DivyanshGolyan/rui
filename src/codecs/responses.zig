@@ -2569,10 +2569,9 @@ pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []co
                 try writer.writeAll("}]}");
             },
             .reasoning => |bag| {
-                const Bag = struct { type: []const u8 };
-                const parsed = std.json.parseFromSliceLeaky(Bag, arena, bag, .{ .ignore_unknown_fields = true }) catch |err| return codec_abi.foreignBag(err);
-                if (!std.mem.eql(u8, parsed.type, "reasoning")) return error.ForeignReasoning;
-                try writer.writeAll(bag);
+                const read: codec_abi.Bag = try .read(arena, bag);
+                if (!std.mem.eql(u8, read.type, "reasoning")) return error.ForeignReasoning;
+                try std.json.Stringify.value(read.value, .{}, writer);
             },
             .call => |call| {
                 try writer.print("{{\"type\":\"function_call\",\"id\":\"imported-{d}\",\"status\":\"completed\",\"call_id\":", .{index});
