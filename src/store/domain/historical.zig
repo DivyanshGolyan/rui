@@ -21,12 +21,14 @@ const historical_domain = @This();
 const operation_effort = @import("operation_effort.zig");
 const action_read_domain = @import("action_read.zig");
 const content_domain = @import("content.zig");
+const configuration_domain = @import("configuration.zig");
 const content_parts = @import("content_parts.zig");
 const input_parts = @import("../../input_parts.zig");
 const Mapped = @import("../../os/pages.zig").Mapped;
 const model_settlement_domain = @import("model_settlement.zig");
 const skills_domain = @import("skills.zig");
 const history_floor_domain = @import("history_floor.zig");
+const turn_policy = @import("../../turn_policy.zig");
 const reads_domain = @import("reads.zig");
 const sourced_input = @import("sourced_input.zig");
 const rsql = @import("../rsql.zig");
@@ -106,7 +108,14 @@ pub const HistoricalSettings = struct {
     session_affinity: [16]u8,
     baseline_instructions: HistoricalContent,
     output_schema: ?HistoricalContent,
+    /// Set when the Host writes this Session's compactions (#1650); a compaction Operation then asks for a summary.
+    compaction_instructions: ?HistoricalContent = null,
     tool_count: u64,
+
+    /// What the response to this Operation decodes as.
+    pub fn decodedAs(settings: *const HistoricalSettings) ModelOperationKind {
+        return turn_policy.decodedAs(settings.operation, settings.compaction_instructions != null);
+    }
 };
 
 pub const HistoricalTool = struct {
@@ -787,10 +796,12 @@ const historical_settings = rsql.Read(.{
         "(SELECT first.reasoning_effort FROM model_operation first JOIN session_revision first_revision ON first_revision.session_ref=first.session_ref AND first_revision.revision=first.settings_revision " ++
         "WHERE first.session_ref=o.session_ref AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_revision"), replay_wire.revisionSide("r")) ++ " ORDER BY first.admission_position LIMIT 1) AS starting_effort," ++ skills_domain.sourcesConsistentSql("o.session_ref", "catalog_required.position<o.admission_position") ++ " AS catalogs_consistent," ++
         content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
-        content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ " " ++
+        content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
+        content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++ " " ++
         "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
         "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
-        content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++ "WHERE o.operation_id=?1",
+        content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
+        content_domain.Field.join("summary_instructions", configuration_domain.compactionInstructionsSql("o.session_ref", "o.settings_revision")) ++ "WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct {
         model: *Bounded(model_capability.max_model_bytes),
@@ -822,6 +833,11 @@ const historical_settings = rsql.Read(.{
         output_schema_digest: ?[32]u8,
         output_schema_private: ?bool,
         output_schema_form: ?u8,
+        summary_instructions_ref: ?rsql.Positive,
+        summary_instructions_length: ?u64,
+        summary_instructions_digest: ?[32]u8,
+        summary_instructions_private: ?bool,
+        summary_instructions_form: ?u8,
     },
     .cardinality = .each,
 });
@@ -961,6 +977,11 @@ pub const SettingsRead = struct {
         out.output_schema = if (try content_domain.Field.maybe(row, "output_schema")) |field| switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
             .unavailable => null,
+        } else null;
+        // Deleted instructions still make the Host the writer: the summary request then carries no text.
+        out.compaction_instructions = if (try content_domain.Field.maybe(row, "summary_instructions")) |field| switch (field) {
+            .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
+            .unavailable => HistoricalContent.unavailable(view, ""),
         } else null;
         out.store = read.selector.*;
         out.parent = row.parent_ref;
@@ -1376,14 +1397,23 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     }
     if (ordinary.source_action) |source| {
         if (source.ordinal() == null) {
-            const final = try action_read_domain.readResolution(a, &source.session, source.id);
+            const saved = try action_read_domain.readResolution(a, &source.session, source.id);
+            // The entry holds the Resolution's own content row, so a database team's deletion (#2371) leaves both unavailable.
+            const final = try saved.value() orelse {
+                const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
+                if (ordinary.input != null or reference.stand_in == null) return error.CorruptStore;
+                return ordinary;
+            };
             if (ordinary.input) |input| {
-                if (!std.meta.eql(input.value, final.value)) return error.CorruptStore;
+                if (!std.meta.eql(input.value, final)) return error.CorruptStore;
             } else {
                 const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
-                if (final.value.reference != .bytes or reference.content_id != final.location.content_id or
-                    reference.length != final.location.reference.length or
-                    !std.mem.eql(u8, &reference.digest, &final.location.reference.digest)) return error.CorruptStore;
+                const text = switch (final.reference) {
+                    .bytes => |text| text,
+                    .parts => return error.CorruptStore,
+                };
+                if (reference.content_id != final.content_id or reference.length != text.length or
+                    !std.mem.eql(u8, &reference.digest, &text.digest)) return error.CorruptStore;
             }
         }
     }

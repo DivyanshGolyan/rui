@@ -52,7 +52,7 @@ pub fn present(self: *Self, caps: Caps, keyboard: bool) void {
 
 /// Withdraws the request and forgets its readiness signal, so a withdrawn card never signals.
 pub fn withdraw(self: *Self) void {
-    self.consent.withdraw();
+    self.consent.apply(.withdraw);
     self.ready_pending = false;
 }
 
@@ -249,7 +249,7 @@ test "PermissionCard takes no choice from a key handed inside a paste, across re
     consent.adopt(17);
     _ = try card.widget().draw(ctx);
     try card.take(&events, .enter, true);
-    consent.withdraw();
+    consent.apply(.withdraw);
     consent.adopt(29);
     _ = try card.widget().draw(ctx);
     try card.take(&events, .enter, true);

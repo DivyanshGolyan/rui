@@ -318,6 +318,7 @@ test {
     _ = @import("testing/app_events.zig");
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
+    _ = @import("code_digest.zig");
     _ = @import("github_discussion_compare_test.zig");
     _ = @import("github_discussion_fetch.zig");
     _ = @import("execution.zig");
@@ -337,6 +338,7 @@ test {
     _ = @import("session_drafts.zig");
     _ = @import("SessionInput.zig");
     _ = @import("composer_thumbnails.zig");
+    _ = @import("image_viewer.zig");
     _ = @import("TerminalEditor.zig");
     _ = @import("DraftEditor.zig");
     _ = @import("keypress.zig");
