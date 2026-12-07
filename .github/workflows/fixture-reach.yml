@@ -1,0 +1,42 @@
+name: Fixture reach
+# Records which functions each Linux fixture runs (tests/ci/fixture_reach.py) and publishes the map as the
+# fixture-reach artifact, so PR selection can pick a fixture from what the fixture ran instead of a file
+# list kept by hand. A map a day old only misses functions added since; no release waits on it. Promote's
+# daily run starts this as its own run; also runnable by hand.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+# The recording reads main's caches and never publishes them.
+cache-mode: read
+concurrency:
+  group: fixture-reach
+jobs:
+  record:
+    if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["check"]'
+          publish-caches: 'false'
+      - uses: ./.github/actions/linux-live-engines
+        with:
+          mysql: 'true'
+      - name: Install the pinned packages the fixtures import
+        run: python3 -m pip install --disable-pip-version-check -r tests/integration/requirements.txt -r tests/ci/requirements.txt
+      - name: Wait for MySQL 8.4
+        run: |
+          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
+            || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
+      - name: Run every fixture on the reach build
+        run: python3 -B tests/ci/fixture_reach.py run --directory "$RUNNER_TEMP/fixture-reach" --out "$RUNNER_TEMP/fixture-reach.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixture-reach
+          path: ${{ runner.temp }}/fixture-reach.json
+          retention-days: 14

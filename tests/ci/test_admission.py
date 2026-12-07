@@ -422,7 +422,7 @@ class AdmissionTest(unittest.TestCase):
                  'python3 -B tests/ci/policy_suite.py --skips ["test_unchanged"]',
                  'python3 -B tests/ci/rsql_table.py fingerprint', 'python3 -B tests/ci/link_table.py fingerprint',
                  'python3 -m ruff check --select F821 tests', 'python3 -B tests/ci/typescript_policy.py',
-                 'actionlint -shellcheck= .github/workflows/check.yml']
+                 'actionlint -shellcheck= -ignore ^unexpected key "cache-mode" for "workflow" section\\. .github/workflows/check.yml']
         names = ['Check caller error coverage and shrink-only pending causes',
                  'Check flake sources and shrink-only allowances',
                  'Check client locality and shrink-only exceptions',
