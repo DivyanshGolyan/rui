@@ -15,9 +15,10 @@ pub const Refusal = enum { unknown_handle, stopped, resolved, conflict, too_larg
 pub const Result = union(enum) { accepted: Receipt, refused: Refusal };
 
 const replay = rsql.Read(.{
-    .sql = "SELECT v.action_id,v.ordinal,v.admission_id,c.digest,c.form FROM action_value v JOIN content c ON c.content_id=v.content_id WHERE v.handle=?1 AND v.publication_key=?2",
+    .sql = "SELECT v.action_id,v.ordinal,v.admission_id," ++ content.Field.columns("value", "v.content_id") ++ " FROM action_value v " ++ content.Field.join("value", "v.content_id") ++
+        "WHERE v.handle=?1 AND v.publication_key=?2",
     .Args = struct { handle: []const u8, key: []const u8 },
-    .Row = struct { action_id: rsql.Positive, ordinal: rsql.Positive, admission_id: ?rsql.Positive, digest: [32]u8, form: u64 },
+    .Row = struct { action_id: rsql.Positive, ordinal: rsql.Positive, admission_id: ?rsql.Positive, value_ref: rsql.Positive, value_length: ?u64, value_digest: ?[32]u8, value_private: ?bool, value_form: ?u8 },
     .cardinality = .optional,
 });
 const facts = rsql.Read(.{
@@ -63,9 +64,16 @@ pub const Publish = struct {
         };
         if (at == .fault) return error.InjectedCommitFailure;
         if (at == .facts) {
-            if (t.old) |saved| {
-                if (try @import("../../input_parts.zig").Form.decode(saved.form) != .bytes) return error.CorruptStore;
-                if (!std.mem.eql(u8, &saved.digest, &t.imported.digest)) return .{ .done = .{ .refused = .conflict } };
+            if (t.old) |*saved| {
+                // The key names a publication already accepted. Its content a database team deleted (#2371) leaves
+                // nothing to compare, so the replay answers that publication; a private row is corrupt.
+                switch (try content.Field.of(saved, "value")) {
+                    .unavailable => {},
+                    .present => |found| {
+                        if (found.metadata.private or try @import("../../input_parts.zig").Form.decode(found.metadata.form) != .bytes) return error.CorruptStore;
+                        if (!std.mem.eql(u8, &found.metadata.digest, &t.imported.digest)) return .{ .done = .{ .refused = .conflict } };
+                    },
+                }
                 return .{ .done = .{ .accepted = .{ .action_id = saved.action_id.get(), .ordinal = saved.ordinal.get(), .admission_id = if (saved.admission_id) |id| id.get() else null, .replayed = true } } };
             }
             const found = t.live orelse return .{ .done = .{ .refused = .unknown_handle } };

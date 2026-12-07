@@ -4,29 +4,32 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const outcome_code = @import("../../outcome_code.zig");
 const rsql = @import("../rsql.zig");
 const content = @import("content.zig");
+const content_parts = @import("content_parts.zig");
 const utf8 = @import("../../utf8_validation.zig");
 
 const metadata = rsql.Read(.{
-    .sql = "SELECT action.authorized,action.attempt_ordinal,action.acceptance_position,action.resolution_code,action.resolution_content_id,final_content.byte_length AS length,final_content.digest,final_content.private,final_content.form FROM action_operation action LEFT JOIN content final_content ON final_content.content_id=action.resolution_content_id WHERE action.session_ref=?1 AND action.action_id=?2",
+    .sql = "SELECT action.authorized,action.attempt_ordinal,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
+        " FROM action_operation action " ++ content.Field.join("final", "action.resolution_content_id") ++ "WHERE action.session_ref=?1 AND action.action_id=?2",
     .Args = struct { session: []const u8, action_id: u64 },
     .Row = struct {
         authorized: bool,
         attempt_ordinal: u64,
         acceptance_position: ?rsql.Positive,
         resolution_code: ?Bounded(outcome_code.max_bytes),
-        resolution_content_id: ?rsql.Positive,
-        length: ?u64,
-        digest: ?[32]u8,
-        private: ?bool,
-        form: ?u8,
+        final_ref: ?rsql.Positive,
+        final_length: ?u64,
+        final_digest: ?[32]u8,
+        final_private: ?bool,
+        final_form: ?u8,
     },
     .cardinality = .optional,
 });
 
 const next_value = rsql.Read(.{
-    .sql = "SELECT v.ordinal,v.publication_key,v.published_at,v.content_id,c.byte_length,c.digest,c.private,c.form FROM action_value v JOIN content c ON c.content_id=v.content_id WHERE v.action_id=?1 AND v.ordinal>?2 ORDER BY v.ordinal" ++ std.fmt.comptimePrint(" LIMIT {d}", .{read.page_items + 1}),
+    .sql = "SELECT v.ordinal,v.publication_key,v.published_at," ++ content.Field.columns("value", "v.content_id") ++ " FROM action_value v " ++ content.Field.join("value", "v.content_id") ++
+        "WHERE v.action_id=?1 AND v.ordinal>?2 ORDER BY v.ordinal" ++ std.fmt.comptimePrint(" LIMIT {d}", .{read.page_items + 1}),
     .Args = struct { action_id: u64, after: u64 },
-    .Row = struct { ordinal: rsql.Positive, publication_key: Bounded(128), published_at: rsql.Positive, content_id: rsql.Positive, byte_length: u64, digest: [32]u8, private: bool, form: u8 },
+    .Row = struct { ordinal: rsql.Positive, publication_key: Bounded(128), published_at: rsql.Positive, value_ref: rsql.Positive, value_length: ?u64, value_digest: ?[32]u8, value_private: ?bool, value_form: ?u8 },
     .cardinality = .each,
 });
 
@@ -53,18 +56,24 @@ fn readValues(a: anytype, after: u64, rows: *const ValueRows, page: *read.Values
     page.next = after;
     page.more = false;
     for (rows.rows[0..rows.count]) |row| {
-        if (row.private or row.form != 0 or row.byte_length > read.page_bytes) return error.CorruptStore;
-        const len: usize = @intCast(row.byte_length);
+        const field = try content.Field.of(row, "value");
+        const available = try content_parts.publicAvailable(field, null);
+        const len: usize = switch (available) {
+            .unavailable => 0,
+            .value => |value| if (value != .text or value.text.length > read.page_bytes) return error.CorruptStore else @intCast(value.text.length),
+        };
         if (page.count == read.page_items or len > page.bytes.len - page.length) {
             page.more = true;
             return;
         }
-        var reader: content.ContentReader = undefined;
-        reader.open(.{ .store = a.store, .content_id = @intCast(row.content_id.get()), .reference = .{ .length = row.byte_length, .digest = row.digest } });
-        defer reader.close();
-        const bytes = page.bytes[page.length..][0..len];
-        if (try reader.readWithAccess(a, 0, bytes) != len or !std.unicode.utf8ValidateSlice(bytes)) return error.CorruptStore;
-        page.items[page.count] = .{ .ordinal = row.ordinal.get(), .key = row.publication_key, .published_at = row.published_at.get(), .start = page.length, .length = len };
+        if (field == .present) {
+            var reader: content.ContentReader = undefined;
+            reader.open(.{ .store = a.store, .content_id = @intCast(field.present.content_id), .reference = available.value.text });
+            defer reader.close();
+            const bytes = page.bytes[page.length..][0..len];
+            if (try reader.readWithAccess(a, 0, bytes) != len or !std.unicode.utf8ValidateSlice(bytes)) return error.CorruptStore;
+        }
+        page.items[page.count] = .{ .ordinal = row.ordinal.get(), .key = row.publication_key, .published_at = row.published_at.get(), .content = available, .start = page.length, .length = len };
         page.count += 1;
         page.length += len;
         page.next = row.ordinal.get();
@@ -84,24 +93,29 @@ pub fn actionRead(a: anytype, request: *const read.Request, out: *read.Read) !vo
     out.action_id = request.action_id;
     out.status = .{ .pending = if (row.attempt_ordinal != 0) .attempted else if (row.authorized) .queued else .waiting_approval };
     try readValues(a, request.after, &values, &out.values);
-    const final = try resolution(a, row) orelse {
+    const final = try resolution(row) orelse {
         if (request.offset != 0) return error.InvalidCursor;
         return;
     };
-    if (final.value.reference == .parts) {
+    const saved: read.Resolution = .{ .position = final.position, .code = final.code, .content = try content_parts.publicAvailable(final.content, .{ .action = request.action_id }) };
+    const reference = switch (saved.content) {
+        .value => |value| switch (value) {
+            .text => |reference| reference,
+            .parts => null,
+        },
+        .unavailable => null,
+    } orelse {
         if (request.offset != 0) return error.InvalidCursor;
-        out.status = .{ .resolved_parts = final.resolution };
-        out.status.resolved_parts.content = .{ .parts = .{ .identity = final.location.reference, .owner = .{ .action = request.action_id } } };
+        out.status = .{ .resolved_without_window = saved };
         return;
-    }
-    const reference = final.location.reference;
+    };
     if (request.offset > reference.length) return error.InvalidCursor;
     out.status = .{ .resolved = .{
-        .resolution = final.resolution,
+        .resolution = saved,
         .window = .{ .offset = request.offset, .next = request.offset, .more = false, .text = .{ .len = 0 } },
     } };
     var reader: content.ContentReader = undefined;
-    reader.open(final.location);
+    reader.open(.{ .store = a.store, .content_id = @intCast(final.content.present.content_id), .reference = reference });
     defer reader.close();
     const window = &out.status.resolved.window;
     const count = try reader.readWithAccess(a, request.offset, &window.text.bytes);
@@ -114,39 +128,42 @@ pub fn actionRead(a: anytype, request: *const read.Request, out: *read.Read) !vo
     window.more = window.next < reference.length;
 }
 
+/// An Action's saved Resolution. Its content is `.unavailable` when a database team deleted it (#2371); a private
+/// row is corrupt.
 pub const SavedResolution = struct {
-    resolution: read.Resolution,
-    value: content.Value,
-    location: content.ContentLocation,
+    position: u64,
+    code: Bounded(outcome_code.max_bytes),
+    content: content.Field,
+
+    /// The saved content's value, or null when a database team deleted it.
+    pub fn value(saved: *const SavedResolution) error{CorruptStore}!?content.Value {
+        return switch (saved.content) {
+            .present => |found| try found.value(),
+            .unavailable => null,
+        };
+    }
 };
 
 pub fn readResolution(a: anytype, session: []const u8, action_id: u64) !SavedResolution {
     var selected: metadata.Result = null;
     a.read(metadata, .{ .session = session, .action_id = action_id }, &selected);
     try a.run();
-    return try resolution(a, selected orelse return error.CorruptStore) orelse error.CorruptStore;
+    return try resolution(selected orelse return error.CorruptStore) orelse error.CorruptStore;
 }
 
 pub fn readPublicResolution(a: anytype, session: []const u8, action_id: u64) !SavedResolution {
     var selected: metadata.Result = null;
     a.read(metadata, .{ .session = session, .action_id = action_id }, &selected);
     try a.run();
-    return try resolution(a, selected orelse return error.ContentNotFound) orelse error.ContentNotFound;
+    return try resolution(selected orelse return error.ContentNotFound) orelse error.ContentNotFound;
 }
 
-fn resolution(a: anytype, row: metadata.Row) !?SavedResolution {
+fn resolution(row: metadata.Row) !?SavedResolution {
     const position = row.acceptance_position orelse {
-        if (row.resolution_code != null or row.resolution_content_id != null or row.length != null or row.digest != null) return error.CorruptStore;
+        if (row.resolution_code != null or row.final_ref != null) return error.CorruptStore;
         return null;
     };
-    const content_id = (row.resolution_content_id orelse return error.CorruptStore).get();
-    const info: content.content_metadata.Row = .{ .byte_length = row.length orelse return error.CorruptStore, .digest = row.digest orelse return error.CorruptStore, .private = row.private orelse return error.CorruptStore, .form = row.form orelse return error.CorruptStore };
-    if (info.private) return error.CorruptStore;
-    const value = try content.Value.of(content_id, info.form, info.byte_length, info.digest);
-    const reference: content.ContentReference = .{ .length = info.byte_length, .digest = info.digest };
-    return .{
-        .value = value,
-        .resolution = .{ .position = position.get(), .code = row.resolution_code orelse return error.CorruptStore, .content = .{ .text = reference } },
-        .location = .{ .store = a.store, .content_id = @intCast((row.resolution_content_id orelse return error.CorruptStore).get()), .reference = reference },
-    };
+    const field = try content.Field.maybe(row, "final") orelse return error.CorruptStore;
+    if (field == .present and field.present.metadata.private) return error.CorruptStore;
+    return .{ .position = position.get(), .code = row.resolution_code orelse return error.CorruptStore, .content = field };
 }

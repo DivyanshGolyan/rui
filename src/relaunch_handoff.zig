@@ -6,11 +6,14 @@ const protocol = @import("protocol.zig");
 const upgrade_status = @import("upgrade_status.zig");
 const TerminalText = @import("TerminalText.zig");
 const stderr = @import("stderr.zig");
+const digest_hex_len = @import("draft_image_store.zig").digest_hex_len;
+const store_owner_hex_len = @import("draft_image_store.zig").owner_hex_len;
 
 pub const Entry = struct {
     id: []const u8,
     snapshot: Input.Snapshot,
-    images_base64: []const []const u8 = &.{},
+    /// Each held image's digest in lowercase hex, naming its file in the handed-over draft image store.
+    images: []const []const u8 = &.{},
 
     pub fn jsonStringify(self: Entry, json: anytype) !void {
         try json.beginObject();
@@ -18,9 +21,9 @@ pub const Entry = struct {
         try json.write(self.id);
         try json.objectField("snapshot");
         try json.write(self.snapshot);
-        if (self.images_base64.len != 0) {
-            try json.objectField("images_base64");
-            try json.write(self.images_base64);
+        if (self.images.len != 0) {
+            try json.objectField("images");
+            try json.write(self.images);
         }
         try json.endObject();
     }
@@ -34,10 +37,14 @@ pub const Prospect = struct {
     preferred_effort: ?protocol.ReasoningEffort,
     permission: ?protocol.PermissionMode,
     snapshot: Input.Snapshot,
-    images_base64: []const []const u8 = &.{},
+    images: []const []const u8 = &.{},
 };
 
-const image_encoded_limit = std.base64.standard.Encoder.calcSize(Input.max_image_bytes);
+/// The draft image store the relaunching TUI keeps open and locked across exec: its owner name and descriptor.
+pub const ImageStore = struct {
+    owner: []const u8,
+    fd: i32,
+};
 pub const Payload = struct {
     v: u8,
     store: []const u8,
@@ -46,6 +53,7 @@ pub const Payload = struct {
     drafts: []const Entry,
     line: []const u8,
     prospect: ?Prospect = null,
+    image_store: ?ImageStore = null,
 
     pub fn jsonStringify(self: Payload, json: anytype) !void {
         try json.beginObject();
@@ -57,6 +65,10 @@ pub const Payload = struct {
             try json.objectField("prospect");
             try json.write(prospect);
         }
+        if (self.image_store) |image_store| {
+            try json.objectField("image_store");
+            try json.write(image_store);
+        }
         try json.endObject();
     }
 };
@@ -65,9 +77,10 @@ const directory_name = ".rui-relaunch";
 const name_bytes = 32 + ".json".len;
 const max_drafts = std.math.pow(usize, session_id.alphabet.len, session_id.bytes);
 const max_snapshot_bytes = 6 * Input.capacity + 256;
-const max_entry_bytes = max_snapshot_bytes + 6 * session_id.bytes + 64;
+const max_images_bytes = Input.max_images * (digest_hex_len + 3);
+const max_entry_bytes = max_snapshot_bytes + max_images_bytes + 6 * session_id.bytes + 64;
 pub const max_encoded_bytes = (max_drafts + 1) * max_entry_bytes +
-    6 * (protocol.max_store_bytes + upgrade_status.max_line_bytes) + 256 + std.base64.standard.Encoder.calcSize(Input.image_budget) + 128;
+    6 * (protocol.max_store_bytes + upgrade_status.max_line_bytes) + 256 + max_images_bytes + 128;
 
 pub fn encode(gpa: std.mem.Allocator, payload: Payload) ![]u8 {
     try validate(gpa, payload, payload.store);
@@ -84,7 +97,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, store: []const u8) !std
 fn parse(gpa: std.mem.Allocator, source: anytype, store: []const u8) !std.json.Parsed(Payload) {
     const parsed = try std.json.parseFromTokenSource(Payload, gpa, source, .{
         .allocate = .alloc_always,
-        .max_value_len = image_encoded_limit,
+        // A handoff from a build that copied images inline still restores every draft's text, without its images.
+        .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
     try validate(gpa, parsed.value, store);
@@ -103,11 +117,11 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
     if (payload.drafts.len > max_drafts) return error.HandoffTooLarge;
     var seen: std.AutoHashMap(u32, void) = .init(gpa);
     defer seen.deinit();
-    var image_bytes: usize = 0;
+    if (payload.image_store) |image_store| if (image_store.fd < 0 or image_store.owner.len != store_owner_hex_len) return error.InvalidHandoffDraft;
     for (payload.drafts) |draft| {
-        if (draft.images_base64.len != 0) {
+        if (draft.images.len != 0) {
             if (payload.v < 2) return error.InvalidHandoffDraft;
-            try countImages(draft.images_base64, &image_bytes);
+            try validateImages(payload, draft.images);
         }
         if (!session_id.valid(draft.id)) return error.InvalidHandoffSession;
         try validateSnapshot(draft.snapshot);
@@ -123,20 +137,27 @@ fn validate(gpa: std.mem.Allocator, payload: Payload, store: []const u8) !void {
             prospect.workspace.len > protocol.max_workspace_bytes or !std.fs.path.isAbsolute(prospect.workspace) or
             !std.unicode.utf8ValidateSlice(prospect.workspace) or prospect.snapshot.anchor != null) return error.InvalidHandoffDraft;
         try validateSnapshot(prospect.snapshot);
-        try countImages(prospect.images_base64, &image_bytes);
+        try validateImages(payload, prospect.images);
     }
 }
 
-fn countImages(images: []const []const u8, total: *usize) !void {
-    if (images.len > Input.max_images) return error.InvalidHandoffDraft;
-    for (images) |encoded| try countImage(encoded, total);
+/// Each image names a file in the handed-over store by its digest, so images need that store.
+fn validateImages(payload: Payload, images: []const []const u8) !void {
+    if (images.len == 0) return;
+    if (images.len > Input.max_images or payload.image_store == null) return error.InvalidHandoffDraft;
+    for (images) |name| if (parseDigest(name) == null) return error.InvalidHandoffDraft;
 }
 
-fn countImage(encoded: []const u8, total: *usize) !void {
-    if (encoded.len > image_encoded_limit) return error.InvalidHandoffDraft;
-    const length = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.InvalidHandoffDraft;
-    if (length == 0 or length > Input.max_image_bytes or length > Input.image_budget - total.*) return error.InvalidHandoffDraft;
-    total.* += length;
+/// The digest a lowercase hex image name spells, or null when it spells none.
+pub fn parseDigest(name: []const u8) ?[32]u8 {
+    var digest: [32]u8 = undefined;
+    if (name.len != digest_hex_len) return null;
+    for (name) |byte| switch (byte) {
+        '0'...'9', 'a'...'f' => {},
+        else => return null,
+    };
+    _ = std.fmt.hexToBytes(&digest, name) catch return null;
+    return digest;
 }
 
 fn validateSnapshot(snapshot: Input.Snapshot) !void {
@@ -298,21 +319,34 @@ test "handoff exact versioned bytes and owned round trip" {
     try std.testing.expectEqualDeep(payload, parsed.value);
 }
 
-test "handoff carries up to the most images a draft holds, in order, and refuses one more" {
+test "handoff carries up to the most images a draft holds by digest, in order, needs their store, and refuses one more" {
     const gpa = std.testing.allocator;
-    const png = @embedFile("codecs/fixtures/image-input/pixel.png");
-    var encoded_png: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
-    const one = std.base64.standard.Encoder.encode(&encoded_png, png);
+    const one = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
     const most: [Input.max_images][]const u8 = @splat(one);
-    var payload: Payload = .{ .v = 2, .store = "/store", .overview = .{ .bytes = "", .cursor = 0 }, .drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images_base64 = &most }}, .line = "" };
+    var payload: Payload = .{ .v = 2, .store = "/store", .overview = .{ .bytes = "", .cursor = 0 }, .drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &most }}, .line = "", .image_store = .{ .owner = "0123456789abcdef", .fd = 7 } };
     const encoded = try encode(gpa, payload);
     defer gpa.free(encoded);
     const parsed = try decode(gpa, encoded, "/store");
     defer parsed.deinit();
     try std.testing.expectEqualDeep(payload, parsed.value);
     const too_many = most ++ [_][]const u8{one};
-    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images_base64 = &too_many }};
+    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &too_many }};
     try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
+    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &.{"00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF"} }};
+    try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
+    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &most }};
+    payload.image_store = null;
+    try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
+}
+
+test "a handoff from a build that copied images inline keeps each draft's text and drops its images" {
+    const gpa = std.testing.allocator;
+    const parsed = try decode(gpa,
+        \\{"v":2,"store":"/store","open":null,"overview":{"bytes":"","cursor":0,"anchor":null,"rejected":null},"drafts":[{"id":"aaaaaa","snapshot":{"bytes":"look","cursor":4,"anchor":null,"rejected":null},"images_base64":["iVBORw0KGgo="]}],"line":""}
+    , "/store");
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("look", parsed.value.drafts[0].snapshot.bytes);
+    try std.testing.expectEqual(0, parsed.value.drafts[0].images.len);
 }
 
 test "handoff validates version Store IDs duplicates and editor bounds" {
