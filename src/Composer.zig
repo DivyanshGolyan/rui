@@ -9,7 +9,6 @@ const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const commands = @import("slash_commands.zig");
 const session_line = @import("session_line.zig");
-const Chip = @import("Chip.zig");
 const Hover = @import("widgets/Hover.zig");
 
 editor: *Editor,
@@ -77,15 +76,56 @@ pub const Remove = struct {
     removed: *const fn (*anyopaque, *vxfw.EventContext, index: u8) anyerror!void,
 };
 
+/// A tile's ✕: a click on it removes that tile's image from the draft; underlined while the pointer is on it.
 const Remover = struct {
-    chip: Chip = .{ .label = "", .userdata = undefined, .on_click = click },
     composer: *const Self = undefined,
     index: u8 = 0,
+    label: []const u8 = "",
+    style: vaxis.Style = .{},
+    hover: vaxis.Style = .{},
+    pressed: bool = false,
+    hovered: bool = false,
 
-    fn click(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
+    fn widget(self: *Remover) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = removerEvent, .drawFn = removerDraw };
+    }
+
+    fn removerEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         const self: *Remover = @ptrCast(@alignCast(raw));
-        const remove = self.composer.on_remove orelse return;
-        try remove.removed(remove.userdata, ctx, self.index);
+        switch (input) {
+            .mouse => |mouse| {
+                if (mouse.button == .left and mouse.type == .press) {
+                    self.pressed = true;
+                    return ctx.consumeAndRedraw();
+                }
+                if (mouse.type == .release and self.pressed) {
+                    self.pressed = false;
+                    ctx.consumeAndRedraw();
+                    const remove = self.composer.on_remove orelse return;
+                    return remove.removed(remove.userdata, ctx, self.index);
+                }
+            },
+            .mouse_enter => {
+                self.hovered = true;
+                try ctx.setMouseShape(.pointer);
+                ctx.redraw = true;
+            },
+            .mouse_leave => {
+                self.hovered = false;
+                self.pressed = false;
+                try ctx.setMouseShape(.default);
+                ctx.redraw = true;
+            },
+            else => {},
+        }
+    }
+
+    fn removerDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *Remover = @ptrCast(@alignCast(raw));
+        const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = 1, .height = 1 });
+        const style = if (self.hovered) self.hover else self.style;
+        surface.writeCell(0, 0, .{ .char = .{ .grapheme = self.label, .width = 1 }, .style = style });
+        return surface;
     }
 };
 
@@ -229,12 +269,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const remover = &self.removers[index];
             remover.composer = self;
             remover.index = @intCast(index);
-            remover.chip.userdata = remover;
-            remover.chip.label = if (self.ascii) "x" else "✕";
-            remover.chip.style = self.quiet;
-            remover.chip.hover = Hover.underlined(self.command_style);
-            remover.chip.method = self.method;
-            removers[removers_shown] = .{ .origin = .{ .row = top, .col = cross_column }, .surface = try remover.chip.widget().draw(ctx.withConstraints(.{}, .{ .width = 1, .height = 1 })), .z_index = 1 };
+            remover.label = if (self.ascii) "x" else "✕";
+            remover.style = self.quiet;
+            remover.hover = Hover.underlined(self.command_style);
+            removers[removers_shown] = .{ .origin = .{ .row = top, .col = cross_column }, .surface = try remover.widget().draw(ctx), .z_index = 1 };
             removers_shown += 1;
         }
         if (tiles < self.images) {
