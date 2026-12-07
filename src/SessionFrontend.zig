@@ -541,13 +541,13 @@ fn footerKeyFacts(self: *const Self) session_keys.FooterFacts {
 }
 
 fn hasEffort(self: *const Self) bool {
-    return if (self.footerFacts()) |value| value.effort != null or value.show_default_effort else false;
+    return session_chrome.Footer.offersEffort(self.footerFacts());
 }
 
 fn prepareFooterChoice(self: *Self) void {
     self.app_info.closeStandaloneChoice();
     if (self.prospective != null) {
-        if (self.footer.pending == .model) if (self.lender.ask_models) |ask| ask(self.lender.context);
+        if (self.footer.waitsForModels()) if (self.lender.ask_models) |ask| ask(self.lender.context);
         return;
     }
     if (self.panel.statusPage() != null) self.app_info.refresh();
@@ -4464,7 +4464,7 @@ fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.panel.statusPage() == null) return;
     if (self.job.result.status) self.toPanel(.stored);
     if (self.job.request.open_status) self.toPanel(.served);
-    self.app_info.capture(if (self.panel.open or self.footer.pending != null) .shown else .retained);
+    self.app_info.capture(if (self.panel.open or self.footer.waiting()) .shown else .retained);
 }
 
 fn leaveFor(self: *Self, _: Inspection) !void {
@@ -4472,7 +4472,7 @@ fn leaveFor(self: *Self, _: Inspection) !void {
 }
 
 fn statusShown(self: *const Self) bool {
-    return self.panel.watched(self.footer.pending != null);
+    return self.panel.watched(self.footer.waiting());
 }
 
 const TestHost = struct {
