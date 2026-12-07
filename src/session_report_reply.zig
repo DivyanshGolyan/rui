@@ -66,6 +66,7 @@ pub fn Reply(comptime Capture: type) type {
                 available(values.instructions),
                 if (values.output_schema) |content| available(content) else null,
                 values.label,
+                if (values.compaction_instructions) |content| available(content) else null,
                 values.created_at,
             });
             try appendShape(reply.capture, after_settings, .{ values.archive_state, values.pending_messages });
@@ -469,11 +470,12 @@ pub const CurrentJson = struct {
         };
         const loaded_tools = ",\"loaded_tools\":";
         const tail = .{
-            ",\"permission_mode\":\"", H{ .tag = cli_value.PermissionMode },
-            "\",\"instructions\":",    H{ .json = protocol.AvailableContentJson },
-            ",\"output_schema\":",     H{ .optional_json = protocol.AvailableContentJson },
-            ",\"label\":",             H{ .optional_string = tool_presentation.max_label_bytes },
-            ",\"created_at\":\"",      H.decimal,
+            ",\"permission_mode\":\"",       H{ .tag = cli_value.PermissionMode },
+            "\",\"instructions\":",          H{ .json = protocol.AvailableContentJson },
+            ",\"output_schema\":",           H{ .optional_json = protocol.AvailableContentJson },
+            ",\"label\":",                   H{ .optional_string = tool_presentation.max_label_bytes },
+            ",\"compaction_instructions\":", H{ .optional_json = protocol.AvailableContentJson },
+            ",\"created_at\":\"",            H.decimal,
             "\"}",
         };
         const app_tools = ",\"app_tools\":";

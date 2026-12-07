@@ -2937,7 +2937,8 @@
                           "reasoning_effort",
                           "label",
                           "reasoning_effort_refused",
-                          "app_tools"
+                          "app_tools",
+                          "compaction_instructions"
                         ]
                       },
                       "report": {
@@ -3875,6 +3876,12 @@
               "null"
             ]
           },
+          "compactionInstructions": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "preferences": {
             "type": "object",
             "properties": {
@@ -4273,6 +4280,17 @@
                   "additionalProperties": false
                 },
                 "maxItems": 16
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "compactionInstructions": {
+            "anyOf": [
+              {
+                "type": "string",
+                "description": "Text of any length, saved as content."
               },
               {
                 "type": "null"
@@ -16297,6 +16315,16 @@
               }
             ]
           },
+          "compaction_instructions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AvailableContent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "created_at": {
             "$ref": "#/components/schemas/Decimal"
           }
@@ -16322,6 +16350,7 @@
           "instructions",
           "output_schema",
           "label",
+          "compaction_instructions",
           "created_at"
         ],
         "additionalProperties": false

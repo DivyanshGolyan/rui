@@ -997,6 +997,7 @@ pub const Current = struct {
         reasoning_effort: ?JsonEnum(protocol.ReasoningEffort),
         reasoning_effort_override: ?JsonEnum(protocol.ReasoningEffort),
         label: ?JsonString(protocol.max_label_bytes),
+        compaction_instructions: ?JsonAvailableContent = null,
         created_at: Id,
 
         pub fn jsonStringify(self: Settings, jw: anytype) !void {
@@ -4460,7 +4461,7 @@ test "Current facts retain settings selected empty key and ten recent bindings" 
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"reasoning_effort\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"reasoning_effort_override\":null") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"selected_message\":\"\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"label\":\"Review PR 412\",\"created_at\":\"1792925000\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"label\":\"Review PR 412\",\"compaction_instructions\":null,\"created_at\":\"1792925000\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"peers\":{\"from_person_at\":\"1792925300\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"parent\":\"p33rs1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":null,\"content\":" ++ reference ++ "}") != null);
@@ -4614,6 +4615,7 @@ test "Current reads every field and list the Host writes and writes each back un
         .instructions = text,
         .output_schema = text,
         .label = "label",
+        .compaction_instructions = text,
         .created_at = 1,
         .archive_state = .active,
         .pending_messages = 0,
