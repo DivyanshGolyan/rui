@@ -54,6 +54,7 @@ test {
     _ = @import("skill_palette_tests.zig");
     _ = @import("Composer.zig");
     _ = @import("ImageViewer.zig");
+    _ = @import("draft_image_store.zig");
     _ = @import("DocumentView.zig");
     _ = @import("FeedView.zig");
     _ = @import("Root.zig");
