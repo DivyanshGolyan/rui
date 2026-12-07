@@ -3,6 +3,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Composer = @import("Composer.zig");
 const PermissionCard = @import("PermissionCard.zig");
+const widget_style = @import("widget_style.zig");
 const Span = @import("ConversationViewport.zig").Span;
 const Self = @This();
 const empty: vxfw.Text = .{ .text = "" };
@@ -71,10 +72,23 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const facts_x = at.x + @intFromBool(on_edge);
         const facts_width = if (on_edge) at.width -| 3 else at.width;
         const row = ctx.withConstraints(.{ .width = facts_width, .height = 1 }, .{ .width = facts_width, .height = 1 });
-        children[1] = .{ .origin = .{ .row = facts_row, .col = facts_x }, .surface = try self.facts.draw(row) };
+        const foot = if (self.composer.selecting()) try self.selectionHint(row) else try self.facts.draw(row);
+        children[1] = .{ .origin = .{ .row = facts_row, .col = facts_x }, .surface = foot };
     }
     if (status) |drawn| children[1 + @as(usize, @intFromBool(facts_drawn))] = .{ .origin = .{ .row = status_row, .col = at.x }, .surface = drawn };
     return .{ .widget = self.widget(), .size = .{ .width = size.width, .height = content.size.height + footer_rows }, .buffer = &.{}, .children = children };
+}
+
+/// The footer while an image tile is selected: the keys that act on it, in place of the facts. The text lives in the frame's arena, which outlives the surface.
+fn selectionHint(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    const hint = try ctx.arena.create(vxfw.Text);
+    hint.* = .{
+        .text = if (self.composer.ascii) "<-> choose - enter open - bksp remove - esc back" else "←→ choose · enter open · ⌫ remove · esc back",
+        .style = widget_style.of(self.composer.caps, .{ .colour = .quiet }),
+        .softwrap = false,
+        .width_basis = .parent,
+    };
+    return hint.draw(ctx);
 }
 
 test "InputArea seats the footer on the composer's bottom edge and lets a notice replace only the status" {
