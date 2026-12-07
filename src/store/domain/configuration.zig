@@ -32,6 +32,7 @@ const model_settlement_domain = @import("model_settlement.zig");
 const tool_set = @import("tool_set.zig");
 const app_tools = @import("../../tool_record.zig").app_tools;
 const skills_domain = @import("skills.zig");
+const history_import_domain = @import("history_import.zig");
 const rsql = @import("../rsql.zig");
 const store_access = @import("../access.zig");
 const Faults = store_core.Faults;
@@ -398,7 +399,7 @@ pub const creation_hint = rsql.Read(.{
 const parent_settings = rsql.Read(.{
     .sql = "SELECT workspace,provider,coalesce(" ++ tool_set.namesSql("session.tool_set_id") ++ ",'') AS tools,permission_mode,session.app_lane," ++
         "(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=session.session_ref AND m.revision<=session.revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id," ++
-        "EXISTS(SELECT 1 FROM history_import i WHERE i.session_ref=session.session_ref AND i.sealed_at IS NULL) AS importing FROM session WHERE session_ref=?1 " ++
+        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1 " ++
         "AND session.archive_seq IS NULL",
     .Args = struct { session: []const u8 },
     .Row = struct { workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, tools: *Bounded(tool_set.max_names_bytes), permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool },

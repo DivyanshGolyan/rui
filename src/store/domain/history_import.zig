@@ -10,6 +10,13 @@ const transition = @import("../transition.zig");
 
 const limits = @import("../../history_import_limits.zig");
 
+/// SQL that holds while the Session `session_ref` (an SQL expression) has an import that is not
+/// sealed. Such a Session takes no new input, and no model call starts in it: the import is
+/// still writing its history.
+pub fn importingSql(comptime session_ref: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM history_import i WHERE i.session_ref=" ++ session_ref ++ " AND i.sealed_at IS NULL)";
+}
+
 /// The foreign conversation, named so the lazy and eager paths of a reader converge on one
 /// Session: `system` and `id` key it, `version` records the format the reader read.
 pub const Source = struct {
