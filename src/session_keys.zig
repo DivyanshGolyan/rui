@@ -34,6 +34,7 @@ pub const keys: keymap.Keymap(Action) = .init(.{
     .ctrl_o = .expand,
     .ctrl_p = .older,
     .ctrl_r = .recover,
+    .ctrl_s = null,
     .ctrl_x = .stop,
     .alt_a = .archive,
     .alt_question = null,

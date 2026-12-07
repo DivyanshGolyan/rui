@@ -271,7 +271,7 @@ fn edit(self: *Editor, key_name: Key) ?KeyOutcome {
         .right => self.act(.right),
         .alt_left => self.act(.word_left),
         .alt_right => self.act(.word_right),
-        .escape, .ctrl_c, .ctrl_g, .ctrl_n, .ctrl_o, .ctrl_p, .ctrl_r, .ctrl_x, .alt_a, .alt_question, .alt_up, .alt_down, .tab, .shift_tab, .shift_up, .shift_down, .page_up, .page_down, .ctrl_end => null,
+        .escape, .ctrl_c, .ctrl_g, .ctrl_n, .ctrl_o, .ctrl_p, .ctrl_r, .ctrl_s, .ctrl_x, .alt_a, .alt_question, .alt_up, .alt_down, .tab, .shift_tab, .shift_up, .shift_down, .page_up, .page_down, .ctrl_end => null,
     };
 }
 

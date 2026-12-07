@@ -72,6 +72,7 @@ pub const keys: keymap.Keymap(Move) = .init(.{
     .ctrl_o = null,
     .ctrl_p = null,
     .ctrl_r = null,
+    .ctrl_s = null,
     .ctrl_x = null,
     .alt_a = null,
     .alt_question = null,
@@ -392,7 +393,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         if (!page.takes_key) return .{ .route = app_keys, .redraw = true };
         return .{};
     }
-    if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and (input.key.named == .alt_up or input.key.named == .alt_down or input.key.named == .alt_question))
+    if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and (input.key.named == .alt_up or input.key.named == .alt_down or input.key.named == .alt_question or input.key.named == .ctrl_s))
         return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .wide = facts.wide, .list_origin = state.listFocused() or !facts.session_open } } };
     if (input == .key and !state.pasting and !facts.frame.modal) {
         const move = if (facts.accepts_tab and state.area == .main and state.field == .input and input.key.named == .tab) null else if (input.key.named) |name| keys.get(name) else null;

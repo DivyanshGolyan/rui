@@ -318,15 +318,8 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         @import("widgets/Hover.zig").keyPressed();
         ctx.redraw = true;
     }
-    if (self.input.layer == .main and !self.input.pasting and routed == .key_press and !self.facts(routed.key_press).frame.modal and routed.key_press.matchExact('s', .{ .alt = true })) {
-        if (self.overview_keys) |keys| {
-            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = false, .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
-            ctx.consumeEvent();
-            return;
-        }
-    }
     const searching = if (self.search) |search| search.presentation() != null else false;
-    if (searching and self.input.layer == .main and !self.input.listFocused() and self.session != null and !self.input.pasting and routed == .key_press and !self.facts(routed.key_press).frame.modal and routed.key_press.matchExact(vaxis.Key.escape, .{})) {
+    if (searching and self.input.layer == .main and !self.input.listFocused() and self.session != null and !self.input.pasting and routed == .key_press and !self.facts(routed.key_press).frame.modal and @import("keypress.zig").named(routed.key_press) == .escape) {
         if (self.overview_keys) |keys| {
             try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = self.input.pasting, .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
             ctx.consumeEvent();

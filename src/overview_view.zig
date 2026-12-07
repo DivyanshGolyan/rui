@@ -128,6 +128,7 @@ pub const Action = enum {
     collapse_tree,
     expand_tree,
     next_question,
+    search,
 };
 
 pub const keys: keymap.Keymap(Action) = .init(.{
@@ -139,6 +140,7 @@ pub const keys: keymap.Keymap(Action) = .init(.{
     .ctrl_o = null,
     .ctrl_p = null,
     .ctrl_r = null,
+    .ctrl_s = .search,
     .ctrl_x = .stop,
     .alt_a = .archive,
     .alt_question = .next_question,
@@ -1232,6 +1234,8 @@ pub const Effect = union(enum) {
     focus_chat,
     new_session,
     open_settings,
+    /// Open session search and give it the keyboard; it is already open when the chat had the keys.
+    open_search,
     choose_startup_model: Provider,
 
     stop: Reference,
@@ -3588,6 +3592,10 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
         return;
     }
     if (delivery.under) return;
+    if (input == .action and input.action == .search) {
+        effects.add(.open_search);
+        return;
+    }
     state.cancelParentClick();
     const before = state.cursor.selected;
     switch (input) {
@@ -3595,7 +3603,8 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
         .enter => try activateList(state, .enter, effects),
         .left => selectCursor(state, .tab_left),
         .action => |action| switch (action) {
-            .exit => unreachable,
+            // Both were answered above, before the list's own selection could change.
+            .exit, .search => unreachable,
             .open_session => {
                 switch (state.cursor.selected) {
                     .session => try activateList(state, .open_session, effects),
@@ -4600,7 +4609,8 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     const search_at = new_at -| 3;
     if (search_at >= taken + gap and search_at + 1 < new_at) {
         try built.pad(search_at, .{});
-        _ = try built.put(search_at, if (caps.unicode) "⌕" else "S", 1, .{ .colour = .ink });
+        const open = searchPresentation(state) != null;
+        _ = try built.put(search_at, if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", 1, .{ .colour = .ink });
         regions[region_count] = .{ .start = @intCast(search_at), .end = @intCast(search_at + 1), .target = .search };
         region_count += 1;
     }
@@ -4974,7 +4984,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
             // Tickets are host_link's to issue; an expectation says only whether host_link asked.
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
-            .list_models, .cancel_upgrade, .open_settings, .focus_chat, .new_session, .exit, .link => {},
+            .list_models, .cancel_upgrade, .open_settings, .open_search, .focus_chat, .new_session, .exit, .link => {},
             .compose => |binding| {
                 const actual_binding = got.compose;
                 try std.testing.expectEqual(binding == null, actual_binding == null);
@@ -9891,6 +9901,11 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
             try std.testing.expect(std.meta.eql(before_notice, state.notice));
             try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
             try std.testing.expectEqual(before_requests, state.request_count);
+        } else if (key == .action and key.action == .search) {
+            try expectEffects(&.{.open_search}, effects);
+            try std.testing.expect(std.meta.eql(before_notice, state.notice));
+            try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
+            try std.testing.expectEqual(before_requests, state.request_count);
         } else switch (key) {
             .ignored => unreachable,
             .left => {
@@ -9912,7 +9927,7 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
                 try expectEffects(&.{}, effects);
                 try std.testing.expectEqual(before_requests, state.request_count);
                 switch (action) {
-                    .exit => unreachable,
+                    .exit, .search => unreachable,
                     .open_session, .collapse_tree, .expand_tree => {
                         try std.testing.expect(std.meta.eql(before_notice, state.notice));
                         try std.testing.expectEqual(Selection.new_session, state.cursor.selected);

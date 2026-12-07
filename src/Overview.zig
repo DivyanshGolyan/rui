@@ -692,21 +692,15 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
     }
     if (input == .key_press and delivery.under == .main) {
         const key = input.key_press;
-        if (!delivery.pasted and key.matchExact('s', .{ .alt = true })) {
-            if (self.search.presentation() == null) {
-                self.openSearch();
-            }
-            try self.root.focusSearch(ctx);
-            ctx.consumeAndRedraw();
-            return;
-        }
-        if (self.search.presentation() != null and (delivery.list_origin or self.root.session == null or key.matchExact(vaxis.Key.escape, .{}) or key.matchExact(vaxis.Key.up, .{ .alt = true }) or key.matchExact(vaxis.Key.down, .{ .alt = true }))) {
+        if (self.search.presentation() != null and (delivery.list_origin or self.root.session == null or keypress.named(key) == .escape or keypress.named(key) == .alt_up or keypress.named(key) == .alt_down)) {
             if (try self.searchKey(ctx, input, delivery.pasted)) {
                 ctx.consumeAndRedraw();
                 return;
             }
-            // Search replaces the roster, so its unhandled keys cannot act on a hidden selection.
-            if (delivery.pasted or !key.matchExact('c', .{ .ctrl = true })) {
+            // Search replaces the roster, so its unhandled keys cannot act on a hidden selection;
+            // Ctrl-C and Ctrl-S still reach the list, which leaves or refocuses search.
+            const named = keypress.named(key);
+            if (delivery.pasted or (named != .ctrl_c and named != .ctrl_s)) {
                 ctx.consumeEvent();
                 return;
             }
@@ -750,6 +744,12 @@ pub fn failSearch(self: *Self, generation: u64, status: overview_search.Status) 
     return self.search.step(.{ .failure = .{ .generation = generation, .status = status, .at_ms = self.realMs() } }).accepted;
 }
 
+fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
+    const effect = self.search.step(.close);
+    self.search_editor = .init(&.{});
+    if (effect.focus_chat and self.root.session != null) try self.root.focusChat(ctx);
+}
+
 fn openSearch(self: *Self) void {
     if (self.search.presentation() != null) return;
     self.search_editor = .initLocked(&self.search_bytes, .line_refusals_release);
@@ -758,10 +758,8 @@ fn openSearch(self: *Self) void {
 
 /// Search's keys go to the editor the chat box uses; the core hears the query it holds and the keys it names.
 fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bool) !bool {
-    if (!pasted and input == .key_press and input.key_press.matchExact(vaxis.Key.escape, .{})) {
-        const effect = self.search.step(.close);
-        self.search_editor = .init(&.{});
-        if (effect.focus_chat and self.root.session != null) try self.root.focusChat(ctx);
+    if (!pasted and input == .key_press and keypress.named(input.key_press) == .escape) {
+        try self.closeSearch(ctx);
         return true;
     }
     // Tab moves focus, and the query is one line.
@@ -894,9 +892,13 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (click == .search) {
-        if (self.search.presentation() == null) {
-            self.openSearch();
+        // The button toggles: it opens search, and while search is open it closes it.
+        if (self.search.presentation() != null) {
+            try self.closeSearch(ctx);
+            ctx.redraw = true;
+            return;
         }
+        self.openSearch();
         try self.root.focusSearch(ctx);
         ctx.redraw = true;
         return;
@@ -939,6 +941,10 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
             ctx.quit = true;
         },
         .open_settings => try self.root.openSettings(ctx),
+        .open_search => {
+            self.openSearch();
+            try self.root.focusSearch(ctx);
+        },
         .choose_startup_model => |provider| {
             if (self.app_session) |attached| if (attached.frontend) |frontend| {
                 if (frontend.isDraft()) return self.root.focusChat(ctx);
@@ -1999,7 +2005,7 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
+const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, open_search, choose_startup_model: view.Provider, compose: ?view.Default, focus_chat, new_session };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
@@ -2028,6 +2034,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
         .open_settings => next = .open_settings,
+        .open_search => next = .open_search,
         .choose_startup_model => |provider| next = .{ .choose_startup_model = provider },
         .compose => |binding| next = .{ .compose = binding },
         .focus_chat => next = .focus_chat,
@@ -2453,7 +2460,7 @@ fn quiesceUpgrade(self: *Self) !bool {
             if (try self.complete()) |next| switch (next) {
                 .leave => return error.InteractiveInterrupted,
                 .open => |opening| self.started = opening.reference,
-                .open_settings, .choose_startup_model, .compose, .focus_chat, .new_session => unreachable,
+                .open_settings, .open_search, .choose_startup_model, .compose, .focus_chat, .new_session => unreachable,
             };
         }
     }
@@ -9046,6 +9053,7 @@ const key_encodings = std.enums.EnumArray(keymap.Key, []const []const u8).init(.
     .ctrl_o = &.{ "\x0f", "\x1b[111;5u", "\x1b[27;5;111~" },
     .ctrl_p = &.{ "\x10", "\x1b[112;5u", "\x1b[27;5;112~" },
     .ctrl_r = &.{ "\x12", "\x1b[114;5u", "\x1b[27;5;114~" },
+    .ctrl_s = &.{ "\x13", "\x1b[115;5u", "\x1b[27;5;115~" },
     .ctrl_x = &.{ "\x18", "\x1b[120;5u", "\x1b[27;5;120~" },
     .alt_a = &.{ "\x1ba", "\x1b[97;3u", "\x1b[27;3;97~" },
     .alt_question = &.{ "\x1b?", "\x1b[63;3u", "\x1b[27;3;63~" },
@@ -11284,7 +11292,7 @@ test "overview search routes input, targets and invalidates closed requests" {
         var frame = try rig.shown(140, 24);
         defer frame.deinit();
     }
-    try std.testing.expect(try rig.press("\x1bsneedle") == null);
+    try std.testing.expect(try rig.press("\x13needle") == null);
     try std.testing.expect(overview.search.presentation() != null);
     try std.testing.expect(overview.root.input.listFocused());
     try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
@@ -11309,7 +11317,7 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expect(overview.search.presentation() == null);
     try std.testing.expect(overview.root.input.mainFocused());
     try std.testing.expect(overview.root.session != null);
-    try std.testing.expect(try rig.press("\x1bsn") == null);
+    try std.testing.expect(try rig.press("\x13n") == null);
     const newer = overview.takeSearchWork().?;
     try std.testing.expect(newer.generation != pending.generation);
     try std.testing.expect(!overview.acceptSearchPage(pending.generation, .{ .rows = &.{first}, .next = null, .catching_up = false }));
@@ -11331,7 +11339,7 @@ test "overview search box shows the terminal cursor at the caret and its hint on
             var frame = try rig.shown(width, 24);
             defer frame.deinit();
         }
-        try std.testing.expect(try rig.press("\x1bs") == null);
+        try std.testing.expect(try rig.press("\x13") == null);
         {
             var frame = try rig.shownTo(width, 24, rig.last_focus.?);
             defer frame.deinit();
@@ -11370,13 +11378,75 @@ test "overview search edits its query with the chat box's keys" {
             var frame = try rig.shown(140, 24);
             defer frame.deinit();
         }
-        try std.testing.expect(try rig.press("\x1bs") == null);
+        try std.testing.expect(try rig.press("\x13") == null);
         try std.testing.expect(try rig.press(case.typed) == null);
         const shown = rig.overview.search.presentation().?;
         try std.testing.expectEqualStrings(case.query, shown.query);
         try std.testing.expectEqual(case.cursor, shown.cursor);
         if (case.query.len != 0) try std.testing.expectEqualStrings(case.query, rig.overview.takeSearchWork().?.request.start.slice());
     }
+}
+
+fn cellOf(frame: *Shown, grapheme: []const u8) ?struct { col: u16, row: u16 } {
+    for (0..frame.screen.height) |row| for (0..frame.screen.width) |col| {
+        const cell = frame.screen.readCell(@intCast(col), @intCast(row)) orelse continue;
+        if (std.mem.eql(u8, cell.char.grapheme, grapheme)) return .{ .col = @intCast(col), .row = @intCast(row) };
+    };
+    return null;
+}
+
+test "search opens and closes by its button, Ctrl-S and Esc, from the list and from a chat" {
+    const Leave = enum { button, escape };
+    const Enter = enum { button, ctrl_s };
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |chat_open| for ([_]Leave{ .button, .escape }) |leave| for ([_]Enter{ .button, .ctrl_s }) |enter| {
+        errdefer std.debug.print("width={d} chat={} enter={s} leave={s}\n", .{ width, chat_open, @tagName(enter), @tagName(leave) });
+        const rig = try openListed();
+        defer rig.close();
+        const chat: vxfw.Text = .{ .text = "Chat" };
+        if (chat_open) {
+            rig.overview.root.session = chat.widget();
+            rig.overview.root.input.area = .main;
+        }
+        var start = try rig.shown(width, 24);
+        // A narrow screen shows only the open chat, so its button is not on screen; Ctrl-S still opens search.
+        const hidden = chat_open and width < Root.split_at;
+        const button = cellOf(&start, "⌕");
+        start.deinit();
+        try std.testing.expectEqual(hidden, button == null);
+        if (hidden and enter == .button) continue;
+        switch (enter) {
+            .button => try std.testing.expect(try rig.click(button.?.col, button.?.row, width, 24) == null),
+            .ctrl_s => try std.testing.expect(try rig.press("\x13") == null),
+        }
+        try std.testing.expect(rig.overview.search.presentation() != null);
+        try std.testing.expect(rig.overview.root.input.listFocused());
+        var open = try rig.shown(width, 24);
+        const close = cellOf(&open, "✕") orelse return error.NoCloseButton;
+        open.deinit();
+        if (button) |at| try std.testing.expectEqual(at, close);
+        switch (leave) {
+            .button => try std.testing.expect(try rig.click(close.col, close.row, width, 24) == null),
+            .escape => try std.testing.expect(try rig.press("\x1b") == null),
+        }
+        try std.testing.expect(rig.overview.search.presentation() == null);
+        var closed = try rig.shown(width, 24);
+        defer closed.deinit();
+        // Leaving search returns a narrow screen to the chat it came from.
+        try std.testing.expectEqual(hidden, cellOf(&closed, "⌕") == null);
+    };
+}
+
+test "Option-S no longer opens search: only the listed Ctrl-S does" {
+    const rig = try openListed();
+    defer rig.close();
+    {
+        var frame = try rig.shown(140, 24);
+        defer frame.deinit();
+    }
+    _ = try rig.press("\x1bs");
+    try std.testing.expect(rig.overview.search.presentation() == null);
+    for (keymap.list) |row| if (std.mem.eql(u8, row.key, "ctrl+s")) return try std.testing.expectEqualStrings("search chats", row.meaning);
+    return error.SearchKeyNotListed;
 }
 
 test "overview search never acts on the hidden roster selection" {
@@ -11393,7 +11463,7 @@ test "overview search never acts on the hidden roster selection" {
             var frame = try rig.shown(width, 30);
             defer frame.deinit();
         }
-        try std.testing.expect(try rig.press("\x1bs") == null);
+        try std.testing.expect(try rig.press("\x13") == null);
         if (phase != .idle) try std.testing.expect(try rig.press("needle") == null);
         if (phase == .empty or phase == .populated) {
             const request = overview.takeSearchWork().?;
@@ -11423,7 +11493,7 @@ test "overview search leaves focus traversal and Ctrl-C to the app" {
             var frame = try rig.shown(width, 30);
             defer frame.deinit();
         }
-        try std.testing.expect(try rig.press("\x1bsneedle") == null);
+        try std.testing.expect(try rig.press("\x13needle") == null);
         {
             var frame = try rig.shown(width, 30);
             defer frame.deinit();
@@ -11432,7 +11502,7 @@ test "overview search leaves focus traversal and Ctrl-C to the app" {
         try std.testing.expect(try rig.press("\t") == null);
         try std.testing.expect(!rig.overview.root.input.listFocused());
         try std.testing.expectEqualStrings("needle", rig.overview.search.presentation().?.query);
-        try std.testing.expect(try rig.press("\x1bs") == null);
+        try std.testing.expect(try rig.press("\x13") == null);
         try std.testing.expect(rig.overview.root.input.listFocused());
         try std.testing.expectEqual(@as(?Ending, .overview), try rig.press("\x03"));
     }
@@ -11456,7 +11526,7 @@ test "search opens exact Activity and preserves a prospective composer" {
             var shown = try rig.shown(width, 30);
             defer shown.deinit();
         }
-        try std.testing.expect(try rig.press("\x1bsneedle") == null);
+        try std.testing.expect(try rig.press("\x13needle") == null);
         const pending = overview.takeSearchWork().?;
         const target: overview_search.Target = .{ .session = reference, .position = 17, .ordinal = 2 };
         const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
