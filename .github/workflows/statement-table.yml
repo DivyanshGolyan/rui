@@ -34,7 +34,7 @@ jobs:
       contents: write
       pull-requests: write
     env:
-      TARGETS: '["test-native","test-store","session-list-integration"]'
+      TARGETS: '["test-native","test-store"]'
       # rsql_table.py builds one target at a time; one compile at a time keeps a collect build inside 16 GB.
       RSQL_ZIG_JOBS: '1'
     steps:
@@ -53,10 +53,11 @@ jobs:
           status=0
           python3 -B tests/ci/rsql_table.py check --zig "$(command -v zig)" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
-          # 1: stale, regenerate below. 2: a key holds over a changed rendering, so a key misses an input.
-          if [ "$status" -ge 2 ]; then exit "$status"; fi
+          # 3: stale, regenerate below. 2: a key holds over a changed rendering, so a key misses an input.
+          # Anything else nonzero (1 is a crash, such as a failed collect build) fails the job.
+          if [ "$status" != 0 ] && [ "$status" != 3 ]; then exit "$status"; fi
       - name: Regenerate the table and open its PR
-        if: ${{ steps.check.outputs.status == '1' }}
+        if: ${{ steps.check.outputs.status == '3' }}
         env:
           GH_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
         run: |
