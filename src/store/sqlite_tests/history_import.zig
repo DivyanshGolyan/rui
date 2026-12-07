@@ -202,3 +202,65 @@ fn noRetryStartsWhileImporting(case: *store_testing.Case) !void {
 test "no model call is retried in a Session while its import runs" {
     try store_testing.forEachEngine(noRetryStartsWhileImporting);
 }
+
+fn importedMessage(tmp: *std.testing.TmpDir, name: []const u8, key: []const u8, session: []const u8, text: []const u8) !wire_request.MessageCommand {
+    const file = try tmp.dir.createFile(std.testing.io, name, .{ .read = true });
+    try file.writeStreamingAll(std.testing.io, text);
+    try file.sync(std.testing.io);
+    return store_testing.completeMessage(key, session, file, text);
+}
+
+fn landedCount(storage: *Store, session: []const u8) !u64 {
+    return (try begun(try storage.beginHistoryImport(session, source, 1, .{}))).next_ordinal;
+}
+
+fn userItemsLandInOrderOnce(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configure(&storage, "import-user");
+    const import = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+    const first: history_import.Step = .{ .import_id = import.import_id, .ordinal = 0 };
+    var key: [history_import.Step.max_key_bytes]u8 = undefined;
+
+    var item = try importedMessage(&tmp, "import-user-0", first.key(&key), session.slice(), "hello");
+    defer item.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&item, first, .{}) == .accepted);
+    try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
+
+    // The same item again replays: nothing lands twice.
+    try std.testing.expect(storage.appendImportedMessage(&item, first, .{}) == .accepted);
+    try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
+
+    // An item out of order, or keyed as something else, is refused.
+    const third: history_import.Step = .{ .import_id = import.import_id, .ordinal = 2 };
+    var gap = try importedMessage(&tmp, "import-user-2", third.key(&key), session.slice(), "later");
+    defer gap.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expectEqual(protocol.MessageRejection.session_importing, storage.appendImportedMessage(&gap, third, .{}).rejected.code);
+    const second: history_import.Step = .{ .import_id = import.import_id, .ordinal = 1 };
+    var miskeyed = try importedMessage(&tmp, "import-user-x", "import-user-x", session.slice(), "other");
+    defer miskeyed.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expectEqual(protocol.MessageRejection.session_importing, storage.appendImportedMessage(&miskeyed, second, .{}).rejected.code);
+    try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
+
+    // A refused item lands once it is next: its refusal was not saved under its key.
+    var next = try importedMessage(&tmp, "import-user-1", second.key(&key), session.slice(), "next");
+    defer next.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&next, second, .{}) == .accepted);
+    try std.testing.expect(storage.appendImportedMessage(&gap, third, .{}) == .accepted);
+    try std.testing.expectEqual(@as(u64, 3), try landedCount(&storage, session.slice()));
+
+    // Once sealed, the import takes no more items.
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(import.import_id, 3, .{}));
+    const fourth: history_import.Step = .{ .import_id = import.import_id, .ordinal = 3 };
+    var late = try importedMessage(&tmp, "import-user-3", fourth.key(&key), session.slice(), "late");
+    defer late.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expectEqual(protocol.MessageRejection.session_importing, storage.appendImportedMessage(&late, fourth, .{}).rejected.code);
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "user items of an import land in order, once each, only while it is open" {
+    try store_testing.forEachEngine(userItemsLandInOrderOnce);
+}

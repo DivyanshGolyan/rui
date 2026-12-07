@@ -1211,7 +1211,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
     const left = &self.app_session.?;
     const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;
     if (from == null) if (self.prospect) |retained| {
-        if (retained.input.snapshot.bytes.len == 0 and retained.input.images.len == 0 and retained.input.snapshot.rejected == null) {
+        if (retained.input.snapshot.bytes.len == 0 and retained.input.images.slice().len == 0 and retained.input.snapshot.rejected == null) {
             retained.input.deinit(self.init.gpa);
             self.prospect = null;
         }
@@ -1522,20 +1522,19 @@ fn imageNames(arena: std.mem.Allocator, images: []const @import("SessionInput.zi
 /// Reads each handed-over image back from the inherited store; an image it no longer holds fails the restoration.
 fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.zig").Images {
     const Input = @import("SessionInput.zig");
-    var images: Input.Images = .{};
     if (names.len > Input.max_images) return error.InvalidHandoffDraft;
-    if (names.len == 0) return images;
+    if (names.len == 0) return .{};
     const store = self.image_store orelse return error.InvalidHandoffDraft;
-    for (names) |name| {
+    const read = try self.init.gpa.alloc(Input.Image, names.len);
+    defer self.init.gpa.free(read);
+    for (names, read) |name, *image| {
         const digest = handoff.parseDigest(name) orelse return error.InvalidHandoffDraft;
         const bytes = try store.read(self.init.gpa, self.init.io, digest);
         defer self.init.gpa.free(bytes);
-        const image = try Input.Image.validate(bytes);
+        image.* = try Input.Image.validate(bytes);
         if (!std.mem.eql(u8, &image.digest(), &digest)) return error.InvalidHandoffDraft;
-        images.items[images.len] = image;
-        images.len += 1;
     }
-    return images;
+    return Input.Images.of(read);
 }
 
 const SessionRows = struct {

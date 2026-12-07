@@ -1641,6 +1641,31 @@ pub const Store = struct {
         return transition.apply(self, history_import_domain.Seal, .{ .import_id = import_id, .items = items }, faults);
     }
 
+    /// Land a user item of import `step.import_id` as the Session's next Message. Its key must
+    /// be `step.key`; a repeated item replays the Message it already landed.
+    pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, step: history_import_domain.Step, faults: Faults) MessageReply {
+        return self.queue().write(appendImportedMessageHeld, .{ self, command, step, faults });
+    }
+
+    fn appendImportedMessageHeld(self: *Store, command: *const content_custody.MessageCommand, step: history_import_domain.Step, faults: Faults) MessageReply {
+        var reply: MessageReply = undefined;
+        transition.apply(self, command_domain.SubmitMessage, .{
+            .io = self.io,
+            .served = self.servedSet(),
+            .tools = self.hostTools(),
+            .command = command,
+            .committed = null,
+            .initial_skills = null,
+            .captured = null,
+            .reply = &reply,
+            .receipt = null,
+            .import_step = &step,
+        }, faults) catch {
+            reply = .infrastructure_failure;
+        };
+        return reply;
+    }
+
     /// The unresolved Actions servers hold after Action `after`, oldest first; see `action_task.readOpen`.
     pub fn readServerTasks(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
         return self.queue().run(readServerTasksHeld, .{ self, after, out });
@@ -1886,7 +1911,7 @@ pub const Store = struct {
 
     /// The claimant for `line` of this Host instance: its handles fall in the range start-up recovery spares.
     pub fn appClaimant(self: *const Store, line: u32) app_call_domain.Claimant {
-        return .{ .instance = app_call_domain.instanceNumber(self.instance), .line = line };
+        return .{ .instance = self.instance, .line = line };
     }
 
     /// Ends one call held by a line of this Host instance that `open` no longer names; false once none is left.
@@ -1895,12 +1920,12 @@ pub const Store = struct {
     }
 
     fn cutOffAppCallHeld(self: *Store, open: app_call_domain.OpenLine) !bool {
-        const instance = app_call_domain.Claimant.instanceRange(app_call_domain.instanceNumber(self.instance));
+        const instance = app_call_domain.Claimant.instanceRange(self.instance);
         return transition.apply(self, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } }, .{});
     }
 
     fn recoverOneUncertainActionHeld(self: *Store, active: ActiveOperationFilter) !bool {
-        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(app_call_domain.instanceNumber(self.instance)) } }, .{});
+        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } }, .{});
     }
 
     /// The first claim wins: the oldest offered call in `lane` whose record digest is in `served`

@@ -217,6 +217,7 @@ const cores = .{
     .{ "queued_line.zig", @import("queued_line.zig") },
     .{ "read_diagnostic.zig", @import("read_diagnostic.zig") },
     .{ "read_image_arguments.zig", @import("read_image_arguments.zig") },
+    .{ "ready_set.zig", @import("ready_set.zig") },
     .{ "release_schedule.zig", @import("release_schedule.zig") },
     .{ "replay_binding.zig", @import("replay_binding.zig") },
     .{ "replay_recipe.zig", @import("replay_recipe.zig") },
