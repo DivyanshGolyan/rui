@@ -70,3 +70,35 @@ test("a scripted context overflow ends the Turn without an answer", { skip: bina
 	}
 	assert.ok(provider.requests.length >= 1);
 });
+
+test("the transcript holds readable reasoning and each call's offered tool definitions", { skip: binary ? false : "set RUI_BINARY to a built rui", timeout: 60_000 }, async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-scripted-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const provider = await ScriptedProvider.start();
+	provider.queue({ text: "done", reasoning: { summary: ["weighing it", "deciding"], text: ["the raw thought"] } });
+	const rui = await Rui.connect({ store: { sqlite: { dir: join(root, "store") } }, ...provider.settings }, { binary: binary ?? "rui" });
+	t.after(async () => {
+		await rui.close();
+		await provider.close();
+	});
+	const session = await rui.sessions.create({
+		connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000,
+		workspace: root, tools: ["bash"], loadedTools: ["bash"], permissionMode: "bypass",
+	}, { idempotencyKey: "scripted:transcript" });
+	await session.send("think first", { idempotencyKey: "scripted:transcript-message" });
+	for await (const entry of session.listActivity({ follow: true, signal: AbortSignal.any([t.signal, AbortSignal.timeout(45_000)]) })) {
+		if (entry.kind === "turn_ended") break;
+	}
+	const rows = [];
+	for await (const entry of session.listActivity({ kinds: ["reasoning", "model_call"] })) rows.push(entry);
+	const reasoning = rows.filter((entry) => entry.kind === "reasoning");
+	assert.deepEqual(reasoning.map((entry) => [entry.part, entry.text]), [["summary", "weighing it"], ["summary", "deciding"], ["text", "the raw thought"]]);
+	const call = rows.find((entry) => entry.kind === "model_call");
+	assert.ok(call?.kind === "model_call" && call.tools !== null, JSON.stringify(call));
+	const tools = JSON.parse(await session.readContent(call)) as { name: string; server: string | null; description: string; input_schema: unknown }[];
+	assert.equal(tools.length, Number(call.tools.count));
+	const bash = tools.find((tool) => tool.name === "bash");
+	assert.ok(bash !== undefined && bash.server === null && bash.description.length > 0 && typeof bash.input_schema === "object", JSON.stringify(tools));
+	// The request the provider saw offered the same tools.
+	assert.match(JSON.stringify([provider.requests[0]?.tools, provider.requests[0]?.input]), /"name":"bash"/);
+});

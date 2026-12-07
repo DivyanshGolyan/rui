@@ -6,8 +6,9 @@ committed diff against --base; deleted paths still select their owning checks.
 File tools and tests read the working tree; unstaged and untracked-only edits
 do not select checks. GitHub CI owns review-phase acceptance.
 
-Default and --quick run the same cheap feedback. --full is an opt-in diagnostic
-that adds the CI policy suite, development builds, cross-compilation, all-unit compilation and
+Default and --quick run the same cheap feedback and compile no Zig (PR CI does);
+a red CI check they would re-run as a Zig build is skipped. --full is an opt-in diagnostic
+that adds the CI policy suite, the core-boundary and generation builds, development builds, cross-compilation, all-unit compilation and
 reachable live MySQL checks. UID-global Upgrade stays hosted.
 Generation runs only for the emitter's input closure or generated wire inputs.
 The hook reuses a passing receipt for the same tree and merge base. A push whose
@@ -195,6 +196,15 @@ def policy_unittest(euid=None):
         return ["env", f"PYTHONPATH={pythonpath}", sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests/ci"]
     return [str(ROOT / fixture_user.COMMAND), FIXTURE_LANE, "--ref", "HEAD", "--",
             "env", "PYTHONPATH=tests/integration", "python3", "-B", "-m", "unittest", "discover", "-s", "tests/ci"]
+
+
+def red_scope(planned, mode):
+    """Default and quick feedback re-run a red CI check only when it compiles no Zig; PR CI re-runs the rest."""
+    for name, command in planned:
+        if mode != "full" and not isinstance(command, Skipped) and "zig" in command:
+            yield name, Skipped("a Zig build: PR CI re-runs it; `prepush.py --full` runs it here")
+        else:
+            yield name, command
 
 
 def local_red_checks(planned, mysql, euid=None):
@@ -458,13 +468,15 @@ def checks(paths, available, base, mode="default", mysql=False):
     if any(source in paths for source in SCHEMA_SOURCES):
         yield "schema rules", [sys.executable, "-B", "tests/ci/schema_rules.py", "check"]
     generation = {"openapi.json", *GENERATED[1:], "clients/ts/scripts/generate-settings.mjs"}
-    if any(path.startswith("src/") for path in paths):
+    # Default and quick feedback compile no Zig: PR CI runs the core-boundary test (test-logic) and the generated
+    # wire contract checks, so only --full repeats them here.
+    if mode == "full" and any(path.startswith("src/") for path in paths):
         graph = tree_graph()
         generation |= graph.closure(graph.production, ["src/openapi_main.zig"])
         if graph.cores.intersection(paths):
             yield "core boundary", ["zig", "build", "-j1", "test-logic-only",
                                     "-Dtest-filter=functional cores stay within the core boundary"]
-    if generation.intersection(paths):
+    if mode == "full" and generation.intersection(paths):
         yield "generated files", [sys.executable, "-B", "tests/ci/prepush.py", "--regenerate"]
     pythonpath = os.pathsep.join(filter(None, (str(ROOT / "tests/integration"), os.environ.get("PYTHONPATH"))))
     if mode == "full":
@@ -713,7 +725,7 @@ def main():
               flush=True)
     paths = merged if merged is not None else changed_paths(base, "HEAD")[0]
     planned = list(checks(paths, available, base, mode,
-                          mode == "full" and mysql_reachable(os.environ))) + red_checks
+                          mode == "full" and mysql_reachable(os.environ))) + list(red_scope(red_checks, mode))
     if args.plan:
         print(json.dumps({"base": base, "paths": paths, "checks": [
             {"name": name, "skipped": command.reason} if isinstance(command, Skipped) else {"name": name, "command": command}

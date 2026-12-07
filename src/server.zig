@@ -776,6 +776,7 @@ const Intake = struct {
             }
             self.retireExchanges();
             self.lines.reap(nowNs(self.facts.io) / std.time.ns_per_ms);
+            if (self.lines.takeCloses()) self.lifecycle.wakeDispatch();
             if (!listener_open.* and self.exchanges.items.len == 0 and self.lines.count == 0) return failure orelse error.EffectAwareShutdown;
             if (!listener_open.* or self.polls.items[0].revents == 0) continue;
             for (0..16) |_| {
@@ -1240,6 +1241,7 @@ fn serveOpened(
         .environments = environments,
         .allowance_diagnostic = &allowance_diagnostic,
         .github_environment = github_environment,
+        .open_lines = &open_lines,
     };
     const execution_settings: server_execution.Settings = .{
         .bash_path = bash_path,
@@ -4056,6 +4058,19 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
             std.debug.print("{s}: expected {s} with {?s}, got {s}{s}\n", .{ read.path, read.status, read.has, answer.status, answer.body });
             return error.TestUnexpectedResult;
         }
+    }
+
+    // An Action's call id or arguments a database team deleted (#2371) answers unavailable, as the activity
+    // page's content read does, and leaves the Host serving.
+    for ([_][]const u8{ "arguments", "call_id" }) |field| {
+        const content_id = try store_module.testing.queryU64(&storage, "SELECT CASE ?2 WHEN 'arguments' THEN t.arguments_content_id ELSE t.call_id_content_id END FROM model_tool_call t " ++
+            "JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{ selected.action_id, field });
+        try store_module.testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
+        const path, const kind = if (std.mem.eql(u8, field, "arguments")) .{ "read-action-arguments", "read_action_arguments" } else .{ "read-action-call-id", "read_action_call_id" };
+        const answer = try exchangeRead(&host, arena, .{ .path = path, .body = try std.fmt.allocPrint(arena, head ++ "{s}\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ kind, session.slice(), selected.action_id }) });
+        try std.testing.expect(std.mem.startsWith(u8, answer.status, "HTTP/1.1 409 "));
+        try std.testing.expectEqualStrings("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"action_unavailable\",\"code\":\"ContentNotFound\"}", answer.body);
+        try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
     }
 
     try store_module.testingFailReadsOf(&storage, "action_operation");

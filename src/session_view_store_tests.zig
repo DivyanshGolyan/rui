@@ -154,7 +154,7 @@ test "Current facts traverse every attention row and preserve metadata with fixe
             switch (attention) {
                 .unresolved => |row| {
                     if (i == 0) {
-                        try std.testing.expectEqualStrings("fetch_page", row.tool.slice());
+                        try std.testing.expectEqualStrings("fetch_page", row.tool.name().?);
                         try std.testing.expectEqualStrings("docs", row.server.value.?.slice());
                     } else try std.testing.expect(row.server.value == null);
                     try std.testing.expectEqual(@as(u64, 31 + i), row.action.value);

@@ -426,6 +426,8 @@ pub const SubmitMessage = struct {
             .unknown_session
         else if (target.?.archive_state == .archiving)
             .session_archiving
+        else if (target.?.importing)
+            .session_importing
         else if (command.require_model and !target.?.served)
             .model_capability_unavailable
         else
@@ -741,11 +743,13 @@ pub const DeliverAgentMessage = struct {
             .failed => |failed| failed.skill,
             .bound => null,
         } else null;
-        t.delivered = t.receiver != null and t.receiver.?.archive_state != .archiving and t.saved == null and unreadable == null;
+        t.delivered = t.receiver != null and t.receiver.?.archive_state != .archiving and !t.receiver.?.importing and t.saved == null and unreadable == null;
         t.result = if (t.receiver == null)
             std.fmt.bufPrint(&t.result_buffer, "No Session {s} in this Store; nothing was sent.", .{target}) catch unreachable
         else if (t.receiver.?.archive_state == .archiving)
             "Rui could not send this Message: the Session is archiving. Nothing was sent."
+        else if (t.receiver.?.importing)
+            "Rui could not send this Message: the Session is importing an earlier conversation. Nothing was sent."
         else if (t.saved != null)
             "Rui could not send this Message: its command key is already taken. Nothing was sent."
         else if (unreadable) |failure|
@@ -2104,9 +2108,10 @@ const selected_model = rsql.Read(.{
 });
 
 const target_session = rsql.Read(.{
-    .sql = "SELECT session_ref,workspace_key,next_position,@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state FROM session WHERE session_ref=?1",
+    .sql = "SELECT session_ref,workspace_key,next_position,@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
+        "EXISTS(SELECT 1 FROM history_import i WHERE i.session_ref=session.session_ref AND i.sealed_at IS NULL) AS importing FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State },
+    .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,
 });
 
@@ -2790,7 +2795,7 @@ const recovery_actions = rsql.Read(.{
         "WHERE demand.command_key=?1 AND " ++ recovery_range_sql ++ " " ++
         "ORDER BY a.parent_operation_id DESC,a.call_ordinal DESC LIMIT 5",
     .Args = struct { key: []const u8 },
-    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, call_tool: ?reads_domain.CallTool, call_name_gone: bool, call_rejection: ?tool_proposal.Rejection, call_label: ?Bounded(tool_presentation.max_description_bytes), call_subject: ?reads_domain.CallSubject, call_subject_label: ?Bounded(tool_presentation.max_label_bytes) },
+    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, call_tool: ?reads_domain.CallTool, call_gone_name: ?[32]u8, call_rejection: ?tool_proposal.Rejection, call_label: ?Bounded(tool_presentation.max_description_bytes), call_subject: ?reads_domain.CallSubject, call_subject_label: ?Bounded(tool_presentation.max_label_bytes) },
     .cardinality = .{ .at_most = 5 },
 });
 

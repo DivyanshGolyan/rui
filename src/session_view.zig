@@ -706,8 +706,10 @@ pub fn actionToolFromCapture(observed: *const protocol_reply.Current, io: std.Io
             switch (attention) {
                 .unresolved => |row| if (row.action.value == self.action) {
                     if (self.selected != null) return error.InvalidObservation;
+                    // A call whose name a database team deleted (#2371) offers no permission to draw.
+                    const name = row.tool.name() orelse return;
                     var tool: ActionTool = .{ .name = .{}, .description = (row.presentation.value.line orelse return error.InvalidObservation).description() orelse return error.InvalidObservation };
-                    try tool.name.set(row.tool.slice());
+                    try tool.name.set(name);
                     if (row.server.value) |server| {
                         tool.server = .{};
                         try tool.server.?.set(server.slice());
@@ -780,7 +782,7 @@ pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype
     return switch (try tool.runner()) {
         .bash => request(io, scratch, sink, colour, unicode_script, workspace),
         .mcp, .read_image, .github_pr_watch, .timer, .app => toolRequest(io, scratch, sink, colour, unicode_script, tool),
-        .core, .provider => error.InvalidObservation,
+        .core, .provider, .imported => error.InvalidObservation,
     };
 }
 

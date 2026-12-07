@@ -1,5 +1,6 @@
-//! The steps that resolve an app call's Action (its wait ending) and hand one to an app (the claim).
-//! They sit above the Action domain; the row itself is `app_call.zig`'s.
+//! The Host's steps over app calls: when the next wait ends, ending it, handing a call to an app (the
+//! claim) and finding the call a handle holds. They sit above the Action domain; what that domain
+//! calls is `app_call.zig`.
 
 const std = @import("std");
 const rsql = @import("../rsql.zig");
@@ -36,11 +37,57 @@ const oldest_waiting = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const end_wait = rsql.Write(.{
-    .sql = "UPDATE app_call SET wait_until=NULL WHERE action_id=?1 AND wait_until IS NOT NULL",
-    .Args = struct { action_id: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+const next_due = rsql.Read(.{
+    .sql = "SELECT wait_until FROM app_call WHERE wait_until IS NOT NULL ORDER BY wait_until LIMIT 1",
+    .Args = struct {},
+    .Row = struct { wait_until: u64 },
+    .cardinality = .optional,
 });
+
+/// When the earliest wait ends, in Unix milliseconds; null when no call waits.
+pub fn nextDue(a: anytype) !?u64 {
+    var row: next_due.Result = null;
+    a.read(next_due, .{}, &row);
+    try a.run();
+    return if (row) |found| found.wait_until else null;
+}
+
+const max_expired_text_bytes = 96;
+
+/// Whether an app claimed the call before its wait ended.
+const Stage = enum { unclaimed, claimed };
+
+/// The result the model reads when no app answered in time. It names the stage and the limit.
+fn expiredText(stage: Stage, wait_ms: u64, buffer: *[max_expired_text_bytes]u8) []const u8 {
+    const lead = switch (stage) {
+        .unclaimed => "No app claimed this call within",
+        .claimed => "The app claimed this call but did not answer within",
+    };
+    const Unit = struct { ms: u64, name: []const u8 };
+    const units = [_]Unit{ .{ .ms = 3_600_000, .name = "hour" }, .{ .ms = 60_000, .name = "minute" }, .{ .ms = 1_000, .name = "second" } };
+    for (units) |unit| if (wait_ms % unit.ms == 0) {
+        const count = wait_ms / unit.ms;
+        return std.fmt.bufPrint(buffer, "{s} {d} {s}{s}.", .{ lead, count, unit.name, if (count == 1) "" else "s" }) catch unreachable;
+    };
+    return std.fmt.bufPrint(buffer, "{s} {d} ms.", .{ lead, wait_ms }) catch unreachable;
+}
+
+test "the expiry text names the stage and the wait in its largest whole unit" {
+    var buffer: [max_expired_text_bytes]u8 = undefined;
+    const cases = [_]struct { Stage, u64, []const u8 }{
+        .{ .unclaimed, 900_000, "No app claimed this call within 15 minutes." },
+        .{ .unclaimed, 60_000, "No app claimed this call within 1 minute." },
+        .{ .unclaimed, 3_600_000, "No app claimed this call within 1 hour." },
+        .{ .unclaimed, 7_200_000, "No app claimed this call within 2 hours." },
+        .{ .unclaimed, 90_000, "No app claimed this call within 90 seconds." },
+        .{ .unclaimed, 1_000, "No app claimed this call within 1 second." },
+        .{ .unclaimed, 1_500, "No app claimed this call within 1500 ms." },
+        .{ .unclaimed, std.math.maxInt(u64), "No app claimed this call within 18446744073709551615 ms." },
+        .{ .claimed, 600_000, "The app claimed this call but did not answer within 10 minutes." },
+        .{ .claimed, std.math.maxInt(u64), "The app claimed this call but did not answer within 18446744073709551615 ms." },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case[2], expiredText(case[0], case[1], &buffer));
+}
 
 /// Ends the oldest passed wait. An unclaimed call settles `failed`; a claimed one ends as held
 /// calls do (`action.endHeld`: `indeterminate`, since the app may have run it). A wait whose Action
@@ -62,7 +109,7 @@ pub const ExpireOne = struct {
     held: action.held_facts.Result = null,
     completion: turn_domain.stopped_turn.Result = null,
     content: content.Import = undefined,
-    text_bytes: [app_call.max_expired_text_bytes]u8 = undefined,
+    text_bytes: [max_expired_text_bytes]u8 = undefined,
     text: []const u8 = &.{},
     final_input: sourced_input.Final = .{},
     ended: bool = false,
@@ -75,14 +122,13 @@ pub const ExpireOne = struct {
         };
         const due = t.due orelse return .{ .done = false };
         const waiting = t.waiting orelse {
-            r.write(end_wait, .{ .action_id = due.action_id.get() });
-            app_call.noteWaits(r);
+            app_call.endWait(r, due.action_id.get());
             t.ended = true;
             return .commit;
         };
         const action_id = waiting.action_id.get();
         if (at == .facts) {
-            t.text = if (waiting.claimed and waiting.direct_stop) action.stopped_text else app_call.expiredText(if (waiting.claimed) .claimed else .unclaimed, waiting.wait_ms, &t.text_bytes);
+            t.text = if (waiting.claimed and waiting.direct_stop) action.stopped_text else expiredText(if (waiting.claimed) .claimed else .unclaimed, waiting.wait_ms, &t.text_bytes);
             t.content = .ofBytes(t.text, false);
             content.lookup(r, &t.content);
             if (waiting.claimed) {
@@ -100,8 +146,7 @@ pub const ExpireOne = struct {
             try action.queueResolution(r, .{ .action_id = action_id, .parent_operation_id = waiting.parent_operation_id.get(), .turn_id = waiting.turn_id.get() }, waiting.session, .failed, content_id, .call_line);
             try t.final_input.admit(r, &waiting.session, action_id, content_id, .{ .background = waiting.background, .stopped = false });
         }
-        r.write(end_wait, .{ .action_id = action_id });
-        app_call.noteWaits(r);
+        app_call.endWait(r, action_id);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.ended = true;
         return .commit;
