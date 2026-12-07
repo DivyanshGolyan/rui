@@ -300,10 +300,9 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
 pub const Identity = struct {
     instance: protocol.InstanceId,
     store: []const u8,
-    capacity: usize,
 
     fn eql(a: Identity, b: Identity) bool {
-        return std.mem.eql(u8, &a.instance, &b.instance) and std.mem.eql(u8, a.store, b.store) and a.capacity == b.capacity;
+        return std.mem.eql(u8, &a.instance, &b.instance) and std.mem.eql(u8, a.store, b.store);
     }
 };
 
@@ -340,7 +339,7 @@ pub fn verdict(probe: Probe) Verdict {
         .order => |value| value,
     };
     if (order != .eq or std.mem.eql(u8, &answered.instance, &probe.stopped.instance) or
-        !std.mem.eql(u8, answered.store, probe.stopped.store) or answered.capacity != probe.stopped.capacity) return .{ .done = .replacement_observed };
+        !std.mem.eql(u8, answered.store, probe.stopped.store)) return .{ .done = .replacement_observed };
     const own = probe.own orelse return .{ .read = .own };
     switch (own) {
         .unavailable => return .again,
@@ -936,18 +935,17 @@ test "SH-81 after the stop every ending names a stage" {
 }
 
 test "SH-80 only complete proof makes a replacement ready" {
-    const stopped: Identity = .{ .instance = @splat(1), .store = "database-wire-identity", .capacity = 3 };
-    const replacement: Identity = .{ .instance = @splat(2), .store = "database-wire-identity", .capacity = 3 };
+    const stopped: Identity = .{ .instance = @splat(1), .store = "database-wire-identity" };
+    const replacement: Identity = .{ .instance = @splat(2), .store = "database-wire-identity" };
     const Status = Child(@FieldType(Probe, "status"));
     const Version = Child(@FieldType(Probe, "version"));
     const Own = Child(@FieldType(Probe, "own"));
     const Final = Child(@FieldType(Probe, "final"));
-    const old_instance: Identity = .{ .instance = stopped.instance, .store = replacement.store, .capacity = 3 };
-    const other_store: Identity = .{ .instance = replacement.instance, .store = "other-store", .capacity = 3 };
-    const other_capacity: Identity = .{ .instance = replacement.instance, .store = replacement.store, .capacity = 4 };
-    const statuses = [_]?Status{ null, .unavailable, .unanswered, .{ .answered = replacement }, .{ .answered = old_instance }, .{ .answered = other_store }, .{ .answered = other_capacity } };
+    const old_instance: Identity = .{ .instance = stopped.instance, .store = replacement.store };
+    const other_store: Identity = .{ .instance = replacement.instance, .store = "other-store" };
+    const statuses = [_]?Status{ null, .unavailable, .unanswered, .{ .answered = replacement }, .{ .answered = old_instance }, .{ .answered = other_store } };
     const versions = [_]?Version{ null, .unknown, .{ .order = .lt }, .{ .order = .eq }, .{ .order = .gt } };
-    const owns = [_]?Own{ null, .unavailable, .incompatible, .{ .ready = replacement }, .{ .ready = old_instance }, .{ .ready = other_store }, .{ .ready = other_capacity } };
+    const owns = [_]?Own{ null, .unavailable, .incompatible, .{ .ready = replacement }, .{ .ready = old_instance }, .{ .ready = other_store } };
     const finals = [_]?Final{ null, .differs, .{ .same = 77 } };
     var proven: usize = 0;
     var count: usize = 0;
@@ -963,13 +961,13 @@ test "SH-80 only complete proof makes a replacement ready" {
             if (!(after orelse break :expected .{ .read = .after })) break :expected .again;
             const v = version orelse break :expected .{ .read = .version };
             if (v == .unknown) break :expected .{ .done = .{ .unconfirmed = .verifying } };
-            if (v.order != .eq or answered.capacity != 3 or !std.mem.eql(u8, answered.store, "database-wire-identity") or answered.instance[0] != 2)
+            if (v.order != .eq or !std.mem.eql(u8, answered.store, "database-wire-identity") or answered.instance[0] != 2)
                 break :expected .{ .done = .replacement_observed };
             const o = own orelse break :expected .{ .read = .own };
             const agrees = switch (o) {
                 .unavailable => false,
                 .incompatible => true,
-                .ready => |identity| identity.instance[0] == 2 and identity.capacity == 3 and std.mem.eql(u8, identity.store, "database-wire-identity"),
+                .ready => |identity| identity.instance[0] == 2 and std.mem.eql(u8, identity.store, "database-wire-identity"),
             };
             if (!agrees) break :expected .again;
             const f = final orelse break :expected .{ .read = .final };
@@ -982,9 +980,9 @@ test "SH-80 only complete proof makes a replacement ready" {
             return error.TestExpectedEqual;
         }
         const complete = before == true and status != null and status.? == .answered and status.?.answered.instance[0] == 2 and
-            status.?.answered.capacity == 3 and std.mem.eql(u8, status.?.answered.store, stopped.store) and after == true and
+            std.mem.eql(u8, status.?.answered.store, stopped.store) and after == true and
             version != null and version.? == .order and version.?.order == .eq and own != null and
-            (own.? == .incompatible or (own.? == .ready and own.?.ready.instance[0] == 2 and own.?.ready.capacity == 3 and std.mem.eql(u8, own.?.ready.store, stopped.store))) and
+            (own.? == .incompatible or (own.? == .ready and own.?.ready.instance[0] == 2 and std.mem.eql(u8, own.?.ready.store, stopped.store))) and
             final != null and final.? == .same;
         try std.testing.expectEqual(complete, actual == .done and (actual.done == .ready or actual.done == .client_incompatible));
         proven += @intFromBool(complete);
@@ -999,9 +997,7 @@ test "SH-80 only complete proof makes a replacement ready" {
         .{ .probe = with(proof, "own", .incompatible), .expected = .{ .done = .{ .client_incompatible = 8 } } },
         .{ .probe = with(proof, "own", .unavailable), .expected = .again },
         .{ .probe = with(proof, "own", .{ .ready = old_instance }), .expected = .again },
-        .{ .probe = with(proof, "own", .{ .ready = other_capacity }), .expected = .again },
         .{ .probe = with(proof, "status", .{ .answered = old_instance }), .expected = .{ .done = .replacement_observed } },
-        .{ .probe = with(proof, "status", .{ .answered = other_capacity }), .expected = .{ .done = .replacement_observed } },
         .{ .probe = with(proof, "status", .{ .answered = other_store }), .expected = .{ .done = .replacement_observed } },
         .{ .probe = with(proof, "version", .{ .order = .lt }), .expected = .{ .done = .replacement_observed } },
         .{ .probe = with(proof, "version", .unknown), .expected = .{ .done = .{ .unconfirmed = .verifying } } },
