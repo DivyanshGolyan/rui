@@ -480,3 +480,40 @@ test "additive image-only and repeated parts keep MIME framing and order" {
         }
     }
 }
+
+test "a summary request asks for the summary after the history and forbids calls on every codec" {
+    for (std.enums.values(Codec)) |codec| {
+        var carry = codecs.initialCarry(codec, .low);
+        var encoder = codecs.resumeFrom(carry);
+        var buffer: [2048]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        try encodeForTesting(&encoder, &carry, &.{
+            .{ .item = .{ .settings = .{ .effort = .low, .starting_effort = .low, .session_affinity = @splat(0), .output_limit = 64, .model_length = 1 } }, .handles = &.{"m"} },
+            .{ .item = .{ .message = .instruction }, .handles = &.{"i"} },
+            .{ .item = .history_start },
+            .{ .item = .{ .message = .user }, .handles = &.{"one"} },
+            .{ .item = .{ .output_open = .{ .kind = .message, .phase = .unphased, .omit_reasoning_text = false } } },
+            .{ .item = .{ .output_part = .{ .array = .content, .kind = .output_text } }, .handles = &.{"done"} },
+            .{ .item = .output_close },
+            .{ .item = .history_end },
+            .{ .item = .{ .operation = .low } },
+            .{ .item = .summary_request, .handles = &.{"keep \"the\" ledger"} },
+            .{ .item = .tools_start },
+            .{ .item = .text_format },
+            .{ .item = .request_end },
+        }, &out);
+        const bytes = out.buffered();
+        const summary = switch (codecs.dialect(codec)) {
+            .openai_responses => "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
+            .anthropic_messages => "\"done\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
+        };
+        try std.testing.expect(std.mem.indexOf(u8, bytes, summary) != null);
+        try std.testing.expectStringEndsWith(bytes, switch (codecs.dialect(codec)) {
+            .openai_responses => ",\"tool_choice\":\"none\"}",
+            .anthropic_messages => ",\"tool_choice\":{\"type\":\"none\"}}",
+        });
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "tool_choice"));
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "context_management") == null);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "compaction") == null);
+    }
+}
