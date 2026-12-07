@@ -172,7 +172,7 @@ pub const ActivityPage = struct {
                         .first_event_ms = if (call.first_event_ms) |count| try id(count, true) else null,
                         .status = call.status.value,
                         .attempts = try id(call.attempts, false),
-                        .tools = if (call.tools) |tools| .{ .digest = try lowerHexDigest(tools.sha256.slice()), .count = try id(tools.count, false) } else null,
+                        .tools = if (call.tools) |tools| .{ .digest = try lowerHexDigest(tools.sha256.slice()), .count = try id(tools.count, true) } else null,
                     } };
                 },
                 .assistant => |assistant| {
@@ -4925,6 +4925,12 @@ test "activity golden model call null evidence and zero usage roundtrip" {
         try std.testing.expectEqual(@field(facts.items[0].value.model_call, field_name), @field(native.facts.items[0].value.model_call, field_name));
     }
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"input_tokens\":\"0\",\"output_tokens\":\"0\",\"cached_tokens\":\"0\"") != null);
+    // A call may offer an empty tool set.
+    facts.items[0].value.model_call.tools = .{ .digest = @splat(7), .count = 0 };
+    out.clearRetainingCapacity();
+    try @import("host_reply.zig").renderActivityPage(.{ .writer = &out.writer }, facts);
+    native.* = try ActivityPage.parse(out.written(), .{});
+    try std.testing.expectEqualDeep(facts.items[0].value.model_call.tools, native.facts.items[0].value.model_call.tools);
 }
 
 test "Session pin list ranks round trip as positive decimal strings" {

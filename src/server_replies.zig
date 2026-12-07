@@ -714,7 +714,8 @@ const SessionListExport = struct {
 };
 
 /// A model call's offered tools as one JSON list, in offer order: `[{"name","server","description","input_schema"}]`, with
-/// `server` null for a tool no MCP server owns and `input_schema` the schema's own JSON.
+/// `server` null for a tool no MCP server owns and `input_schema` the schema's own JSON, or null for a provider tool,
+/// which has none.
 const ToolSetExport = struct {
     replies: *Replies,
     digest: [32]u8,
@@ -727,22 +728,43 @@ const ToolSetExport = struct {
         try storage.append("[");
         for (saved.records, 0..) |*record, index| {
             line.clearRetainingCapacity();
-            const out = &line.writer;
-            if (index != 0) try out.writeByte(',');
-            try out.writeAll("{\"name\":");
-            try std.json.Stringify.value(record.name, .{}, out);
-            try out.writeAll(",\"server\":");
-            try std.json.Stringify.value(if (record.server.len == 0) null else record.server, .{}, out);
-            try out.writeAll(",\"description\":");
-            try std.json.Stringify.value(record.description, .{}, out);
-            try out.writeAll(",\"input_schema\":");
-            try out.writeAll(record.input_schema);
-            try out.writeByte('}');
+            if (index != 0) try line.writer.writeByte(',');
+            try writeToolDefinition(&line.writer, record);
             try storage.append(line.written());
         }
         try storage.append("]");
     }
 };
+
+fn writeToolDefinition(out: *std.Io.Writer, record: *const @import("tool_record.zig").Record) !void {
+    try out.writeAll("{\"name\":");
+    try std.json.Stringify.value(record.name, .{}, out);
+    try out.writeAll(",\"server\":");
+    try std.json.Stringify.value(if (record.server.len == 0) null else record.server, .{}, out);
+    try out.writeAll(",\"description\":");
+    try std.json.Stringify.value(record.description, .{}, out);
+    try out.writeAll(",\"input_schema\":");
+    try out.writeAll(if (record.input_schema.len == 0) "null" else record.input_schema);
+    try out.writeByte('}');
+}
+
+test "a tool definition is JSON for a built-in, an MCP tool and a provider tool without a schema" {
+    const tool_record = @import("tool_record.zig");
+    const records = [_]tool_record.Record{
+        tool_record.web_search_record,
+        .{ .name = "docs_search", .description = "Search \"docs\"", .input_schema = "{\"type\":\"object\"}", .owner = .mcp, .server = "docs" },
+    };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for (&records) |*record| {
+        out.clearRetainingCapacity();
+        try writeToolDefinition(&out.writer, record);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(record.name, parsed.value.object.get("name").?.string);
+    }
+    try std.testing.expectEqualStrings("{\"name\":\"docs_search\",\"server\":\"docs\",\"description\":\"Search \\\"docs\\\"\",\"input_schema\":{\"type\":\"object\"}}", out.written());
+}
 
 const PublicPartsExport = struct {
     replies: *Replies,
