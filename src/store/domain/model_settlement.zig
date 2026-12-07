@@ -645,6 +645,8 @@ const success_facts = rsql.Read(.{
         "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .mcp) ++ "," ++ tool_set.ownerNamesSql("o.tool_set_id", .imported) ++ ",'') AS mcp_names," ++
         "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .app) ++ ",'') AS app_names," ++
         "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=o.tool_set_id AND tool.owner='imported') AS imported_set," ++
+        // Only an import's own items run in a Session it is filling (live admission refuses one), so this marks an imported Operation.
+        history_import.importingSql("o.session_ref") ++ " AS importing," ++
         "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=o.tool_set_id AND tool.name NOT IN (" ++ builtin_names_sql ++ ") AND tool.owner NOT IN ('mcp','app','imported') AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ") AS invalid_owner," ++
         "s.permission_mode,s.revision," ++
@@ -653,7 +655,7 @@ const success_facts = rsql.Read(.{
         "FROM model_operation o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
-    .Row = struct { frozen_revision: ?rsql.Positive = null, rui_names: *Bounded(max_rui_names_bytes), mcp_names: *Bounded(tool_set.max_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), imported_set: bool = false, invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0, host_writes: bool = false },
+    .Row = struct { frozen_revision: ?rsql.Positive = null, rui_names: *Bounded(max_rui_names_bytes), mcp_names: *Bounded(tool_set.max_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), imported_set: bool = false, importing: bool = false, invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0, host_writes: bool = false },
     .cardinality = .optional,
 });
 
@@ -1368,6 +1370,7 @@ pub const SettleSuccess = struct {
         if (!t.success_found.get()) return error.CorruptStore;
         if (t.success.frozen_revision == null) return error.StaleAttemptBinding;
         if (t.success.invalid_owner) return error.CorruptStore;
+        if (t.success.importing != (t.input.imported != null)) return error.StaleAttemptBinding;
         if (t.input.imported) |item| if (!t.import_next.fits or !std.mem.eql(u8, &row.session.ref, item.session)) return error.StaleAttemptBinding;
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
         try validateCandidate(io, output, .of(purpose, if (t.success.host_writes) .host else .provider));

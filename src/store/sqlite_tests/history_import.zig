@@ -437,7 +437,8 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
         .encoded_arguments = "{\\\"path\\\":\\\"notes.md\\\"}",
         .decoded_arguments = "{\"path\":\"notes.md\"}",
     }};
-    // Only as the import's next item, in its own Session.
+    // Only as the import's next item, in its own Session, and never as a live Operation.
+    try std.testing.expectError(error.StaleAttemptBinding, fixtures.settleCallsForTesting(&storage, &tmp, opened, "import-calls-live", &calls));
     try std.testing.expectError(error.StaleAttemptBinding, fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls-late", &calls, importedItem(session.slice(), import.import_id, 2, 0)));
     try std.testing.expectError(error.StaleAttemptBinding, fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls-elsewhere", &calls, importedItem(answered.slice(), import.import_id, 1, 0)));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
