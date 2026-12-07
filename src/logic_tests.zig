@@ -176,6 +176,7 @@ const cores = .{
     .{ "mcp/result_text_golden_test.zig", @import("mcp/result_text_golden_test.zig") },
     .{ "mcp/result_text_legacy_test.zig", @import("mcp/result_text_legacy_test.zig") },
     .{ "mcp_action_text.zig", @import("mcp_action_text.zig") },
+    .{ "memory_budget.zig", @import("memory_budget.zig") },
     .{ "memory_text.zig", @import("memory_text.zig") },
     .{ "message_admission.zig", @import("message_admission.zig") },
     .{ "message_agent_arguments.zig", @import("message_agent_arguments.zig") },
