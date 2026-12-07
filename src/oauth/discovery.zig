@@ -175,11 +175,27 @@ pub fn reachable(configured: []const u8, address: []const u8) error{Unreachable}
     const target = parse(address) catch return error.Unreachable;
     const local_server = url_value.isLoopbackHost(server.host);
     if (target.scheme == .http and !local_server) return error.Unreachable;
-    if (url_value.isLoopbackHost(target.host)) {
+    // "localhost." and "10.0.0.1." resolve as their undotted forms.
+    const host = std.mem.trimEnd(u8, target.host, ".");
+    if (url_value.isLoopbackHost(host)) {
         if (!local_server) return error.Unreachable;
         return;
     }
-    if (privateLiteral(target.host)) return error.Unreachable;
+    if (!plainName(host) and !publicLiteral(host)) return error.Unreachable;
+}
+
+/// A DNS name: its last label starts with a letter, as no top-level domain starts
+/// with a digit. Anything else the resolver would read as a number, including
+/// forms like "127.1" or "0x7f000001", so it must be an address in canonical form.
+fn plainName(host: []const u8) bool {
+    const last = host[(std.mem.lastIndexOfScalar(u8, host, '.') orelse return false) + 1 ..];
+    return last.len != 0 and std.ascii.isAlphabetic(last[0]) and std.mem.indexOfScalar(u8, host, ':') == null;
+}
+
+/// A canonical IPv4 or IPv6 literal outside every private, local or special range.
+fn publicLiteral(host: []const u8) bool {
+    if (std.Io.net.Ip4Address.parse(host, 0)) |_| {} else |_| if (std.Io.net.Ip6Address.parse(host, 0)) |_| {} else |_| return false;
+    return !privateLiteral(host);
 }
 
 fn privateLiteral(host: []const u8) bool {
@@ -313,6 +329,15 @@ test "metadata may name only addresses a server's location makes safe to fetch" 
         .{ .server = hosted, .address = "https://[fe80::1]/token", .ok = false },
         .{ .server = hosted, .address = "https://[::ffff:10.0.0.1]/token", .ok = false },
         .{ .server = hosted, .address = "ftp://auth.example.test/token", .ok = false },
+        .{ .server = hosted, .address = "https://2130706433/token", .ok = false },
+        .{ .server = hosted, .address = "https://0x7f000001/token", .ok = false },
+        .{ .server = hosted, .address = "https://127.1/token", .ok = false },
+        .{ .server = hosted, .address = "https://10.1/token", .ok = false },
+        .{ .server = hosted, .address = "https://169.254.43518/token", .ok = false },
+        .{ .server = hosted, .address = "https://localhost./token", .ok = false },
+        .{ .server = hosted, .address = "https://10.0.0.1./token", .ok = false },
+        .{ .server = hosted, .address = "https://auth.example.test./token", .ok = true },
+        .{ .server = hosted, .address = "https://auth/token", .ok = false },
         .{ .server = local, .address = "http://127.0.0.1:3001/token", .ok = true },
         .{ .server = local, .address = "https://auth.example.test/token", .ok = true },
         .{ .server = local, .address = "http://10.0.0.1/token", .ok = false },
