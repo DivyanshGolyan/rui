@@ -245,6 +245,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     product.configureTerminalEditor(b, logic_tests);
     logic_tests.root_module.addImport("url", product.addUrl(b));
     logic_tests.root_module.addImport("http1", product.addHttp1(b));
+    logic_tests.root_module.addImport("wire_identity", product.addWireIdentity(b));
     logic_tests.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     const run_logic_tests = ci.run(logic_tests);
     run_logic_tests.has_side_effects = true;
@@ -277,6 +278,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         });
         parser_fuzz.root_module.addImport("url", product.addUrl(b));
         parser_fuzz.root_module.addImport("http1", product.addHttp1(b));
+        parser_fuzz.root_module.addImport("wire_identity", product.addWireIdentity(b));
         parser_fuzz.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
         const run = ci.run(parser_fuzz);
         run.has_side_effects = true;

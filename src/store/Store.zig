@@ -24,6 +24,8 @@ const change_ring = @import("../change_ring.zig");
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
+const app_call_domain = @import("domain/app_call.zig");
+const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
@@ -1613,6 +1615,37 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, action_task_domain.readOpen(&access, after, out));
     }
 
+    /// A count that moves whenever app call waits may have changed; see `nextAppCallDue`.
+    pub fn appCallWaits(self: *const Store) u64 {
+        return self.identities().app_call_waits.load(.acquire);
+    }
+
+    pub fn noteAppCallWaits(self: *const Store) void {
+        _ = self.identities().app_call_waits.fetchAdd(1, .release);
+    }
+
+    /// When the earliest app call wait ends, in Unix milliseconds; null when no call waits. One indexed read.
+    pub fn nextAppCallDue(self: *Store) !?u64 {
+        return self.queue().run(nextAppCallDueHeld, .{self});
+    }
+
+    fn nextAppCallDueHeld(self: *Store) !?u64 {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, app_call_domain.nextDue(&access));
+    }
+
+    /// Ends the oldest app call wait that passed by `now_ms`; see `app_call_steps.ExpireOne`. False when none had.
+    pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
+        return self.queue().write(expireAppCallHeld, .{ self, now_ms, faults });
+    }
+
+    fn expireAppCallHeld(self: *Store, now_ms: u64, faults: Faults) !bool {
+        return transition.apply(self, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
+    }
+
     pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {
         return self.deliverChildEndingBound(turn_id, null, faults);
     }
@@ -2680,6 +2713,9 @@ const HostValues = struct {
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
     admitted_len: u8 = 0,
     survey: Survey = .{},
+    /// Moves whenever a transaction writes an app call's wait, so the Host rereads the next deadline only then.
+    /// Atomic: the Host's execution thread reads it outside the Store queue.
+    app_call_waits: std.atomic.Value(u64) = .init(1),
     /// The newest recorded generation through which every open Turn's continuation marker read clean; null before the first full check.
     idle_checked: ?u64 = null,
     /// Room for the Sessions an idle check reads; more than this many changed Sessions fall back to every open Turn.

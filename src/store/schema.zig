@@ -201,7 +201,7 @@ pub fn carriesSessions(comptime table: []const u8) bool {
 pub const issued_identities = catalog.issued_identities;
 
 /// Writes identity_mark's one row when it is missing, marking each identity at its table's highest row. Each engine's
-/// open runs it, so a new Store, a MySQL Store a database team created from the DDL alone and a Store that format 112
+/// open runs it, so a new Store, a MySQL Store a database team created from the DDL alone and a Store that the step creating it
 /// gave the table all start from their rows.
 pub const identity_mark_seed = blk: {
     var columns: []const u8 = "slot";
@@ -213,12 +213,12 @@ pub const identity_mark_seed = blk: {
     break :blk std.fmt.comptimePrint("INSERT INTO identity_mark({s}) SELECT {s} WHERE NOT EXISTS(SELECT 1 FROM identity_mark WHERE slot=1)", .{ columns, values });
 };
 
-const session_ownership = std.StaticStringMap(bool).initComptime(blk: {
-    @setEvalBranchQuota(4000);
+const session_ownership = blk: {
+    @setEvalBranchQuota(20_000);
     var entries: [tables.len]struct { []const u8, bool } = undefined;
     for (tables, &entries) |table, *entry| entry.* = .{ table.name, tableCarriesSessions(table) };
-    break :blk entries;
-});
+    break :blk std.StaticStringMap(bool).initComptime(entries);
+};
 
 pub const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref" };
 
@@ -2315,7 +2315,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, "DROP TABLE identity_mark;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, "DROP TABLE identity_mark;DROP TABLE app_call;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);

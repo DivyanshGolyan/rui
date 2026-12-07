@@ -1499,6 +1499,17 @@ pub const steps = [_]Step{
             "ALTER TABLE model_output_item ADD COLUMN model_output_reasoning_history_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN item_kind=1 THEN session_ref END) STORED AFTER model_output_compaction_history_lead, ADD INDEX model_output_reasoning_history(model_output_reasoning_history_lead,session_position)",
         },
     },
+    // An app call waits as a row: its wait limit, and the time it expires once it is ready (null while it waits for approval).
+    .{
+        .sqlite = &.{
+            "CREATE TABLE app_call(\n action_id INTEGER PRIMARY KEY NOT NULL,\n wait_ms INTEGER NOT NULL,\n wait_until INTEGER\n) STRICT, WITHOUT ROWID",
+            "CREATE INDEX app_call_due ON app_call(wait_until,action_id)",
+        },
+        .mysql = &.{
+            "CREATE TABLE app_call(\n action_id BIGINT NOT NULL,\n wait_ms BIGINT NOT NULL,\n wait_until BIGINT,\n PRIMARY KEY(action_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "CREATE INDEX app_call_due ON app_call(wait_until,action_id)",
+        },
+    },
     // identity_mark keeps the highest identity ever issued for each identity column. The step creates it empty: the
     // Host's open writes its row from each table's highest row (identity_mark_seed).
     .{
