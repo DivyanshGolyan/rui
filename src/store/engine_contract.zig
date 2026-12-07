@@ -1,5 +1,6 @@
 const opening = @import("opening.zig");
 const action_domain = @import("domain/action.zig");
+const app_call_domain = @import("domain/app_call.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const Bounded = @import("../bounded.zig").Bounded;
@@ -2027,13 +2028,25 @@ fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     const model = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
     try settleCallsForTesting(&storage, &tmp, model, "budget-app-calls", &.{
         .{ .item_id = "app-item", .name = "ask", .encoded_call_id = "app-call", .decoded_call_id = "app-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        .{ .item_id = "app-item-two", .name = "ask", .encoded_call_id = "app-call-two", .decoded_call_id = "app-call-two", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     });
     meter.start();
     const due = (try replies.keep(storage.nextAppCallDue())).?;
     try meter.stop(.nextAppCallDue);
+    const claimant: app_call_domain.Claimant = .{ .instance = 1, .line = 1 };
+    const handle = claimant.handle(1);
+    const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+    meter.start();
+    try std.testing.expect((try replies.keep(storage.claimAppCall(configured.accepted.session.slice(), &served, &handle, due - 1, .{}))) != null);
+    try meter.stop(.claimAppCall);
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.cutOffAppCall(claimant.lineRange())));
+    try meter.stop(.cutOffAppCall);
+    // The unclaimed call fails at its wait; then the cut-off call's wait only ends.
     meter.start();
     try std.testing.expect(try replies.keep(storage.expireAppCall(due, .{})));
     try meter.stop(.expireAppCall);
+    try std.testing.expect(try replies.keep(storage.expireAppCall(due, .{})));
     try std.testing.expect((try replies.keep(storage.nextAppCallDue())) == null);
     try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);
 }
