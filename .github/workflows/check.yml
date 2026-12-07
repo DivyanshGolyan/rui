@@ -761,6 +761,9 @@ jobs:
           screen-sources: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
           # Diagnostic PR-profile builds must never enter main's LLVM snapshot.
           publish-caches: ${{ github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.cache_profile) }}
+      # Two build PRs can each pass the check and still merge into a stale table, so main checks it too.
+      - name: Check build/link_table.json matches the build graph (fix with zig build link-table)
+        run: zig build link-table-check
       - name: Record restored Linux cache contents
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
         run: |
