@@ -79,15 +79,6 @@ pub const Drafts = struct {
         next.* = node;
     }
 
-    pub fn imageBytes(self: *const Drafts) usize {
-        var total: usize = 0;
-        var entries = self.iterator();
-        while (entries.next()) |entry| for (entry.images) |image| {
-            total += image.bytes.len;
-        };
-        return total;
-    }
-
     pub fn take(self: *Drafts, gpa: std.mem.Allocator, id: []const u8) ?Draft {
         var next = &self.first;
         while (next.*) |node| : (next = &node.next) {
@@ -203,13 +194,11 @@ test "SUI-115 an image-only draft survives changing Sessions, every held image i
     const held = @as([Input.max_images]Input.Image, @splat(image));
     try drafts.putDraft(allocator, "aaaaaa", .{ .bytes = "", .cursor = 0 }, &held);
     try drafts.put(allocator, "bbbbbb", .{ .bytes = "other chat", .cursor = 3 });
-    try std.testing.expectEqual(Input.max_images * png.len, drafts.imageBytes());
     try std.testing.expectError(error.TooManyImages, drafts.putDraft(allocator, "cccccc", .{ .bytes = "", .cursor = 0 }, &(held ++ [_]Input.Image{image})));
     const draft = drafts.take(allocator, "aaaaaa").?;
     defer draft.deinit(allocator);
     try std.testing.expectEqual(Input.max_images, draft.images.len);
-    for (draft.images.slice()) |each| try std.testing.expectEqualSlices(u8, png, each.bytes);
-    try std.testing.expectEqual(@as(usize, 0), drafts.imageBytes());
+    for (draft.images.slice()) |each| try std.testing.expectEqual(image.digest(), each.digest());
     const other = drafts.take(allocator, "bbbbbb").?;
     defer other.deinit(allocator);
     try std.testing.expectEqualStrings("other chat", other.snapshot.bytes);
