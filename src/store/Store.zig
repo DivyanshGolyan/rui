@@ -1968,19 +1968,19 @@ pub const Store = struct {
                 .call = if (answers.call) |pick| pick.key else null,
                 .declined = if (answers.declined) |pick| pick.key else null,
             } else null;
-            var missed = false;
+            var missed: action_domain.Picks.Miss = .{};
             const found = found: {
                 var access: ReadAccess = .open(entry);
                 defer access.deinit();
                 break :found try @call(.auto, read, .{&access} ++ extra ++ .{ capacity, if (picks) |*chosen| chosen else null, &missed });
             };
-            if (!missed) return found;
+            if (!missed.any()) return found;
             if (refreshed) {
                 ready.distrust();
                 continue;
             }
-            const stale = if (answers.declined) |pick| pick.session else answers.call.?.session;
-            try refreshStale(entry, stale);
+            if (missed.declined) try refreshStale(entry, answers.declined.?.session);
+            if (missed.call) try refreshStale(entry, answers.call.?.session);
             refreshed = true;
         }
     }

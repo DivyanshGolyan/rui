@@ -366,10 +366,19 @@ pub const Picks = struct {
     call: ?u64,
     declined: ?u64,
 
-    /// Whether a pick's read found nothing: the set held work a commit that did not touch its Session ended.
-    pub fn missed(picks: *const Picks, call: anytype, declined: anytype) bool {
-        return (picks.call != null and call == null) or (picks.declined != null and declined == null);
+    /// Which picks' reads found nothing: the set held work a commit that did not touch its Session ended.
+    pub fn missed(picks: *const Picks, call: anytype, declined: anytype) Miss {
+        return .{ .call = picks.call != null and call == null, .declined = picks.declined != null and declined == null };
     }
+
+    pub const Miss = struct {
+        call: bool = false,
+        declined: bool = false,
+
+        pub fn any(miss: Miss) bool {
+            return miss.call or miss.declined;
+        }
+    };
 };
 
 /// A Message that arrived after an approval was asked declines it; the Host records that decline, which is not a tool call.
@@ -515,13 +524,13 @@ fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child)
 /// The work the core lane takes next: owed stops, endings and forwards first, then a Message's decline, then the
 /// oldest ready call when its runner is not Bash; a Bash call is the Bash lane's. A ready call whose arguments are
 /// gone is the core lane's whatever its runner.
-pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed: *bool) !?CoreWork {
+pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?CoreWork {
     var selection: CoreSelection = .{};
     selection.queue(a, capacity, picks);
     try a.run();
-    if (picks) |chosen| if (!selection.links.linked() and chosen.missed(selection.ready, selection.declined)) {
-        missed.* = true;
-        return null;
+    if (picks) |chosen| if (!selection.links.linked()) {
+        missed.* = chosen.missed(selection.ready, selection.declined);
+        if (missed.any()) return null;
     };
     if (selection.links.stop) |owed| {
         var work: OwedStop = .{ .session = owed.child_ref, .key = .{} };
@@ -1250,13 +1259,13 @@ pub const ReadyAction = struct {
 };
 
 /// The oldest ready call when `runner` runs it; null when there is none or another runner's call comes first.
-pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity, picks: ?*const Picks, missed: *bool) !?ReadyAction {
+pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?ReadyAction {
     if (runner == .core or runner == .provider or runner == .app or runner == .imported) @compileError("only Action runners can select Actions");
     var next: next_ready_action.Result = undefined;
     queueReadyCall(a, capacity, picks, &next);
     try a.run();
     if (picks) |chosen| if (chosen.call != null and next == null) {
-        missed.* = true;
+        missed.* = .{ .call = true };
         return null;
     };
     const found = if (next) |*row| row else return null;
@@ -1419,4 +1428,18 @@ pub fn readMcpExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *Ac
         first = false;
         specific.root = parent orelse break;
     }
+}
+
+test "a pick misses only when the ready set picked it and its read found nothing" {
+    const found: ?u8 = 1;
+    const none: ?u8 = null;
+    const both: Picks = .{ .call = 7, .declined = 3 };
+    try std.testing.expectEqual(Picks.Miss{}, both.missed(found, found));
+    try std.testing.expectEqual(Picks.Miss{ .call = true }, both.missed(none, found));
+    try std.testing.expectEqual(Picks.Miss{ .declined = true }, both.missed(found, none));
+    try std.testing.expectEqual(Picks.Miss{ .call = true, .declined = true }, both.missed(none, none));
+    const call_only: Picks = .{ .call = 7, .declined = null };
+    try std.testing.expectEqual(Picks.Miss{ .call = true }, call_only.missed(none, none));
+    const nothing: Picks = .{ .call = null, .declined = null };
+    try std.testing.expect(!nothing.missed(none, none).any());
 }
