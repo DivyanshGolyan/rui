@@ -492,6 +492,7 @@ pub fn preparationFailureCode(err: anyerror) []const u8 {
         error.CodecDeclined => "provider_codec_failed",
         error.InjectedFirstPreparationFailure => "request_preparation_failed",
         error.RequestScratchExhausted => "request_scratch_exhausted",
+        error.SessionDamaged => "session_damaged",
         error.InjectedRequestWriteFailure => "request_write_failed",
         error.InjectedRequestSealFailure, error.RequestSealFailed => "request_seal_failed",
         else => "request_preparation_failed",

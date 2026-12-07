@@ -36,7 +36,6 @@ DOMAIN_REACH = {
     ("content.zig", "Store.enter"): 2,
     ("historical.zig", ".queue()"): 8,
     ("historical.zig", "Store.enter"): 8,
-    ("historical.zig", "Store.fence"): 1,
     ("model_settlement.zig", ".queue()"): 1,
     ("model_settlement.zig", "Store.enter"): 1,
 }
