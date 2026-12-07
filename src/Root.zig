@@ -307,8 +307,7 @@ pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.settle) |*settle| if (routed == .key_press) if (tui_settle.fenceOf(routed.key_press.codepoint)) |fence| {
-        settle.state.fenced(fence);
+    if (self.settle) |*settle| if (routed == .key_press and settle.state.take(routed.key_press.codepoint)) {
         ctx.consumeEvent();
         return;
     };
