@@ -174,7 +174,6 @@ fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
     try std.testing.expectEqual(null, try storage.admitModelAttempt(.open_turn_message, .{}));
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(2, 0, .{}));
     try std.testing.expectEqual(opened.turn_id, (try storage.admitModelAttempt(.open_turn_message, .{})).?.permit.binding.turn_id);
-
 }
 
 test "no model call starts in a Session while its import runs" {
