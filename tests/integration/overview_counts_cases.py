@@ -34,7 +34,7 @@ def rows_by_mark():
         {"cmd": "true", "timeout_ms": None, "description": "Run ask"}, separators=(",", ":")))])
     responses = {"ask": ask, "fail": b"data: {malformed\n\ndata: [DONE]\n\n",
                  **{name: (answer(name), held) for name, held in holds.items()}}
-    with world("drawing-marks", responses, active_capacity=2) as w, released(*holds.values()):
+    with world("drawing-marks", responses, call_ceiling=2) as w, released(*holds.values()):
         with w.overview(columns=99, rows=30) as screen:
             screen.contains("Chats  Archived")
             asking = w.session("--label", "Asking", "--tools", "bash", "--permission-mode", "ask")

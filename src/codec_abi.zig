@@ -41,6 +41,10 @@ pub const ItemKind = enum(u8) {
     image_tool_open,
     image_tool_close,
 
+    /// Request-only: asks the model to summarize the context before it as text (Host-written compaction), with the
+    /// summary instructions in handle 0. The request then forbids tool calls.
+    summary_request,
+
     pub fn resumes(self: ItemKind) bool {
         return switch (self) {
             .image_message_open, .image_tool_open, .message, .output_open, .tool_result, .operation, .effort_update, .declare_open, .history_start, .history_end => true,
@@ -95,6 +99,7 @@ pub const Item = union(ItemKind) {
     image_message_close,
     image_tool_open,
     image_tool_close,
+    summary_request,
 };
 
 pub const ImageMime = enum(u8) { png, jpeg };

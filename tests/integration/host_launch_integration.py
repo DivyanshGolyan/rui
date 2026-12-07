@@ -36,7 +36,6 @@ from settings_fixture import offered_tool_names
 
 
 SCHEMA = STORE_SCHEMA
-DEFAULT_ACTIVE_CAPACITY = DEFAULTS.active_capacity
 INTAKE = DEFAULTS.intake_capacity
 PTY_OUTPUT_LIMIT = 1024 * 1024
 
@@ -213,8 +212,12 @@ def status(store, env):
     return value
 
 
-def instance(output, capacity):
-    assert output["status"] == "ready" and output["active_capacity"] == str(capacity), output
+def instance(output, capacity=None):
+    assert output["status"] == "ready", output
+    if capacity is None:
+        assert int(output["active_capacity"]) >= 1, output
+    else:
+        assert output["active_capacity"] == str(capacity), output
     assert re.fullmatch(r"[0-9a-f]{32}", output["instance"]), output
     return output["instance"]
 
@@ -294,7 +297,7 @@ def managed_descriptor_rejection(store, env, limit):
     fixed_host = os_semantics.HOST_FIXED_DESCRIPTORS
     authentication = os_semantics.AUTHENTICATION_DESCRIPTORS
     execution, clients = 10, INTAKE * os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS + 3
-    expected = dict(active_capacity=DEFAULT_ACTIVE_CAPACITY, soft_limit=limit, inherited=inherited,
+    expected = dict(soft_limit=limit, inherited=inherited,
                     fixed_host=fixed_host, clients=clients, execution=execution,
                     authentication=authentication, self_wake=2, lines=LINE_DESCRIPTORS,
                     required=inherited + fixed_host + clients + execution + authentication + 2 + LINE_DESCRIPTORS)
@@ -311,26 +314,24 @@ def startup_limits(root, env):
     if observed != minimum:
         minimum = observed
         assert managed_descriptor_rejection(root / "hard-below-minimum-again", env, minimum - 1) == minimum
-    print(f"default capacity refused below {minimum} descriptors (the reserve plus one running call)", flush=True)
+    print(f"descriptor budget refused below {minimum} descriptors (the reserve plus one running call)", flush=True)
     for name, hard in (("soft-256", None), ("linux-1024", 1024), ("hard-minimum", minimum)):
         store = root / name
         def limits():
             _, inherited_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
             resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard) if hard else (256, inherited_hard))
-        calls = DEFAULT_ACTIVE_CAPACITY if hard is None else min(DEFAULT_ACTIVE_CAPACITY, 1 + (hard - minimum) // 5)
         try:
             started = run_start(store, env, preexec_fn=limits)
             assert started.returncode == 0, started.stderr
             reported = status(store, env)
             assert reported["status"] == "ready", reported
-            assert reported["active_capacity"] == str(calls), (calls, reported)
             assert json.loads(started.stdout) == reported, (started, reported)
+            limit = int(reported["descriptor_limit"])
+            assert limit >= minimum and (hard is None or limit == hard), reported
+            calls = 1 + (limit - minimum) // 5
+            assert reported["active_capacity"] == str(calls), (calls, reported)
             capacity = int(reported["intake_capacity"])
             assert capacity == INTAKE, reported
-            if hard:
-                assert reported["descriptor_limit"] == str(hard), reported
-            else:
-                assert int(reported["descriptor_limit"]) >= minimum + (DEFAULT_ACTIVE_CAPACITY - 1) * 5, reported
             records = list((store / "diagnostics").glob("*.jsonl"))
             assert records and any(f"ordinary_intake={capacity}" in path.read_text() for path in records)
             print(f"detached startup {name}: {reported}", flush=True)
@@ -654,13 +655,13 @@ def detached_settings_checks(root, env):
     original_files = {path.name for path in directory.iterdir()}
     cases = (
         ("bare", {}, (), None),
-        ("nonplacement", {"execution": {"activeCapacity": 3}}, (), None),
+        ("nonplacement", {"execution": {"activeCapacity": 3}}, (), "execution.activeCapacity"),
         ("stdin-lifetime", {"interface": {"lifetime": "stdin"}}, (), "no stdin"),
         ("relative-path", {"tools": {"bash": {"path": "relative/bash"}}}, (), "absolute path"),
         ("relative-secret", {"providers": {"openai": {"key": {"file": "relative/key"}}}}, (), "absolute path"),
         ("unsaved-placement", {"interface": {"dir": str(root / "elsewhere")}}, (), "unsaved Store or interface"),
         ("unknown-leaf", {"unknown": True}, (), "unknown"),
-        ("zero-capacity", {"execution": {"activeCapacity": 0}}, (), None),
+        ("paused", {"execution": {"paused": True}}, (), None),
         ("invalid-count", {"execution": {"activeCapacity": -1}}, (), "execution.activeCapacity"),
         ("seal", {"providers": {"codex": {"endpoint": "https://example.com/responses",
                    "credentialFile": str(root / "unread-credential")}}}, (), "providers.codex.endpoint"),
@@ -758,7 +759,7 @@ def frozen_settings_launches(root, env):
                 return report
             assert child.returncode == 0, (child.returncode, output, diagnostic)
             ready = json.loads(output)
-            assert instance(ready, 2)
+            assert instance(ready)
             return ready
         finally:
             dispose_all(lambda: gate.unlink(missing_ok=True),
@@ -791,7 +792,7 @@ def frozen_settings_launches(root, env):
             case_root.mkdir(mode=0o700)
             directory = case_root / "host"
             policy = ("empty", "exact", "omitted")[(door_index + mutation_index) % 3]
-            document = {"execution": {"activeCapacity": 2}}
+            document = {"execution": {"paused": False}}
             if policy != "omitted":
                 document["providers"] = {} if policy == "empty" else exact
             expected = none if policy == "empty" else expected_exact if policy == "exact" else automatic
@@ -819,9 +820,9 @@ def frozen_settings_launches(root, env):
                 if mutation == "changed":
                     replacement = json.loads(admitted)
                     if door == "assignment-file":
-                        replacement["activeCapacity"] = 7
+                        replacement["paused"] = True
                     else:
-                        replacement["execution"]["activeCapacity"] = 7
+                        replacement["execution"]["paused"] = True
                     write_source(source, replacement)
                 elif mutation == "malformed":
                     source.write_text("{not-json")
@@ -838,7 +839,7 @@ def frozen_settings_launches(root, env):
                 else:
                     assert not checkpoint.exists(), "a one-off settings source became the recovery checkpoint"
                 observed = status(directory, selected_env)
-                assert instance(observed, 2) == ready["instance"]
+                assert instance(observed, int(ready["active_capacity"])) == ready["instance"]
                 assert host_process.capability_routes(observed["capabilities"]) == expected, observed
                 assert (directory / "rui.sqlite3").is_file()
                 checked += 1
@@ -850,7 +851,7 @@ def frozen_settings_launches(root, env):
         directory.mkdir(mode=0o700)
         source = directory / "host.json"
         data_a, data_b = directory / "data-a", directory / "data-b"
-        document = {"providers": {}, "execution": {"activeCapacity": 2},
+        document = {"providers": {}, "execution": {"paused": False},
                     "store": {"sqlite": {"dir": str(data_a)}}, "interface": {"dir": str(interface)}}
         write_source(source, document)
         admitted = source.read_bytes()
@@ -858,7 +859,7 @@ def frozen_settings_launches(root, env):
         def move_source():
             assert not data_a.exists() and not data_b.exists()
             replacement = json.loads(admitted)
-            replacement["execution"]["activeCapacity"] = 7
+            replacement["execution"]["paused"] = True
             replacement["store"]["sqlite"]["dir"] = str(data_b)
             write_source(source, replacement)
 
@@ -877,13 +878,13 @@ def frozen_settings_launches(root, env):
             assert bytes.fromhex(ready["settings_digest"]) in record
             assert json.loads(source.read_bytes())["store"]["sqlite"]["dir"] == str(data_b)
             # Starting again adopts the ready Host. A changed saved file cannot become its proof.
-            write_source(source, {**document, "execution": {"activeCapacity": 7}})
+            write_source(source, {**document, "execution": {"paused": True}})
             adopted = run_start(directory, selected_env)
             assert adopted.returncode == 0 and json.loads(adopted.stdout)["instance"] == ready["instance"]
             assert checkpoint.read_bytes() == record
             source.write_bytes(admitted)
             observed = status(directory, selected_env)
-            assert instance(observed, 2) == ready["instance"] and observed["store"] == str(data_a.resolve()), observed
+            assert instance(observed, int(ready["active_capacity"])) == ready["instance"] and observed["store"] == str(data_a.resolve()), observed
             assert not data_b.exists(), "unadmitted B created a Store"
             checked += 1
         finally:
@@ -894,7 +895,7 @@ def frozen_settings_launches(root, env):
               "tools": [], "permissionMode": "ask", "label": "Frozen preset",
               "instructions": "f" * (600 * 1024)}
     sources = [private / "first-preset.json", private / "second-preset.json"]
-    arguments = ["--set", "execution.activeCapacity=2", "--set", "providers={}"]
+    arguments = ["--set", "providers={}"]
     for name, source in zip(("first", "second"), sources):
         write_source(source, preset)
         assert source.stat().st_size < 1024 * 1024
@@ -909,7 +910,7 @@ def frozen_settings_launches(root, env):
     try:
         ready = held_start(directory, arguments, remove_presets)
         observed = status(directory, selected_env)
-        assert instance(observed, 2) == ready["instance"]
+        assert instance(observed) == ready["instance"]
         assert host_process.capability_routes(observed["capabilities"]) == none, observed
         assert all(not source.exists() for source in sources)
         checked += 1
@@ -954,14 +955,13 @@ def resume_saved_host(root, env, directory, reference):
 
 def saved_settings(root, env):
     store = root / "saved-settings"
-    for path, value in (("execution.activeCapacity", "3"), ("execution.paused", "true"),
-                        ("tools.bash.timeoutMs", "1234")):
+    for path, value in (("execution.paused", "true"), ("tools.bash.timeoutMs", "1234")):
         saved = host_command(env, "set", "--store", store, path, value)
         assert saved.returncode == 0 and not saved.stdout, saved
     document = store / "host.json"
     assert document.stat().st_mode & 0o777 == 0o600, oct(document.stat().st_mode)
     assert json.loads(document.read_text()) == {
-        "execution": {"activeCapacity": 3, "paused": True}, "tools": {"bash": {"timeoutMs": 1234}}}, document.read_text()
+        "execution": {"paused": True}, "tools": {"bash": {"timeoutMs": 1234}}}, document.read_text()
     shown = host_command(env, "settings", "--store", store)
     assert shown.returncode == 0, shown
     effective = json.loads(shown.stdout)
@@ -973,7 +973,7 @@ def saved_settings(root, env):
         started = run_start(store, env)
         assert started.returncode == 0, started.stderr
         observed = status(store, env)
-        assert instance(observed, 3) and observed["paused"] is True, observed
+        assert instance(observed) and observed["paused"] is True, observed
     finally:
         forced_crash_cleanup(store)
     unset = host_command(env, "unset", "--store", store, "execution.paused")
@@ -989,17 +989,17 @@ def saved_settings(root, env):
     private = root / "saved-settings-files"
     private.mkdir(mode=0o700)
     override = private / "settings.json"
-    override.write_text('{"execution":{"activeCapacity":4}}')
+    override.write_text('{"execution":{"paused":false}}')
     override.chmod(0o600)
-    for arguments, capacity in ((("--settings", override), 4),
-                                (("--settings", override, "--set", "execution.activeCapacity=6",
-                                  "--set", "execution.activeCapacity=5"), 5)):
-        ordered = root / f"saved-order-{capacity}"
-        host_ok(env, "set", "--store", ordered, "execution.activeCapacity", "2")
+    for arguments, paused in ((("--settings", override), False),
+                              (("--settings", override, "--set", "execution.paused=true"), True)):
+        ordered = root / f"saved-order-{int(paused)}"
+        host_ok(env, "set", "--store", ordered, "execution.paused", "false")
         try:
             started = run_start(ordered, env, *map(str, arguments))
             assert started.returncode == 0, started.stderr
-            assert instance(status(ordered, env), capacity)
+            observed = status(ordered, env)
+            assert instance(observed) and observed["paused"] is paused, observed
         finally:
             forced_crash_cleanup(ordered)
     piped = run_start(root / "saved-pipe", env, "--settings", "-")
@@ -1030,14 +1030,14 @@ def saved_settings(root, env):
                 started = run_start(moved, selected_env)
                 assert started.returncode == 0, started
                 info = status(moved, selected_env)
-                assert instance(info, DEFAULT_ACTIVE_CAPACITY)
+                assert instance(info)
                 if explicit:
                     assert (elsewhere / "rui.sock").is_socket()
                 defaults = subprocess.run([RUI, "defaults", "inspect"], env=selected_env,
                                           text=True, capture_output=True, timeout=COMMAND_TIMEOUT)
                 assert defaults.returncode == 0 and json.loads(defaults.stdout)["host"]["status"] == "ready", defaults
-                retained = run_start(moved, selected_env, "--set", "execution.activeCapacity=3")
-                assert retained.returncode == 0 and instance(json.loads(retained.stdout), DEFAULT_ACTIVE_CAPACITY) == info["instance"], retained
+                retained = run_start(moved, selected_env, "--set", "execution.paused=false")
+                assert retained.returncode == 0 and instance(json.loads(retained.stdout)) == info["instance"], retained
                 assert f"rui host pause --store $'{moved.resolve()}', then rui host start --store $'{moved.resolve()}'\n" in retained.stderr, retained
                 record = root / f"{name}-request.json"
                 command = subprocess.run([RUI, "session", "start",
@@ -1323,8 +1323,8 @@ def contended_starters(root, env):
             if outcome != "absent":
                 winner, ready = start_ready_process(
                     [RUI, "host", "serve", "--store", store, "--set", "providers={}"],
-                    env=env, required_fields={"active_capacity": str(DEFAULT_ACTIVE_CAPACITY)})
-                winning_instance = instance(status(store, env), DEFAULT_ACTIVE_CAPACITY)
+                    env=env, required_fields={"active_capacity": None})
+                winning_instance = instance(status(store, env))
                 if outcome == "dies":
                     stop_process(winner)
                     winner = None
@@ -1333,8 +1333,8 @@ def contended_starters(root, env):
             stdout, stderr = loser.communicate(timeout=COMMAND_TIMEOUT)
             if outcome == "ready":
                 assert loser.returncode == 0, (loser.returncode, stdout, stderr)
-                assert instance(json.loads(stdout), DEFAULT_ACTIVE_CAPACITY) == winning_instance
-                assert instance(status(store, env), DEFAULT_ACTIVE_CAPACITY) == winning_instance
+                assert instance(json.loads(stdout)) == winning_instance
+                assert instance(status(store, env)) == winning_instance
                 assert wait_for_processes(store, 1) == [winner.pid]
                 assert "store_locked" not in stdout + stderr, (stdout, stderr)
             else:
@@ -1462,49 +1462,49 @@ def main():
 
         held_store = root / "held-store"
         held, _ = start_ready_process(
-            [RUI, "host", "serve", "--store", held_store, "--set", 'execution.activeCapacity=3'],
-            required_fields={"active_capacity": "3"},
+            [RUI, "host", "serve", "--store", held_store, "--set", "execution.paused=true"],
+            required_fields={"active_capacity": None},
         )
         try:
             first = status(held_store, env)
-            before = instance(first, 3)
+            before = instance(first)
             attached = run_start(held_store, env)
             assert attached.returncode == 0, attached.stderr
             reported = json.loads(attached.stdout)
-            assert instance(reported, 3) == before, reported
+            assert instance(reported) == before, reported
             assert reported["diagnostics"] == f"{held_store.resolve()}/diagnostics", reported
             later = status(held_store, env)
-            assert instance(later, 3) == before
+            assert instance(later) == before
             assert reported["started_at"] == later["started_at"] == first["started_at"], (first, later)
             assert later["custody_occupied"] == "0", later
-            same = run_start(held_store, env, "--set", 'execution.activeCapacity=3')
+            same = run_start(held_store, env, "--set", "execution.paused=true")
             assert same.returncode == 0 and "--set assignments apply only to a new Host" in same.stderr, same
-            assert instance(json.loads(same.stdout), 3) == before, same
-            differing = run_start(held_store, env, "--set", 'execution.activeCapacity=7')
+            assert instance(json.loads(same.stdout)) == before, same
+            differing = run_start(held_store, env, "--set", "execution.paused=false")
             assert differing.returncode == 0, differing.stderr
-            assert instance(json.loads(differing.stdout), 3) == before, differing
+            assert instance(json.loads(differing.stdout)) == before, differing
             remedy = (f"Applying settings means pausing this Host and all its work: rui host pause --store $'{held_store.resolve()}', "
                       f"then rui host start --store $'{held_store.resolve()}'\n")
             assert ("rui: the running Host keeps its settings; --set assignments apply only to a new Host. " + remedy
                     ) in differing.stderr, differing.stderr
-            saved = subprocess.run([RUI, "host", "set", "--store", str(held_store), "execution.activeCapacity", "7"],
+            saved = subprocess.run([RUI, "host", "set", "--store", str(held_store), "execution.paused", "false"],
                 env=env, capture_output=True, text=True, timeout=30)
             assert saved.returncode == 0 and saved.stdout == "", saved
             assert saved.stderr == ("\nrui: saved; the running Host keeps its old settings until a new Host starts, "
                                     "and rui host restart keeps them too. " + remedy), saved.stderr
-            unset = subprocess.run([RUI, "host", "unset", "--store", str(held_store), "execution.activeCapacity"],
+            unset = subprocess.run([RUI, "host", "unset", "--store", str(held_store), "execution.paused"],
                 env=env, capture_output=True, text=True, timeout=30)
             assert unset.returncode == 0 and unset.stdout == "" and unset.stderr == saved.stderr, unset
             other = subprocess.run([RUI, "host", "set", "--store", str(held_store), "execution.backgroundAfterMs", "45000"],
                 env=env, capture_output=True, text=True, timeout=30)
             assert other.returncode == 0 and other.stdout == "", other
             assert other.stderr == saved.stderr, other.stderr
-            assert instance(status(held_store, env), 3) == before
+            assert instance(status(held_store, env)) == before
             assert wait_for_processes(held_store, 1) == [held.pid]
         finally:
             stop_process(held)
         assert wait_for_processes(held_store, 0) == []
-        for edit in (["set", "execution.activeCapacity", "7"], ["unset", "execution.activeCapacity"]):
+        for edit in (["set", "execution.paused", "false"], ["unset", "execution.paused"]):
             quiet = subprocess.run([RUI, "host", edit[0], "--store", str(held_store), *edit[1:]], env=env, capture_output=True, text=True, timeout=30)
             assert quiet.returncode == 0 and quiet.stdout == "" and quiet.stderr == "", quiet
 
@@ -1515,14 +1515,15 @@ def main():
         saved_settings_served(root, env)
 
         unparsed_store = root / "unparsed-capacity"
-        unparsed = run_start(unparsed_store, env, "--set", 'execution.activeCapacity=-1')
+        unparsed = run_start(unparsed_store, env, "--set", "execution.activeCapacity=-1")
         assert unparsed.returncode == 2 and '"code":"settings_invalid"' in unparsed.stdout, unparsed
         assert not unparsed_store.exists(), "unparsed capacity created a candidate Store"
         sized_store = root / "sized-store"
         try:
-            sized = run_start(sized_store, env, "--set", 'execution.activeCapacity=5')
+            sized = run_start(sized_store, env)
             assert sized.returncode == 0, sized.stderr
-            assert instance(json.loads(sized.stdout), 5) == instance(status(sized_store, env), 5)
+            assert int(json.loads(sized.stdout)["active_capacity"]) >= 1, sized.stdout
+            assert instance(json.loads(sized.stdout)) == instance(status(sized_store, env))
             assert len(wait_for_processes(sized_store, 1)) == 1
         finally:
             forced_crash_cleanup(sized_store)
@@ -1576,8 +1577,8 @@ def main():
                 results.append((process.returncode, stdout, stderr))
             assert all(code == 0 for code, _, _ in results), results
             ready = status(alias, env)
-            identity = instance(ready, DEFAULT_ACTIVE_CAPACITY)
-            assert instance(status(store, env), DEFAULT_ACTIVE_CAPACITY) == identity
+            identity = instance(ready)
+            assert instance(status(store, env)) == identity
             pids = wait_for_processes(store, 1)
             assert pids[0] not in launcher_pids, "Host remained the CLI launcher process"
             if os_semantics.PROC_FS:
@@ -1588,7 +1589,7 @@ def main():
                 assert os.getsid(pids[0]) not in launcher_pids
             assert not credential.exists(), "Host startup opened or created credentials"
             started = [json.loads(stdout) for _, stdout, _ in results]
-            assert all(instance(value, DEFAULT_ACTIVE_CAPACITY) == identity for value in started), results
+            assert all(instance(value) == identity for value in started), results
             diagnostic_lines = [value["diagnostics"] for value in started]
             for location in diagnostic_lines:
                 assert_diagnostics(store, credential, pathlib.Path(location))
@@ -1604,7 +1605,7 @@ def main():
             inherited = run_start(ignored_child_store, env,
                 preexec_fn=lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN))
             assert inherited.returncode == 0, inherited.stderr
-            assert instance(status(ignored_child_store, env), DEFAULT_ACTIVE_CAPACITY)
+            assert instance(status(ignored_child_store, env))
         finally:
             forced_crash_cleanup(ignored_child_store)
 
@@ -1638,18 +1639,18 @@ def main():
         assert rejected.returncode == 1, rejected
         assert "[internal_unexpected]" in rejected.stderr, rejected.stderr
         fields = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", rejected.stderr)}
-        assert fields["active_capacity"] == DEFAULT_ACTIVE_CAPACITY and fields["soft_limit"] == 64, fields
+        assert fields["soft_limit"] == 64, fields
         assert fields["required"] > fields["soft_limit"], fields
         assert not rejected.stdout and not rejected_store.exists(), rejected
         default_store = root / "default-capacity-serve"
         served, _ = start_ready_process(
             ["sh", "-c", 'ulimit -Sn 256; exec "$@"', "rui-soft-256", RUI, "host", "serve", "--store", default_store],
-            env=clean_env, required_fields={"active_capacity": str(DEFAULT_ACTIVE_CAPACITY), "intake_capacity": str(INTAKE)},
+            env=clean_env, required_fields={"active_capacity": None, "intake_capacity": str(INTAKE)},
         )
         stop_process(served)
 
         disconnected_store = root / "disconnected-stdout"
-        disconnected = subprocess.Popen([RUI, "host", "serve", "--store", disconnected_store, "--set", 'execution.activeCapacity=8', "--set", "providers={}"],
+        disconnected = subprocess.Popen([RUI, "host", "serve", "--store", disconnected_store, "--test-call-ceiling", "8", "--set", "providers={}"],
             env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             disconnected.stdout.close()
@@ -1708,7 +1709,7 @@ def main():
             actual_terminal = termios.tcgetattr(slave)
             assert os_semantics.user_termios(actual_terminal) == os_semantics.user_termios(original_terminal), (actual_terminal, original_terminal, output)
             assert b"host_status" not in output and b'"diagnostics"' not in output, output
-            assert instance(status(bare_store, bare_env), DEFAULT_ACTIVE_CAPACITY)
+            assert instance(status(bare_store, bare_env))
             listed = subprocess.run([RUI, "session", "list", "--store", bare_store, "--all"],
                 env=bare_env, capture_output=True, text=True, timeout=5)
             assert listed.returncode == 0 and json.loads(listed.stdout)["sessions"] == [], listed
@@ -1744,7 +1745,7 @@ def main():
         finally:
             forced_crash_cleanup(failure_store)
 
-        print(f"host-launch passed: held lease, 6 aliases -> 1 capacity-{DEFAULT_ACTIVE_CAPACITY} Host, detached stdio, bounded failure")
+        print(f"host-launch passed: held lease, 6 aliases -> 1 Host, detached stdio, bounded failure")
 
 
 if __name__ == "__main__":

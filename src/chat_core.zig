@@ -14,9 +14,8 @@ pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) 
     return struct {
         pub const Asks = chat_open.Opening(Target, Key);
         pub const Policy = feed_reads.Policy(Key);
-        /// `covered` says an action, a consent or an app consent covers the feed; `sent` is the
-        /// messages sent so far.
-        pub const Facts = struct { covered: bool, sent: u64 };
+        /// `covered` says an action, a consent or an app consent covers the feed.
+        pub const Facts = struct { covered: bool };
 
         pub const Launch = union(enum) {
             reveal: Key,
@@ -28,7 +27,7 @@ pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) 
         /// The next read. An opening read covers the feed, so a reveal and a recall step wait for it.
         /// `draft.nextStep()` takes a step it owes, and may drop one that has nowhere to go.
         pub fn next(asks: *Asks, draft: anytype, facts: Facts, feed: Policy.State, prefetch: feed_reads.Prefetch) ?Launch {
-            switch (asks.update(.{ .reader_idle = .{ .covered = facts.covered or feed.opening, .sent = facts.sent } })) {
+            switch (asks.update(.{ .reader_idle = .{ .covered = facts.covered or feed.opening } })) {
                 .reveal => |key| return .{ .reveal = key },
                 .launch => |request| return .{ .open = request },
                 .none => {},
@@ -37,6 +36,36 @@ pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) 
             if (!feed.opening) if (draft.nextStep()) |step| return .{ .recall = step };
             const read = Policy.nextRead(feed, prefetch) orelse return null;
             return .{ .feed = .{ .read = read, .page = Policy.request(read, feed) } };
+        }
+    };
+}
+
+/// What the chat inspects (a page of requests, a command's output or a copy) and whether that
+/// read still runs. A command's read holds the reader until a read settles it or the Host is lost.
+pub fn Inspecting(comptime Kind: type) type {
+    return struct {
+        inspected: Kind,
+        busy: bool = false,
+
+        const Self = @This();
+        /// `chose`: the next inspection, before its read is frozen. `launched`: its read started.
+        /// `ended`: a read settled it, or the Host was lost.
+        pub const Event = union(enum) { chose: Kind, launched, ended };
+
+        pub fn update(self: *Self, event: Event) void {
+            switch (event) {
+                .chose => |chosen| self.inspected = chosen,
+                .launched => self.busy = true,
+                .ended => self.busy = false,
+            }
+        }
+
+        pub fn kind(self: *const Self) Kind {
+            return self.inspected;
+        }
+
+        pub fn running(self: *const Self) bool {
+            return self.busy;
         }
     };
 }
@@ -63,7 +92,7 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
     const S = Schedule(u64, Key, Step);
     const key: Key = .{ .position = 7 };
     const shown: draft_recall.Recalled = .{ .position = 3, .end = 9 };
-    const request: S.Asks.Request = .{ .target = 5, .asked = (S.Asks{}).asked(.feed, 0) };
+    const request: S.Asks.Request = .{ .target = 5, .asked = (S.Asks{}).asked(.feed) };
     const Want = enum { reveal, open, older, newer_nothing_shown };
     const Feed = enum { quiet, opening, scan, permission };
     const Tag = std.meta.Tag(S.Launch);
@@ -101,7 +130,7 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
             .at_end = true,
             .action_named = case.feed == .permission,
         };
-        const facts: S.Facts = .{ .covered = case.covered, .sent = 0 };
+        const facts: S.Facts = .{ .covered = case.covered };
         for ([_]?Tag{ case.first, case.then }) |want| {
             const launch = S.next(&asks, &draft, facts, feed, .allow_margin);
             try std.testing.expectEqual(want, if (launch) |got| std.meta.activeTag(got) else null);
@@ -126,5 +155,26 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
             };
         }
         try std.testing.expectEqual(case.pending, draft.recall.pending);
+    }
+}
+
+test "an inspection runs from its launch until a read ends it, and keeps what it inspects" {
+    const Kind = enum { requests, command };
+    const I = Inspecting(Kind);
+    const Case = struct { events: []const I.Event, kind: Kind, running: bool };
+    const cases = [_]Case{
+        .{ .events = &.{}, .kind = .requests, .running = false },
+        .{ .events = &.{.{ .chose = .command }}, .kind = .command, .running = false },
+        .{ .events = &.{ .{ .chose = .command }, .launched }, .kind = .command, .running = true },
+        .{ .events = &.{ .{ .chose = .command }, .launched, .ended }, .kind = .command, .running = false },
+        .{ .events = &.{ .{ .chose = .command }, .launched, .{ .chose = .requests } }, .kind = .requests, .running = true },
+        .{ .events = &.{.ended}, .kind = .requests, .running = false },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var inspecting: I = .{ .inspected = .requests };
+        for (case.events) |event| inspecting.update(event);
+        try std.testing.expectEqual(case.kind, inspecting.kind());
+        try std.testing.expectEqual(case.running, inspecting.running());
     }
 }

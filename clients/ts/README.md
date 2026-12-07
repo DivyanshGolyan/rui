@@ -65,7 +65,7 @@ await Rui.connect({
 	providers: { openai: { endpoint: "https://api.openai.com/v1/responses", key: "secret" } },
 	network: { caFile: "/trust.pem" },
 	tools: { mcp: { drift: { url: "http://127.0.0.1:3000/mcp", bearerToken: "token", callTimeoutMs: 30000 } } },
-	execution: { activeCapacity: 2, paused: true }, presets: {},
+	execution: { paused: true }, presets: {},
 }, { binary: "/path/to/rui", lockWaitMs: 5000 });
 ```
 
@@ -171,6 +171,27 @@ A reconnect or a Host restart re-reads every watched cursor, so nothing is lost 
 Commits the Host makes, from this instance or any other client, reach every watcher of the Session the same way.
 A Store failure ends every watcher with `RuiStoreFailedError`, as it ends every call. A refused line that answers `503 line_capacity_exhausted` ends its watchers with `RuiRequestError` (code `line_capacity_exhausted`); the client does not retry it.
 Pass an AbortSignal as `signal` to end the iterator immediately, even while it waits.
+
+## Test with a scripted model
+
+`ruicode/testing` starts a local provider that answers each model request with the reply your test queued, over the same Responses wire as a real provider. It needs no network, key or certificate.
+
+```ts
+import { Rui } from "ruicode";
+import { SCRIPTED_MODEL, ScriptedProvider } from "ruicode/testing";
+
+const provider = await ScriptedProvider.start();
+provider.queue(
+	{ toolCalls: [{ name: "bash", arguments: { cmd: "echo hi", description: "Say hi" } }] },
+	{ text: "done" },
+);
+const rui = await Rui.connect({ store: { sqlite: { dir: "/tmp/app-test" } }, ...provider.settings });
+const session = await rui.sessions.create({ connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000, workspace: "/tmp", tools: ["bash"], loadedTools: ["bash"], permissionMode: "bypass" }, { idempotencyKey: "test" });
+// ... send a message and follow the feed to the Turn's end, then:
+provider.requests[1]!.input; // the history the second request carried, including the bash output
+```
+
+A reply is `{ text }`, `{ toolCalls }`, `{ failure: { status, body? } }` or `{ contextOverflow: true }`. A request with no reply queued gets an HTTP 500.
 
 ## Development
 

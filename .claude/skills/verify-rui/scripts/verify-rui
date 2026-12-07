@@ -962,7 +962,7 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
         provider_sets += ["--set", f"providers.{provider}.endpoint={run.meta['fixture_url']}",
                           "--set", f"providers.{provider}.unauthenticated=true"]
     host_argv = [str(run.rui), "host", "serve", "--store", str(run.store),
-                 "--set", f"execution.activeCapacity={options['active_capacity']}",
+                 "--test-call-ceiling", str(options['active_capacity']),
                  "--set", "providers={}", *provider_sets]
     if not restartable:
         host_argv += ["--test-retry-waits-ms", "50,100,150"]
@@ -1219,6 +1219,17 @@ def accessibility():
         return {"error": repr(error)}
 
 
+def fake_clipboard_image(run, name):
+    """A Wayland clipboard that always holds the repo's one-pixel PNG, so Ctrl-V attaches an image without a desktop."""
+    directory = run.scratch / "clipboard" / name
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    pixel = HERE.parents[4] / "src/codecs/fixtures/image-input/pixel.png"
+    script = directory / "wl-paste"
+    script.write_text(f"#!/bin/sh\nexec cat {shlex.quote(str(pixel))}\n")
+    script.chmod(0o700)
+    return {"PATH": f"{directory}:{run.env()['PATH']}", "WAYLAND_DISPLAY": "verify-rui"}
+
+
 def session_argv(run, session):
     if session == "overview":
         return [str(run.rui), "--store", str(run.store)]
@@ -1325,7 +1336,7 @@ def term_record(run, name):
 
 EXIT_KEY = "C-c"
 
-KEYS = {"M-?": b"\x1b?", "M-Left": b"\x1b[1;3D", "M-Right": b"\x1b[1;3C", "M-i": b"\x1bi", "M-d": b"\x1bd", "Enter": b"\r", "Esc": b"\x1b", "C-c": b"\x03", "C-g": b"\x07", "C-o": b"\x0f", "C-r": b"\x12", "C-x": b"\x18", "BSpace": b"\x7f",
+KEYS = {"M-?": b"\x1b?", "M-Left": b"\x1b[1;3D", "M-Right": b"\x1b[1;3C", "M-i": b"\x1bi", "M-d": b"\x1bd", "Enter": b"\r", "Esc": b"\x1b", "C-c": b"\x03", "C-g": b"\x07", "C-o": b"\x0f", "C-r": b"\x12", "C-v": b"\x16", "C-x": b"\x18", "BSpace": b"\x7f",
         "PgUp": b"\x1b[5~", "PgDn": b"\x1b[6~", "Up": b"\x1b[A", "Down": b"\x1b[B", "Right": b"\x1b[C", "Left": b"\x1b[D", "End": b"\x1b[F", "Home": b"\x1b[H",
         "Tab": b"\t", "S-Up": b"\x1b[1;2A", "S-Down": b"\x1b[1;2B", "S-PgUp": b"\x1b[5;2~",
         "SGRWheelUp": b"\x1b[<64;10;10M", "SGRWheelDown": b"\x1b[<65;10;10M"}
@@ -2369,6 +2380,7 @@ def validate_scenario(data, sizes=None):
                                              and isinstance(v, str) and "\0" not in v for k, v in env.items()), f"{name}: invalid env")
         require("note" not in state or isinstance(state["note"], str) and "\n" not in state["note"], f"{name}: note must be one line")
         require(type(state.get("first_frame", False)) is bool, f"{name}: first_frame must be a boolean")
+        require(type(state.get("clipboard_image", False)) is bool, f"{name}: clipboard_image must be a boolean")
         styles = state.get("expect_dim", [])
         require(isinstance(styles, list) and all(isinstance(rule, dict)
                 and set(rule) <= {"text", "dim", "min_columns"}
@@ -2768,6 +2780,8 @@ class FrameTerminal:
             self.raw_output = setup.enter_context(open(self.log / "output.bin", "wb"))
             self.output_events = setup.enter_context(open(self.log / "output.jsonl", "w"))
             env = run.env(**{"COLORTERM": "truecolor", **state.get("env", {})})
+            if state.get("clipboard_image"):
+                env.update(fake_clipboard_image(run, state["name"]))
             argv = list(map(str, session_argv(run, state["open"])))
             if state.get("first_run"):
                 home = run.scratch / "first-run" / state["name"]

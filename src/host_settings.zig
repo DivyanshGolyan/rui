@@ -2,6 +2,7 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const provider_name = @import("provider_name.zig");
 const connection = @import("connection.zig");
+const memory_budget = @import("memory_budget.zig");
 const secret_value = @import("secret_value.zig");
 const preset_value = @import("preset_value.zig");
 const start_report = @import("start_report.zig");
@@ -287,11 +288,13 @@ pub const McpServer = struct {
     bearer_token: Secret(.required) = .{},
     stdio: ?*McpStdio = null,
     call_timeout_ms: Count(u32, 1, std.math.maxInt(u32), default_mcp_call_timeout_ms) = .{},
+    background_after_ms: ?Count(u64, 0, std.math.maxInt(i64), default_background_after_ms) = null,
     pub const doc = .{
         .url = "Plain HTTP to a loopback literal.",
         .bearer_token = "HTTP bearer-token source.",
         .stdio = "Local MCP process. Select either stdio or the HTTP URL and token.",
         .call_timeout_ms = "The longest one tool call may run.",
+        .background_after_ms = "Background this server's calls after this many milliseconds; 0 never backgrounds them. Default: execution.backgroundAfterMs.",
     };
 };
 
@@ -355,10 +358,9 @@ pub const Interface = struct {
     pub const doc = .{ .dir = "Private interface directory. Default: the Host directory; MySQL requires an explicit directory.", .lifetime = "detached: until stopped; stdin: also stop when stdin closes.", .line_capacity = "How many live lines the interface holds open at once. Background lines leave the last quarter for interactive clients." };
 };
 pub const Execution = struct {
-    active_capacity: Count(usize, 0, std.math.maxInt(usize), defaults.active_capacity) = .{},
     background_after_ms: Count(u64, 1, std.math.maxInt(i64), default_background_after_ms) = .{},
     paused: Flag = .{},
-    pub const doc = .{ .active_capacity = "How many Turns may run at once.", .background_after_ms = "Background a live Host-run Action after this many milliseconds.", .paused = "Open with Turns held, as after host_pause." };
+    pub const doc = .{ .background_after_ms = "Background a live Host-run Action after this many milliseconds.", .paused = "Open with Turns held, as after host_pause." };
 };
 pub const Presets = struct {
     pub const kind: Kind = .presets;
@@ -1835,6 +1837,18 @@ test "Host settings unknown paths suggest a derived nearest leaf and never inclu
     try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), path("tools.bash.timeoutMs")) != null);
 }
 
+test "Host settings refuse the deleted active capacity setting" {
+    const gpa = std.testing.allocator;
+    const settings = try gpa.create(Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var failure: start_report.Failure = undefined;
+    try std.testing.expectError(error.SettingsInvalid, apply(settings, gpa, "{\"execution\":{\"activeCapacity\":1}}", .pipe, checkSample, &failure));
+    try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "execution.activeCapacity") != null);
+    try std.testing.expectError(error.SettingsInvalid, assign(settings, gpa, "execution.activeCapacity", "1", checkSample, &failure));
+}
+
 const max_leaf_path_bytes = blk: {
     var longest: usize = 0;
     for (leaves) |leaf| {
@@ -2007,8 +2021,9 @@ test "Host settings seal a single transport per MCP name after composition" {
     }
 }
 
-test "Host settings MCP server stays small because stdio is stored out of line" {
-    try std.testing.expect(@sizeOf(McpServer) < 16 * 1024);
+test "Host settings fit a sixty-fourth of the memory headline because a Host holds them for life" {
+    // Inline capacity is paid by every Host whether or not it is configured; keep optional parts out of line.
+    try std.testing.expect(@sizeOf(Settings) <= memory_budget.headline / 64);
 }
 
 test "Host settings named sets replace and removed credentials are wiped" {
@@ -2068,7 +2083,6 @@ test "Host settings anchor and seal require explicit MySQL interface and resolve
     try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "store.mysql.url") != null);
     try settings.store.mysql.url.bytes.set(gpa, "mysql://user:@localhost/db");
     _ = try seal(settings, &failure);
-    try assign(settings, gpa, "execution.activeCapacity", "1", checkSample, &failure);
     settings.tools.bash.timeout_ms.value = 0;
     try std.testing.expectError(error.SettingsInvalid, seal(settings, &failure));
     settings.tools.bash.timeout_ms.value = default_bash_timeout_ms;
@@ -2152,7 +2166,7 @@ test "Host settings strict JSON rejects malformed escaped duplicates and excessi
     settings.* = .{};
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
-    for ([_][]const u8{ "{", "[]", "{}{}", "{\"execution\":{\"paused\":true,}}", "{\"execution\":{\"paused\":true,\"p\\u0061used\":false}}", "{\"execution\":{\"activeCapacity\":1.0}}" }) |input| {
+    for ([_][]const u8{ "{", "[]", "{}{}", "{\"execution\":{\"paused\":true,}}", "{\"execution\":{\"paused\":true,\"p\\u0061used\":false}}", "{\"execution\":{\"paused\":true,\"backgroundAfterMs\":1.0}}" }) |input| {
         try std.testing.expectError(error.SettingsInvalid, apply(settings, gpa, input, .pipe, checkSample, &failure));
     }
     var deep: std.Io.Writer.Allocating = .init(gpa);
@@ -2308,20 +2322,6 @@ test "Host settings preserve existing relative Store Bash and provider CA paths"
     try std.testing.expectEqualStrings("relative/path", settings.tools.bash.path.slice());
     try std.testing.expectEqualStrings("relative/path", settings.network.ca_file.?.slice());
     try std.testing.expectError(error.SettingsInvalid, assign(settings, gpa, "interface.dir", "relative/path", checkSample, &failure));
-}
-
-test "Host settings admit the existing provider-free zero active capacity" {
-    const gpa = std.testing.allocator;
-    const settings = try gpa.create(Settings);
-    defer gpa.destroy(settings);
-    settings.* = .{};
-    defer settings.deinit();
-    var failure: start_report.Failure = undefined;
-    try apply(settings, gpa, "{\"providers\":{}}", .file, checkSample, &failure);
-    try assign(settings, gpa, "execution.activeCapacity", "0", checkSample, &failure);
-    try anchor(settings, "/tmp/host-settings");
-    _ = try seal(settings, &failure);
-    try std.testing.expectEqual(@as(usize, 0), settings.execution.active_capacity.value);
 }
 
 test "Host settings proof requires each served sign-in path to be resolved" {

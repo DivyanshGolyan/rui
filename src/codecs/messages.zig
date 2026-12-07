@@ -128,6 +128,7 @@ pub const Encoder = struct {
     carry: Carry,
     effort: ?codec_abi.Effort = null,
     effort_seen: bool = false,
+    summarize: bool = false,
     item: enum(u8) { none, reasoning, message, call } = .none,
     member: bool = false,
     digits: [10]u8 = undefined,
@@ -288,6 +289,13 @@ pub const Encoder = struct {
             },
             .history_end => {},
             .compaction_trigger => return error.Declined,
+            .summary_request => {
+                self.ensure(.user, out);
+                out.literal("{\"type\":\"text\",\"text\":\"");
+                out.content(0, .json_string_v1);
+                out.literal("\"}");
+                self.summarize = true;
+            },
             .tools_start => {
                 if (self.carry.messages != .comma) return error.Declined;
                 out.literal(if (self.carry.open != .none) "]}]" else "]");
@@ -327,7 +335,7 @@ pub const Encoder = struct {
                     out.literal("}}");
                 }
             },
-            .request_end => out.literal("}"),
+            .request_end => out.literal(if (self.summarize) ",\"tool_choice\":{\"type\":\"none\"}}" else "}"),
         }
     }
 

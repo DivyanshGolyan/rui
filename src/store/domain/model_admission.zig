@@ -10,7 +10,6 @@ const provider_name = @import("../../provider_name.zig");
 const codecs = @import("../../codecs.zig");
 const model_catalog = @import("../../model_catalog.zig");
 const model_capability = @import("../../model_capability.zig");
-const product_defaults = @import("../../product_defaults.zig");
 const output_format = @import("../../output_format.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const turn_policy = @import("../../turn_policy.zig");
@@ -137,7 +136,8 @@ pub const tool_continuation_selection = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub const retry_admission_page_rows = product_defaults.active_capacity + 1;
+// Rows per read; AdmitRetry reads further pages until it has scanned one row more than the calls the Host may run.
+pub const retry_admission_page_rows: usize = 101;
 const retry_admission_select_text = std.fmt.comptimePrint(
     "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms," ++ rsql.session_head_columns ++ " " ++
         "FROM model_operation o @index(model_operation_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
@@ -299,6 +299,7 @@ fn currentRecipe(context: anytype, request: replay_binding.Binding) error{Corrup
         .position = position.get(),
         .floor = if (context.base_floor) |floor| floor.get() else 0,
         .binding = try replay_wire.optionalBinding(context.base_provider, context.base_codec, if (context.base_model) |*model| model.slice() else null),
+        .writer = .provider,
     } else null, 0);
 }
 
@@ -312,6 +313,7 @@ fn takeContext(compaction: *turn_policy.CompactionFacts, context: anytype, reque
             .position = position.get(),
             .floor = if (context.usage_base_floor) |floor| floor.get() else 0,
             .binding = try replay_wire.optionalBinding(context.usage_base_provider, context.usage_base_codec, if (context.usage_base_model) |*model| model.slice() else null),
+            .writer = .provider,
         } else null, if (context.usage_floor) |floor| floor.get() else 0);
         const counts: output_format.Usage = .{
             .uncached = uncached,

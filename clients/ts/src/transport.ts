@@ -4,7 +4,7 @@ import { request, type IncomingMessage } from "node:http";
 import { RuiRequestError, type RequestAnswer } from "./errors.ts";
 import type { components } from "./wire.ts";
 
-export const WIRE_VERSION = "49";
+export const WIRE_VERSION = "51";
 
 const MAX_REPLY_BYTES = 64 * 1024 * 1024;
 

@@ -93,7 +93,7 @@ def creator_gestures():
         task: [answer("Child answer")],
         "peer": [answer("Child completion received")],
     })
-    with world("tree-gestures", replies, active_capacity=2) as w:
+    with world("tree-gestures", replies, call_ceiling=2) as w:
         parent = w.session("--label", "Tree parent", "--permission-mode", "bypass", "--tools", "start_agent")
         send(w, parent, "create tree")
         wait_state(w, parent, "finished")

@@ -417,6 +417,21 @@ def _color_scheme(terminal, userdata, scheme):
     return True
 
 
+SETTLED_PREFIX = b"\x1b]7777;rui-settled;"
+SETTLED = re.compile(re.escape(SETTLED_PREFIX) + rb"(\d+)\x1b\\")
+FENCE_BASE = 0xF0000
+FENCES = 0xFFFE
+
+
+# Esc as an unambiguous key: a bare ESC byte followed by the fence would read as Alt+fence.
+ESCAPE = b"\x1b[27u"
+
+
+def fence_key(fence):
+    """A key no terminal sends; the TUI reports it settled once it has handled every key before it."""
+    return f"\x1b[{FENCE_BASE + fence}u".encode()
+
+
 class ScreenCapture:
 
     def __init__(self, columns=80, rows=24, *, reply=None, background=None, foreground=None, color_scheme="dark"):
@@ -463,6 +478,9 @@ class ScreenCapture:
         self.plain_total = 0
         self.clipboard = []
         self.clipboard_pending = b""
+        self.settle_pending = b""
+        self.settled = None
+        self.settled_frame = None
 
     @property
     def title(self):
@@ -599,6 +617,23 @@ class ScreenCapture:
             pass
 
     def feed_frames(self, data):
+        """Frames in data; a settled report records the frame drawn before it and is not shown."""
+        self.settle_pending += data
+        while (match := SETTLED.search(self.settle_pending)) is not None:
+            yield from self._feed_frames(self.settle_pending[:match.start()])
+            self.settled, self.settled_frame = int(match[1]), self.completed
+            self.settle_pending = self.settle_pending[match.end():]
+        # Hold back a report that has not fully arrived, or the start of one.
+        pending = self.settle_pending
+        cut = pending.rfind(SETTLED_PREFIX)
+        if cut < 0:
+            cut = next((len(pending) - length for length in range(min(len(SETTLED_PREFIX) - 1, len(pending)), 0, -1)
+                        if pending.endswith(SETTLED_PREFIX[:length])), len(pending))
+        assert len(self.settle_pending) - cut < LIMIT, "unbounded settled report"
+        ready, self.settle_pending = self.settle_pending[:cut], self.settle_pending[cut:]
+        yield from self._feed_frames(ready)
+
+    def _feed_frames(self, data):
         self.received_bytes += len(data)
         self.collect_clipboard(data)
         self.pending += data

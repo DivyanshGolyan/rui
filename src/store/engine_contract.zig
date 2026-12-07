@@ -1658,6 +1658,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try compactedTurn(&storage, &tmp, &meter, &replies);
     try coreTurn(&storage, &tmp, &meter, &replies);
     try mcpTurn(case, &meter, &replies);
+    try appTurn(case, &meter, &replies);
     try localRunnerTurn(case, &meter, &replies, .timer);
     try localRunnerTurn(case, &meter, &replies, .read_image);
     try localRunnerTurn(case, &meter, &replies, .github_pr_watch);
@@ -2001,6 +2002,39 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     try meter.stop(.readServerTasks);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);
+    try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);
+}
+
+fn appTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const previous_storage = meter.storage;
+    meter.storage = &storage;
+    defer meter.storage = previous_storage;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var command = try completeConfiguration("budget-app", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    command.configuration.tools = .{};
+    command.configuration.permission_mode.state = .value;
+    try command.configuration.permission_mode.value.set("bypass");
+    const tools = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
+    command.configuration.app_tools = .{ .state = .value, .borrowed = tools.ptr, .length = tools.len, .digest = protocol.contentDigest(tools) };
+    const configured = try replies.keep(storage.configure(&command, .{}));
+    try std.testing.expect(configured == .accepted);
+    try submitTestMessage(&storage, &tmp, "budget-app-input", "budget-app-key", configured.accepted.session.slice(), "ask the app");
+    const model = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
+    try settleCallsForTesting(&storage, &tmp, model, "budget-app-calls", &.{
+        .{ .item_id = "app-item", .name = "ask", .encoded_call_id = "app-call", .decoded_call_id = "app-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    });
+    meter.start();
+    const due = (try replies.keep(storage.nextAppCallDue())).?;
+    try meter.stop(.nextAppCallDue);
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.expireAppCall(due, .{})));
+    try meter.stop(.expireAppCall);
+    try std.testing.expect((try replies.keep(storage.nextAppCallDue())) == null);
     try std.testing.expect((try replies.keep(storage.admitNextModelAttempt(.{}))) != null);
 }
 

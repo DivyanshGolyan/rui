@@ -91,7 +91,7 @@ def queued_in_active():
     hold = threading.Event()
     replies = Replies({"dispatch two Messages": [None, answer("dispatched")],
                        "peer": [(answer("worked"), hold)]})
-    with world("groups-queued", replies, active_capacity=1) as w:
+    with world("groups-queued", replies, call_ceiling=1) as w:
         first = w.session("--label", "First peer task")
         second = w.session("--label", "Second peer task")
         dispatcher = w.session("--label", "Dispatcher", "--tools", "message_agent", "--permission-mode", "bypass")

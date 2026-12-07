@@ -5,6 +5,8 @@ const signal_stack = @import("signal_stack.zig");
 const Self = @This();
 
 pub const Run = *const fn (*anyopaque, *Self) anyerror!void;
+/// Tasks started and not yet joined, across the process: a test run's TUI is settled only at zero.
+pub var running: std.atomic.Value(u32) = .init(0);
 io: std.Io = undefined,
 context: *anyopaque = undefined,
 run: Run = undefined,
@@ -31,6 +33,7 @@ pub fn start(self: *Self, io: std.Io, context: *anyopaque, run: Run) !void {
     self.result = .{};
     self.read_failure = null;
     self.thread = try signal_stack.spawn(.{}, execute, .{self});
+    _ = running.fetchAdd(1, .monotonic);
 }
 
 fn execute(self: *Self) void {
@@ -63,6 +66,7 @@ pub fn join(self: *Self) !void {
     const thread = self.thread orelse return;
     thread.join();
     self.thread = null;
+    _ = running.fetchSub(1, .monotonic);
     try self.result.outcome.?;
 }
 
@@ -73,6 +77,7 @@ pub fn joinRead(self: *Self) Joined {
     std.debug.assert(self.thread != null);
     self.thread.?.join();
     self.thread = null;
+    _ = running.fetchSub(1, .monotonic);
     const failure = self.read_failure;
     self.read_failure = null;
     return .{ .outcome = self.result.outcome.?, .read_failure = failure };

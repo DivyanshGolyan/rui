@@ -174,6 +174,8 @@ pub const Item = struct {
     pub const Skill = struct { admission: u64, turn: u64, ordinal: u64, name: Bounded(skill_reference.max_name_bytes), content: content_value.Available };
     pub const Compacted = struct { operation: u64, dropped: u64 };
     pub const ModelCall = struct {
+        /// The model Operation, which names the request in a request read.
+        operation: u64,
         model: Bounded(model_capability.max_model_bytes),
         served_model: ?Bounded(model_capability.max_model_bytes),
         input_tokens: ?u64,

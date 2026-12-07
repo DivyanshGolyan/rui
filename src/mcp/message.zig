@@ -15,10 +15,29 @@ pub const Caller = struct {
     turn_id: []const u8,
 };
 
+/// The per-request capabilities Rui declares: none, or the tasks extension, which lets a
+/// server answer with a task handle (`io.modelcontextprotocol/tasks`).
+pub const Capabilities = enum {
+    none,
+    tasks,
+
+    fn json(self: Capabilities) []const u8 {
+        return switch (self) {
+            .none => "{}",
+            .tasks => "{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}",
+        };
+    }
+};
+
 fn writeMeta(writer: *std.Io.Writer, client: Client) std.Io.Writer.Error!void {
+    return writeMetaWith(writer, client, .none);
+}
+
+fn writeMetaWith(writer: *std.Io.Writer, client: Client, capabilities: Capabilities) std.Io.Writer.Error!void {
     try writer.writeAll("\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"" ++ protocol_version ++ "\"," ++
-        "\"io.modelcontextprotocol/clientCapabilities\":{}," ++
-        "\"io.modelcontextprotocol/clientInfo\":{\"name\":");
+        "\"io.modelcontextprotocol/clientCapabilities\":");
+    try writer.writeAll(capabilities.json());
+    try writer.writeAll(",\"io.modelcontextprotocol/clientInfo\":{\"name\":");
     try document.writeString(writer, client.name);
     try writer.writeAll(",\"version\":");
     try document.writeString(writer, client.version);
@@ -94,7 +113,8 @@ pub const Call = struct {
     pub fn write(self: Call, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const caller = self.caller;
         try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{", .{self.id});
-        try writeMeta(writer, self.client);
+        // Every call may become a task: an HTTP server gets no discover to learn it once.
+        try writeMetaWith(writer, self.client, .tasks);
         try writer.writeAll(",\"dev.rui/sessionId\":");
         try document.writeString(writer, caller.session_id);
         if (caller.parent_session_id) |parent| {
@@ -119,10 +139,62 @@ pub const Call = struct {
     }
 };
 
+/// `tasks/get` or `tasks/cancel` for one task. `task_id` is the escaped string contents
+/// the server sent, written back unchanged.
+pub const Task = struct {
+    pub const Method = enum {
+        get,
+        cancel,
+
+        pub fn name(self: Method) []const u8 {
+            return switch (self) {
+                .get => "tasks/get",
+                .cancel => "tasks/cancel",
+            };
+        }
+    };
+
+    client: Client,
+    id: u64,
+    method: Method,
+    task_id: []const u8,
+
+    pub fn write(self: Task, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{{", .{ self.id, self.method.name() });
+        try writeMetaWith(writer, self.client, .tasks);
+        try writer.print("}},\"taskId\":\"{s}\"}}}}", .{self.task_id});
+    }
+
+    pub fn length(self: Task) usize {
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        self.write(&counter.writer) catch unreachable;
+        return @intCast(counter.fullCount());
+    }
+};
+
+test "a task request names the task and declares the tasks extension" {
+    const client: Client = .{ .name = "rui", .version = "test-version" };
+    const meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
+        "\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}," ++
+        "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}}";
+    var buf: [1024]u8 = undefined;
+    inline for (.{ .{ Task.Method.get, "tasks/get" }, .{ Task.Method.cancel, "tasks/cancel" } }) |case| {
+        var writer: std.Io.Writer = .fixed(&buf);
+        const task: Task = .{ .client = client, .id = 4, .method = case[0], .task_id = "t\\u002d1" };
+        try task.write(&writer);
+        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"" ++ case[1] ++ "\",\"params\":{" ++ meta ++ ",\"taskId\":\"t\\u002d1\"}}", writer.buffered());
+        try std.testing.expectEqual(writer.buffered().len, task.length());
+        try document.check(writer.buffered());
+    }
+}
+
 test "MCP message bodies preserve request bytes independently of transport" {
     const client: Client = .{ .name = "rui", .version = "test-version" };
     const meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
         "\"io.modelcontextprotocol/clientCapabilities\":{}," ++
+        "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}";
+    const tasks_meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
+        "\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}," ++
         "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}";
     var buf: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buf);
@@ -138,6 +210,6 @@ test "MCP message bodies preserve request bytes independently of transport" {
     writer = .fixed(&buf);
     const call: Call = .{ .client = client, .id = 9, .name = "execute_sql", .arguments = "{\"q\":\"select \\\"1\\\"\"}", .caller = .{ .session_id = "child", .parent_session_id = "parent", .root_session_id = "root", .turn_id = "turn" } };
     try call.write(&writer);
-    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{" ++ meta ++ ",\"dev.rui/sessionId\":\"child\",\"dev.rui/parentSessionId\":\"parent\",\"dev.rui/rootSessionId\":\"root\",\"dev.rui/turnId\":\"turn\"},\"name\":\"execute_sql\",\"arguments\":{\"q\":\"select \\\"1\\\"\"}}}", writer.buffered());
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{" ++ tasks_meta ++ ",\"dev.rui/sessionId\":\"child\",\"dev.rui/parentSessionId\":\"parent\",\"dev.rui/rootSessionId\":\"root\",\"dev.rui/turnId\":\"turn\"},\"name\":\"execute_sql\",\"arguments\":{\"q\":\"select \\\"1\\\"\"}}}", writer.buffered());
     try std.testing.expectEqual(writer.buffered().len, call.length());
 }

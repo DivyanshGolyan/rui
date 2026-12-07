@@ -164,6 +164,7 @@ fn renderSink(sink: anytype, ended: Ended, comptime legacy: bool) !Code {
                 }
                 return code;
             },
+            .task, .task_lost => unreachable,
             .refused => |failure| {
                 if (code == .indeterminate) {
                     try out.print("Outcome unknown: The MCP server answered HTTP {d}. The call may or may not have run; it was not retried.\n{s}", .{ failure.status, failure.body });

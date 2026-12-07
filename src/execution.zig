@@ -294,11 +294,12 @@ pub const CustodyRecord = struct {
     binding: CustodyBinding = undefined,
     timing_operation: std.atomic.Value(u64) = .init(0),
     timing: model_timing.Attempt = .{},
-    action_started: ?std.Io.Clock.Timestamp = null,
+    /// When a launched Action is backgrounded; null before launch, or when its tool never backgrounds.
+    background_due: ?std.Io.Clock.Timestamp = null,
     background_checked: bool = false,
     message_watch: ?attempt.MessageCutoff = null,
     message_checked_generation: ?u64 = null,
-    /// Place among launched Actions still owed a background check, oldest launch first.
+    /// Place among launched Actions still owed a background check, soonest due first.
     started_link: Link = .{},
     /// Place among Actions that watch for Messages.
     watch_link: Link = .{},
@@ -342,7 +343,7 @@ pub const CustodyPool = struct {
     /// How many records are in each state, moved with every transition so no reader walks the records.
     /// A transition adds to its new state before leaving its old one, so a reader on another thread may briefly count a record twice but never misses one.
     counts: std.EnumArray(State, std.atomic.Value(usize)),
-    /// Launched Actions in launch order, so the oldest is the only one a background check reads.
+    /// Launched Actions in the order they come due, so the first is the only one a background check reads.
     /// The lists and the fields below belong to the thread that reserves.
     started: Ends = .{},
     watching: Ends = .{},
@@ -418,7 +419,7 @@ pub const CustodyPool = struct {
             record.timing.reset();
             self.unlink("started", "started_link", index);
             self.unlink("watching", "watch_link", index);
-            record.action_started = null;
+            record.background_due = null;
             record.background_checked = false;
             record.message_watch = null;
             record.message_checked_generation = null;
@@ -428,7 +429,7 @@ pub const CustodyPool = struct {
         return null;
     }
 
-    pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp, threshold_ms: u64) ?attempt.ActionAttemptBinding {
+    pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp) ?attempt.ActionAttemptBinding {
         while (self.started.first != 0) {
             const index = self.started.first - 1;
             const record = &self.records[index];
@@ -436,13 +437,26 @@ pub const CustodyPool = struct {
                 self.unlink("started", "started_link", index);
                 continue;
             }
-            const started = record.action_started.?;
-            if (started.durationTo(observed).raw.nanoseconds < @as(i128, threshold_ms) * std.time.ns_per_ms) return null;
+            if (observed.durationTo(record.background_due.?).raw.nanoseconds > 0) return null;
             self.unlink("started", "started_link", index);
             record.background_checked = true;
             return record.binding.action;
         }
         return null;
+    }
+
+    /// Links a launched Action among the started ones by when it comes due; equal times keep launch order.
+    fn linkDue(self: *CustodyPool, index: usize) void {
+        const due = self.records[index].background_due.?;
+        var after = self.started.last;
+        while (after != 0) : (after = self.records[after - 1].started_link.previous) {
+            if (due.durationTo(self.records[after - 1].background_due.?).raw.nanoseconds <= 0) break;
+        }
+        const place = &self.records[index].started_link;
+        const before = if (after != 0) self.records[after - 1].started_link.next else self.started.first;
+        place.* = .{ .previous = after, .next = before, .linked = true };
+        if (after != 0) self.records[after - 1].started_link.next = @intCast(index + 1) else self.started.first = @intCast(index + 1);
+        if (before != 0) self.records[before - 1].started_link.previous = @intCast(index + 1) else self.started.last = @intCast(index + 1);
     }
 
     /// `checked` is the generation the watch last read through; null until its first read.
@@ -542,6 +556,8 @@ pub const CustodyPool = struct {
         token: CustodyToken,
         expected: CustodyBinding,
         observed: std.Io.Clock.Timestamp,
+        /// How long a launched Action runs before it is backgrounded; null never backgrounds it. Model calls ignore it.
+        background_after_ms: ?u64,
     ) !void {
         const record = try self.current(token);
         if (record.state.load(.acquire) != .attached or !std.meta.eql(record.binding, expected)) {
@@ -550,10 +566,10 @@ pub const CustodyPool = struct {
         if (record.launch_available.cmpxchgStrong(true, false, .acq_rel, .acquire) != null) {
             return error.DispatchPermitConsumed;
         }
-        if (expected == .action) {
-            record.action_started = observed;
-            self.link("started", "started_link", token.index);
-        }
+        if (expected == .action) if (background_after_ms) |after_ms| {
+            record.background_due = observed.addDuration(.{ .raw = .fromMilliseconds(@intCast(after_ms)), .clock = observed.clock });
+            self.linkDue(token.index);
+        };
     }
 
     pub fn binding(self: *CustodyPool, token: CustodyToken) !CustodyBinding {
@@ -733,20 +749,20 @@ test "custody remains occupied through detachment and rejects late delivery afte
     );
     try std.testing.expectError(
         error.ForeignLaunchAuthority,
-        pool.consumeLaunchAuthority(first, .{ .model = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)),
+        pool.consumeLaunchAuthority(first, .{ .model = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null),
     );
     try pool.checkAttached(first, .{ .model = first_binding });
-    try pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
+    try pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
     try std.testing.expectError(
         error.DispatchPermitConsumed,
-        pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)),
+        pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null),
     );
     try std.testing.expect(pool.claimTerminalDelivery(first));
     try std.testing.expect(pool.canClaimTerminalDelivery(first) == false);
     try std.testing.expect(!pool.claimTerminalDelivery(first));
     try std.testing.expectError(
         error.DispatchPermitConsumed,
-        pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)),
+        pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null),
     );
     try pool.detach(first);
     try pool.checkDetached(first, null);
@@ -883,11 +899,11 @@ test "model and Action Attempt bindings cannot cross custody paths" {
     );
     try std.testing.expectError(
         error.ForeignLaunchAuthority,
-        pool.consumeLaunchAuthority(action_token, .{ .model = model_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)),
+        pool.consumeLaunchAuthority(action_token, .{ .model = model_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null),
     );
     try std.testing.expectError(
         error.ForeignLaunchAuthority,
-        pool.consumeLaunchAuthority(model_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)),
+        pool.consumeLaunchAuthority(model_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null),
     );
     try pool.checkAttached(model_token, .{ .model = model_binding });
     try pool.checkAttached(action_token, .{ .action = action_binding });
@@ -925,12 +941,12 @@ test "model launch authority requires every identity field" {
         .{ .turn_id = 7, .operation_id = 8, .attempt_ordinal = 90 },
     };
     for (variants) |mismatch| {
-        try std.testing.expectError(error.ForeignLaunchAuthority, pool.consumeLaunchAuthority(token, .{ .model = mismatch }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+        try std.testing.expectError(error.ForeignLaunchAuthority, pool.consumeLaunchAuthority(token, .{ .model = mismatch }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
         try std.testing.expectError(error.ForeignLaunchAuthority, pool.checkAttached(token, .{ .model = mismatch }));
     }
     try pool.checkAttached(token, .{ .model = binding });
-    try pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
-    try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+    try pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
+    try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
     try pool.checkAttached(token, .{ .model = binding });
     try pool.detach(token);
     try pool.cleanupComplete(token);
@@ -953,12 +969,12 @@ test "action launch authority requires every identity field including turn" {
         .{ .turn_id = 7, .parent_operation_id = 8, .action_id = 90 },
     };
     for (variants) |mismatch| {
-        try std.testing.expectError(error.ForeignLaunchAuthority, pool.consumeLaunchAuthority(token, .{ .action = mismatch }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+        try std.testing.expectError(error.ForeignLaunchAuthority, pool.consumeLaunchAuthority(token, .{ .action = mismatch }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
         try std.testing.expectError(error.ForeignLaunchAuthority, pool.checkAttached(token, .{ .action = mismatch }));
     }
     try pool.checkAttached(token, .{ .action = binding });
-    try pool.consumeLaunchAuthority(token, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
-    try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(token, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+    try pool.consumeLaunchAuthority(token, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
+    try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(token, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
     try pool.checkAttached(token, .{ .action = binding });
     try pool.detach(token);
     try pool.checkDetached(token, null);
@@ -1020,7 +1036,7 @@ test "bounded custody sequences preserve invariants after every operation" {
         const binding = try pool.attach(token, &permit);
         try pool.checkAttached(token, .{ .model = binding });
         try std.testing.expect(pool.canClaimTerminalDelivery(token));
-        try pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
+        try pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
         try pool.checkAttached(token, .{ .model = binding });
         try std.testing.expect(pool.claimTerminalDelivery(token));
         try std.testing.expect(!pool.canClaimTerminalDelivery(token));
@@ -1049,8 +1065,8 @@ test "bounded custody sequences preserve invariants after every operation" {
         const first = pool.reserve().?;
         var first_permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 3, .operation_id = 3, .attempt_ordinal = 3 } };
         const first_binding = try pool.attach(first, &first_permit);
-        try pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
-        try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+        try pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
+        try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
         try pool.checkAttached(first, .{ .model = first_binding });
         try std.testing.expect(pool.claimTerminalDelivery(first));
         try std.testing.expect(!pool.claimTerminalDelivery(first));
@@ -1081,7 +1097,7 @@ test "bounded custody sequences preserve invariants after every operation" {
         try pool.checkAttached(second, .{ .model = second_binding });
         try pool.detach(first);
         try pool.checkDetached(first, null);
-        try std.testing.expectError(error.ForeignLaunchAuthority, pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+        try std.testing.expectError(error.ForeignLaunchAuthority, pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
         try pool.checkAttached(second, .{ .model = second_binding });
         try pool.cleanupComplete(first);
         try pool.checkFree(first);
@@ -1102,7 +1118,7 @@ test "stale tokens after reuse leave the new owner unchanged" {
         .attempt_ordinal = 1,
     } };
     const first_binding = try pool.attach(first, &first_permit);
-    try pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
+    try pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
     try std.testing.expect(pool.claimTerminalDelivery(first));
     try pool.detach(first);
     try pool.cleanupComplete(first);
@@ -1117,7 +1133,7 @@ test "stale tokens after reuse leave the new owner unchanged" {
     } };
     const second_binding = try pool.attach(second, &second_permit);
 
-    try std.testing.expectError(error.StaleCustody, pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+    try std.testing.expectError(error.StaleCustody, pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
     try std.testing.expectError(error.StaleCustody, pool.binding(first));
     try std.testing.expect(!pool.claimTerminalDelivery(first));
     try std.testing.expectError(error.StaleCustody, pool.detach(first));
@@ -1236,15 +1252,15 @@ test "model prepared routes preserve one shot handoff across rejection and reuse
                     .result = .ready,
                 } }));
             }
-            try pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
+            try pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
             try std.testing.expectEqual(if (failure == .unexpected) ModelDecision.fence else .abandon, modelDecision(.{ .handoff_failed = failure }));
-            try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+            try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
             try pool.detach(token);
             try std.testing.expect(!pool.claimTerminalDelivery(token));
             try std.testing.expect(pool.reserve() == null);
             try pool.cleanupComplete(token);
             const reused = pool.reserve().?;
-            try std.testing.expectError(error.StaleCustody, pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+            try std.testing.expectError(error.StaleCustody, pool.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
             try std.testing.expect(!pool.claimTerminalDelivery(token));
             try pool.checkReserved(reused);
             try pool.releaseUnused(reused);
@@ -1276,8 +1292,8 @@ test "background custody capacity one consumes launch authority once" {
     const finite = pool.reserve().?;
     var permit = attempt.ActionDispatchPermit{ .binding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 } };
     const binding = try pool.attach(finite, &permit);
-    try pool.consumeLaunchAuthority(finite, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake));
-    try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(finite, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+    try pool.consumeLaunchAuthority(finite, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
+    try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(finite, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
     try pool.detach(finite);
     try pool.cleanupComplete(finite);
 }
@@ -1325,34 +1341,34 @@ test "automatic background threshold covers launch timing terminal custody and r
         if (state == .model) {
             var permit: attempt.DispatchPermit = .{ .binding = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } };
             _ = try pool.attach(token, &permit);
-            try pool.consumeLaunchAuthority(token, .{ .model = permit.binding }, start);
+            try pool.consumeLaunchAuthority(token, .{ .model = permit.binding }, start, 30_000);
         } else {
             var permit: attempt.ActionDispatchPermit = .{ .binding = action };
             _ = try pool.attach(token, &permit);
-            if (state != .unlaunched) try pool.consumeLaunchAuthority(token, .{ .action = action }, start);
+            if (state != .unlaunched) try pool.consumeLaunchAuthority(token, .{ .action = action }, start, 30_000);
         }
         if (state == .delivered) try std.testing.expect(pool.claimTerminalDelivery(token));
         if (state == .detached) try pool.detach(token);
-        try std.testing.expect(pool.nextBackgroundDue(before, 30_000) == null);
+        try std.testing.expect(pool.nextBackgroundDue(before) == null);
         if (state == .running) {
-            try std.testing.expectEqual(action, pool.nextBackgroundDue(due, 30_000).?);
-        } else try std.testing.expect(pool.nextBackgroundDue(due, 30_000) == null);
-        try std.testing.expect(pool.nextBackgroundDue(due, 30_000) == null);
+            try std.testing.expectEqual(action, pool.nextBackgroundDue(due).?);
+        } else try std.testing.expect(pool.nextBackgroundDue(due) == null);
+        try std.testing.expect(pool.nextBackgroundDue(due) == null);
         if (state != .detached) try pool.detach(token);
         try pool.cleanupComplete(token);
         const reused = pool.reserve().?;
         var permit: attempt.ActionDispatchPermit = .{ .binding = action };
         _ = try pool.attach(reused, &permit);
-        try std.testing.expect(pool.nextBackgroundDue(due, 1) == null);
-        try pool.consumeLaunchAuthority(reused, .{ .action = action }, before);
-        try std.testing.expectEqual(action, pool.nextBackgroundDue(due, 1).?);
+        try std.testing.expect(pool.nextBackgroundDue(due) == null);
+        try pool.consumeLaunchAuthority(reused, .{ .action = action }, before, 1);
+        try std.testing.expectEqual(action, pool.nextBackgroundDue(due).?);
     }
 }
 
-test "background checks come due in launch order, whatever the record index" {
-    var records: [4]CustodyRecord = @splat(.{});
+test "background checks come due in due order, whatever the launch order, record index or never" {
+    var records: [5]CustodyRecord = @splat(.{});
     var pool = CustodyPool.initialize(&records);
-    var tokens: [4]CustodyToken = undefined;
+    var tokens: [5]CustodyToken = undefined;
     for (&tokens, 0..) |*token, i| {
         token.* = pool.reserve().?;
         var permit: attempt.ActionDispatchPermit = .{ .binding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = i } };
@@ -1363,16 +1379,19 @@ test "background checks come due in launch order, whatever the record index" {
             return .{ .clock = .awake, .raw = .{ .nanoseconds = value * std.time.ns_per_ms } };
         }
     }.ms;
-    for ([_]usize{ 3, 1, 0, 2 }, 0..) |index, order| {
-        try pool.consumeLaunchAuthority(tokens[index], .{ .action = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = index } }, at(@intCast(order * 10)));
+    // Launch at 0, 10, 20, 30, 40 ms; due at 100, 110, never, 50 (a shorter threshold launched later), 140.
+    const launches = [_]struct { index: usize, after: ?u64 }{ .{ .index = 3, .after = 100 }, .{ .index = 1, .after = 100 }, .{ .index = 4, .after = null }, .{ .index = 0, .after = 20 }, .{ .index = 2, .after = 100 } };
+    for (launches, 0..) |launch, order| {
+        try pool.consumeLaunchAuthority(tokens[launch.index], .{ .action = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = launch.index } }, at(@intCast(order * 10)), launch.after);
     }
     try std.testing.expect(pool.claimTerminalDelivery(tokens[1]));
-    try std.testing.expect(pool.nextBackgroundDue(at(99), 100) == null);
-    try std.testing.expectEqual(@as(u64, 3), pool.nextBackgroundDue(at(125), 100).?.action_id);
-    try std.testing.expectEqual(@as(u64, 0), pool.nextBackgroundDue(at(125), 100).?.action_id);
-    try std.testing.expect(pool.nextBackgroundDue(at(125), 100) == null);
-    try std.testing.expectEqual(@as(u64, 2), pool.nextBackgroundDue(at(130), 100).?.action_id);
-    try std.testing.expect(pool.nextBackgroundDue(at(1_000), 100) == null);
+    try std.testing.expect(pool.nextBackgroundDue(at(49)) == null);
+    try std.testing.expectEqual(@as(u64, 0), pool.nextBackgroundDue(at(50)).?.action_id);
+    try std.testing.expect(pool.nextBackgroundDue(at(99)) == null);
+    try std.testing.expectEqual(@as(u64, 3), pool.nextBackgroundDue(at(125)).?.action_id);
+    try std.testing.expect(pool.nextBackgroundDue(at(125)) == null);
+    try std.testing.expectEqual(@as(u64, 2), pool.nextBackgroundDue(at(140)).?.action_id);
+    try std.testing.expect(pool.nextBackgroundDue(at(std.math.maxInt(i64))) == null);
 }
 
 test "interrupt regression: Message watches cover every running Action once per Store generation" {

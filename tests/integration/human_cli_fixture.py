@@ -1,6 +1,7 @@
 from terminal_screen import (VERTICAL_DIVIDER, chat_footer_row, composer_box, composer_empty,
                              composer_ready, composer_shown, footer_text, names_chat, pane_content, split_pane_row)
 import errno
+import itertools
 import fcntl
 import json
 import os
@@ -227,6 +228,30 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
     return found[0]
 
 
+_fences = itertools.count(1)
+
+
+def settled_frame(master, keys=b"", timeout=15):
+    """Sends keys and a fence, and returns the frame the TUI drew once it had handled them and settled."""
+    from terminal_screen import FENCES, fence_key
+    assert not keys.endswith(b"\x1b"), "a bare Esc joins the fence as Alt; send terminal_screen.ESCAPE"
+    capture = terminal_capture(master)
+    fence = next(_fences) % FENCES
+    os.write(master, keys + fence_key(fence))
+    deadline = time.monotonic() + timeout
+    while capture.settled != fence:
+        remaining = deadline - time.monotonic()
+        silent = remaining > 0 and not select.select([master], [], [], remaining)[0]
+        if silent:
+            print(terminal_stall_evidence(master), file=sys.stderr, flush=True)
+        if remaining <= 0 or silent:
+            raise AssertionError(("TUI never settled", keys, capture.completed))
+        chunk = os.read(master, 65536)
+        assert chunk, ("terminal closed before the TUI settled", keys)
+        capture.feed(chunk)
+    return capture.settled_frame
+
+
 SETTINGS_TOP = re.compile(r"[╭+][─-] Settings [─-]+[╮+]")
 SETTINGS_BOTTOM = re.compile(r"[╰+][─-]+ esc [─-][╯+]")
 
@@ -418,9 +443,9 @@ def app_model_open(master, query=b"", *, catalog=None):
         _fixture().wait_for(catalog.entered.is_set, "initial Model catalog requested")
         catalog.release.set()
         _fixture().wait_for(lambda: bool(catalog.proxy.exchanges), "initial Model catalog reply")
-        # The reply replaces the menu under the open picker. The replacement may draw the same rows, so no visible change
-        # is awaited: once the screen settles, the picker must still be open on the replacement with no reopen Enter.
-        shown = settle_screen(master, quiet=0.5)
+        # The reply replaces the menu under the open picker, maybe with the same rows: once the TUI has settled, the
+        # picker must still be open on the replacement with no reopen Enter.
+        shown = settled_frame(master)
         assert_model_choice(shown, query="")
         catalog.close()
     if query:
@@ -582,21 +607,6 @@ def await_screen(master, marker, *, composer=False, timeout=15):
 def return_to_live(master, live, key=b"\x1b", timeout=15):
     return keyed_frame(master, key,
         lambda screen, x, y: composer_ready(screen, x, y) and live(screen), timeout)
-
-
-LIVE_CLOCK = re.compile(r"^([◝◌●] .+ · )(?:retry \d+ in )?\d+[hms](?: \d+[ms])?$", re.M)
-
-
-def settle_screen(master, quiet=1.0, timeout=15):
-    deadline = time.monotonic() + timeout
-    still = LIVE_CLOCK.sub(r"\1", current_screen(master))
-    quiet_until = time.monotonic() + quiet
-    while (frame := next_frame(master, max(0, quiet_until - time.monotonic()))) is not None:
-        if LIVE_CLOCK.sub(r"\1", frame) != still:
-            still = LIVE_CLOCK.sub(r"\1", frame)
-            quiet_until = time.monotonic() + quiet
-        assert time.monotonic() < deadline, ("screen never settled", current_screen(master))
-    return current_screen(master)
 
 
 def terminal_step(master, command, marker, *, composer=False):

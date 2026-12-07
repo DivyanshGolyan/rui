@@ -28,7 +28,7 @@ import (
 	"github.com/shirou/gopsutil/v4/process"
 )
 
-const WireVersion = "49"
+const WireVersion = "51"
 
 const (
 	GoVersion         = "go1.27.1"
@@ -162,7 +162,7 @@ func StartHost(
 func hostArguments(store, endpoint string, capacity int, extra []string) []string {
 	arguments := []string{
 		"host", "serve", "--store", store,
-		"--set", "execution.activeCapacity=" + strconv.Itoa(capacity),
+		"--test-call-ceiling", strconv.Itoa(capacity),
 		"--set", "providers={}",
 	}
 	if endpoint != "" {

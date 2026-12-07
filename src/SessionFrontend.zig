@@ -148,14 +148,8 @@ reading: struct {
     fills: FeedPolicy.Fills = .{},
     diagnostic: read_diagnostic.Owed(protocol_reply.ReadFailure) = .{},
 } = .{},
-inspection: struct {
-    kind: Inspection = .requests,
-    command_running: bool = false,
-} = .{},
+inspection: chat_core.Inspecting(Inspection) = .{ .inspected = .requests },
 panel: chat_panel.Panel = .{},
-admission: struct {
-    sent: u64 = 0,
-} = .{},
 queue: QueueHorizon = .{},
 live: struct {
     view: View.Live = .{},
@@ -206,13 +200,13 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted },
-        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owed, .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind, .line_read = self.line.read, .provider = self.line.provider, .opened = self.screen.feed.opened },
+        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owed, .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.read, .provider = self.line.provider, .opened = self.screen.feed.opened },
     };
 
     const job = &self.job;
     job.request.local_message_key = self.submission.messageKey() orelse self.submission.lastMessageKey();
     if (phase == .activity and self.reading.opening.owed) job.request.accepted = self.submission.acceptedProbe();
-    if (phase == .inspection and self.inspection.kind == .requests) if (self.lender.configure_keys) |keys| {
+    if (phase == .inspection and self.inspection.kind() == .requests) if (self.lender.configure_keys) |keys| {
         job.request.configure_count = keys(self.lender.context, &job.request.configure_keys);
     };
     if (phase == .activity or phase == .permission) {
@@ -386,7 +380,7 @@ pub fn openDraft(self: *Self, creation: FirstCreation, retained: ?session_drafts
     self.reading.opening.on(.draft);
     if (retained) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
-        self.input.restoreWithImage(draft.snapshot, draft.image);
+        self.input.restoreWithImages(draft.snapshot, draft.images);
     }
 }
 
@@ -420,7 +414,7 @@ pub const AppHooks = struct {
     created: ?*const fn (*anyopaque, Created) anyerror!void = null,
     defaults_revision: ?*const fn (*anyopaque) anyerror!u64 = null,
     connections: ?*const fn (*anyopaque) @import("connection_names.zig").NameSet = null,
-    keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, ?Input.Image) anyerror!void = null,
+    keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, []const Input.Image) anyerror!void = null,
     parked_image_bytes: ?*const fn (*anyopaque) usize = null,
     notice: ?Say = null,
 };
@@ -496,7 +490,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
     if (self.prospective == null) if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
-        self.input.restoreWithImage(draft.snapshot, draft.image);
+        self.input.restoreWithImages(draft.snapshot, draft.images);
     };
     self.screen.setWidth(self.viewCaps().width);
     self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
@@ -858,7 +852,7 @@ fn clickCommand(self: *Self, text: []const u8) !void {
 fn sendFacts(self: *const Self) session_keys.Facts.Send {
     const held = self.heldOriginal();
     return .{
-        .command_active = self.input.queuedCommand() != null or self.inspection.command_running,
+        .command_active = self.input.queuedCommand() != null or self.inspection.running(),
         .upgrade = self.upgradeHeld(),
         .saving = self.info_edit != null,
         .rejected = held != null and held.?.state == .rejected,
@@ -1168,7 +1162,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
         .first_pending = self.firstPending(),
-        .image_attached = self.input.image() != null,
+        .image_attached = self.input.images().len != 0,
         .caret_at_start = self.input.composition().cursor == 0,
         .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
@@ -1242,7 +1236,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         },
         .drop_image => {
             self.notice.update(.withdraw);
-            self.input.setImage(null);
+            self.input.dropLastImage();
         },
         .edit => |edit| {
             self.notice.update(.withdraw);
@@ -1333,7 +1327,7 @@ fn pasteLocalImage(self: *Self) !void {
 fn attachImage(self: *Self, bytes: []u8) void {
     const retained = if (self.app_hooks.drafts) |drafts| drafts.imageBytes() else 0;
     const parked = if (self.app_hooks.parked_image_bytes) |count| count(self.app_hooks.context) else 0;
-    if (bytes.len > Input.image_budget -| (retained + parked + self.input.submittedImageBytes())) {
+    if (bytes.len > Input.image_budget -| (retained + parked + self.input.heldImageBytes())) {
         std.heap.page_allocator.free(bytes);
         self.notice.update(.{ .post = Say.attention("Clipboard image exceeds the draft storage limit") });
         return;
@@ -1343,7 +1337,7 @@ fn attachImage(self: *Self, bytes: []u8) void {
         self.notice.update(.{ .post = Say.attention("Clipboard image is invalid or too large") });
         return;
     };
-    self.input.setImage(attachment);
+    self.input.addImage(attachment) catch self.notice.update(.{ .post = Say.attention(std.fmt.comptimePrint("A message holds at most {d} images", .{Input.max_images})) });
 }
 
 fn toolStopClick(raw: *anyopaque, ctx: *vxfw.EventContext, action: u64) !void {
@@ -1469,10 +1463,10 @@ pub fn deinit(self: *Self) void {
 
 pub fn keepDraft(self: *Self) !void {
     if (self.prospective) |*draft| {
-        if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, self.input.snapshot(), self.input.image());
+        if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, self.input.snapshot(), self.input.images());
         return;
     }
-    if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, self.input.snapshot(), self.input.image());
+    if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, self.input.snapshot(), self.input.images());
 }
 
 fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -1530,7 +1524,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.app_input.composer.present(.{
         .caps = caps,
-        .image_attached = self.input.image() != null,
+        .images = @intCast(self.input.images().len),
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or (self.line.read != null and self.line.folder != null)) "What shall we work on?" else "",
@@ -2068,7 +2062,7 @@ pub const Back = union(enum) {
 
 pub fn back(self: *Self, room: bool) Back {
     std.debug.assert(self.presence == .leaving and (self.presence.leaving == .returned or self.presence.leaving == .new_session));
-    const plan = departure.exit(self.settle({}), null, .{});
+    const plan = departure.exit(self.settle({}), .detached, .{});
     if (plan.failure) |err| return .{ .ended = err };
     if (self.reading.diagnostic.owing() != null) return .{ .ended = .detached };
     if (self.submission.view()) |held| if (held.state == .rejected) self.submission.discardRejected() catch unreachable;
@@ -2079,14 +2073,7 @@ pub fn back(self: *Self, room: bool) Back {
     return .{ .overview = recovery };
 }
 
-pub const Departure = struct {
-    end: anyerror!Outcome,
-    action: ?u64,
-    failure_notice: bool,
-    recovery_shown: bool,
-    has_guidance: bool,
-    failure: ?anyerror,
-};
+pub const Departure = departure.Exit;
 
 pub fn leave(self: *Self, ended: anyerror!Outcome, restored: anyerror!void) Departure {
     const result = self.settleDeparture(ended, restored);
@@ -2098,17 +2085,7 @@ pub fn settleDeparture(self: *Self, ended: anyerror!Outcome, restored: anyerror!
     const settled = self.settle(restored);
     self.submission.close();
     self.submission.disposeMessage();
-    const cause: ?anyerror = if (ended) |_| null else |err| err;
-    const action_view = self.screen.action_view != null;
-    const plan = departure.exit(settled, cause, self.leaving());
-    return .{
-        .end = if (plan.failure) |err| err else ended,
-        .action = if (action_view) self.live.work.first_action else null,
-        .failure_notice = plan.failure_notice,
-        .recovery_shown = plan.recovery_before_notice,
-        .has_guidance = plan.has_guidance,
-        .failure = plan.failure,
-    };
+    return departure.exit(settled, ended, self.leaving());
 }
 
 pub fn hasDepartureGuidance(self: *const Self) bool {
@@ -2119,7 +2096,8 @@ fn leaving(self: *const Self) departure.Leaving {
     return .{
         .unresolved = self.submission.view() != null,
         .action_view = self.screen.action_view != null,
-        .guidance = self.reading.diagnostic.owing() != null or self.inspection.command_running,
+        .first_action = self.live.work.first_action,
+        .guidance = self.reading.diagnostic.owing() != null or self.inspection.running(),
     };
 }
 
@@ -2130,8 +2108,8 @@ pub fn writeDeparture(self: *Self, result: Departure) void {
         writeReadDiagnostic(owed.failure, &out) catch unreachable;
         stderr.diagnostic("rui: Read failed: {s}\n", .{out.buffered()});
     }
-    if (result.recovery_shown) self.recoveryGuide();
-    if (self.inspection.command_running and self.inspection.kind == .command) self.commandOutputGuide();
+    if (result.recovery_before_notice) self.recoveryGuide();
+    if (self.inspection.running() and self.inspection.kind() == .command) self.commandOutputGuide();
     if (result.failure) |err| switch (err) {
         error.TerminalTooSmall => stderr.diagnostic("rui: Enlarge the terminal and resume this Session. Required instructions do not fit; nothing was authorized by the clipped view.\n", .{}),
         error.TerminalTooLarge => stderr.diagnostic("rui: Rui supports at most 49,152 terminal cells (for example 256 × 192). Shrink the terminal and resume; saved content is unchanged.\n", .{}),
@@ -2141,7 +2119,7 @@ pub fn writeDeparture(self: *Self, result: Departure) void {
 }
 
 pub fn stop(self: *Self) void {
-    if (self.inspection.command_running) self.interrupted.requestStop();
+    if (self.inspection.running()) self.interrupted.requestStop();
     self.reader.cancel();
     self.skill_task.cancel();
     self.submission.cancel();
@@ -2191,7 +2169,7 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
         defer if (result.takeImage()) |bytes| std.heap.page_allocator.free(bytes);
         if (change_draft) try held.keys("!");
         try root.handleEvent(&ctx, .{ .clipboard_read = &result });
-        try std.testing.expectEqual(!change_draft, held.self.input.image() != null);
+        try std.testing.expectEqual(@intFromBool(!change_draft), held.self.input.images().len);
         try std.testing.expect(held.self.submission.intent == null);
     }
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
@@ -2202,10 +2180,20 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     };
     try root.handleEvent(&ctx, .{ .clipboard_read = &failure });
     try std.testing.expect((try rowWith(held, "Could not read the clipboard")) != null);
-    try std.testing.expectEqualSlices(u8, png, held.self.input.image().?.bytes);
+    try std.testing.expectEqualSlices(u8, png, held.self.input.images()[0].bytes);
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
+    // Each later paste adds the next image up to the limit; one more is refused and the held images stay.
+    for (2..Input.max_images + 2) |number| {
+        held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
+        try std.testing.expectEqual(@min(number, Input.max_images), held.self.input.images().len);
+    }
+    try std.testing.expect((try rowWith(held, "[Image 1] [Image 2] [Image 3] [Image 4] [Image 5]")) != null);
+    try say_text.expect("! A message holds at most 5 images", held.self.notice.pending().?);
+    // Backspace at the start of the caption drops the newest image only.
     try held.keys("\x1b[H\x7f");
-    try std.testing.expect(held.self.input.image() == null);
+    try std.testing.expectEqual(Input.max_images - 1, held.self.input.images().len);
+    for (1..Input.max_images) |_| try held.keys("\x7f");
+    try std.testing.expectEqual(0, held.self.input.images().len);
     try std.testing.expectEqualStrings("caption!", held.self.input.composition().bytes);
     try std.testing.expect(imagePasteKey(.{ .codepoint = 'v', .mods = .{ .ctrl = true } }));
     try std.testing.expectEqual(!clipboard_image.command_key, imagePasteKey(.{ .codepoint = 'v', .mods = .{ .alt = true } }));
@@ -2260,12 +2248,12 @@ test "SUI-129 Ctrl-D detaches only an empty draft and otherwise deletes text at 
             defer held.destroy();
             try held.settle();
             const input = &held.self.input;
-            if (attached) input.setImage(try image.clone());
+            if (attached) try input.addImage(try image.clone());
             if (captioned) try held.keys("abc\x1b[D");
             try held.keys(key);
             try std.testing.expectEqual(if (attached or captioned) null else @as(?Outcome, .detached), held.left);
             try std.testing.expectEqualStrings(if (captioned) "ab" else "", input.composition().bytes);
-            try std.testing.expectEqual(attached, input.image() != null);
+            try std.testing.expectEqual(@intFromBool(attached), input.images().len);
             try std.testing.expect(held.self.notice.pending() == null);
         };
     }
@@ -2657,8 +2645,8 @@ test "a Session's /reload-skills drops the skills it listed, and the next read l
     try reply.writePositionalAll(io, "Skills reloaded.\n", 0);
     held.self.files.inspection = reply;
     held.self.job.request.phase = .inspection;
-    held.self.inspection.kind = .command;
-    held.self.inspection.command_running = true;
+    held.self.inspection.update(.{ .chose = .command });
+    held.self.inspection.update(.launched);
     const line = "/reload-skills";
     @memcpy(held.self.job.request.command_text[0..line.len], line);
     held.self.job.request.command_text_length = line.len;
@@ -2678,7 +2666,7 @@ test "typing /reload-tools queues the conversation command that asks the Host fo
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
-    self.inspection.command_running = true;
+    self.inspection.update(.launched);
     try sendKeys(self, "/reload-tools\r");
     try std.testing.expectEqualStrings("/reload-tools", self.input.queuedCommand().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
@@ -2796,7 +2784,7 @@ fn upgradeHeld(self: *const Self) bool {
 }
 
 pub fn admitsUpgrade(self: *const Self) bool {
-    return !self.inspectionQueued() and !self.inspection.command_running;
+    return !self.inspectionQueued() and !self.inspection.running();
 }
 
 pub fn atRest(self: *const Self) bool {
@@ -2817,7 +2805,7 @@ fn quiesceUpgrade(self: *Self) !void {
         if (end.failure()) |err| if (err != error.Cancelled) return err;
     }
     if (self.reader.thread != null) {
-        if (!self.inspection.command_running) self.reader.cancel();
+        if (!self.inspection.running()) self.reader.cancel();
         if (self.reader.completed()) try self.settleReader();
     }
     if (self.reading.diagnostic.owing() != null and self.reader.thread == null) try self.presentReadDiagnostic();
@@ -2826,18 +2814,18 @@ fn quiesceUpgrade(self: *Self) !void {
 
 fn startQueuedCommand(self: *Self) !void {
     if (self.reader.thread == null) if (self.info_edit) |edit| {
-        self.inspection.kind = .command;
+        self.inspection.update(.{ .chose = .command });
         const job = self.freeze(.inspection);
         try job.request.setInfoEdit(edit);
         self.info_edit = null;
         try self.launch(job, reads.runInfoConfigure);
-        self.inspection.command_running = true;
+        self.inspection.update(.launched);
         return;
     };
     if (self.reader.thread == null) if (self.input.takeCommand()) |text| {
         const kind = slash_route.parse(text).inspection;
         try self.leaveFor(kind);
-        self.inspection.kind = kind;
+        self.inspection.update(.{ .chose = kind });
         const job = self.freeze(.inspection);
         @memcpy(job.request.command_text[0..text.len], text);
         job.request.command_text_length = text.len;
@@ -2851,7 +2839,7 @@ fn startQueuedCommand(self: *Self) !void {
             .copy => reads.copyAnswer,
             else => reads.inspectPage,
         });
-        self.inspection.command_running = true;
+        self.inspection.update(.launched);
     };
 }
 
@@ -2954,7 +2942,7 @@ fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
 }
 
 fn menuSource(self: *Self) slash_menu.Source {
-    if (self.input.image() != null) return .none;
+    if (self.input.images().len != 0) return .none;
     const context: slash_commands_shared.Context = .{
         .model = if (self.line.read != null) self.line.model.slice() else null,
         .effort = if (self.line.read != null) self.line.effort else null,
@@ -2977,7 +2965,7 @@ fn acceptingRow(self: *Self, source: slash_menu.Source, how: slash_menu.How) ?sl
 }
 
 fn requestList(self: *Self) ?slash_commands_shared.List {
-    if (self.screen.view != .inspection or self.inspection.kind != .requests) return null;
+    if (self.screen.view != .inspection or self.inspection.kind() != .requests) return null;
     const lead = if (self.recoverable()) |key| slash_commands_shared.recoverEntry(&self.recover_line, key) else null;
     return self.saved_requests.list(lead);
 }
@@ -3110,7 +3098,7 @@ fn beginMessage(self: *Self, message: Submission.Intent) !void {
         if (intent == .first_message) try self.input.restoreSubmitted(intent.first_message.ticket);
         return;
     }
-    self.admission.sent += 1;
+    _ = self.asks.update(.message_sent);
     self.toPanel(.message_sent);
     self.dropMessageRequest();
     try self.jumpToEnd();
@@ -3272,7 +3260,7 @@ fn inspectionQueued(self: *const Self) bool {
 }
 
 fn commandActive(self: *const Self) bool {
-    return self.upgradeHeld() or self.inspectionQueued() or self.inspection.command_running;
+    return self.upgradeHeld() or self.inspectionQueued() or self.inspection.running();
 }
 
 const ConversationAction = session_keys.Action;
@@ -3402,13 +3390,13 @@ fn pagePlace(self: *const Self) reader_policy.Place {
 }
 
 fn pageAsked(self: *const Self) reader_policy.Asked {
-    return self.asks.asked(self.pagePlace(), self.admission.sent);
+    return self.asks.asked(self.pagePlace());
 }
 
 /// The read to start with the reader free; a reveal first returns to the feed.
 fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
     const covered = self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null;
-    const next = ReadSchedule.next(&self.asks, &self.input, .{ .covered = covered, .sent = self.admission.sent }, self.feedState(), prefetch);
+    const next = ReadSchedule.next(&self.asks, &self.input, .{ .covered = covered }, self.feedState(), prefetch);
     if (next) |chosen| if (chosen == .reveal and self.screen.view != .feed) try self.screen.latest();
     return next;
 }
@@ -3751,7 +3739,7 @@ fn settleReader(self: *Self) !void {
     switch (plan.then) {
         .lost => {
             self.reading.diagnostic.update(.lost);
-            self.inspection.command_running = false;
+            self.inspection.update(.ended);
             self.pace.update(.poll_now);
         },
         .reveal => |reveal| {
@@ -3773,7 +3761,7 @@ fn settleReader(self: *Self) !void {
                 .copy => try self.showCopy(if (plan.panel == .copied) .panel_copy else .other),
                 .page => try self.showInspection(),
             }
-            if (show.command_settled) self.inspection.command_running = false;
+            if (show.command_settled) self.inspection.update(.ended);
             if (show.command_shown and request.info == null) switch (slash_commands.parse(request.command_text[0..request.command_text_length])) {
                 .command => |command| if (command.name == .@"reload-skills") if (self.dropSkills()) |err| return err,
                 else => {},
@@ -3784,7 +3772,7 @@ fn settleReader(self: *Self) !void {
 }
 
 fn readInspection(self: *const Self) reader_policy.Inspection {
-    return switch (self.inspection.kind) {
+    return switch (self.inspection.kind()) {
         .copy => .copy,
         .command => .command,
 
@@ -4159,7 +4147,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
             if (unavailable.say)
                 self.notice.update(.{ .post = switch (reader_policy.unavailable(phase, self.readInspection())) {
                     .say => |said| said,
-                    .copy => reader_policy.copyFailure(self.inspection.kind.copy == .file, end.failed.err),
+                    .copy => reader_policy.copyFailure(self.inspection.kind().copy == .file, end.failed.err),
                 } });
             return;
         },
@@ -4325,7 +4313,7 @@ fn queuedProjection() !void {
 
 fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
-    if (self.job.request.phase == .inspection and self.inspection.kind == .command) {
+    if (self.job.request.phase == .inspection and self.inspection.kind() == .command) {
         if (size == 0 and self.job.result.configure.outcome == .accepted) {
             // An empty accepted Configure has no output to show over an Overview warning.
             const line = self.lender.line(self.lender.context, false);
@@ -4345,7 +4333,7 @@ fn showInspection(self: *Self) !void {
         return;
     }
     try self.screen.showFile(self.init.io, self.files.inspection, .inspection);
-    if (self.inspection.kind == .requests) self.saved_requests = self.job.result.requests;
+    if (self.inspection.kind() == .requests) self.saved_requests = self.job.result.requests;
     self.notice.update(.withdraw);
 }
 
@@ -5443,12 +5431,12 @@ test "App Session draft storage still guards pending originals Actions and comma
                 a.self.submission.progress.state = .submitting;
             },
             .action => a.self.live.work.first_action = 1,
-            .command => a.self.inspection.command_running = true,
+            .command => a.self.inspection.busy = true,
         }
         defer {
             a.self.submission.intent = null;
             a.self.live.work.first_action = null;
-            a.self.inspection.command_running = false;
+            a.self.inspection.update(.ended);
         }
         var ctx = a.context();
         try a.self.openPeer(&ctx, "bbbbbb");
@@ -5526,7 +5514,7 @@ test "App Session draft handoff preserves valid overflow-rejected and malformed-
                 try std.testing.expectEqualStrings(case.bytes, a.self.input.composition().bytes);
                 try std.testing.expectEqual(cursor, a.self.input.composition().cursor);
                 try a.keys("\r");
-                try std.testing.expectEqual(@as(u64, if (case.rejected == null) 1 else 0), a.self.admission.sent);
+                try std.testing.expectEqual(@as(u64, if (case.rejected == null) 1 else 0), a.self.asks.sent);
                 if (case.rejected) |why| try say_text.expect(refusedNotice(why), a.self.notice.current(a.self.nowMs()).?);
                 try std.testing.expectEqualStrings("", a.self.input.composition().bytes);
             }
@@ -5578,7 +5566,7 @@ test "App Session drafts survive switching chats with their caret and sending re
             try std.testing.expectEqual(@as(usize, "first\nαbe".len), a.self.input.composition().cursor);
             try std.testing.expect(drafts.take(std.testing.allocator, "aaaaaa") == null);
             try a.keys("\r");
-            try std.testing.expectEqual(@as(u64, 1), a.self.admission.sent);
+            try std.testing.expectEqual(@as(u64, 1), a.self.asks.sent);
             try std.testing.expectEqualStrings("", a.self.input.composition().bytes);
             try a.keys("\x03");
             try std.testing.expectEqual(Outcome.detached, a.left.?);
@@ -5670,7 +5658,7 @@ test "each source admits a slash command while another is active as it always di
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
-    self.inspection.command_running = true;
+    self.inspection.update(.launched);
     try sendKeys(self, "/requests\r");
     try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
@@ -5719,10 +5707,10 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     self.submission.intent = null;
     self.submission.progress.state = .not_started;
     self.submission.progress.publication = .not_sent;
-    self.inspection.command_running = true;
+    self.inspection.update(.launched);
     try sendKeys(self, "\x07");
     try std.testing.expect(self.presence == .here);
-    self.inspection.command_running = false;
+    self.inspection.update(.ended);
     const file = try held.adopt(4);
     defer file.close(std.testing.io);
     try sendKeys(self, "\x07");
@@ -6068,7 +6056,7 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     defer page.close(std.testing.io);
     try page.writePositionalAll(std.testing.io, "Rui: Local recovery handles (not Host work status):\n", 0);
     try held.screen.showFile(std.testing.io, page, .inspection);
-    self.inspection.kind = .requests;
+    self.inspection.update(.{ .chose = .requests });
     try held.settle();
     const drawn = held.self.menu.shown.?;
     try std.testing.expectEqual(.drawn, drawn.seen);
@@ -6144,7 +6132,7 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
         defer page.close(std.testing.io);
         try page.writePositionalAll(std.testing.io, "Rui: Local recovery handles (not Host work status):\n", 0);
         try held.screen.showFile(std.testing.io, page, .inspection);
-        self.inspection.kind = .requests;
+        self.inspection.update(.{ .chose = .requests });
         try held.settle();
         const drawn = held.self.menu.shown.?;
         try std.testing.expectEqual(@as(usize, 1), drawn.list.count);
@@ -6802,11 +6790,11 @@ test "chat info saves typed edits without touching the draft and reports refusal
     try held.self.app_info.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(held.self.app_info.pending == null);
     try held.keys("\x1bi");
-    held.self.inspection.command_running = true;
+    held.self.inspection.update(.launched);
     try held.keys("\r\r");
     try std.testing.expect((try rowWith(held, "couldn't save")) != null);
     try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
-    held.self.inspection.command_running = false;
+    held.self.inspection.update(.ended);
 }
 
 test "app settings starts the overview's run and keeps the original submission; Esc is the run's" {
@@ -6884,14 +6872,14 @@ test "app settings Upgrade admission includes pending typed chat edits and comma
         try held.keys("kept draft");
         if (typed) self.info_edit = .{ .permission = .ask };
         if (command) self.input.queueCommand("/requests");
-        self.inspection.command_running = running;
+        self.inspection.busy = running;
         try std.testing.expectEqual(!typed and !command and !running, self.admitsUpgrade());
         try std.testing.expectEqual(typed, self.info_edit != null);
         try std.testing.expectEqual(command, self.input.queuedCommand() != null);
-        try std.testing.expectEqual(running, self.inspection.command_running);
+        try std.testing.expectEqual(running, self.inspection.running());
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         self.info_edit = null;
-        self.inspection.command_running = false;
+        self.inspection.update(.ended);
     };
 }
 
@@ -7671,7 +7659,7 @@ test "reader failure provenance keeps transport loss separate from local copy fa
         var discovery: Discovery = .{};
         self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.always, .start = Discovery.start, .notice = Discovery.notice };
         self.command = Probe.command;
-        self.inspection.kind = if (mode == .command_disconnect) .command else .{ .copy = if (mode == .temporary or mode == .rename) .file else .answer };
+        self.inspection.update(.{ .chose = if (mode == .command_disconnect) .command else .{ .copy = if (mode == .temporary or mode == .rename) .file else .answer } });
         const job = self.freeze(if (mode == .read_disconnect) .activity else .inspection);
         try self.launch(job, if (mode == .read_disconnect) reads.scan else if (mode == .command_disconnect) reads.runCommand else reads.copyAnswer);
         discovery.unavailable = already_unavailable;
@@ -7877,7 +7865,7 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
             self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
             self.job.request.phase = phase;
             self.reading.opening.owed = true;
-            self.inspection.command_running = phase == .inspection;
+            self.inspection.busy = phase == .inspection;
             try self.reader.start(std.testing.io, &fault, Fault.run);
             try self.settleReader();
             try std.testing.expectEqual(@as(usize, 1), fault.lost);
@@ -8787,7 +8775,7 @@ test "App Session shows a command's two-line result as a page, both lines whole"
     held.self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "inspection", .{ .read = true });
     defer held.self.files.inspection.close(std.testing.io);
     try held.self.files.inspection.writePositionalAll(std.testing.io, "Rui: Saved defaults.\nrui: Host unavailable; the Session keeps its settings\n", 0);
-    held.self.inspection.kind = .command;
+    held.self.inspection.update(.{ .chose = .command });
     held.self.job.request.phase = .inspection;
     try held.self.showInspection();
     try held.settle();
@@ -9506,7 +9494,7 @@ fn localQueueImage() !void {
     defer fixture.destroy();
     const self = &fixture.held.self;
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
-    self.input.setImage(try image.clone());
+    try self.input.addImage(try image.clone());
     const ticket = self.input.submitText("caption");
     self.submission.intent = .{ .message = ticket };
     self.submission.key = @splat('K');
@@ -9520,7 +9508,7 @@ fn localQueueImage() !void {
     try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) [Image 1] caption") != null);
     _ = self.input.append("next draft");
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
-    try std.testing.expect((try self.input.messageImage(ticket)) != null);
+    try std.testing.expectEqual(1, (try self.input.messageImages(ticket)).len);
 }
 
 fn newerQueueHandoff() !void {
@@ -11018,7 +11006,7 @@ test "chat info Configure and Copy admission either owns work or refuses before 
             .upgrade_reobserving => held.upgrade = .{ .after = .reobserving },
             .opening => self.reading.opening.owed = true,
             .queued_command => self.input.queueCommand("/requests"),
-            .running_command => self.inspection.command_running = true,
+            .running_command => self.inspection.busy = true,
             .typed_edit => {
                 self.info_edit = .{ .permission = .bypass };
                 self.panel.save = .configure;
@@ -11121,20 +11109,20 @@ test "chat info typed configure completion never parses a slash line and retains
         held.self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "typed-configure", .{ .read = true });
         defer held.self.files.inspection.close(std.testing.io);
         held.self.app_hooks.configure = Configure.run;
-        held.self.inspection.kind = .command;
+        held.self.inspection.update(.{ .chose = .command });
         held.self.panel.save = .configure;
         Configure.accepted = accepted;
         const job = held.self.freeze(.inspection);
         try job.request.setInfoEdit(.{ .permission = .ask });
         try held.self.launch(job, reads.runInfoConfigure);
-        held.self.inspection.command_running = true;
+        held.self.inspection.update(.launched);
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), &held.self, struct {
             fn done(self: *Self) !bool {
                 return self.reader.completed();
             }
         }.done);
         try held.self.settleReader();
-        try std.testing.expect(!held.self.inspection.command_running);
+        try std.testing.expect(!held.self.inspection.running());
         try std.testing.expectEqual(@as(@TypeOf(held.self.panel.save), if (accepted) .refreshing else .failed), held.self.panel.save);
         try std.testing.expectEqual(@as(usize, 0), held.self.job.request.command_text_length);
         if (!accepted) {
@@ -11311,7 +11299,7 @@ test "chat info typed configure supersedes every cancellable read without making
         }
         fn settled(self: *Self) !bool {
             _ = try self.update(.allow_margin);
-            return self.reader.thread == null and !self.inspectionQueued() and !self.inspection.command_running;
+            return self.reader.thread == null and !self.inspectionQueued() and !self.inspection.running();
         }
     };
     for ([_]ReadPhase{ .activity, .permission, .fill, .message }) |phase| {
@@ -11424,12 +11412,12 @@ test "repair details own their page identity and one Escape returns without inhe
             };
             self.submission.last_error = error.RequestBindingMismatch;
             if (saved) self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", "22222222-89ab-4cde-8012-0123456789ab");
-            self.inspection.kind = switch (prior) {
+            self.inspection.update(.{ .chose = switch (prior) {
                 .initial, .requests_page => .requests,
                 .command_read => .command,
                 .copy_read => .{ .copy = .answer },
-            };
-            const read_kind = self.inspection.kind;
+            } });
+            const read_kind = self.inspection.kind();
             if (draft.len != 0) try held.keys(draft);
             const cursor = self.input.composition().cursor;
             for (std.enums.values(Entry)) |entry| for ([_][]const u8{ "\x1b", "\x07" }) |close| {
@@ -11448,7 +11436,7 @@ test "repair details own their page identity and one Escape returns without inhe
                         try chromeClick(.details)(self, &ctx);
                     },
                 }
-                try std.testing.expectEqualDeep(read_kind, self.inspection.kind);
+                try std.testing.expectEqualDeep(read_kind, self.inspection.kind());
                 try std.testing.expect(self.requestList() == null);
                 _ = try held.draw();
                 try std.testing.expect(self.menu.shown == null);
@@ -11905,7 +11893,7 @@ test "App Session palette clicks requests rows with an empty draft as Enter does
     const older = "01234567-89ab-4cde-8012-0123456789ab";
     const newer = "01234567-89ab-4cde-8012-0123456789ac";
     held.screen.view = .inspection;
-    held.self.inspection.kind = .requests;
+    held.self.inspection.update(.{ .chose = .requests });
     held.self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", older);
     held.self.saved_requests.offer(.{ .nanoseconds = 2 }, "09:05", newer);
     _ = try held.draw();
@@ -12499,11 +12487,11 @@ test "App Session copy button feedback follows only its own clipboard completion
             return error.AccessDenied;
         }
         fn run(self: *Self, copy: reads.Copy, effect: @TypeOf(self.panel.save), copied: reads.Copied) !void {
-            self.inspection.kind = .{ .copy = copy };
+            self.inspection.update(.{ .chose = .{ .copy = copy } });
             self.panel.save = effect;
             result = copied;
             try self.launch(self.freeze(.inspection), read);
-            self.inspection.command_running = true;
+            self.inspection.update(.launched);
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), self, struct {
                 fn done(frontend: *Self) !bool {
                     return frontend.reader.completed();
@@ -12759,7 +12747,7 @@ test "App Session composer click recovers submission from every drawn focus targ
             try std.testing.expect(held.self.submission.intent != null);
             try std.testing.expect(held.self.submission.intent.? == .message);
             try std.testing.expectEqualStrings("click recovered draft", try held.self.input.message(held.self.submission.intent.?.message));
-            try std.testing.expectEqual(@as(u64, 1), held.self.admission.sent);
+            try std.testing.expectEqual(@as(u64, 1), held.self.asks.sent);
             try std.testing.expect(held.left == null);
             try std.testing.expect(!modalFocus(&held.self));
             try std.testing.expect(held.root.input.layer == .main);
@@ -13320,6 +13308,6 @@ test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows m
     try std.testing.expect(!held.self.tools.open);
     shown = try held.shown();
     try std.testing.expectEqualStrings("draft words", held.self.input.composition().bytes);
-    try std.testing.expect(held.self.input.image() == null);
+    try std.testing.expectEqual(0, held.self.input.images().len);
     try std.testing.expect(std.mem.indexOf(u8, shown, "draft words") != null);
 }

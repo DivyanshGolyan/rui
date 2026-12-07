@@ -1311,9 +1311,10 @@ test "a Turn runs without the output text and bags a database team deleted, and 
     }.run);
 }
 
-test "a Session whose Message, answer, tool result, rejection, call field or instructions a database team deleted admits its next request without them, and a private one fences" {
+test "a Session whose Message, answer, tool result, background receipt, rejection, call field or instructions a database team deleted admits its next request without them, and a private one fences" {
     try store_testing.forEachEngine(struct {
-        const Target = enum { message, answer, result, rejection, name, call_id, arguments, instructions };
+        /// `background` is the receipt a backgrounded Action's call answers with until it resolves.
+        const Target = enum { message, answer, result, background, rejection, name, call_id, arguments, instructions };
         const Damage = enum { deleted, private };
 
         fn run(case: *store_testing.Case) !void {
@@ -1331,7 +1332,7 @@ test "a Session whose Message, answer, tool result, rejection, call field or ins
             return switch (target) {
                 .message => ";;message{\"id\":\"m0\"}|content.output_text=answer;follow-up",
                 .answer => ";question;message{\"id\":\"m0\"}|content.output_text=;follow-up",
-                .result => call ++ "bash|gone-id|" ++ arguments ++ ";results[gone-id=]",
+                .result, .background => call ++ "bash|gone-id|" ++ arguments ++ ";results[gone-id=]",
                 .rejection => call ++ "unknown|gone-id|" ++ arguments ++ ";results[gone-id=]",
                 .name => call ++ refused,
                 .call_id => call ++ "unknown||" ++ arguments ++ ";results[=" ++ rejection_text ++ "]",
@@ -1361,7 +1362,7 @@ test "a Session whose Message, answer, tool result, rejection, call field or ins
                     else
                         try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE session_ref=?1", .{session.slice()});
                 },
-                .result, .rejection, .name, .call_id, .arguments => id: {
+                .result, .background, .rejection, .name, .call_id, .arguments => id: {
                     const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     const arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\"}";
                     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
@@ -1369,7 +1370,7 @@ test "a Session whose Message, answer, tool result, rejection, call field or ins
                     try settleCallsForTesting(&storage, &tmp, first, "gone-next-call", &.{.{
                         .item_id = "gone-item",
                         // A refused call's fields are its own: an offered tool's name would share its row with the tool record.
-                        .name = if (target == .result) "bash" else "unknown",
+                        .name = if (target == .result or target == .background) "bash" else "unknown",
                         .encoded_call_id = "gone-id",
                         .decoded_call_id = "gone-id",
                         .encoded_arguments = encoded[1 .. encoded.len - 1],
@@ -1380,6 +1381,13 @@ test "a Session whose Message, answer, tool result, rejection, call field or ins
                         .name => break :id try store_testing.queryU64(&storage, "SELECT name_content_id FROM model_tool_call", .{}),
                         .call_id => break :id try store_testing.queryU64(&storage, "SELECT call_id_content_id FROM model_tool_call", .{}),
                         .arguments => break :id try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call", .{}),
+                        .background => {
+                            var command: @import("../../command_input.zig").ActionBackgroundCommand = .{ .action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{}) };
+                            try command.session.set(session.slice());
+                            try command.key.set("gone-next-background");
+                            try std.testing.expect(storage.backgroundAction(.{ .command = &command }, .{}) == .accepted);
+                            break :id try store_testing.queryU64(&storage, "SELECT background_content_id FROM action_operation", .{});
+                        },
                         else => {},
                     }
                     const effect = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
