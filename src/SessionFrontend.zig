@@ -465,7 +465,7 @@ fn modalFocus(raw: *anyopaque) bool {
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     const pick = self.menu.drawnPick() orelse return false;
-    return self.app_hooks.root.input.field == .input and self.app_consent.request == null and self.input.composition().bytes.len != 0 and self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
+    return self.app_hooks.root.input.field == .input and !self.app_consent.asking() and self.input.composition().bytes.len != 0 and self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
 }
 
 fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input.zig").Target).len]Root.Candidate) Root.Projection {
@@ -864,7 +864,7 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .rejected = held != null and held.?.state == .rejected,
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owing() or !self.firstReady(),
-        .preparing = self.app_consent.preparing() or (self.reader.thread != null and self.job.request.phase == .permission),
+        .preparing = self.app_consent.ready() != null or (self.reader.thread != null and self.job.request.phase == .permission),
         .submitting = self.submission.intent != null or self.submission.messageHeld(),
     };
 }
@@ -904,15 +904,15 @@ fn bodyVisible(self: *const Self) bool {
 
 fn selectionContextActive(self: *const Self) bool {
     const root = self.app_hooks.root;
-    return self.bodyVisible() and self.screen.view == .feed and self.app_consent.request == null and
+    return self.bodyVisible() and self.screen.view == .feed and !self.app_consent.asking() and
         root.input.mainFocused() and !root.input.pasting;
 }
 
 fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     if (self.presence != .here) return;
     const visible = self.bodyVisible();
-    const preview = visible and self.app_consent.request != null and self.app_input.permission != null;
-    const document = visible and self.app_consent.request == null and self.screen.view != .feed;
+    const preview = visible and self.app_consent.asking() and self.app_input.permission != null;
+    const document = visible and !self.app_consent.asking() and self.screen.view != .feed;
     if (!preview and self.app_preview.cancelSelection()) ctx.redraw = true;
     if (!document and self.app_document.cancelSelection()) ctx.redraw = true;
     try self.app_content.expireReveal(ctx, now_ms);
@@ -954,7 +954,7 @@ fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
 }
 
 fn quoteReady(self: *const Self) bool {
-    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and self.app_consent.request == null and !self.app_hooks.root.input.pasting;
+    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and !self.app_consent.asking() and !self.app_hooks.root.input.pasting;
 }
 
 fn appQuoteBegin(raw: *anyopaque) ?Input.Insertion {
@@ -1002,7 +1002,7 @@ fn follow(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
 }
 
 fn leaveFacts(self: *const Self) departure.Presence.Facts {
-    const action = self.screen.action_view != null or self.live.work.first_action != null or self.app_consent.preparing();
+    const action = self.screen.action_view != null or self.live.work.first_action != null or self.app_consent.ready() != null;
     return .{
         .held = if (self.submission.view()) |submission| submission.state else null,
         .published = !self.firstPending() and self.submission.published(),
@@ -1121,7 +1121,7 @@ fn hostFailure(self: *Self) bool {
 
 fn appSelectCommand(raw: *anyopaque, ctx: *vxfw.EventContext, pressed: slash_commands_shared.Shown.Pick) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.app_consent.request != null) return;
+    if (self.app_consent.asking()) return;
     const source = self.menuSource();
     const taken = self.menu.accepting(source, .{ .pick = pressed }) orelse return;
     _ = self.menu.accept(source, taken);
@@ -1154,7 +1154,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const source: slash_menu.Source = if (how != null) self.menuSource() else .none;
     const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
     const previous = self.app_consent.row;
-    const consent: ?*ActionConsent = if (self.app_consent.request != null) &self.app_consent else null;
+    const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
         .quote_held = quote_held,
         .tools_open = self.tools.open,
@@ -1260,7 +1260,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             }
         },
     }
-    if (self.app_consent.request != null and previous != self.app_consent.row) {
+    if (self.app_consent.asking() and previous != self.app_consent.row) {
         try ctx.requestFocus(if (self.app_consent.row == .selector) self.app_card.widget() else self.app_input.composer.widget());
     }
     ctx.consumeEvent();
@@ -1286,7 +1286,7 @@ pub const clipboard_choices: []const vxfw.clipboard.Choice = &.{
 
 fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.presence != .here or self.app_consent.request != null or modalFocus(self) or self.firstPending()) return null;
+    if (self.presence != .here or self.app_consent.asking() or modalFocus(self) or self.firstPending()) return null;
     return self.input.insertionTarget();
 }
 
@@ -1518,7 +1518,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_screen.style = normal;
     const pages = screen.frame();
     self.app_preview.present(.{ .caps = caps, .document = pages.preview });
-    const original_presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.request != null, self.heldOriginal());
+    const original_presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening.owing() and screen.anchor.following());
     const presentation = self.submission.queueView(self.queue.facts(), at_latest);
@@ -1531,7 +1531,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     } else null;
     self.app_document.present(.{ .caps = caps, .document = pages.page });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
-    const menu_frame = self.menu.frame(if (self.app_consent.request == null) self.menuSource() else .none);
+    const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
     const keyboard = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.panel.covers(self.app_info.standaloneOpen()) and self.app_hooks.root.input.field == .input;
     self.app_card.present(caps, keyboard);
@@ -1581,7 +1581,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
         .activity = .{
             .live = View.Live.init(self.live.calls),
-            .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
+            .work = if (self.app_consent.asking()) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
             .queued = self.queue.waiting(presentation.durable),
             .local_queued = local_waiting,
             .queued_note = if (local_preview) message_note else null,
@@ -1631,8 +1631,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         };
     }
     if (screen.view == .feed) self.feed_origin = surfaceOrigin(surface, self.app_content.widget(), 0, 0) orelse .{};
-    const size = if (self.app_consent.request != null) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
-    screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.request != null) self.app_preview.first else self.app_document.first);
+    const size = if (self.app_consent.asking()) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
+    screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.asking()) self.app_preview.first else self.app_document.first);
     self.observeFeed();
     surface.widget = self.widget();
     return surface;
@@ -1769,7 +1769,7 @@ test "App Session approval keeps typed abc through Esc and Allow once with its c
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Allow once") != null);
         try held.keys("\r");
         try std.testing.expect(self.app_input.permission == null);
-        try std.testing.expect(self.app_consent.request == null);
+        try std.testing.expect(!self.app_consent.asking());
         try std.testing.expectEqual(Submission.Intent{ .decision = .{ .action = 0xa, .decision = .allow_once } }, self.submission.intent.?);
         try std.testing.expectEqualStrings(expected, self.input.composition().bytes);
         try std.testing.expectEqual(caret, self.input.composition().cursor);
@@ -1980,7 +1980,7 @@ test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps th
         try self.app_card.widget().handleEvent(&ctx, .{ .key_press = key });
         if (!ctx.consume_event) try widget_.handleEvent(&ctx, .{ .key_press = key });
         try std.testing.expectEqual(@as(?Outcome, .detached), Hooks.left);
-        try std.testing.expect(self.app_consent.request == null);
+        try std.testing.expect(!self.app_consent.asking());
         try std.testing.expectEqualStrings("kept", self.input.composition().bytes);
         _ = self.submission.join();
         self.submission.close();
@@ -2915,7 +2915,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
     }
     if (self.hostHeld()) return .{ .phase = .waiting, .changed = changed };
     try self.startQueuedCommand();
-    if (self.reader.thread == null and !self.app_consent.preparing()) if (try self.nextRead(prefetch)) |next| switch (next) {
+    if (self.reader.thread == null and self.app_consent.ready() == null) if (try self.nextRead(prefetch)) |next| switch (next) {
         .reveal => |key| {
             const job = self.freeze(.fill);
             job.request.feed_read = .fill_below;
@@ -3389,7 +3389,7 @@ fn showRecalled(self: *Self) !void {
 fn settledView(self: *const Self) bool {
     const screen = self.screen;
     return screen.view == .feed and screen.anchor.following() and screen.action_view == null and self.live.work.first_action == null and
-        !self.app_consent.preparing() and !self.commandActive();
+        self.app_consent.ready() == null and !self.commandActive();
 }
 
 /// A message or tool output the user asked to open, or an Activity to reveal, from the ask to the
@@ -3410,7 +3410,7 @@ fn pageAsked(self: *const Self) reader_policy.Asked {
 
 /// The read to start with the reader free; a reveal first returns to the feed.
 fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
-    const covered = self.screen.action_view != null or self.screen.consent != null or self.app_consent.request != null;
+    const covered = self.screen.action_view != null or self.screen.consent != null or self.app_consent.asking();
     const next = ReadSchedule.next(&self.asks, &self.input, .{ .covered = covered }, self.feedState(), prefetch);
     if (next) |chosen| if (chosen == .reveal and self.screen.view != .feed) try self.screen.latest();
     return next;
@@ -3421,7 +3421,7 @@ fn dropMessageRequest(self: *Self) void {
 }
 
 fn expand(self: *Self) !?[session_id.bytes]u8 {
-    if (self.app_consent.request != null and self.screen.view == .action) {
+    if (self.app_consent.asking() and self.screen.view == .action) {
         if (self.app_preview.continuation()) |next| self.screen.continuePreview(next);
         return null;
     }
@@ -3498,7 +3498,7 @@ fn feedState(self: *Self) FeedPolicy.State {
         .window_continuing = screen.feed.forward_partial,
         .selection_held = self.app_content.selectionHeld(),
         .fills = self.reading.fills,
-        .choice_open = screen.consent != null or self.app_consent.request != null,
+        .choice_open = screen.consent != null or self.app_consent.asking(),
         .action_named = self.live.work.first_action != null,
         .submission = self.submission.view() != null,
     };
@@ -5657,11 +5657,11 @@ test "every way out of the conversation ends consent, from the card" {
         defer held.destroy();
         const file = try held.adopt(3);
         defer file.close(std.testing.io);
-        try std.testing.expect(held.self.app_consent.request != null);
+        try std.testing.expect(held.self.app_consent.asking());
         try stepKeys(held, key);
         try std.testing.expectEqual(departure.Presence{ .leaving = .detached }, held.self.presence);
         try std.testing.expectEqual(@as(?Outcome, .detached), held.left);
-        try std.testing.expect(held.self.app_consent.request == null);
+        try std.testing.expect(!held.self.app_consent.asking());
     }
 }
 
@@ -6276,7 +6276,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try std.testing.expect(self.app_consent.ready() == null);
     try std.testing.expect(self.job.result.action == null);
     try std.testing.expect(!self.sendFacts().preparing);
-    try std.testing.expect(held.self.app_consent.request == null);
+    try std.testing.expect(!held.self.app_consent.asking());
     try std.testing.expectEqual(@as(u64, 0), try action.length(io));
     try std.testing.expectEqualStrings("draft retained", self.input.composition().bytes);
     try self.launch(self.freeze(.activity), reads.scan);
@@ -6293,7 +6293,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try held.settle();
     try std.testing.expect(self.presence == .here);
     try std.testing.expect(self.live.work.first_action == null);
-    try std.testing.expect(held.self.app_consent.request == null);
+    try std.testing.expect(!held.self.app_consent.asking());
     try sendKeys(self, "!");
     try std.testing.expectEqualStrings("draft retained!", self.input.composition().bytes);
 }
@@ -6387,7 +6387,7 @@ test "Ctrl-X stops the open Session through the overview at once, asking nothing
     try std.testing.expectEqual(@as(usize, 1), overview.stops);
     try std.testing.expectEqualStrings("x", held.self.input.composition().bytes);
     try std.testing.expect(held.self.presence == .here);
-    try std.testing.expect(held.self.app_consent.request == null);
+    try std.testing.expect(!held.self.app_consent.asking());
     try sendKeys(&held.self, "\x18");
     try std.testing.expectEqual(@as(usize, 1), overview.stops);
     overview = .{};
@@ -6961,11 +6961,11 @@ test "an Upgrade's hold shows no permission card and sends no decision, shown or
         }
         held.upgrade = heldUpgrade(hold, .{ .reobserving, .blocked });
         if (ticked) try held.settle();
-        if (ticked) try std.testing.expect(self.app_input.permission == null and self.app_consent.request == null and self.app_consent.ready() == null);
+        if (ticked) try std.testing.expect(self.app_input.permission == null and !self.app_consent.asking() and self.app_consent.ready() == null);
         try stepKeys(held, "\r");
         try std.testing.expect(self.submission.view() == null and self.submission.task.thread == null);
         try held.settle();
-        try std.testing.expect(self.app_input.permission == null and self.app_consent.request == null);
+        try std.testing.expect(self.app_input.permission == null and !self.app_consent.asking());
         try std.testing.expect(self.submission.view() == null and self.submission.task.thread == null);
     };
 }

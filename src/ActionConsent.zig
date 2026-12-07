@@ -83,9 +83,9 @@ pub fn withdraw(self: *Self) void {
     self.apply(.withdraw);
 }
 
-/// Whether a read prepared an action the card has not shown yet.
-pub fn preparing(self: *const Self) bool {
-    return self.prepared != null;
+/// Whether the card asks the person to approve an action.
+pub fn asking(self: *const Self) bool {
+    return self.request != null;
 }
 
 /// The prepared action to show, once the reader is free.
@@ -281,8 +281,8 @@ test "a prepared action waits for the card, a hold drops it, and showing it leav
             .withdraw => .withdraw,
         });
         try std.testing.expectEqual(case.ready, consent.ready());
-        try std.testing.expectEqual(case.ready != null, consent.preparing());
         try std.testing.expectEqual(case.request, consent.request);
+        try std.testing.expectEqual(case.request != null, consent.asking());
         try std.testing.expectEqual(case.highlight, consent.highlight);
     }
 }
