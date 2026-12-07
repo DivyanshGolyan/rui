@@ -6731,13 +6731,14 @@ test "Session settings client writes every setting and the Host parser preserves
     try tmp.dir.setPermissions(io, .fromMode(0o700));
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
-    inline for (.{ .{ "instructions.txt", "Follow the test instructions." }, .{ "schema.json", "{}" } }) |input| {
+    inline for (.{ .{ "instructions.txt", "Follow the test instructions." }, .{ "schema.json", "{}" }, .{ "compaction.txt", "Keep the ledger." } }) |input| {
         const file = try tmp.dir.createFile(io, input[0], .{});
         defer file.close(io);
         try file.writeStreamingAll(io, input[1]);
     }
     var instructions_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var schema_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var compaction_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var captured = try captureConfigure(io, .{
         .store = root,
         .session = .create,
@@ -6753,6 +6754,7 @@ test "Session settings client writes every setting and the Host parser preserves
         .output_reservation = .{ .present = true, .value = "20" },
         .reasoning_effort = .{ .present = true, .value = "high" },
         .label = .{ .present = true, .value = "Every setting" },
+        .compaction_instructions = .{ .state = .value, .path = try std.fmt.bufPrint(&compaction_path, "{s}/compaction.txt", .{root}) },
     }, .{ .generated = root }).get();
     defer captured.close(io);
     var bytes: [8192]u8 = undefined;

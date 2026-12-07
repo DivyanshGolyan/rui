@@ -112,6 +112,7 @@ pub const CurrentConfiguration = struct {
     parent_ref: ?Bounded(session_id.bytes) = null,
     app_tool_set_id: ?u64 = null,
     app_lane: ?Bounded(session_id.bytes) = null,
+    compaction_instructions_id: ?i64 = null,
     previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
 
     pub fn checkForReport(self: *CurrentConfiguration) error{CorruptStore}!void {
@@ -150,6 +151,7 @@ pub const ConfigurationUpdatePlan = union(enum) {
     update: struct {
         instructions: ConfigurationContentAction,
         output_schema: OutputSchemaAction,
+        compaction_instructions: OutputSchemaAction,
     },
 };
 
@@ -275,6 +277,11 @@ pub fn planConfigurationUpdate(
             .explicit_null => .clear,
             .omitted => if (created) .clear else .preserve,
         },
+        .compaction_instructions = switch (requested.compaction_instructions.state) {
+            .value => .import_requested,
+            .explicit_null => .clear,
+            .omitted => if (created) .clear else .preserve,
+        },
     } };
 }
 
@@ -321,6 +328,7 @@ const Settings = struct {
     reasoning_effort: ?model_capability.ReasoningEffort,
     label: ?Bounded(tool_presentation.max_label_bytes),
     app_tool_set_id: ?u64,
+    compaction_instructions_id: ?i64,
 
     fn of(current: *const CurrentConfiguration) Settings {
         return .{
@@ -336,6 +344,7 @@ const Settings = struct {
             .reasoning_effort = current.reasoning_effort,
             .label = current.label,
             .app_tool_set_id = current.app_tool_set_id,
+            .compaction_instructions_id = current.compaction_instructions_id,
         };
     }
 
@@ -451,6 +460,7 @@ const ConfigurationView = struct {
     output_reservation: *const @FieldType(content_custody.Configuration, "output_reservation"),
     reasoning_effort: *const @FieldType(content_custody.Configuration, "reasoning_effort"),
     label: *const @FieldType(content_custody.Configuration, "label"),
+    compaction_instructions: *const @FieldType(content_custody.Configuration, "compaction_instructions"),
     parent: *const @FieldType(content_custody.Configuration, "parent"),
 
     fn init(self: *ConfigurationView, configuration: *const content_custody.Configuration) void {
@@ -471,6 +481,7 @@ pub const ConfigurationReads = struct {
     creation: creation_facts.Result = undefined,
     instructions: content_domain.Import = undefined,
     output_schema: content_domain.Import = undefined,
+    compaction_instructions: content_domain.Import = undefined,
     empty: content_domain.Import = content_domain.empty_content,
     pair: ?content_domain.Pair = null,
     tools: ?tool_set.Selection = null,
@@ -507,7 +518,7 @@ pub const ConfigurationReads = struct {
 const saved_session = rsql.Read(.{
     .sql = "SELECT workspace,provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=session.session_ref AND r.revision=session.revision) AS codec,model,instructions_content_id AS instructions_id,tool_set_id,loaded_tool_set_id,permission_mode," ++
         "output_schema_content_id AS output_schema_id,revision,next_position,compaction_trigger,output_reservation," ++
-        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
+        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane,(SELECT ci.content_id FROM session_compaction_instructions ci WHERE ci.session_ref=session.session_ref AND ci.revision=session.revision) AS compaction_instructions_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = CurrentConfiguration,
     .cardinality = .optional,
@@ -609,6 +620,17 @@ fn writeCompactionChoice(a: anytype, head: rsql.SessionHead, before: ?bool, afte
     }
 }
 
+// Written after the head row, so the row lands at the revision the head now names.
+const insert_compaction_instructions = rsql.Write(.{
+    .sql = "INSERT INTO session_compaction_instructions(session_ref,revision,content_id) SELECT session_ref,revision,?2 FROM session WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, content_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+fn writeCompactionInstructions(a: anytype, head: rsql.SessionHead, next: *const CurrentConfiguration) void {
+    if (next.compaction_instructions_id) |id| a.write(insert_compaction_instructions, .{ .session = head, .content_id = @intCast(id) });
+}
+
 const update_session = rsql.Write(.{
     .sql = "UPDATE session SET model=?2,instructions_content_id=?3,tool_set_id=?4,permission_mode=?5,output_schema_content_id=?6,revision=?7,provider=?8," ++
         "compaction_trigger=?9,output_reservation=?10,reasoning_effort=?11,label=?12,loaded_tool_set_id=?13,app_tool_set_id=?14 WHERE session_ref=@session(?1)",
@@ -678,6 +700,10 @@ pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configurat
         reads.pair = .{ .first = null, .second = null };
         content_domain.lookupPair(a, instructions.?, output_schema.?, &reads.pair.?);
     } else if (instructions orelse output_schema) |value| content_domain.lookup(a, value);
+    if (configuration.compaction_instructions.state == .value) {
+        reads.compaction_instructions = content_domain.sealedIdentity(&configuration.compaction_instructions);
+        content_domain.lookup(a, &reads.compaction_instructions);
+    }
 }
 
 const selected_names = rsql.Read(.{
@@ -1334,6 +1360,11 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         },
         .clear => next.output_schema_id = null,
     }
+    switch (content_actions.compaction_instructions) {
+        .preserve => {},
+        .import_requested => next.compaction_instructions_id = @intCast(try content_domain.importSealed(a, io, configuration.compaction_instructions, &reads.compaction_instructions, faults)),
+        .clear => next.compaction_instructions_id = null,
+    }
     const app_set = if (reads.apps.declaration != null) reads.apps.set_id orelse 0 else reads.lane.set;
     if (creating or configuration.tools.state == .value) {
         const tools = &(reads.tools orelse return error.CorruptStore);
@@ -1367,6 +1398,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .label = if (next.label) |*label| label.slice() else null,
         .app_tool_set_id = next.app_tool_set_id,
     });
+    writeCompactionInstructions(a, head, next);
     writeCompactionChoice(a, head, reads.compaction_choice_before, reads.compaction_choice_after);
     try accept(reads, head, session);
     return .{ .accepted = applied };
@@ -1388,6 +1420,7 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
     insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.attach_parent) creator else null, creator, lane);
+    writeCompactionInstructions(a, head, &reads.next);
     writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
@@ -1480,6 +1513,21 @@ test "Session settings cover every hand-written Store SQL and schema projection"
     var buffer: [16 * 1024]u8 = undefined;
     var missing: std.Io.Writer = .fixed(&buffer);
     inline for (session_settings.entries) |entry| {
+        if (comptime entry.beside) {
+            const table_name = "session_" ++ entry.field;
+            var found = false;
+            for (schema.tables) |table| {
+                if (!std.mem.eql(u8, table.name, table_name)) continue;
+                for (table.columns) |column| {
+                    if (std.mem.eql(u8, column.name, entry.column)) found = true;
+                }
+            }
+            if (!found) try missing.print("{s}: schema.{s}.{s}\n", .{ entry.field, table_name, entry.column });
+            if (columnMentions(saved_session.sql, table_name) == 0) try missing.print("{s}: saved_session.{s}\n", .{ entry.field, table_name });
+            if (comptime !@hasField(CurrentConfiguration, settingsField(entry)))
+                try missing.print("{s}: CurrentConfiguration.{s}\n", .{ entry.field, settingsField(entry) });
+            continue;
+        }
         inline for (.{ "session", "session_revision" }) |table_name| {
             var found = false;
             for (schema.tables) |table| {
@@ -1525,6 +1573,7 @@ test "Session settings changed detects each mutable value without comparing boun
         session_settings.SessionField.output_reservation,
         session_settings.SessionField.reasoning_effort,
         session_settings.SessionField.label,
+        session_settings.SessionField.compaction_instructions,
     }) |field| {
         var next = current;
         switch (field) {
@@ -1538,6 +1587,7 @@ test "Session settings changed detects each mutable value without comparing boun
             .output_reservation => next.output_reservation = 10,
             .reasoning_effort => next.reasoning_effort = .high,
             .label => try next.label.?.set("renamed"),
+            .compaction_instructions => next.compaction_instructions_id = 3,
             else => unreachable,
         }
         const changed = before.changed(&next);

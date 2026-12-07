@@ -12,6 +12,7 @@ pub const names = [_][]const u8{
     "archived",
     "attempt",
     "clear-model",
+    "compaction-instructions",
     "compaction-trigger",
     "device-code",
     "drain",

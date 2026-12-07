@@ -1901,3 +1901,61 @@ test "Store failure diagnostics retain stage and error without changing replies 
         }
     }
 }
+
+test "compaction instructions are set at creation, kept, replaced and cleared like any content setting, each change recorded" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            const head = "SELECT coalesce((SELECT c.byte_length FROM session s JOIN session_compaction_instructions i ON i.session_ref=s.session_ref AND i.revision=s.revision JOIN content c ON c.content_id=i.content_id WHERE s.session_ref=?1),0)";
+            const revision = "SELECT coalesce((SELECT c.byte_length FROM session_compaction_instructions i JOIN content c ON c.content_id=i.content_id WHERE i.session_ref=?1 AND i.revision=?2),0)";
+            const changes = "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='compaction_instructions'";
+
+            var create = try completeConfiguration("ledger-create", "", workspace, "model-a");
+            create.configuration.compaction_instructions = try testingBytesContent(&tmp, "ledger-create-text", "keep the ledger");
+            defer create.removeTemporaryContent(std.testing.io) catch unreachable;
+            const created = try storage.configure(&create, .{});
+            const session = created.accepted.session;
+            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, head, .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, revision, .{ session.slice(), 1 }));
+
+            var kept: wire_request.ConfigureCommand = .{};
+            try kept.key.set("ledger-kept");
+            try kept.session.set(session.slice());
+            kept.configuration.label.state = .value;
+            try kept.configuration.label.value.set("Map");
+            try std.testing.expectEqual(@as(u64, 2), (try storage.configure(&kept, .{})).accepted.revision);
+            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, revision, .{ session.slice(), 2 }));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, changes, .{session.slice()}));
+
+            var replaced: wire_request.ConfigureCommand = .{};
+            try replaced.key.set("ledger-replaced");
+            try replaced.session.set(session.slice());
+            replaced.configuration.compaction_instructions = try testingBytesContent(&tmp, "ledger-replaced-text", "keep numbers exact");
+            defer replaced.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expectEqual(@as(u64, 3), (try storage.configure(&replaced, .{})).accepted.revision);
+            try std.testing.expectEqual(@as(u64, 18), try store_testing.queryU64(&storage, head, .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 15), try store_testing.queryU64(&storage, revision, .{ session.slice(), 2 }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, changes, .{session.slice()}));
+
+            var cleared: wire_request.ConfigureCommand = .{};
+            try cleared.key.set("ledger-cleared");
+            try cleared.session.set(session.slice());
+            cleared.configuration.compaction_instructions.state = .explicit_null;
+            try std.testing.expectEqual(@as(u64, 4), (try storage.configure(&cleared, .{})).accepted.revision);
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, head, .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, revision, .{ session.slice(), 4 }));
+            try std.testing.expectEqual(@as(u64, 18), try store_testing.queryU64(&storage, revision, .{ session.slice(), 3 }));
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, changes, .{session.slice()}));
+
+            var plain = try completeConfiguration("ledger-none", "", workspace, "model-a");
+            const other = (try storage.configure(&plain, .{})).accepted.session;
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_compaction_instructions WHERE session_ref=?1", .{other.slice()}));
+        }
+    }.run);
+}
