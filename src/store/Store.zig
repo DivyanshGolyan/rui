@@ -571,13 +571,13 @@ pub const Store = struct {
         return owned.settled_generation.load(.acquire);
     }
 
-    /// The execution loop calls this before waiting. One settle covers the commits of the turn.
-    pub fn settleForLines(self: *Store) error{StoreFenced}!void {
+    /// The execution loop calls this before waiting. One sync covers the commits of the turn;
+    /// the loop does not wait for it, and lines hear the commits once it lands.
+    pub fn requestSyncForLines(self: *Store) error{StoreFenced}!void {
         const subscriber = self.commitSubscriber().load(.acquire) orelse return;
         const has_lines = subscriber.has_lines orelse return;
         if (!has_lines(subscriber.context) or self.settledGeneration() == self.commitGeneration()) return;
-        try self.queue().callHeld(settle, .{self});
-        self.queue().release();
+        _ = try self.durableTicket();
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
