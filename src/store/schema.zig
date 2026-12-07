@@ -3934,16 +3934,34 @@ test "a step from format 106 on creates each catalog table exactly as a fresh St
     const plain_mysql = comptime objectsIn(.mysql, .plain);
     const plain_sqlite = comptime objectsIn(.sqlite, .plain);
     const strict_sqlite = comptime objectsIn(.sqlite, .strict);
-    for (migrations[106 - migration_baseline ..]) |step| {
+    const steps = migrations[106 - migration_baseline ..];
+    for (steps, 0..) |step, index| {
         for (step.mysql) |statement| for (plain_mysql) |object| {
-            if (object.kind == .table and std.mem.startsWith(u8, statement["CREATE TABLE ".len..], object.name) and statement["CREATE TABLE ".len + object.name.len] == '(')
+            if (object.kind == .table and createsTable(statement, object.name) and !recreatedAfter(steps[index + 1 ..], .mysql, object.name))
                 try std.testing.expectEqualStrings(object.sql, statement);
         };
         for (step.sqlite) |statement| for (plain_sqlite, strict_sqlite) |plain, strict| {
-            if (plain.kind == .table and std.mem.startsWith(u8, statement, "CREATE TABLE ") and std.mem.startsWith(u8, statement["CREATE TABLE ".len..], plain.name) and statement["CREATE TABLE ".len + plain.name.len] == '(')
+            if (plain.kind == .table and createsTable(statement, plain.name) and !recreatedAfter(steps[index + 1 ..], .sqlite, plain.name))
                 try std.testing.expect(std.mem.eql(u8, plain.sql, statement) or std.mem.eql(u8, strict.sql, statement));
         };
     }
+}
+
+fn createsTable(statement: []const u8, name: []const u8) bool {
+    const prefix = "CREATE TABLE ";
+    return std.mem.startsWith(u8, statement, prefix) and std.mem.startsWith(u8, statement[prefix.len..], name) and
+        statement.len > prefix.len + name.len and statement[prefix.len + name.len] == '(';
+}
+
+/// A later step that creates the table again owns its final shape, so an earlier rebuild need not match the catalog.
+fn recreatedAfter(later: []const Migration, engine: enum { sqlite, mysql }, name: []const u8) bool {
+    for (later) |step| for (switch (engine) {
+        .sqlite => step.sqlite,
+        .mysql => step.mysql,
+    }) |statement| {
+        if (createsTable(statement, name)) return true;
+    };
+    return false;
 }
 
 test "schema 107 migration preserves the SQLite Store's CHECK form" {
