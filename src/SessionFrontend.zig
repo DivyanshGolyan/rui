@@ -213,13 +213,13 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         job.request.configure_count = keys(self.lender.context, &job.request.configure_keys);
     };
     if (phase == .activity or phase == .permission) {
-        job.request.open_status = self.panel.status.owed;
+        const status = self.panel.statusRead();
+        job.request.open_status = status.owed;
         job.request.watch_status = self.statusShown();
         job.request.read_tools = self.tools.open;
-        const taken = self.panel.status.taking();
-        job.env.status_shown = self.panel.status.page();
-        job.env.status_taken = taken.page;
-        job.env.status_actions = self.files.actions[taken.index];
+        job.env.status_shown = status.shown;
+        job.env.status_taken = status.taking;
+        job.env.status_actions = self.files.actions[status.slot];
     }
     if (phase == .activity or phase == .permission) {
         job.request.feed_read = self.reading.opening.feedRead(phase == .activity);
@@ -516,7 +516,7 @@ fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
     self.closePresentation();
     self.toPanel(.open);
     self.app_hooks.root.input.invalidateClipboardDestination();
-    if (self.panel.status.page() != null) self.app_info.refresh();
+    if (self.panel.statusPage() != null) self.app_info.refresh();
     ctx.redraw = true;
 }
 
@@ -543,7 +543,7 @@ fn prepareFooterChoice(self: *Self) void {
         if (self.footer.pending == .model) if (self.lender.ask_models) |ask| ask(self.lender.context);
         return;
     }
-    if (self.panel.status.page() != null) self.app_info.refresh();
+    if (self.panel.statusPage() != null) self.app_info.refresh();
     self.toPanel(.ask);
 }
 
@@ -681,7 +681,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
         }
         fn read(raw: *anyopaque, session: *status_page.Session) !void {
             const frontend = owner(raw);
-            const shown = frontend.panel.status.page() orelse return error.Unread;
+            const shown = frontend.panel.statusPage() orelse return error.Unread;
             session.* = shown.*;
         }
         fn configure(raw: *anyopaque, edit: ChatInfo.Edit) !void {
@@ -4187,7 +4187,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         const cursor = adopted.cursor;
         self.reading.opening.on(.{ .landed = read });
         self.after_upgrade.update(.read_landed);
-        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.status.owed or self.tools.open } });
+        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.open } });
     }
     if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
     if (result.hint) if (self.job.result.hint) |found| self.hint.update(.{ .found = found });
@@ -4372,7 +4372,7 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
 }
 
 fn applyStatus(self: *Self) !void {
-    if (!self.job.result.status and self.panel.status.page() == null) return;
+    if (!self.job.result.status and self.panel.statusPage() == null) return;
     if (self.job.result.status) self.toPanel(.stored);
     if (self.job.request.open_status) self.toPanel(.served);
     self.app_info.capture(if (self.panel.open or self.footer.pending != null) .shown else .retained);
