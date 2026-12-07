@@ -71,6 +71,7 @@ That next PR merges as it is, with no push, when its head contains its parent's 
 Otherwise it first merges its parent's final head, or `origin/main` on a conflict, and waits for the new head's CI.
 The ancestry check matters because squash merging gives the parent new commits on `main`: a stacked PR missing the parent's last fix merges cleanly yet brings back what that fix removed.
 Arm auto-merge only on a PR whose base is `main`; on a stacked PR it would merge into the parent's branch.
+After each merge, [Arm reviewed PRs](../../.github/workflows/arm-reviewed.yml) arms every ready PR into `main` whose latest review is clean, so a reviewed stacked PR is armed once GitHub retargets it.
 
 ## CI failures
 
