@@ -445,18 +445,6 @@ pub const ToolPresentationJson = struct {
     }
 };
 
-pub const ContentTextJson = struct {
-    reference: content_value.Reference,
-
-    pub const openapi_name = "ContentText";
-    pub const openapi_shape = content_reference_shape;
-    pub const max_json_bytes = shapeBytes(content_reference_shape);
-
-    pub fn writeJson(self: *const ContentTextJson, out: *std.Io.Writer) !void {
-        try writeShape(out, content_reference_shape, .{ self.reference.length, self.reference.digest });
-    }
-};
-
 pub const HostedActionJson = struct {
     value: activity_facts.Item.HostedAction,
 
