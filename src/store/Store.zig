@@ -319,11 +319,15 @@ pub const Store = struct {
 
     /// The tool set a model call offered, by its digest (a `model_call` row's `tools`), records in offer order.
     pub fn readToolSet(self: *Store, allocator: std.mem.Allocator, digest: [32]u8) !SavedHostToolSet {
-        const head = (try self.queue().run(readToolSetHeadHeld, .{ self, digest })) orelse return error.ContentNotFound;
+        const head = (try self.readToolSetHead(digest)) orelse return error.ContentNotFound;
         return self.readToolSetChecked(allocator, head) catch |err| switch (err) {
             error.CorruptStore => fence(self, error.CorruptStore),
             else => err,
         };
+    }
+
+    pub fn readToolSetHead(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
+        return self.queue().run(readToolSetHeadHeld, .{ self, digest });
     }
 
     fn readToolSetHeadHeld(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
