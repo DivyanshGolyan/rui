@@ -95,16 +95,24 @@ class ChangedFunctionsTest(unittest.TestCase):
         self.assertEqual(self.edit("    fn empty(_: *Outer) void {}\n", ""), {"Outer.empty"})
 
 
-class ReachedByTest(unittest.TestCase):
-    REACH = {"fixtures": {"a": {"src/x.zig": ["Outer.bump"]}, "b": {"src/x.zig": ["split"]}, "c": {"src/y.zig": ["split"]}}}
+class CoverTest(unittest.TestCase):
+    REACH = {"fixtures": {"a": {"src/x.zig": ["Outer.bump", "split"]}, "b": {"src/x.zig": ["split"]},
+                          "c": {"src/y.zig": ["split"]}}}
 
-    def test_only_fixtures_that_ran_the_edited_function_are_selected(self):
-        after = SOURCE.replace("self.count += 1;", "self.count += 2;")
-        self.assertEqual(fixture_reach.reached_by(["src/x.zig"], {"src/x.zig": (SOURCE, after)}, self.REACH), {"a"})
+    def needs(self, before, after):
+        return fixture_reach.needs(["src/x.zig"], {"src/x.zig": (SOURCE, SOURCE.replace(before, after))}, self.REACH)
 
-    def test_an_edit_outside_functions_selects_every_fixture_that_ran_the_file(self):
-        after = SOURCE.replace("count: u32 = 0,", "count: u32 = 1,")
-        self.assertEqual(fixture_reach.reached_by(["src/x.zig"], {"src/x.zig": (SOURCE, after)}, self.REACH), {"a", "b"})
+    def test_each_edited_function_needs_a_fixture_that_ran_it(self):
+        self.assertEqual(self.needs("self.count += 1;", "self.count += 2;"), [{"a"}])
+
+    def test_an_edit_outside_functions_needs_any_fixture_that_ran_the_file(self):
+        self.assertEqual(self.needs("count: u32 = 0,", "count: u32 = 1,"), [{"a", "b"}])
+
+    def test_the_cover_adds_the_fewest_fixtures_and_prefers_the_most_specific(self):
+        self.assertEqual(fixture_reach.cover([{"a", "b"}], set(), self.REACH), {"b"})
+        self.assertEqual(fixture_reach.cover([{"a"}, {"a", "b"}], set(), self.REACH), {"a"})
+        self.assertEqual(fixture_reach.cover([{"a", "b"}], {"a"}, self.REACH), set(), "a chosen fixture already runs it")
+        self.assertEqual(fixture_reach.cover([set()], set(), self.REACH), set())
 
 
 class RecordingsTest(unittest.TestCase):
