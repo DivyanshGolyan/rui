@@ -945,7 +945,7 @@ pub noinline fn serve(
     const limits = tuning.limits;
     const served_value = providers.fromSettings(settings, connected);
     const served = &served_value;
-    var connections = try server_mcp_settings.Connections.init(allocator, io, settings, host_directory);
+    var connections = try server_mcp_settings.Connections.init(allocator, io, settings, host_directory, tuning.mcp_sign_ins);
     defer connections.deinit(allocator);
     const mcp_servers = connections.servers;
     const stdio_servers = connections.stdioCount();

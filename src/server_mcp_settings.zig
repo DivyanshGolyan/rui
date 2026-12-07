@@ -9,6 +9,8 @@ const system_path = @import("os/system_path.zig");
 const Connection = @import("mcp/Connection.zig");
 const reconnect = @import("mcp/reconnect.zig");
 const stderr = @import("stderr.zig");
+const auth_file = @import("mcp/auth_file.zig");
+const server_mcp_auth = @import("server_mcp_auth.zig");
 
 pub const Client = post.Client;
 pub const client: Client = .{ .name = "rui", .version = protocol.wire_version };
@@ -32,26 +34,75 @@ pub const Server = struct {
         token: secret_value.Key = .{},
         /// Set once the Host's MCP client has this server as an endpoint.
         route: ?Route = null,
+        /// The person's sign-in, for a server configured without a token.
+        sign_in: ?*SignedIn = null,
     };
 
     const Route = struct { transport: *Transport, endpoint: http.Endpoint };
+
+    /// A sign-in with what reading its record file takes: the Connections' one
+    /// scratch (the Host loop reads one file at a time) and the wall clock.
+    pub const SignedIn = struct {
+        state: server_mcp_auth.SignIn,
+        scratch: *auth_file.Scratch,
+        io: std.Io,
+
+        fn nowSeconds(self: *const SignedIn) i64 {
+            return @intCast(@divTrunc(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
+        }
+
+        /// The server refused the token of `generation`.
+        pub fn refused(self: *SignedIn, generation: u64, refusal: server_mcp_auth.Refusal) void {
+            self.state.refused(self.scratch, generation, refusal, self.nowSeconds());
+        }
+    };
+
+    /// What a request to an HTTP server may do now.
+    pub const HttpTarget = union(enum) {
+        /// Send; a refusal of `generation`'s token goes to `SignedIn.refused`.
+        ready: struct { server: Transport.Server, generation: ?u64 = null },
+        /// A refresh of the sign-in is out or due: send nothing now.
+        hold,
+        /// Only the person signing in again helps.
+        sign_in: @import("mcp/auth_machine.zig").Reason,
+    };
 
     pub fn name(self: *const Server) []const u8 {
         return self.label.slice();
     }
 
-    pub fn httpTarget(self: *const Server) ?Transport.Server {
+    /// Reads the server's sign-in afresh, so a sign-in, sign-out or another
+    /// Host's refresh counts, and says what a request may carry.
+    pub fn httpTarget(self: *const Server) ?HttpTarget {
         const connection = switch (self.transport) {
             .http => |*value| value,
             .stdio => return null,
         };
         const route = connection.route orelse return null;
-        return .{
+        var server: Transport.Server = .{
             .transport = route.transport,
             .endpoint = route.endpoint,
             .bearer_token = connection.token.slice(),
             .label = self.name(),
         };
+        const signed = connection.sign_in orelse return .{ .ready = .{ .server = server } };
+        const now = signed.nowSeconds();
+        signed.state.load(signed.scratch, now);
+        return switch (signed.state.bearer(now)) {
+            .none => .{ .ready = .{ .server = server } },
+            .token => |token| ready: {
+                server.bearer_token = token.bytes;
+                break :ready .{ .ready = .{ .server = server, .generation = token.generation } };
+            },
+            .hold => .hold,
+            .refused => |reason| .{ .sign_in = reason },
+        };
+    }
+
+    /// The server's target when a request may go now; null otherwise.
+    pub fn sendable(self: *const Server) ?Transport.Server {
+        const target = self.httpTarget() orelse return null;
+        return if (target == .ready) target.ready.server else null;
     }
 
     /// Makes this HTTP server an endpoint of the Host's MCP client.
@@ -201,15 +252,21 @@ pub const Connections = struct {
     servers: []Server = &.{},
     /// The Host's MCP client, present when any server is reached over HTTP.
     http_client: ?*Transport = null,
+    /// Where sign-in record files are read, shared by every sign-in.
+    scratch: ?*auth_file.Scratch = null,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8) !Connections {
+    /// `sign_ins` is the directory of sign-in record files; null when the Host
+    /// has none, and then a server without a token is reached without one.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8) !Connections {
         const servers = try gpa.alloc(Server, settings.tools.mcp.len);
         var made: usize = 0;
         var http_client: ?*Transport = null;
+        var scratch: ?*auth_file.Scratch = null;
         errdefer {
             for (servers[0..made]) |*server| freeServer(gpa, server);
             gpa.free(servers);
             if (http_client) |owned| destroyClient(gpa, owned);
+            if (scratch) |owned| destroyScratch(gpa, owned);
         }
         for (servers, settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice(), 1..) |*dest, *name, *source, generation| {
             dest.* = .{ .timeout_ms = source.call_timeout_ms.value, .background_after_ms = backgroundAfter(settings, source) };
@@ -221,10 +278,27 @@ pub const Connections = struct {
                 dest.transport.http.token = source.bearer_token.bytes;
                 if (http_client == null) http_client = try createClient(gpa, io, settings);
                 try dest.attach(http_client.?);
+                if (source.bearer_token.value().len == 0) if (sign_ins) |directory| {
+                    if (scratch == null) scratch = try createScratch(gpa);
+                    const signed = try gpa.create(Server.SignedIn);
+                    errdefer gpa.destroy(signed);
+                    signed.* = .{ .state = undefined, .scratch = scratch.?, .io = io };
+                    try signed.state.init(directory, source.url.slice());
+                    dest.transport.http.sign_in = signed;
+                };
             }
             made += 1;
         }
-        return .{ .servers = servers, .http_client = http_client };
+        return .{ .servers = servers, .http_client = http_client, .scratch = scratch };
+    }
+
+    fn createScratch(gpa: std.mem.Allocator) !*auth_file.Scratch {
+        return gpa.create(auth_file.Scratch);
+    }
+
+    fn destroyScratch(gpa: std.mem.Allocator, owned: *auth_file.Scratch) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(owned));
+        gpa.destroy(owned);
     }
 
     fn createClient(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings) !*Transport {
@@ -246,12 +320,19 @@ pub const Connections = struct {
         for (self.servers) |*server| freeServer(gpa, server);
         gpa.free(self.servers);
         if (self.http_client) |owned| destroyClient(gpa, owned);
+        if (self.scratch) |owned| destroyScratch(gpa, owned);
         self.* = .{};
     }
 
     fn freeServer(gpa: std.mem.Allocator, server: *Server) void {
         switch (server.transport) {
-            .http => |*connection| connection.token.wipe(),
+            .http => |*connection| {
+                connection.token.wipe();
+                if (connection.sign_in) |signed| {
+                    signed.state.deinit();
+                    gpa.destroy(signed);
+                }
+            },
             .stdio => |*stdio| {
                 if (stdio.connection) |connection| connection.deinit();
                 stdio.launch.deinit(gpa);
@@ -324,12 +405,12 @@ test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
         }.none,
     }, &failure);
     try hs.anchor(settings, "/host");
-    var runtime = try Connections.init(gpa, std.testing.io, (try hs.seal(settings, &failure)).get(), "/host");
+    var runtime = try Connections.init(gpa, std.testing.io, (try hs.seal(settings, &failure)).get(), "/host", null);
     defer runtime.deinit(gpa);
     settings.deinit();
-    const web = runtime.find("web").?.httpTarget().?;
+    const web = runtime.find("web").?.sendable().?;
     try std.testing.expectEqual(runtime.http_client.?, web.transport);
-    try std.testing.expect(web.endpoint != runtime.find("slow").?.httpTarget().?.endpoint);
+    try std.testing.expect(web.endpoint != runtime.find("slow").?.sendable().?.endpoint);
     try std.testing.expectEqualStrings("web-key", web.bearer_token);
     const local = runtime.find("local").?;
     const launch = &local.transport.stdio.launch;
@@ -343,4 +424,48 @@ test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
     try std.testing.expectEqual(@as(?u64, 5), runtime.find("web").?.background_after_ms);
     try std.testing.expectEqual(@as(?u64, null), local.background_after_ms);
     try std.testing.expectEqual(@as(?u64, 120_000), runtime.find("slow").?.background_after_ms);
+}
+
+test "a server without a token sends what its sign-in file holds, and a refused sign-in sends nothing" {
+    const gpa = std.testing.allocator;
+    const auth_record = @import("mcp/auth_record.zig");
+    var transport: Transport = undefined;
+    try transport.init(gpa, std.testing.io, .{});
+    defer transport.deinit();
+    var server = try Server.testingHttp(&transport, "docs", "https://mcp.example.test/mcp", "", 1_000);
+    const scratch = try gpa.create(auth_file.Scratch);
+    defer gpa.destroy(scratch);
+    var signed: Server.SignedIn = .{ .state = undefined, .scratch = scratch, .io = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(std.testing.io, "mcp", .{ .permissions = .fromMode(0o700) });
+    private.close(std.testing.io);
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root);
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try signed.state.init(try std.fmt.bufPrint(&directory, "{s}/mcp", .{root[0..root_len]}), "https://mcp.example.test/mcp");
+    defer signed.state.deinit();
+    server.transport.http.sign_in = &signed;
+
+    // No sign-in yet: the request goes without a token.
+    const before = server.httpTarget().?.ready;
+    try std.testing.expectEqualStrings("", before.server.bearer_token);
+    try std.testing.expectEqual(@as(?u64, null), before.generation);
+
+    // The person signs in: the next request reads the file and carries its token.
+    var record: auth_record.Record = .{ .generation = 0 };
+    try record.resource.set("https://mcp.example.test/mcp");
+    try record.issuer.set("https://auth.example.test");
+    try record.client_id.set("rui-test");
+    try record.token_endpoint.set("https://auth.example.test/token");
+    try record.access_token.set("access.one");
+    _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
+    const after = server.httpTarget().?.ready;
+    try std.testing.expectEqualStrings("access.one", after.server.bearer_token);
+    try std.testing.expectEqual(@as(?u64, 1), after.generation);
+
+    // The server refuses it and no refresh can help: nothing is sent until a new sign-in.
+    signed.refused(after.generation.?, .unauthorized);
+    try std.testing.expectEqual(Server.HttpTarget{ .sign_in = .refused }, server.httpTarget().?);
+    try std.testing.expectEqual(@as(?Transport.Server, null), server.sendable());
 }

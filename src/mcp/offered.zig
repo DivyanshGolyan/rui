@@ -3,6 +3,7 @@ const tools = @import("../tools.zig");
 const hs = @import("../host_settings.zig");
 const post = @import("post.zig");
 const Listing = @import("Listing.zig");
+const Transport = @import("Transport.zig");
 const pages = @import("../os/pages.zig");
 
 pub const list_timeout_ms = 10_000;
@@ -240,8 +241,8 @@ pub const Pending = struct {
         return self.listing.ttlMs();
     }
 
-    pub fn overHttp(self: *const Pending) bool {
-        return self.listing.overHttp();
+    pub fn httpClient(self: *const Pending) ?*Transport {
+        return self.listing.httpClient();
     }
 
     pub fn expired(self: *const Pending, now_ms: u64) bool {

@@ -87,8 +87,9 @@ pub fn deinit(self: *Listing, now_ms: u64) void {
 }
 
 /// Whether a page is being fetched over the Host's MCP HTTP client.
-pub fn overHttp(self: *const Listing) bool {
-    return self.page_open and self.current == .http;
+/// The MCP client whose sockets carry the open page, when it goes over HTTP.
+pub fn httpClient(self: *const Listing) ?*Transport {
+    return if (self.page_open and self.current == .http) self.current.http.server.transport else null;
 }
 
 pub fn entries(self: *const Listing) []const Entry {

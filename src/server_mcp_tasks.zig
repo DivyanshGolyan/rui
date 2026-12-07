@@ -203,7 +203,7 @@ fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results
         return .drop;
     };
     const target: Running.Target = switch (config.link()) {
-        .http => .{ .http = config.httpTarget() orelse return unsent(entry, now) },
+        .http => .{ .http = config.sendable() orelse return unsent(entry, now) },
         .connected => |connection| .{ .stdio = connection },
         .probing, .unavailable => return unsent(entry, now),
     };
