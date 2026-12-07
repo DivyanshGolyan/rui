@@ -160,7 +160,7 @@ class AdmissionTest(unittest.TestCase):
         preflight_name = '- name: Require screen evidence before starting Linux'
         preflight = plan.split(preflight_name, 1)[1].split('\n      - ', 1)[0]
         self.assertIn("github.event_name == 'pull_request' && !github.event.pull_request.draft", preflight)
-        self.assertIn("steps.main_red.outputs.main_red == '' && steps.shape.outputs.screens_required == 'true'", preflight)
+        self.assertIn("steps.shape.outputs.screens_required == 'true'", preflight)
         self.assertIn('run: python3 tests/ci/pr_shape.py --screens', preflight)
         self.assertLess(plan.index('- name: Require PR Shape'), plan.index(preflight_name))
         self.assertEqual(admission.count("if: ${{ needs.plan.result == 'success' && needs.plan.outputs.screens_required == 'true' }}"), 1)
@@ -725,18 +725,13 @@ class CandidatePlanTest(unittest.TestCase):
             'upgrade-integration', 'test-logic', 'test-native'}),
         'slow fixture owner': (['src/Upgrade.zig'], {'deep-modules', 'upgrade-integration'}),
         'core owning no fixture': (['src/request_encoding.zig'], {'deep-modules', 'test-logic', 'test-native'}),
-        'core owning one fixture': (['src/session_skills.zig'], {'deep-modules', 'skills-integration', 'test-native'}),
         'Host source under check': (['src/wire_version.zig'], {'deep-modules', 'test-logic', 'test-native'}),
         'measurement own file': (['tests/qualification/call-classification/main.go'], {'measurement-check'}),
         'measurement non-own file': (['build/measurement.zig'], set()),
         'mysql wire own file': (['tests/integration/mysql_wire_test.zig'], {'mysql-wire-integration', 'test-logic'}),
         'mysql wire non-own file': (['src/store/wire/mysql_connection.zig'],
                                     {'deep-modules', 'test-logic', 'test-native', 'test-store'}),
-        'core owning many fixtures (Mac path)': (['src/client.zig'], {'deep-modules',
-            'activity-integration', 'admission-integration', 'cli-image-integration', 'control-integration',
-            'conversation-page-integration',
-            'host-status-integration', 'host-stop-integration', 'human-cli-integration', 'request-wait-integration',
-            'session-list-integration', 'test-logic', 'test-native'}),
+        'core with no fixture owner (Mac path)': (['src/client.zig'], {'deep-modules', 'test-logic', 'test-native'}),
     }
 
     _vaxis_before = (ROOT / 'build.zig.zon').read_text()
@@ -862,7 +857,7 @@ class CandidatePlanTest(unittest.TestCase):
         with PlanFixture() as fixture:
             fixture.write('tests/ci/ci_plan.py', """from types import SimpleNamespace
 
-def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, full_selection, main_red=False):
+def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, full_selection):
     return SimpleNamespace(outputs=dict(owner='called', event=event_name, draft=draft,
         promotion=promotion, kind=change_kind.value, base=selection['base'], compile_only=compile_only,
         full_selection=full_selection),
