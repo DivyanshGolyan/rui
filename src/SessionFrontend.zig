@@ -1129,10 +1129,6 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
     if (image_viewer.shown(self.viewing, self.input.images().len)) |at| return self.viewerKey(ctx, event, at);
-    if (image_tiles.shown(self.tile, self.app_input.composer.tilesDrawn())) |at| {
-        // A key that leaves the tiles, ↑ included, is then handled by the draft as if no tile were selected.
-        if (try self.tileKey(ctx, event, at)) return;
-    } else if (try self.tileEntered(ctx, event)) return;
     const quote_held = self.app_content.cancelQuote();
     if (quote_held) ctx.redraw = true;
     const input: session_keys.Input = .{
@@ -1153,6 +1149,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
     const previous = self.app_consent.row;
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
+    const tiles_shown = self.app_input.composer.tilesDrawn();
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
         .quote_held = quote_held,
         .tools_open = self.tools.open,
@@ -1170,9 +1167,31 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .caret_at_start = self.input.composition().cursor == 0,
         .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
+        .tiles = .{
+            .shown = tiles_shown,
+            .selected = image_tiles.shown(self.tile, tiles_shown),
+            .first_line = self.input.editor().onFirstLine(),
+            .menu_pick = self.menu.drawnPick() != null,
+        },
     }, input);
-    if (take != .quote_ended) self.notice.update(.dismiss);
     switch (take) {
+        .tile_enter => {
+            self.tile = tiles_shown - 1;
+            ctx.consumeAndRedraw();
+            return;
+        },
+        .tile => |tile| {
+            try self.tileKey(ctx, tiles_shown, tile);
+            return;
+        },
+        else => {
+            // Any key the tiles do not take returns the caret to the draft, which clears the selection.
+            self.tile = null;
+            if (take != .quote_ended) self.notice.update(.dismiss);
+        },
+    }
+    switch (take) {
+        .tile_enter, .tile => unreachable,
         .quote_ended => {
             ctx.consumeEvent();
             return;
@@ -1379,7 +1398,7 @@ fn sessionKey(event: vxfw.Event) session_keys.Key {
     return switch (event) {
         .paste_start => .paste_start,
         .paste_end => .paste_end,
-        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else if (key.matchExact(vaxis.Key.backspace, .{})) .backspace else switch (keypress.selectKey(conversation_keys, key)) {
+        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else if (key.matchExact(vaxis.Key.backspace, .{})) .backspace else if (keypress.isDelete(key)) .delete else switch (keypress.selectKey(conversation_keys, key)) {
             .text => .text,
             else => .other,
         },
@@ -1470,54 +1489,16 @@ fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: usize)
     ctx.redraw = true;
 }
 
-/// A plain key with no modifier, the only keys the draft's tiles take.
-fn plainPress(press: vaxis.Key) bool {
-    const mods = press.mods;
-    return !(mods.shift or mods.alt or mods.ctrl or mods.super or mods.hyper or mods.meta);
-}
-
-/// A plain ↑ on the draft's first line selects the last image tile shown. Elsewhere, and with no tile shown, ↑ is the draft's.
-fn tileEntered(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event) !bool {
-    const press = switch (event) {
-        .key_press => |press| press,
-        else => return false,
-    };
-    if (press.codepoint != vaxis.Key.up or !plainPress(press)) return false;
-    const drawn = self.app_input.composer.tilesDrawn();
-    if (drawn == 0 or self.menu.drawnPick() != null or !self.input.editor().onFirstLine()) return false;
-    self.tile = drawn - 1;
-    ctx.consumeAndRedraw();
-    return true;
-}
-
-/// While a draft image tile is selected its keys move the selection, open or remove the tile, or return to the draft. A key
-/// that returns to the draft and is none of these goes on to the draft unconsumed, so typing still inserts its letter.
-fn tileKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, at: usize) !bool {
-    const key: image_tiles.Key = switch (event) {
-        .key_press => |press| if (!plainPress(press)) .other else switch (press.codepoint) {
-            vaxis.Key.left => .previous,
-            vaxis.Key.right => .next,
-            vaxis.Key.enter => .open,
-            vaxis.Key.backspace, vaxis.Key.delete => .remove,
-            vaxis.Key.down, vaxis.Key.escape => .leave,
-            else => .other,
-        },
-        .key_release => return false,
-        else => .other,
-    };
-    const outcome = image_tiles.step(at, self.app_input.composer.tilesDrawn(), key);
+/// The draft's tile route has already chosen the key; this applies it to the selected tile and sets the selection it leaves.
+fn tileKey(self: *Self, ctx: *vxfw.EventContext, shown: usize, tile: session_keys.Tile) !void {
+    const outcome = image_tiles.step(tile.at, shown, tile.key);
     if (outcome.opened) |index| {
         try imageOpened(self, ctx, index);
     } else if (outcome.removed) |index| {
         try imageRemoved(self, ctx, index);
     }
     self.tile = outcome.selected;
-    if (key == .other) {
-        ctx.redraw = true;
-        return false;
-    }
     ctx.consumeAndRedraw();
-    return true;
 }
 
 /// A notification may have been made by a reader already settled by a tick or departure.

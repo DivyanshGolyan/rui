@@ -198,6 +198,9 @@ pub fn frame(self: *Self, panel: ?vxfw.Widget, draft: Draft, marker: ?vxfw.Widge
     self.draft = draft;
     self.marker = marker;
     self.max_rows = layout.cap(area_height);
+    // A frame that does not draw the composer leaves no tile shown and none lit, so the frontend's selection normalizes away.
+    self.lit = null;
+    self.tiles_drawn = 0;
     return self.widget();
 }
 
