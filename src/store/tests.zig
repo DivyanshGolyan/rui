@@ -121,6 +121,7 @@ test {
     _ = @import("schema.zig");
     _ = @import("access.zig");
     _ = @import("queue.zig");
+    _ = @import("syncer.zig");
 }
 
 pub fn testSettings(view: *TestingPage) !HistoricalSettings {
@@ -1277,6 +1278,8 @@ pub const EntryPoint = enum {
     readServerTasks,
     beginHistoryImport,
     appendImportedMessage,
+    saveImportedToolSet,
+    openImportedOperation,
     sealHistoryImport,
     claimAppCall,
     cutOffAppCall,
@@ -1371,6 +1374,8 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .readServerTasks = 1,
     .beginHistoryImport = 2,
     .appendImportedMessage = 2,
+    .saveImportedToolSet = 1,
+    .openImportedOperation = 2,
     .sealHistoryImport = 2,
     .claimAppCall = 3,
     .cutOffAppCall = 4,

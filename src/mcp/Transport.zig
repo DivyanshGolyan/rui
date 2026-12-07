@@ -33,7 +33,7 @@ pub fn init(self: *Transport, allocator: std.mem.Allocator, io: std.Io, options:
         .connect_timeout_ns = connect_timeout_ns,
         .trust = options.trust,
         .proxy = options.proxy,
-        // Loopback MCP servers speak HTTP/1.1, and one HTTP/1.1 request per connection
+        // Cleartext MCP servers are loopback and speak HTTP/1.1; one HTTP/1.1 request per connection
         // keeps a call's "not sent" exact (see http.Options.http1_reuse).
         .cleartext = .http1,
         .http1_reuse = false,

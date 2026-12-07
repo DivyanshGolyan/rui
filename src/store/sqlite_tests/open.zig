@@ -134,29 +134,24 @@ test "an outside SQLite writer cannot take the open Store's lock" {
     try std.testing.expect((try reopened.inspectSessionForTesting(configured.accepted.session.slice())).found);
 }
 
-test "settle syncs the WAL once for every commit since the last sync" {
+test "settle syncs on the helper thread, once for every write since the last request" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const version = struct {
-        fn of(database: *c.sqlite3) !u32 {
-            var value: u32 = 0;
-            if (c.sqlite3_file_control(database, "main", c.SQLITE_FCNTL_DATA_VERSION, &value) != c.SQLITE_OK) return error.TestUnexpectedResult;
-            return value;
-        }
-    }.of;
-    var synced: u32 = 0;
-    try storage.engine.sqlite.settle(&synced);
-    try std.testing.expectEqual(try version(storage.sqliteDatabase()), synced);
-    const before = synced;
     try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE settle_probe(x)");
-    try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO settle_probe VALUES (1)");
-    try std.testing.expect(try version(storage.sqliteDatabase()) != before);
-    try storage.engine.sqlite.settle(&synced);
-    try std.testing.expectEqual(try version(storage.sqliteDatabase()), synced);
     try storage.settle();
+    const durability = storage.syncerForTesting();
+    try std.testing.expect(durability.thread != null);
+    const requested = durability.request(&storage.engine, storage.commitGeneration()).?;
+    try std.testing.expectEqual(requested, durability.request(&storage.engine, storage.commitGeneration()).?);
+    // A write that moves no commit generation is still synced.
+    try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO settle_probe VALUES (1)");
+    try storage.settle();
+    try std.testing.expectEqual(requested + 1, durability.request(&storage.engine, storage.commitGeneration()).?);
+    try std.testing.expect(durability.durable(requested + 1));
+    try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
     try std.testing.expect(!storage.isFenced());
 }
 
