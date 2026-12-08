@@ -9,6 +9,7 @@ const shells = .{
     .{ "TerminalApp.zig", @import("TerminalApp.zig") },
     .{ "keys_panel.zig", @import("keys_panel.zig") },
     .{ "panel_editor.zig", @import("panel_editor.zig") },
+    .{ "Root.zig", @import("Root.zig") },
     .{ "SessionFrontend.zig", @import("SessionFrontend.zig") },
 };
 
@@ -17,6 +18,7 @@ const shells = .{
 /// props its parent passed down) and anything the person chose lives in a core. A running task,
 /// its stop handle and its result slot are runtime, not state.
 const per_client = .{
+    .{ "app_settings.zig", @import("app_settings.zig") },
     .{ "BackgroundTools.zig", @import("BackgroundTools.zig") },
     .{ "cancellation.zig", @import("cancellation.zig") },
     .{ "chat_info.zig", @import("chat_info.zig") },
