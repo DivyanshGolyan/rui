@@ -90,6 +90,21 @@ pub const State = struct {
     attempt: u64 = 0,
     focus: Control = .chatgpt,
 
+    /// The page the person is on.
+    pub fn current(self: State) Page {
+        return self.page;
+    }
+
+    /// The control the person is on.
+    pub fn focused(self: State) Control {
+        return self.focus;
+    }
+
+    /// Counts the sign-in attempts started, so a stale draw or answer is recognised.
+    pub fn attemptNumber(self: State) u64 {
+        return self.attempt;
+    }
+
     pub fn controls(self: State) []const Control {
         return switch (self.page) {
             .account => &.{ .chatgpt, .api_key, .close },
