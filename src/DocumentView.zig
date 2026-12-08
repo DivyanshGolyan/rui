@@ -6,7 +6,8 @@ const viewport = @import("ConversationViewport.zig");
 const selecting = @import("transcript_selection.zig");
 const interruption = @import("interruption.zig");
 const TerminalText = @import("TerminalText.zig");
-const Spot = selecting.Spot;
+const text_drag = @import("text_drag.zig");
+const Spot = text_drag.Spot;
 const Self = @This();
 const Hover = @import("widgets/Hover.zig");
 const style = @import("widget_style.zig");
@@ -56,17 +57,10 @@ pub const Handler = struct {
     action_at: ?*const fn (*anyopaque, viewport.Position) bool = null,
 };
 
-pub const Selection = struct {
-    press: Point,
-    anchor: Spot,
-    head: Spot,
-    dragging: bool = false,
-    edge: enum { none, up, down } = .none,
-    scroll_at: ?u64 = null,
-    view: viewport.Position = .{},
-};
+/// The person's press and drag over the document; text_drag decides what it means.
+pub const Selection = text_drag.Drag(viewport.Position);
 
-const Point = struct { row: i32, col: i32 };
+const Point = text_drag.Cell;
 
 const Drawn = struct {
     document: ?*const viewport.Document = null,
@@ -138,11 +132,9 @@ pub fn advance(self: *Self, ctx: *vxfw.EventContext, now_ms: u64, document: *con
         ctx.redraw = true;
         return;
     }
-    const due = selection.scroll_at orelse return;
-    if (now_ms < due) return;
     const handler = self.handler orelse return;
-    selection.scroll_at = selecting.nextEdgeScroll(due, now_ms);
-    try handler.on_scroll(handler.userdata, ctx, selection.edge == .up);
+    const edge = selection.scrollDue(now_ms) orelse return;
+    try handler.on_scroll(handler.userdata, ctx, edge == .up);
     ctx.redraw = true;
 }
 
@@ -192,30 +184,28 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
         .press => {
             if (value.button != .left) return;
             const spot = try self.spotAt(ctx.alloc, at);
-            self.selection = .{ .press = at, .anchor = spot, .head = spot };
+            self.selection = .begin(at, spot);
             ctx.consumeEvent();
         },
         .drag => {
             const selection = if (self.selection) |*held| held else return;
-            if (!selection.dragging and std.meta.eql(at, selection.press)) return;
-            selection.dragging = true;
-            selection.head = try self.spotAt(ctx.alloc, at);
-            selection.view = self.first;
-            selection.edge = if (at.row <= 0) .up else if (at.row >= self.drawn.height - 1) .down else .none;
-            if (selection.edge == .none) selection.scroll_at = null else if (selection.scroll_at == null) selection.scroll_at = now_ms + selecting.edge_scroll_ms;
+            if (!selection.moved(at, try self.spotAt(ctx.alloc, at), self.first, self.drawn.height, now_ms)) return;
             ctx.consumeAndRedraw();
         },
         .release => {
             const selection = self.selection orelse return;
             self.selection = null;
             ctx.consumeAndRedraw();
-            if (selection.dragging) return copy(ctx, handler, try selecting.copy(ctx.alloc, self.props.document, .of(selection.anchor, selection.head)));
-            if (!std.meta.eql(at, selection.press)) return;
+            const anchor = switch (selection.release(at)) {
+                .copy => |range| return copy(ctx, handler, try selecting.copy(ctx.alloc, self.props.document, range)),
+                .none => return,
+                .click => |spot| spot,
+            };
             if (at.row == self.drawn.height) if (self.continuation()) |position| {
                 if (handler.on_click) |clicked| try clicked(handler.userdata, ctx, position);
                 return;
             };
-            if (selecting.opens(self.props.document, selection.anchor)) |id| return if (handler.on_open) |open| open(handler.userdata, ctx, id);
+            if (selecting.opens(self.props.document, anchor)) |id| return if (handler.on_open) |open| open(handler.userdata, ctx, id);
             const clicked = handler.on_click orelse return;
             if (at.row >= 0 and at.row < self.drawn.height) if (self.rowPosition(self.laidFirst(), @intCast(at.row))) |position| try clicked(handler.userdata, ctx, position);
         },
@@ -312,13 +302,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (self.selection) |*selection| if (selection.dragging and surface.buffer.len != 0) {
         const width = surface.size.width;
         const height = text.height;
-        if (!std.meta.eql(selection.view, self.first)) switch (selection.edge) {
-            .none => {},
-            .up => selection.head = self.rowAt(surface.buffer[0..width], self.first, 0).spot(0),
-            .down => selection.head = self.rowAt(surface.buffer[(height - 1) * width ..][0..width], self.first, height - 1).spot(width),
-        };
-        selection.view = self.first;
-        const range: selecting.Range = .of(selection.anchor, selection.head);
+        selection.drawn(self.first, switch (selection.behind(self.first)) {
+            .none => null,
+            .up => self.rowAt(surface.buffer[0..width], self.first, 0).spot(0),
+            .down => self.rowAt(surface.buffer[(height - 1) * width ..][0..width], self.first, height - 1).spot(width),
+        });
+        const range = selection.covered();
         const columns = try ctx.arena.alloc(bool, width);
         var rows = self.props.document.rowsFrom(self.layout(), self.first);
         for (0..height) |index| {
