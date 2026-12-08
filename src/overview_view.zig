@@ -4501,7 +4501,12 @@ fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize 
 }
 
 pub const Lines = struct {
-    const Entry = union(enum) { gap, row: usize, empty };
+    const Entry = union(enum) { gap, row: usize, empty, loading_older };
+
+    /// Older chats are being read for the band the person scrolled down to.
+    fn loadingOlder(state: *const State) bool {
+        return state.band == .below and state.walk.phase == .walking and state.walk.token == null;
+    }
 
     fn gapAt(state: *const State) ?usize {
         return if (state.pin_end != 0 and state.pin_end < state.order.items.len) state.pin_end else null;
@@ -4509,7 +4514,7 @@ pub const Lines = struct {
 
     pub fn count(state: *const State) usize {
         if (searchPresentation(state)) |search| return @max(1, search.rows.len * 2 + searchNoticeLines(search));
-        return @max(1, state.order.items.len + @intFromBool(gapAt(state) != null));
+        return @max(1, state.order.items.len + @intFromBool(gapAt(state) != null) + @intFromBool(loadingOlder(state)));
     }
 
     fn lineOf(state: *const State, row: usize) usize {
@@ -4554,6 +4559,7 @@ pub const Lines = struct {
 
     fn kind(state: *const State, line: usize) ?Entry {
         if (line >= count(state)) return null;
+        if (loadingOlder(state) and line + 1 == count(state)) return .loading_older;
         if (state.order.items.len == 0) return .empty;
         const row = if (gapAt(state)) |gap| blk: {
             if (line == gap) return .gap;
@@ -4582,6 +4588,10 @@ pub const Lines = struct {
         }
         var built: Spans = .of(arena, caps, width);
         built.begin();
+        if (entry == .loading_older) {
+            _ = try built.put(1, "Loading older chats…", width -| 2, .{ .colour = .quiet });
+            return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
+        }
         const spans = if (entry == .empty) try emptyLine(&built, state) else &.{};
         return .{ .segments = try segmentsOf(arena, spans, width, .{}), .heading = entry == .empty };
     }
@@ -12734,6 +12744,14 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     const down = try step(&state, .{ .tick = state.now_ms });
     try std.testing.expect(state.band == .below);
     if (!hasEffect(down, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const last = (try Lines.at(arena.allocator(), &state, Lines.count(&state) - 1, 80, .{}, 0)).?;
+        var found = false;
+        for (last.segments) |segment| found = found or std.mem.indexOf(u8, segment.text, "Loading older chats") != null;
+        try std.testing.expect(found);
+    }
     _ = try respond(&state, .full, testToken(4), rows);
     try std.testing.expect(state.find(refs[total - 1]) != null);
     try std.testing.expect(state.find(refs[0]) == null);
