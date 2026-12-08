@@ -1549,8 +1549,6 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}) catch unreachable, "credential source has not been resolved");
             if (server.client_secret.source != .default and server.client_id.len == 0)
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.clientSecret", .{name.slice()}) catch unreachable, "needs clientId");
-            if (server.client_secret.source != .default and !secret_value.valid(server.client_secret.value()))
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.clientSecret", .{name.slice()}) catch unreachable, "credential source has not been resolved");
         }
     }
     return .{ .proof = @ptrCast(settings) };
@@ -2024,7 +2022,8 @@ test "Host settings seal a single transport per MCP name after composition" {
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\",\"env\":{\"TOKEN\":{\"env\":\"CHILD_KEY\"}}}}", .at = "tools.mcp.name.stdio.env.TOKEN" },
         .{ .input = "\"own\":{\"url\":\"https://mcp.example.test/mcp\",\"clientId\":\"rui-app\",\"clientSecret\":{\"value\":\"app-secret\"}}" },
         .{ .input = "\"name\":{\"url\":\"https://mcp.example.test/mcp\",\"clientSecret\":{\"value\":\"app-secret\"}}", .at = "tools.mcp.name.clientSecret" },
-        .{ .input = "\"name\":{\"url\":\"https://mcp.example.test/mcp\",\"clientId\":\"rui-app\",\"clientSecret\":{\"env\":\"APP_SECRET\"}}", .at = "tools.mcp.name.clientSecret" },
+        // Only rui host sign-in reads the client secret, so a Host seals without it.
+        .{ .input = "\"env\":{\"url\":\"https://mcp.example.test/mcp\",\"clientId\":\"rui-app\",\"clientSecret\":{\"env\":\"APP_SECRET\"}}" },
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"clientId\":\"rui-app\"}", .at = "tools.mcp.name" },
     }) |case| {
         settings.* = .{};
