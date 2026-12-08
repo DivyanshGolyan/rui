@@ -230,7 +230,7 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
             // finds the edit.
             inline for (.{
                 "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref=?1",
-                "UPDATE model_output_item SET item_kind=1 WHERE session_ref=?1 AND item_kind=3",
+                "UPDATE model_output_item SET item_kind=1," ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3",
             }) |edit| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -242,7 +242,7 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
                 const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
                 try settleTwoActionsForTesting(&storage, &tmp, binding, "written-calls");
                 _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-                try store_testing.exec(&storage, edit, .{session.slice()});
+                try store_testing.withoutForeignKeys(&storage, edit, .{session.slice()});
                 storage.identities().hand_edits.left(storage.engine.totalChanges());
                 try submitTestMessage(&storage, &tmp, "written-more", "written-more", session.slice(), "more");
                 // MySQL's commit tail reads the Session its commit wrote, unless the connection dropped after the commit:
@@ -773,7 +773,7 @@ test "the plain reads and the consistency rule judge each open Turn as the scope
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE session_ref=?1", .{uncalled.slice()});
             try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3", .{uncalled.slice()});
             const unproposed = try asking(&storage, &tmp, "unproposed");
-            try store_testing.exec(&storage, "UPDATE model_output_item SET item_kind=1," ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3", .{unproposed.slice()});
+            try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET item_kind=1," ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3", .{unproposed.slice()});
 
             // A call field a database team made private: the scoped statements certified the waiting calls' fields;
             // the facts leave that to the request that continues the Turn, which reads and certifies them (a private
