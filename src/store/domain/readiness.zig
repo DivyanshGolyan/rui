@@ -223,10 +223,15 @@ pub const Ready = struct {
         return ready.queue(reader, ready.reading.sessions[0..1], ready.through.?);
     }
 
-    /// The Session whose continuation admission should take next, by the providers `gate` admits, and whether an
-    /// open Turn waits to retry. Only meaningful while the set is trusted.
-    pub fn answers(ready: *const Ready, gate: connection_pause.Gate) Answers {
+    /// The Sessions whose message (among those an open Turn takes, while `paused`) and continuation admission
+    /// should take next, by the providers `gate` admits; the oldest call in the lanes `capacity` opens (none when
+    /// null) and the oldest declined approval; and whether an open Turn waits to retry. Only meaningful while the
+    /// set is trusted.
+    pub fn answers(ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
         return .{
+            .call = if (capacity) |open| ready.set.pickAction(openLanes(open)) else null,
+            .declined = ready.set.pickDeclined(),
+            .message = if (ready.set.pickModel(if (paused) .open_turn_message else .message, admitted(gate))) |pick| pick.session else null,
             .continuation = if (ready.set.pickModel(.continuation, admitted(gate))) |pick| pick.session else null,
             .retry = ready.set.retrying(),
             .retry_waiting = ready.set.retryWaiting(),
@@ -234,12 +239,25 @@ pub const Ready = struct {
     }
 
     pub const Answers = struct {
+        call: ?ready_set.ActionPick,
+        declined: ?ready_set.Pick,
+        message: ?change_ring.Id,
         continuation: ?change_ring.Id,
         retry: bool,
         retry_waiting: bool,
 
         pub fn kept(found_now: Answers) model_admission.Kept {
-            return .{ .continuation = found_now.continuation != null, .retry = found_now.retry, .retry_waiting = found_now.retry_waiting };
+            const oldest = found_now.call;
+            const core_call = if (oldest) |pick| pick.gone or pick.lane == .core else false;
+            return .{
+                .message = found_now.message != null,
+                .continuation = found_now.continuation != null,
+                .retry = found_now.retry,
+                .retry_waiting = found_now.retry_waiting,
+                .core_call = core_call or found_now.declined != null,
+                .mcp = if (oldest) |pick| !core_call and (pick.lane == .local or pick.lane == .mcp) else false,
+                .bash = if (oldest) |pick| !core_call and pick.lane == .bash else false,
+            };
         }
     };
 
@@ -312,6 +330,9 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     filling: Ready.Filling = undefined,
     owed: Owed = .{},
     continuation: model_admission.tool_continuation_selection.Result = null,
+    message: model_admission.runnable_selection.Result = null,
+    paused: bool = false,
+    calls: action_domain.CoreSelection = .{},
     retry: retrying_attempt.Result = null,
 
     const Owed = struct {
@@ -327,7 +348,10 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         }
     };
 
-    pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served) void {
+    pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served, paused: bool, capacity: action_domain.Capacity) void {
+        oracle.paused = paused;
+        oracle.calls.queue(reader, capacity);
+        if (paused) reader.read(model_admission.open_turn_selection, .{}, &oracle.message) else reader.read(model_admission.runnable_selection, .{}, &oracle.message);
         oracle.filling = .{ .set = &oracle.fresh, .served = served };
         reader.readEach(open_readiness, .{}, std.math.maxInt(u64), &oracle.filling);
         reader.readEach(owed_children, .{}, std.math.maxInt(u64), &oracle.owed);
@@ -340,6 +364,14 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         try std.testing.expectEqual(oracle.retry != null, retry);
         try std.testing.expectEqual(if (oracle.retry) |found| found.waiting else false, retry_waiting);
         try std.testing.expectEqual(oracle.fresh.retrying(), retry);
+    }
+
+    /// The full message selection agrees with the fresh set, Session and oldest message, and the survey's answer is
+    /// the kept set's.
+    fn expectMessage(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
+        const kind: ready_set.ModelKind = if (oracle.paused) .open_turn_message else .message;
+        try expectPick(oracle.fresh.pickModel(kind, providers), if (oracle.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
+        try std.testing.expectEqual(kept.pickModel(kind, providers) != null, answered);
     }
 
     /// The full continuation selection agrees with the fresh set, and the survey's answer is the kept set's.
@@ -358,43 +390,52 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         oracle.fresh.deinit(Ready.allocator);
     }
 
-    pub fn expect(oracle: *const Oracle, ready: *const Ready, survey: *const model_admission.DispatchSurvey, answered: model_admission.Kept, gate: connection_pause.Gate, paused: bool, capacity: action_domain.Capacity) !void {
+    /// The full call and decline reads agree with the fresh set, and the survey's answer is the kept set's.
+    fn expectCalls(oracle: *const Oracle, ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: action_domain.Capacity, answered: model_admission.Kept) !void {
         const fresh = &oracle.fresh;
-        try std.testing.expect(!oracle.filling.failed);
-        const providers = admitted(gate);
-        try expectPick(fresh.pickModel(if (paused) .open_turn_message else .message, providers), if (survey.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
-        try oracle.expectContinuation(&ready.set, providers, answered.continuation);
-        const ready_call = survey.actions.selection.ready;
         const picked = fresh.pickAction(openLanes(capacity));
-        try std.testing.expectEqual(ready_call != null, picked != null);
-        if (ready_call) |found| {
+        try std.testing.expectEqual(oracle.calls.ready != null, picked != null);
+        if (oracle.calls.ready) |found| {
             try std.testing.expectEqual(found.action_id.get(), picked.?.key);
             try std.testing.expectEqualSlices(u8, &found.session.ref, &picked.?.session);
             try std.testing.expectEqual(found.arguments_gone, picked.?.gone);
         }
-        const declined = survey.actions.selection.declined;
-        try std.testing.expectEqual(declined != null, fresh.pickDeclined() != null);
-        if (declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined().?.key);
+        try std.testing.expectEqual(oracle.calls.declined != null, fresh.pickDeclined() != null);
+        if (oracle.calls.declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined().?.key);
+        const kept = ready.answers(gate, paused, capacity).kept();
+        try std.testing.expectEqual(kept.core_call, answered.core_call);
+        try std.testing.expectEqual(kept.mcp, answered.mcp);
+        try std.testing.expectEqual(kept.bash, answered.bash);
+    }
+
+    pub fn expect(oracle: *const Oracle, ready: *const Ready, answered: model_admission.Kept, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
+        try std.testing.expect(!oracle.filling.failed);
+        const providers = admitted(gate);
+        try oracle.expectMessage(&ready.set, providers, answered.message);
+        try oracle.expectContinuation(&ready.set, providers, answered.continuation);
+        try oracle.expectCalls(ready, gate, oracle.paused, capacity, answered);
         try oracle.expectRetry(answered.retry, answered.retry and answered.retry_waiting);
         try oracle.expectKept(&ready.set);
     }
 
-    /// The survey's answer alone, where its rows are not kept: what each kind's pick says there is work for.
-    pub fn expectWork(oracle: *const Oracle, ready: *const Ready, work: model_admission.DispatchWork, gate: connection_pause.Gate, paused: bool, capacity: action_domain.Capacity) !void {
-        const fresh = &oracle.fresh;
+    /// The survey's answer, checked through the work it reported: the links it read itself only add core work.
+    pub fn expectWork(oracle: *const Oracle, ready: *const Ready, work: model_admission.DispatchWork, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
         try std.testing.expect(!oracle.filling.failed);
         const providers = admitted(gate);
-        try std.testing.expectEqual(work.message, fresh.pickModel(if (paused) .open_turn_message else .message, providers) != null);
+        try oracle.expectMessage(&ready.set, providers, work.message);
         try oracle.expectContinuation(&ready.set, providers, work.tool_continuation);
-        if (fresh.pickAction(openLanes(capacity))) |ready_call| {
-            const core = ready_call.gone or ready_call.lane == .core;
-            try std.testing.expectEqual(!core and ready_call.lane == .bash, work.bash);
-            try std.testing.expectEqual(!core and (ready_call.lane == .local or ready_call.lane == .mcp), work.mcp);
-            if (core) try std.testing.expect(work.core);
-        } else try std.testing.expect(!work.bash and !work.mcp);
-        if (fresh.pickDeclined() != null) try std.testing.expect(work.core);
+        const kept = ready.answers(gate, oracle.paused, capacity).kept();
+        try oracle.expectCalls(ready, gate, oracle.paused, capacity, .{
+            .message = kept.message,
+            .continuation = kept.continuation,
+            .retry = kept.retry,
+            .retry_waiting = kept.retry_waiting,
+            .core_call = kept.core_call,
+            .mcp = work.mcp,
+            .bash = work.bash,
+        });
+        if (kept.core_call) try std.testing.expect(work.core);
         try oracle.expectRetry(work.retry, work.retry_waiting);
-        try std.testing.expectEqual(work.retry_waiting, fresh.retrying() and fresh.retryWaiting());
         try oracle.expectKept(&ready.set);
     }
 

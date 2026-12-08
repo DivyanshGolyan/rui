@@ -53,6 +53,7 @@ const read_diagnostic = @import("read_diagnostic.zig");
 const chat_core = @import("chat_core.zig");
 const feed_reads = @import("feed_reads.zig");
 const feed_window = @import("feed_window.zig");
+const draft_image_store = @import("draft_image_store.zig");
 const FeedPolicy = feed_reads.Policy(feed_window.Key);
 const session_notice = @import("session_notice.zig");
 const held_failure = @import("held_failure.zig");
@@ -209,7 +210,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     std.debug.assert(self.reader.thread == null);
 
     self.job = .{
-        .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted },
+        .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
         .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
     };
 
@@ -341,6 +342,11 @@ fn launch(self: *Self, job: *const Job, worker: Task.Run) !void {
     try self.reader.start(self.init.io, &self.job, worker);
 }
 
+/// The image digests of the history rows on screen, for the draft store's sweep to keep.
+pub fn heldHistoryImages(self: *const Self) feed_window.Window.HeldImages {
+    return self.screen.feed.heldImages();
+}
+
 pub const Lender = struct {
     context: *anyopaque,
     /// The folder where `AppHooks.keep_image` keeps each pasted image, in a file named by its digest.
@@ -358,6 +364,8 @@ pub const Lender = struct {
     ask_models: ?*const fn (*anyopaque) void = null,
     /// Who paces this chat's scans now; null when nothing links it, so it paces them itself.
     chat_reads: ?*const fn (*anyopaque) overview_view.ChatReads = null,
+    /// The draft image store that history reads write shown images into; null leaves tiles off.
+    image_store: ?*const fn (*anyopaque) ?draft_image_store.Store = null,
     /// Takes the read host_link owes this chat, for the scan starting now to answer.
     take_chat_read: ?*const fn (*anyopaque) ?host_link.Ticket = null,
 
@@ -4082,7 +4090,9 @@ fn showStaged(self: *Self) !?Attached {
                 target_count += 1;
             }
         }
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group };
+        var images: feed_window.Images = .{};
+        for (row.images.slice()) |image| images.add(image.reference.digest);
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = images };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;
