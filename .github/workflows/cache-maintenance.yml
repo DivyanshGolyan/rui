@@ -31,6 +31,12 @@ on:
 permissions:
   contents: read
 
+# Read-only everywhere; only the R2 put step gets the write key.
+env:
+  R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_READ_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_SECRET_ACCESS_KEY }}
+
 concurrency:
   # Completion cleanups must not replace a pending push warmup.
   group: cache-maintenance-${{ github.event_name == 'workflow_run' && 'prune' || 'baseline' }}
@@ -134,6 +140,13 @@ jobs:
           save-only: 'true'
           setup-outcome: ${{ steps.setup.outcome }}
           work-outcome: ${{ steps.compile.outcome }}
+      - name: Keep the baseline in R2, which GitHub's eviction cannot reach
+        if: ${{ steps.compile.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: bash .github/scripts/r2-cache.sh put '${{ steps.setup.outputs.r2-name }}'
       # Selected checks' policy job restores this tarball from main.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: actionlint-cache
