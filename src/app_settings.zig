@@ -86,6 +86,7 @@ pub const ConnectionsSnapshot = connections_cache.Snapshot;
 
 const settings_page = @import("settings_page.zig");
 const settings_requests = @import("settings_requests.zig");
+const settings_read = @import("settings_read.zig");
 const connections_cache = @import("connections_cache.zig");
 const ConnectionCheck = @import("model_refresh_state.zig").Check;
 const Note = connections_panel.Note;
@@ -109,8 +110,8 @@ requests: settings_requests.Requests = .{},
 connection_toolbar: Panel = .{},
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
-values: preferences.Values = .{},
-read_failed: bool = false,
+/// The preferences last read from the backend.
+stored: settings_read.Stored = .{},
 panel: Panel = .{},
 model_choice: ModelChoice = .{},
 fields: [row_count]Panel.Field = undefined,
@@ -229,45 +230,45 @@ pub fn refresh(self: *Self) !void {
 
 fn readValues(self: *Self) void {
     const backend = self.backend orelse {
-        self.read_failed = true;
+        self.stored.failed = true;
         self.failures.set(.model, " · settings unavailable");
         return;
     };
-    const was_failed = self.read_failed;
-    self.values = backend.read(backend.context) catch {
-        self.read_failed = true;
+    const was_failed = self.stored.failed;
+    self.stored.values = backend.read(backend.context) catch {
+        self.stored.failed = true;
         self.failures.set(.model, " · couldn't read settings");
         return;
     };
-    self.read_failed = false;
+    self.stored.failed = false;
     if (was_failed) self.failures.set(.model, null);
 }
 
 fn provider(self: *const Self) ?connection.Name {
-    return connection.Name.parse(if (self.values.provider.len == 0) defaults.provider else self.values.provider.slice());
+    return connection.Name.parse(if (self.stored.values.provider.len == 0) defaults.provider else self.stored.values.provider.slice());
 }
 
 fn model(self: *const Self) []const u8 {
-    return if (self.values.model.len == 0) defaults.recommended_model else self.values.model.slice();
+    return if (self.stored.values.model.len == 0) defaults.recommended_model else self.stored.values.model.slice();
 }
 
 fn choiceEffort(self: *const Self) ?catalog.ReasoningEffort {
-    return self.values.reasoning_effort;
+    return self.stored.values.reasoning_effort;
 }
 
 fn permissionMode(self: *const Self) protocol.PermissionMode {
-    return self.values.permission_mode orelse std.meta.stringToEnum(protocol.PermissionMode, defaults.permission_mode).?;
+    return self.stored.values.permission_mode orelse std.meta.stringToEnum(protocol.PermissionMode, defaults.permission_mode).?;
 }
 
 fn value(self: *const Self, row: Row) []const u8 {
     if (row == .keys or row == .memory or row == .connections) return "";
     if (row == .version) return self.version;
-    if (self.read_failed) return "unavailable";
+    if (self.stored.failed) return "unavailable";
     return switch (row) {
         .model => self.model(),
         .effort => setting_words.effort(self.choiceEffort()),
         .permissions => setting_words.permission(self.permissionMode()),
-        .notifications => if (self.values.notifications) "on" else "off",
+        .notifications => if (self.stored.values.notifications) "on" else "off",
         .sign_in => if (self.provider()) |saved| provider_route.signInOf(saved) orelse "unavailable" else "unavailable",
         .version, .memory, .keys, .connections => unreachable,
     };
@@ -371,7 +372,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         .memory, .keys, .connections => unreachable,
         .model, .effort, .permissions, .notifications => {
             try self.refresh();
-            if (self.read_failed) {
+            if (self.stored.failed) {
                 self.failures.set(row, " · couldn't read settings");
                 return;
             }
@@ -403,7 +404,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
             self.panel.openChoice(self.effort_choices[0..self.effort_count], current);
         },
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
-        .notifications => try self.save(ctx, row, .{ .notifications = !self.values.notifications }),
+        .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
         .sign_in, .version, .memory, .keys, .connections => {},
     }
     ctx.redraw = true;
@@ -536,7 +537,7 @@ fn poll(self: *Self) !void {
     }
     if (!self.startupModelOpen() or (row == .model and state == .saved)) self.cancelEdit();
     self.readValues();
-    self.failures.set(row, if (state == .failed) " · couldn't save" else if (self.read_failed) " · couldn't read settings" else null);
+    self.failures.set(row, if (state == .failed) " · couldn't save" else if (self.stored.failed) " · couldn't read settings" else null);
     self.requests.saving = null;
 }
 
@@ -1075,11 +1076,11 @@ test "App settings choices submit typed edits and show saved values after the ba
     page.panel.cursor.point(1);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(chosen_effort, fixture.last_edit.?.reasoning_effort.set);
-    try std.testing.expectEqual(@as(?catalog.ReasoningEffort, null), page.values.reasoning_effort);
+    try std.testing.expectEqual(@as(?catalog.ReasoningEffort, null), page.stored.values.reasoning_effort);
     fixture.values.reasoning_effort = chosen_effort;
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqual(chosen_effort, page.values.reasoning_effort.?);
+    try std.testing.expectEqual(chosen_effort, page.stored.values.reasoning_effort.?);
     try press(&page, &ctx, vaxis.Key.enter);
     page.panel.cursor.point(0);
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1093,11 +1094,11 @@ test "App settings choices submit typed edits and show saved values after the ba
     page.select(.notifications);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(?bool, false), fixture.last_edit.?.notifications);
-    try std.testing.expect(page.values.notifications);
+    try std.testing.expect(page.stored.values.notifications);
     fixture.values.notifications = false;
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(!page.values.notifications);
+    try std.testing.expect(!page.stored.values.notifications);
 
     page.select(.sign_in);
     fixture.last_edit = null;
@@ -1120,7 +1121,7 @@ test "App settings failures stay on the field and can recover" {
     fixture.fail_save = true;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(.notifications).?);
-    try std.testing.expect(page.values.notifications);
+    try std.testing.expect(page.stored.values.notifications);
     fixture.fail_save = false;
     try press(&page, &ctx, vaxis.Key.enter);
     fixture.values.notifications = false;
@@ -1128,7 +1129,7 @@ test "App settings failures stay on the field and can recover" {
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(page.failures.get(.notifications) != null);
     try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(.notifications).?);
-    try std.testing.expect(!page.values.notifications);
+    try std.testing.expect(!page.stored.values.notifications);
     try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
     page.bind();
     try std.testing.expectEqualStrings(" · couldn't save", page.fields[@backingInt(Row.notifications)].tail.?);
@@ -1141,10 +1142,10 @@ test "App settings failures stay on the field and can recover" {
     try std.testing.expectEqual(@as(?[]const u8, null), page.failures.get(.notifications));
     fixture.fail_read = true;
     try page.refresh();
-    try std.testing.expect(page.read_failed);
+    try std.testing.expect(page.stored.failed);
     fixture.fail_read = false;
     try page.refresh();
-    try std.testing.expect(!page.read_failed);
+    try std.testing.expect(!page.stored.failed);
 }
 
 test "App settings completion uses the backend outcome and reports read failures on the edited row" {
@@ -1163,8 +1164,8 @@ test "App settings completion uses the backend outcome and reports read failures
             fixture.fail_read = fail_read;
             try page.widget().handleEvent(&ctx, .tick);
             try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
-            try std.testing.expectEqual(fail_read, page.read_failed);
-            try std.testing.expect(page.values.notifications);
+            try std.testing.expectEqual(fail_read, page.stored.failed);
+            try std.testing.expect(page.stored.values.notifications);
             const failure: ?[]const u8 = if (state == .failed) " · couldn't save" else if (fail_read) " · couldn't read settings" else null;
             if (failure) |text| {
                 try std.testing.expectEqualStrings(text, page.failures.get(.notifications).?);
@@ -1363,7 +1364,7 @@ test "App settings refresh invalidates choices tied to the old saved snapshot" {
     fixture.fail_read = true;
     try page.refresh();
     try std.testing.expect(!page.hasChoice());
-    try std.testing.expect(page.read_failed);
+    try std.testing.expect(page.stored.failed);
     try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
 }
 

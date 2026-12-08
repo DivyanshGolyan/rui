@@ -43,6 +43,7 @@ const per_client = .{
     .{ "SessionScreen.zig", @import("SessionScreen.zig") },
     .{ "SessionSubmission.zig", @import("SessionSubmission.zig") },
     .{ "session_read_job.zig", @import("session_read_job.zig") },
+    .{ "settings_read.zig", @import("settings_read.zig") },
     .{ "settings_requests.zig", @import("settings_requests.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
 };
