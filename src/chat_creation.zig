@@ -139,15 +139,15 @@ test "a draft's settings and footer show one effort once creation can go ahead" 
     const codex = Connection.parse("codex").?;
     const claude = Connection.parse("claude").?;
     const efforts = "@cf/deepseek-ai/deepseek-v4-flash-0731";
-    const Shown = union(enum) { none, effort: session_line.ReasoningEffort, start };
-    const Case = struct { model: []const u8, effort: ?session_line.ReasoningEffort, saved: ?session_line.ReasoningEffort, served: Connection, pending: bool, shown: Shown };
+    const Case = struct { model: []const u8, effort: ?session_line.ReasoningEffort, saved: ?session_line.ReasoningEffort, served: Connection, pending: bool, shown: ?session_line.ReasoningEffort };
     const cases = [_]Case{
-        .{ .model = "", .effort = .high, .saved = null, .served = codex, .pending = false, .shown = .none },
-        .{ .model = "", .effort = .medium, .saved = null, .served = codex, .pending = true, .shown = .{ .effort = .medium } },
-        .{ .model = efforts, .effort = .high, .saved = .low, .served = codex, .pending = false, .shown = .{ .effort = .high } },
-        .{ .model = efforts, .effort = null, .saved = .low, .served = codex, .pending = false, .shown = .{ .effort = .low } },
-        .{ .model = efforts, .effort = null, .saved = null, .served = codex, .pending = false, .shown = .start },
-        .{ .model = efforts, .effort = .high, .saved = .low, .served = claude, .pending = false, .shown = .none },
+        .{ .model = "", .effort = .high, .saved = null, .served = codex, .pending = false, .shown = null },
+        .{ .model = "", .effort = .medium, .saved = null, .served = codex, .pending = true, .shown = .medium },
+        .{ .model = efforts, .effort = .high, .saved = .low, .served = codex, .pending = false, .shown = .high },
+        .{ .model = efforts, .effort = null, .saved = .low, .served = codex, .pending = false, .shown = .low },
+        .{ .model = efforts, .effort = null, .saved = null, .served = codex, .pending = false, .shown = null },
+        .{ .model = "@cf/aisingapore/gemma-sea-lion-v4-27b-it", .effort = null, .saved = .low, .served = codex, .pending = false, .shown = null },
+        .{ .model = efforts, .effort = .high, .saved = .low, .served = claude, .pending = false, .shown = null },
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});
@@ -155,16 +155,11 @@ test "a draft's settings and footer show one effort once creation can go ahead" 
         try draft.route.model.set(case.model);
         const served: NameSet = .of(&.{case.served});
         const settings = draft.settings(&served, served, case.pending);
-        switch (case.shown) {
-            .none => try std.testing.expectEqual(@as(?session_line.ReasoningEffort, null), settings.effort),
-            .effort => |effort| try std.testing.expectEqual(@as(?session_line.ReasoningEffort, effort), settings.effort),
-            .start => try std.testing.expectEqual(model_capability.startEffort(model_catalog.shipped, null, efforts), settings.effort),
-        }
+        try std.testing.expectEqual(case.shown, settings.effort);
         try std.testing.expectEqual(settings.effort, draft.footer(&served, case.pending).effort);
         try std.testing.expectEqualStrings(case.model, settings.model);
         try std.testing.expect(settings.connection.eql(codex) and settings.served.contains(case.served));
     }
-    try std.testing.expect(model_capability.startEffort(model_catalog.shipped, null, efforts) != null);
 }
 
 test "a draft's choices refuse an unserved connection, clear what a new pick outdates, and need a model before effort" {
