@@ -82,7 +82,7 @@ pub fn presentation(opening: bool, waiting: bool, held: ?Held) Presentation {
         result.recovery_notice = if (shown.action) |action| switch (action) {
             .retry => keymap.retry_hint,
             .discard => keyWords(.discard),
-            .status => "alt+d details",
+            .status => "details",
         } else "";
         if (original.failure) |failure| std.debug.assert(std.mem.endsWith(u8, failure.say.words, keyWords(failure.key)));
         result.details = original.state != .submitting;

@@ -273,7 +273,8 @@ test "Full Conversation refuses an accepted assistant message without its entry"
                 try answerTestTurn(&storage, &tmp, session.slice(), "assistant-entry", &answer);
                 if (fault) {
                     try store_testing.exec(&storage, "DELETE FROM conversation_entry WHERE entry_kind=3", .{});
-                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                    try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                    try std.testing.expect(!storage.isFenced());
                 } else std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
             }
         }
@@ -294,7 +295,8 @@ test "Full history refuses content whose bytes no longer match their digest" {
                 try submitTestMessage(&storage, &tmp, "digest-message", "digest-message", session.slice(), &text);
                 if (fault) {
                     try store_testing.zeroContent(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key='digest-message'");
-                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                    try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                    try std.testing.expect(!storage.isFenced());
                 } else std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
             }
         }

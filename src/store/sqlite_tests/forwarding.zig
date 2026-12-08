@@ -247,7 +247,7 @@ test "K4 forwarded approval hydration steps exclude prior forward history" {
     try std.testing.expect(large <= small + 100);
 }
 
-test "K4 malformed delivered approval forwards fence page cursor and direct hydration" {
+test "K4 malformed delivered approval forwards damage their Session on page cursor and direct hydration" {
     for (0..3) |route| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -275,7 +275,7 @@ test "K4 malformed delivered approval forwards fence page cursor and direct hydr
             1 => if (store_core.activityPageForTesting(&storage, .{ .session = parent, .position = position, .ordinal = 0 })) |_| {} else |err| err,
             else => if (storage.openActivityContent(&.{ .session = parent, .position = position, .ordinal = 0 })) |_| {} else |err| err,
         };
-        try std.testing.expectError(error.CorruptStore, result);
-        try std.testing.expect(storage.isFenced());
+        try std.testing.expectError(error.SessionDamaged, result);
+        try std.testing.expect(!storage.isFenced());
     }
 }

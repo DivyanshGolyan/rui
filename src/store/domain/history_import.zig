@@ -46,9 +46,17 @@ pub const Step = struct {
         return std.mem.eql(u8, command_key, own.key(&buffer));
     }
 
-    /// Count this item as landed, with the reasoning parts the Host dropped from it.
-    pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, dropped_reasoning: u64) void {
-        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + 1, .dropped_reasoning = dropped_reasoning });
+    /// What an item adds to its import's counts as it lands.
+    pub const Counts = struct {
+        /// Reasoning parts the Host dropped from an assistant item (another model's reasoning).
+        dropped_reasoning: u64 = 0,
+        /// Calls whose source stopped before they returned.
+        lost_calls: u64 = 0,
+    };
+
+    /// Count this item as landed, with what it adds to the import's counts.
+    pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, counts: Counts) void {
+        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + 1, .dropped_reasoning = counts.dropped_reasoning, .lost_calls = counts.lost_calls });
     }
 
     /// Mark `turn_id`, a Turn this import's item opened in `session`, as imported.
@@ -65,8 +73,8 @@ const next_item = rsql.Read(.{
 });
 
 const advance = rsql.Write(.{
-    .sql = "UPDATE session SET import_next_ordinal=?4,import_dropped_reasoning=import_dropped_reasoning+?5 WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
-    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, next: u64, dropped_reasoning: u64 },
+    .sql = "UPDATE session SET import_next_ordinal=?4,import_dropped_reasoning=import_dropped_reasoning+?5,import_lost_calls=import_lost_calls+?6 WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
+    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, next: u64, dropped_reasoning: u64, lost_calls: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 

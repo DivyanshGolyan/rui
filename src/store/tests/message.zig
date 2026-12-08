@@ -680,12 +680,12 @@ test "ADM-32 accepted Message observation leaves manifest certification to the p
             defer reader.deinit();
             while (true) {
                 const progress = storage.readPublicParts(&reader) catch |err| {
-                    try std.testing.expectEqual(error.CorruptStore, err);
+                    try std.testing.expectEqual(error.SessionDamaged, err);
                     break;
                 };
                 try std.testing.expect(progress == .pending);
             }
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -757,10 +757,10 @@ test "message observation validates accepted admission references independently"
                     )}),
                 }
                 try std.testing.expectError(
-                    error.CorruptStore,
+                    error.SessionDamaged,
                     store_testing.observeCommandForTesting(&storage, "reference-primary-message"),
                 );
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);
@@ -802,10 +802,10 @@ test "message observation rejects an answer attached to processing durable facts
                 "SELECT m.content_id FROM admission m WHERE m.command_key='corrupt-observation-message')", .{});
 
             try std.testing.expectError(
-                error.CorruptStore,
+                error.SessionDamaged,
                 store_testing.observeCommandForTesting(&storage, "corrupt-observation-message"),
             );
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -921,7 +921,7 @@ test "INS-12 every public reader projects parts with their owner" {
         }
 
         /// A database team may delete a message's content or one of its parts (#2371): opening it answers
-        /// not found and the Store stays open; a private part still fences.
+        /// not found and the Store stays open; a private part answers SessionDamaged and the Store stays open.
         fn deleted(case: *store_testing.Case, target: enum { part, message, private_part }) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -954,7 +954,8 @@ test "INS-12 every public reader projects parts with their owner" {
                 },
                 .private_part => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{first});
-                    try std.testing.expectError(error.CorruptStore, storage.openPublicPart(session.slice(), owner, 0, 0));
+                    try std.testing.expectError(error.SessionDamaged, storage.openPublicPart(session.slice(), owner, 0, 0));
+                    try std.testing.expect(!storage.isFenced());
                 },
             }
         }
@@ -1213,8 +1214,8 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expect(observed_refusal.kind == .message and observed_refusal.kind.message == null);
             try std.testing.expect(!storage.isFenced());
 
-            try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, .{ .session = action_session }));
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, .{ .session = action_session }));
+            try std.testing.expect(!storage.isFenced());
         }
 
         fn ownerless(case: *store_testing.Case, source: enum { assistant, rejection }) !void {
@@ -1264,8 +1265,8 @@ test "INS-12 every public reader projects parts with their owner" {
                 .rejection => try store_testing.exec(&storage, "UPDATE model_tool_call SET rejection_content_id=?1 WHERE operation_id=?2 AND call_ordinal=0", .{ content, binding.operation_id }),
             }
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

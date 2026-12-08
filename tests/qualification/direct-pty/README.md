@@ -30,8 +30,8 @@ Output directories must be fresh. `--row NAME` is repeatable.
 The default inventory covers editing, graphemes, unbound modifiers, Kitty keys,
 double ESC, marked paste, explicit fragmentation, bare ESC expiry, incomplete
 input, rejection, resize, and raw Ctrl-R recovery. Seeded-history rows cover
-PgUp/PgDn, Shift-PgUp, CSI/SS3 Up, three End forms, Esc and Ctrl-G return,
-alternate-scroll wheel Up/Down encodings, and chat info (Alt-I opens its fields and footer; Esc returns to the feed).
+PgUp/PgDn, Shift-PgUp, CSI/SS3 Up, three End forms, Esc return,
+alternate-scroll wheel Up/Down encodings, and chat info (clicking the footer opens its fields and footer; Esc returns to the feed).
 Unsolicited SGR/X10
 wheel and split-X10 reports must leave submitted text unchanged.
 The bare ESC expiry row first sends a real `TD4 saved conversation` Message
@@ -47,7 +47,7 @@ Provider requests must be exactly the seed Message followed by `abZ`. Esc-with-t
 it does not discard the draft or stay in the chat with a notice.
 Navigation moves the continuous-feed anchor without switching documents; its
 reserved chip row never changes feed height. Checks cover exact seeded-history
-ranges after entry, intermediate Down/PgDn steps and End/Esc/Ctrl-G return,
+ranges after entry, intermediate Down/PgDn steps and End/Esc return,
 distinguishing one-line movement from page movement. At 80×24, the feed shows
 18 numbered lines away from end, or 17 plus the answer’s last line at end.
 It observes a later printable composer marker before checking each range, then

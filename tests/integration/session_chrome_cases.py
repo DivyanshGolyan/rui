@@ -668,7 +668,7 @@ def info_natural_height_case():
                          "Copy last answer" not in screen and "FEED-24" in screen and "kept draft" in screen)
             chrome.leave(master, caller)
         assert len(chrome.endpoint.requests) == 1, chrome.endpoint.requests
-    print("session chrome: natural-height info leaves saved feed above; Model grows/shrinks by its rows; model/effort clicks keep feed and draft; the footer and Alt-I share one transition", flush=True)
+    print("session chrome: natural-height info leaves saved feed above; Model grows/shrinks by its rows; model/effort clicks keep feed and draft; the footer and its click share one transition", flush=True)
 
 
 def approval_glyph_domain():

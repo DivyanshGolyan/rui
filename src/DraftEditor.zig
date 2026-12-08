@@ -51,9 +51,9 @@ pub fn cursor(self: *const Editor) usize {
     return self.area.byteOffsetToCursor();
 }
 
-/// Whether the caret is on the draft's first line, where a plain up arrow has no line above to move to.
+/// Whether the caret is on the draft's first drawn row, where a plain up arrow has no row above to move to.
 pub fn onFirstLine(self: *const Editor) bool {
-    return std.mem.lastIndexOfScalar(u8, self.text()[0..self.cursor()], '\n') == null;
+    return self.area.onFirstRow();
 }
 
 pub fn setCursor(self: *Editor, at: usize) void {
@@ -265,10 +265,9 @@ fn pressKey(self: *Editor, press: keymap.Press) KeyOutcome {
 
 fn edit(self: *Editor, key_name: Key) ?KeyOutcome {
     const bytes = self.text();
-    const at = self.cursor();
     return switch (key_name) {
-        .up => if (self.onFirstLine()) null else self.act(.up),
-        .down => if (std.mem.indexOfScalarPos(u8, bytes, at, '\n') == null) null else self.act(.down),
+        .up => self.vertical(.up),
+        .down => self.vertical(.down),
         .home => if (bytes.len == 0) null else self.act(.line_start),
         .end => if (bytes.len == 0) null else self.act(.line_end),
         .ctrl_d => if (bytes.len == 0) null else self.act(.delete_next),
@@ -276,13 +275,29 @@ fn edit(self: *Editor, key_name: Key) ?KeyOutcome {
         .right => self.act(.right),
         .alt_left => self.act(.word_left),
         .alt_right => self.act(.word_right),
-        .escape, .ctrl_c, .ctrl_g, .ctrl_n, .ctrl_o, .ctrl_p, .ctrl_r, .ctrl_s, .ctrl_x, .alt_a, .alt_question, .alt_up, .alt_down, .tab, .shift_tab, .shift_up, .shift_down, .page_up, .page_down, .ctrl_end => null,
+        .escape, .ctrl_c, .ctrl_n, .ctrl_o, .ctrl_p, .ctrl_r, .ctrl_s, .ctrl_x, .alt_up, .alt_down, .tab, .shift_tab, .shift_up, .shift_down, .page_up, .page_down, .ctrl_end => null,
     };
 }
 
 fn act(self: *Editor, action: TextArea.Action) KeyOutcome {
     if (self.rejected != null) return .none;
     return self.settle(self.area.apply(action), false);
+}
+
+/// Up and Down move by the drawn rows; null hands the key to the screen only
+/// when the TextArea has no neighbouring row to move to.
+fn vertical(self: *Editor, action: TextArea.Action) ?KeyOutcome {
+    if (self.rejected == null) {
+        const result = self.area.apply(action);
+        if (!result.handled) return null;
+        return self.settle(result, false);
+    }
+    // A held refusal keeps the caret where it is, as act() does; only the
+    // screen's share of the key depends on whether a row exists to move to.
+    const at = self.cursor();
+    const result = self.area.apply(action);
+    self.area.cursor = at;
+    return if (result.handled) .none else null;
 }
 
 fn insert(self: *Editor, bytes: []const u8, multiline: bool) KeyOutcome {
@@ -552,8 +567,7 @@ test "modified kitty text cannot become an ordinary permission choice" {
             var stream: Typing = .{};
             var event: KeyOutcome = .none;
             event = stream.send(&editor, input);
-            const expected: KeyOutcome = if (modifier == 3) .{ .action = .alt_a } else .{ .refused = .unbound };
-            try std.testing.expectEqual(expected, event);
+            try std.testing.expectEqual(KeyOutcome{ .refused = .unbound }, event);
             try std.testing.expectEqual(@as(usize, 0), editor.text().len);
             try std.testing.expectEqual(KeyOutcome.submit, stream.send(&editor, "\r"));
         }
@@ -879,7 +893,7 @@ test "unknown CSI retains following text and malformed UTF-8 still rejects" {
         try std.testing.expectEqualStrings("a", editor.text());
     }
     editor = .init(&storage);
-    try std.testing.expectEqual(KeyOutcome{ .action = .alt_a }, stream.send(&editor, "\x1ba"));
+    try std.testing.expectEqual(KeyOutcome{ .refused = .unbound }, stream.send(&editor, "\x1ba"));
     try std.testing.expectEqual(@as(usize, 0), editor.text().len);
 }
 
@@ -921,6 +935,18 @@ test "the caret is on the first line until a newline precedes it" {
     try std.testing.expect(!editor.onFirstLine());
 }
 
+test "a wrapped first line's second row is not the first line, so Up stays in the draft" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .initText(&storage, "abcdef", 6);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vaxis.vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 4, .height = 10 }, .cell_size = .{} };
+    _ = try editor.draw(ctx, .{}, .unicode);
+    try std.testing.expect(!editor.onFirstLine());
+    editor.setCursor(2);
+    try std.testing.expect(editor.onFirstLine());
+}
+
 test "arrows beyond the draft's lines are the screen's keys, not caret moves" {
     var storage: [80]u8 = undefined;
     var editor: Editor = .init(&storage);
@@ -946,6 +972,88 @@ test "arrows beyond the draft's lines are the screen's keys, not caret moves" {
     try std.testing.expectEqual(KeyOutcome{ .action = .page_down }, event);
     try std.testing.expectEqual(KeyOutcome.submit, stream.send(&editor, "\r"));
     try std.testing.expectEqualStrings("one\ntwo", editor.text());
+}
+
+test "Up and Down step one drawn row of a soft wrap, and the screen gets Up only from the first row" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .initText(&storage, "abcdefghij", 10);
+    var stream: Typing = .{};
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vaxis.vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 4, .height = 10 }, .cell_size = .{} };
+    // Width 4 wraps the one line into rows "abcd", "efgh" and "ij".
+    try std.testing.expectEqual(@as(usize, 3), (try editor.draw(ctx, .{}, .unicode)).shown.total);
+    try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x1b[A"));
+    try std.testing.expectEqual(@as(usize, 6), editor.cursor());
+    try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x1b[A"));
+    try std.testing.expectEqual(@as(usize, 2), editor.cursor());
+    try std.testing.expectEqual(KeyOutcome{ .action = .up }, stream.send(&editor, "\x1b[A"));
+    try std.testing.expectEqual(@as(usize, 2), editor.cursor());
+    try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x1b[B"));
+    try std.testing.expectEqual(@as(usize, 6), editor.cursor());
+    try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x1b[B"));
+    try std.testing.expectEqual(@as(usize, 10), editor.cursor());
+    try std.testing.expectEqual(KeyOutcome{ .action = .down }, stream.send(&editor, "\x1b[B"));
+    try std.testing.expectEqualStrings("abcdefghij", editor.text());
+}
+
+test "Ctrl-A and Ctrl-E go to the start and end of the drawn row, not the line" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .initText(&storage, "abcdefghij", 6);
+    var stream: Typing = .{};
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vaxis.vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 4, .height = 10 }, .cell_size = .{} };
+    _ = try editor.draw(ctx, .{}, .unicode);
+    // The middle row is "efgh"; its last character is where a caret stops, since the next byte starts the row below.
+    try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x01"));
+    try std.testing.expectEqual(@as(usize, 4), editor.cursor());
+    try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x05"));
+    try std.testing.expectEqual(@as(usize, 7), editor.cursor());
+    try std.testing.expectEqualStrings("abcdefghij", editor.text());
+}
+
+test "Ctrl-U erases from the start of the drawn row to the caret and no further" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .initText(&storage, "abcdefghij", 6);
+    var stream: Typing = .{};
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vaxis.vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 4, .height = 10 }, .cell_size = .{} };
+    _ = try editor.draw(ctx, .{}, .unicode);
+    try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, "\x15"));
+    try std.testing.expectEqualStrings("abcdghij", editor.text());
+    try std.testing.expectEqual(@as(usize, 4), editor.cursor());
+}
+
+test "a one-line draft hands Up and Down to the screen even when drawn" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .initText(&storage, "abc", 2);
+    var stream: Typing = .{};
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vaxis.vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 4, .height = 10 }, .cell_size = .{} };
+    try std.testing.expectEqual(@as(usize, 1), (try editor.draw(ctx, .{}, .unicode)).shown.total);
+    try std.testing.expectEqual(KeyOutcome{ .action = .up }, stream.send(&editor, "\x1b[A"));
+    try std.testing.expectEqual(KeyOutcome{ .action = .down }, stream.send(&editor, "\x1b[B"));
+    try std.testing.expectEqual(@as(usize, 2), editor.cursor());
+}
+
+test "a held refusal keeps the caret on Up and Down, and the screen gets the key only with no row to move to" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .initText(&storage, "", 0);
+    var stream: Typing = .{};
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vaxis.vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 4, .height = 10 }, .cell_size = .{} };
+    editor.restore("abcdefghij", 10, .overflow);
+    _ = try editor.draw(ctx, .{}, .unicode);
+    try std.testing.expectEqual(KeyOutcome.none, stream.send(&editor, "\x1b[A"));
+    try std.testing.expectEqual(@as(usize, 10), editor.cursor());
+    editor.restore("abc", 2, .overflow);
+    _ = try editor.draw(ctx, .{}, .unicode);
+    try std.testing.expectEqual(KeyOutcome{ .action = .up }, stream.send(&editor, "\x1b[A"));
+    try std.testing.expectEqual(@as(usize, 2), editor.cursor());
 }
 
 test "Ctrl-D exits only on an empty draft and otherwise deletes forward" {
@@ -990,7 +1098,7 @@ test "Ctrl-B and Ctrl-F move the caret a character, as readline does" {
 test "a key no table binds neither edits nor rejects the line" {
     const nothing = comptime keymap.Keymap(void){ .meanings = .initFill(null) };
     var storage: [16]u8 = undefined;
-    for ([_][]const u8{ "\x1ba", "\x1b[97;3u", "\x1b[27;3;97~", "\x18", "\x1b[120;5u", "\x12", "\x1b[27;5;114~", "\x07", "\x1b[27u", "\x1b[5~", "\x1b[A", "\x1b[1;5F" }) |key_bytes| {
+    for ([_][]const u8{ "\x18", "\x1b[120;5u", "\x12", "\x1b[27;5;114~", "\x1b[27u", "\x1b[5~", "\x1b[A", "\x1b[1;5F" }) |key_bytes| {
         var editor: Editor = .init(&storage);
         var stream: Typing = .{};
         _ = stream.send(&editor, "ok");

@@ -91,6 +91,21 @@ export const SETTINGS_KINDS = {
 										}
 									}
 								},
+								"oauthClient": {
+									"fields": {
+										"secret": {
+											"kind": "secret",
+											"fields": {
+												"env": {
+													"kind": "bytes"
+												},
+												"file": {
+													"kind": "bytes"
+												}
+											}
+										}
+									}
+								},
 								"stdio": {
 									"fields": {
 										"cwd": {

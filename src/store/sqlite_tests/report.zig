@@ -14,7 +14,6 @@ const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const ActionExecutionInput = action_domain.ActionExecutionInput;
-const PermissionDecisionReply = command_domain.PermissionDecisionReply;
 const TestingAnswerPart = store_testing.TestingAnswerPart;
 const answerTestTurn = store_testing.answerTestTurn;
 const canonicalCwd = store_testing.canonicalCwd;
@@ -95,7 +94,7 @@ test "Current selects active then queued work and bounds recent Message identiti
     }
 }
 
-test "contradictory work inputs fence the Store" {
+test "contradictory work inputs damage their Session and leave the Store unfenced" {
     for ([_][:0]const u8{
         "UPDATE model_operation SET resolution_code='provider_http_500',retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1",
         "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,resolution_code) " ++
@@ -115,12 +114,12 @@ test "contradictory work inputs fence the Store" {
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
         var request: protocol.ActivityPage = .{};
         try request.session.set(session.slice());
-        try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
-        try std.testing.expect(storage.isFenced());
+        try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+        try std.testing.expect(!storage.isFenced());
     }
 }
 
-test "canonical report and Action read failures fence later commands" {
+test "canonical report and Action read failures damage their Session, and a dispatch read fences later commands" {
     var report_tmp = std.testing.tmpDir(.{});
     defer report_tmp.cleanup();
     var report_store: Store = undefined;
@@ -133,17 +132,17 @@ test "canonical report and Action read failures fence later commands" {
     var report_root: [protocol.max_store_bytes]u8 = undefined;
     const report_root_length = try report_tmp.dir.realPath(std.testing.io, &report_root);
     var report_used = std.atomic.Value(u64).init(0);
-    try std.testing.expectError(error.CorruptStore, tests.testingCaptureSessionReport(&report_store, allocated_session_0.slice(), .{
+    try std.testing.expectError(error.SessionDamaged, tests.testingCaptureSessionReport(&report_store, allocated_session_0.slice(), .{
         .scratch_path = report_root[0..report_root_length],
         .scratch_budget = .{ .used = &report_used, .limit = 1024 * 1024 },
         .request_number = 1,
         .execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 },
     }));
-    try std.testing.expect(report_store.isFenced());
+    try std.testing.expect(!report_store.isFenced());
     var blocked_denial: protocol.PermissionDecisionCommand = .{ .action_id = 1 };
     try blocked_denial.key.set("blocked-after-report-failure");
     try blocked_denial.session.set(allocated_session_0.slice());
-    try std.testing.expectEqual(PermissionDecisionReply.infrastructure_failure, report_store.decidePermission(&blocked_denial, .{}));
+    try std.testing.expect(report_store.decidePermission(&blocked_denial, .{}) == .rejected);
 
     var action_tmp = std.testing.tmpDir(.{});
     defer action_tmp.cleanup();
@@ -160,9 +159,9 @@ test "canonical report and Action read failures fence later commands" {
     try std.testing.expectError(error.ContentNotFound, action_store.actionCallId(allocated_session_1.slice(), action_id));
     try std.testing.expect(!action_store.isFenced());
     try store_testing.sqlite_only.exec(&action_store, "UPDATE content SET private=1 WHERE content_id=(SELECT arguments_content_id FROM model_tool_call ORDER BY operation_id,call_ordinal LIMIT 1)", .{});
-    try std.testing.expectError(error.CorruptStore, action_store.actionCallId(allocated_session_1.slice(), action_id));
-    try std.testing.expect(action_store.isFenced());
-    try std.testing.expectError(error.StoreFenced, action_store.actionArguments(allocated_session_1.slice(), action_id));
+    try std.testing.expectError(error.SessionDamaged, action_store.actionCallId(allocated_session_1.slice(), action_id));
+    try std.testing.expect(!action_store.isFenced());
+    try std.testing.expectError(error.SessionDamaged, action_store.actionArguments(allocated_session_1.slice(), action_id));
 
     for ([_][:0]const u8{
         "UPDATE model_tool_call SET arguments_content_id=name_content_id",
@@ -197,9 +196,17 @@ test "canonical report and Action read failures fence later commands" {
                     break :blk storage.readActionExecutionInput(.bash, action.permit.binding, &input);
                 },
             };
-            try std.testing.expectError(error.CorruptStore, result);
-            try std.testing.expect(storage.isFenced());
-            try std.testing.expectError(error.StoreFenced, storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}));
+            switch (route) {
+                .report, .arguments => {
+                    try std.testing.expectError(error.SessionDamaged, result);
+                    try std.testing.expect(!storage.isFenced());
+                },
+                .execution => {
+                    try std.testing.expectError(error.CorruptStore, result);
+                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expectError(error.StoreFenced, storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}));
+                },
+            }
         }
     }
 }
@@ -351,7 +358,7 @@ test "Current pending count skips excluded Message history by indexed cutoff" {
     try std.testing.expect(costs[1] <= costs[0] + 8);
 }
 
-test "canonical observation failure fences later admission" {
+test "canonical observation failure damages its Session and leaves later admission unfenced" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -368,11 +375,13 @@ test "canonical observation failure fences later admission" {
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET instructions_content_id=9223372036854775807 WHERE session_ref=?1", .{created_session_0.slice()});
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-    try std.testing.expectError(error.CorruptStore, storage.inspectSessionForTesting(created_session_0.slice()));
+    try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(created_session_0.slice()));
+    try std.testing.expect(!storage.isFenced());
 
     var later = try completeConfiguration("later", "", workspace, "model-a");
-    try std.testing.expect(try storage.configure(&later, .{}) == .infrastructure_failure);
-    try std.testing.expectError(error.StoreFenced, store_testing.observeCommandForTesting(&storage, "later"));
+    try std.testing.expect(try storage.configure(&later, .{}) == .accepted);
+    try std.testing.expect(!storage.isFenced());
+    _ = try store_testing.observeCommandForTesting(&storage, "later");
 }
 
 test "a Current report's read faults keep the owning error and fence" {

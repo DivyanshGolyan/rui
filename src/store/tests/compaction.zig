@@ -720,7 +720,7 @@ test "compaction failed and unresolved candidates preserve the accepted base" {
     }.run);
 }
 
-test "compaction selected newest base corruption fences rather than using an older base" {
+test "compaction selected newest base damage never falls back to an older base" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]enum { payload, anchor, tail }{ .payload, .anchor, .tail }) |corruption| {
@@ -751,7 +751,8 @@ test "compaction selected newest base corruption fences rather than using an old
                 view.open(&storage, next);
                 defer view.close();
                 if (corruption != .payload) {
-                    try std.testing.expectError(error.CorruptStore, view.coverage());
+                    // Coverage is a history read, so damage answers SessionDamaged and leaves the Store open.
+                    try std.testing.expectError(error.SessionDamaged, view.coverage());
                 } else {
                     const anchor = (try view.coverage()).anchor.?;
                     const selected = (try nextTestingItem(&view, anchor - 1)).?;
@@ -762,7 +763,8 @@ test "compaction selected newest base corruption fences rather than using an old
                     var bytes: [4096]u8 = undefined;
                     try std.testing.expectError(error.CorruptStore, reader.read(0, &bytes));
                 }
-                try std.testing.expect(storage.isFenced());
+                // Only the content-bytes read fences the Store.
+                try std.testing.expectEqual(corruption == .payload, storage.isFenced());
             }
         }
     }.run);

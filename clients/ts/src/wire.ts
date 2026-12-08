@@ -1502,6 +1502,24 @@ export interface components {
                             /** @constant */
                             owner: true;
                         }) | null;
+                        oauthClient?: {
+                            /** @description The registered client id. */
+                            id?: string;
+                            secret?: ({
+                                env: string | {
+                                    hex: string;
+                                };
+                            } | {
+                                file: string | {
+                                    hex: string;
+                                };
+                            } | {
+                                value: string;
+                            } | {
+                                /** @constant */
+                                owner: true;
+                            }) | null;
+                        } | null;
                         stdio?: {
                             /** @description Executable name or path, passed directly to the operating system. */
                             command?: string;

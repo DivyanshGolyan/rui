@@ -1366,7 +1366,7 @@ def term_record(run, name):
 
 EXIT_KEY = "C-c"
 
-KEYS = {"M-?": b"\x1b?", "M-Left": b"\x1b[1;3D", "M-Right": b"\x1b[1;3C", "M-i": b"\x1bi", "M-d": b"\x1bd", "Enter": b"\r", "Esc": b"\x1b", "C-c": b"\x03", "C-g": b"\x07", "C-o": b"\x0f", "C-r": b"\x12", "C-s": b"\x13", "C-v": b"\x16", "C-x": b"\x18", "BSpace": b"\x7f",
+KEYS = {"M-Left": b"\x1b[1;3D", "M-Right": b"\x1b[1;3C", "Enter": b"\r", "Esc": b"\x1b", "C-c": b"\x03", "C-o": b"\x0f", "C-r": b"\x12", "C-u": b"\x15", "C-s": b"\x13", "C-v": b"\x16", "C-x": b"\x18", "BSpace": b"\x7f",
         "PgUp": b"\x1b[5~", "PgDn": b"\x1b[6~", "Up": b"\x1b[A", "Down": b"\x1b[B", "Right": b"\x1b[C", "Left": b"\x1b[D", "End": b"\x1b[F", "Home": b"\x1b[H",
         "Tab": b"\t", "S-Up": b"\x1b[1;2A", "S-Down": b"\x1b[1;2B", "S-PgUp": b"\x1b[5;2~",
         "SGRWheelUp": b"\x1b[<64;10;10M", "SGRWheelDown": b"\x1b[<65;10;10M"}
@@ -1686,7 +1686,7 @@ def cmd_gui(args):
                                                      "app": args.app, "script": str(script), "opened": args.open})
     print(f"attach script: {script}")
     print("Physical checklist (a human types these in that window; input.jsonl records the bytes):")
-    for item in ("type 'hello' then Enter", "PgUp, PgDn", "Ctrl-G", "mouse wheel up 3 notches, down 3 notches",
+    for item in ("type 'hello' then Enter", "PgUp, PgDn", "mouse wheel up 3 notches, down 3 notches",
                  "arrow Up x3, Down x3", "Esc", "on an Action prompt: 'a' Enter (or 'd' Enter)", "Ctrl-C"):
         print(f"  - {item}")
 
@@ -1695,7 +1695,6 @@ PHYSICAL_STEPS = [
     ("type", "Click once inside the Rui window, then TYPE exactly:  hello physical\n(do not press Enter yet)", "type", 60),
     ("enter", "Press  Enter  once.", "submit", 40),
     ("pgup", "Press  Page Up  twice  (laptop: fn + Up arrow).", "pgup", 40),
-    ("ctrl-g", "Press  Control-G  (back to the latest messages).", "ctrl_g", 30),
     ("wheel-up", "Over the Rui window, scroll the mouse wheel or trackpad UP a few notches.", "wheel_up", 40),
     ("wheel-down", "Scroll DOWN until you are back at the bottom (the input box is live).", "wheel_down", 40),
     ("arrows", "Press  Up arrow  three times, then  Down arrow  three times.", "arrows", 40),
@@ -1708,8 +1707,8 @@ PHYSICAL_STEPS = [
 ]
 TMUX_STEPS = [
     ("tmux-type", "In the NEW tmux window: click inside it, TYPE  hello tmux  and press  Enter.", "tmux_submit", 90),
-    ("tmux-wheel", "Over the tmux window, scroll the wheel UP a few notches, then press  Control-G.", "tmux_wheel", 60),
-    ("tmux-info", "Press  Alt-I  to open chat info.", "tmux_info", 40),
+    ("tmux-wheel", "Over the tmux window, scroll the wheel UP a few notches, then scroll DOWN until the input box is live.", "tmux_wheel", 60),
+    ("tmux-info", "Click the chat footer's right end to open chat info.", "tmux_info", 40),
     ("tmux-exit", "Press  Esc, then  Control-C.", "tmux_exit", 40),
 ]
 UP = (b"\x1b[A", b"\x1bOA")
@@ -1779,11 +1778,6 @@ class Grader:
         browsing = any(f["screen"].startswith("Browsing") for f in self.new_frames())
         count = data.count(b"\x1b[5~") + data.count(b"\x1b[5;2~")
         return count >= 2 and browsing, {"pgup_sequences": count, "browsing_frame": browsing, "bytes": data.hex()}
-
-    def ctrl_g(self):
-        _, data = self.received()
-        last = self.latest()
-        return b"\x07" in data and bool(self.live(last)), {"ctrl_g": b"\x07" in data, "live": bool(self.live(last))}
 
     def wheel_up(self):
         _, data = self.received()
@@ -1856,7 +1850,7 @@ class Grader:
         ups = sum(data.count(seq) for seq in UP)
         moved = any(f["screen"].startswith("Browsing") for f in self.new_frames())
         last = self.latest()
-        return ups >= 1 and moved and b"\x07" in data and bool(self.live(last)), {
+        return ups >= 1 and moved and bool(self.live(last)), {
             "arrow_up_sequences": ups, "scrolled": moved, "back_live": bool(self.live(last)), "bytes": data.hex()[:400]}
 
     def tmux_info(self):
@@ -1888,12 +1882,12 @@ def cmd_coach_view(args):
 
 
 REHEARSAL_INPUT = {
-    "type": [b"hello physical"], "enter": [b"\r"], "pgup": [b"\x1b[5~", b"\x1b[5~"], "ctrl-g": [b"\x07"],
+    "type": [b"hello physical"], "enter": [b"\r"], "pgup": [b"\x1b[5~", b"\x1b[5~"],
     "wheel-up": [b"\x1b[A"] * 3, "wheel-down": [b"\x1b[B"] * 3, "arrows": [b"\x1b[A"] * 3 + [b"\x1b[B"] * 3,
     "esc": [b"\x1b[5~", b"\x1b"], "consent": [b"consent check", b"\r"], "read": [b"\x1b[6~"] * 4,
     "allow": [b"a", b"\r"], "deny": [b"consent check", b"\r", b"WAIT:Run Bash"] + [b"\x1b[6~"] * 4 + [b"d", b"\r"],
-    "ctrl-c": [b"\x03"], "tmux-type": [b"hello tmux", b"\r"], "tmux-wheel": [b"\x1b[A"] * 3 + [b"\x07"],
-    "tmux-info": [b"\x1bi"], "tmux-exit": [b"\x1b", b"\x03"],
+    "ctrl-c": [b"\x03"], "tmux-type": [b"hello tmux", b"\r"], "tmux-wheel": [b"\x1b[A"] * 3 + [b"\x1b[B"] * 3,
+    "tmux-info": [], "tmux-exit": [b"\x1b", b"\x03"],
 }
 
 
@@ -2936,6 +2930,13 @@ class FrameTerminal:
             frame = self.frame
             if isinstance(step["at"], list):
                 col, row = step["at"]
+            elif step["at"] == "chat footer end":
+                # Same cell as human_cli_fixture.info_click: the rstripped footer width minus 3 (the closing corner is its last cell).
+                row = frame.lines - 1
+                ends = [x for x, cell in enumerate(frame.cells[row]) if cell.data.strip()]
+                if not ends:
+                    raise FrameFailure("chat footer end absent: the last row has no footer text")
+                col = ends[-1] + 1 - 3
             else:
                 found = None
                 for y, cells in enumerate(frame.cells):

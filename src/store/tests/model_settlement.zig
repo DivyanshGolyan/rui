@@ -114,12 +114,13 @@ test "terminal call-result import and read failures preserve canonical authority
             var position: u64 = 0;
             while (true) {
                 const entry = view.nextEntry(position) catch |err| {
-                    try std.testing.expectEqual(error.CorruptStore, err);
+                    // A history read answers damage with SessionDamaged, which does not fence the Store.
+                    try std.testing.expectEqual(error.SessionDamaged, err);
                     break;
                 } orelse return error.MissingCorruptionFailure;
                 position = entry.position;
             }
-            try std.testing.expect(read_store.isFenced());
+            try std.testing.expect(!read_store.isFenced());
         }
     }.run);
 }
@@ -731,8 +732,8 @@ test "model rejection diagnostic cannot masquerade as assistant content" {
                         break :blk {};
                     } else |err| err,
                 };
-                try std.testing.expectError(error.CorruptStore, result);
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectError(error.SessionDamaged, result);
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);

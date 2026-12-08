@@ -2032,13 +2032,19 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     const answered = (try replies.keep(storage.openImportedOperation(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 1 }, imported_tools, .{}))).opened;
     try meter.stop(.openImportedOperation);
     // Settling shares settleModelSuccess's body and budget.
-    try store_testing.settleImportedAnswerForTesting(&storage, &tmp, answered, "budget-import-answer", &.{.{ .encoded = "done", .decoded = "done" }}, .{
+    try shared_fixtures.settleImportedCallsForTesting(&storage, &tmp, answered, "budget-import-calls", &.{
+        .{ .item_id = "import-item", .name = "read_file", .encoded_call_id = "import-call", .decoded_call_id = "import-call", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    }, .{
         .session = imported.accepted.session.slice(),
         .step = .{ .import_id = step.import_id, .ordinal = 1 },
         .dropped_reasoning = 0,
     });
+    // The common path: the source's text result.
     meter.start();
-    _ = try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 2, .{}));
+    try std.testing.expect(try replies.keep(storage.resolveImportedCall(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 2 }, "import-call", .{ .succeeded = .{ .text = "notes" } }, .{})) == .resolved);
+    try meter.stop(.resolveImportedCall);
+    meter.start();
+    _ = try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 3, .{}));
     try meter.stop(.sealHistoryImport);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);

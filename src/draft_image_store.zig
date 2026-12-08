@@ -90,6 +90,13 @@ pub const Store = struct {
         return self.dir.readFileAlloc(io, &name, gpa, .unlimited);
     }
 
+    /// Whether the image with `digest` is already stored. Any stat failure reads as absent, so the caller rereads it.
+    pub fn has(self: Store, io: std.Io, digest: Digest) bool {
+        const name = fileName(digest);
+        _ = self.dir.statFile(io, &name, .{}) catch return false;
+        return true;
+    }
+
     /// Deletes every file in the owner directory that no live digest names.
     pub fn sweep(self: Store, io: std.Io, live: []const Digest) !void {
         var it = self.dir.iterate();

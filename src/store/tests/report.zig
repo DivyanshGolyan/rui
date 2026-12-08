@@ -202,7 +202,7 @@ test "the full report reads Conversation entries other than Messages whose conte
     }.run);
 }
 
-test "every Conversation entry kind reads deleted content as unavailable in the full report and fences on private content" {
+test "every Conversation entry kind reads deleted content as unavailable in the full report and answers SessionDamaged on private content without fencing" {
     try store_testing.forEachEngine(struct {
         const agents_md = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
         const Damage = enum { deleted, private };
@@ -264,8 +264,8 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
                 .private => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND entry_kind=?2) " ++
                         "AND content_id NOT IN (SELECT outcome_content_id FROM turn WHERE outcome_content_id IS NOT NULL)", .{ session.slice(), kind });
-                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
-                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                    try std.testing.expect(!storage.isFenced());
                 },
                 .deleted => {
                     try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND entry_kind=?2) " ++
@@ -310,7 +310,7 @@ test "every Conversation entry kind reads deleted content as unavailable in the 
     }.run);
 }
 
-test "deleted Session instructions and output schema read as unavailable in every report profile and private ones fence" {
+test "deleted Session instructions and output schema read as unavailable in every report profile and private ones answer SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
         const earlier = "first rules";
         const instructions = "second rules";
@@ -359,8 +359,8 @@ test "deleted Session instructions and output schema read as unavailable in ever
                 .private => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
                     if (shown) {
-                        try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile));
-                        try std.testing.expect(storage.isFenced());
+                        try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile));
+                        try std.testing.expect(!storage.isFenced());
                         return;
                     }
                     const after = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile);
@@ -396,7 +396,7 @@ test "deleted Session instructions and output schema read as unavailable in ever
     }.run);
 }
 
-test "a deleted Turn answer reads as unavailable in every report profile and a private one fences" {
+test "a deleted Turn answer reads as unavailable in every report profile and a private one answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { deleted, private };
 
@@ -426,8 +426,8 @@ test "a deleted Turn answer reads as unavailable in every report profile and a p
             switch (damage) {
                 .private => {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
-                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile));
-                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, profile));
+                    try std.testing.expect(!storage.isFenced());
                 },
                 .deleted => {
                     try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
@@ -1483,7 +1483,7 @@ test "Current lists a background Action while it awaits permission and after it 
     }.run);
 }
 
-test "a call field a database team deleted reads unavailable in both reports after its Turn ended, and a private one fences" {
+test "a call field a database team deleted reads unavailable in both reports after its Turn ended, and a private one answers SessionDamaged without fencing" {
     try store_testing.forEachEngine(struct {
         /// The background call still awaits permission after its Turn ended; the denied one is only in the full report.
         const Target = enum { background_name, background_call_id, background_arguments, denied_call_id, denied_arguments };
@@ -1530,13 +1530,13 @@ test "a call field a database team deleted reads unavailable in both reports aft
                 try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
                 // Only the background call is listed in the current report; the full report lists every call.
                 if (listed) {
-                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current));
+                    try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current));
                 } else {
                     std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current));
                     try std.testing.expect(!storage.isFenced());
-                    try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+                    try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
                 }
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expect(!storage.isFenced());
                 return;
             }
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
