@@ -1,6 +1,7 @@
 //! The Host's ready set: which Sessions have dispatch work, kept from the Sessions each commit touched instead of
-//! scanning every open agent. One per-Session read decides a Session's readiness; the full form over every
-//! Session with open work rebuilds the set when the touched record cannot be trusted.
+//! scanning every open agent. Plain reads of a batch of Sessions' own rows give the facts `readiness_rule` decides
+//! from; the `readiness` statement derives the same answer in SQL, rebuilds the set over every Session with open work
+//! when the touched record cannot be trusted, and is the rule's test oracle.
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
@@ -12,6 +13,11 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const session_id = @import("../../session_id.zig");
 const model_admission = @import("model_admission.zig");
 const action_domain = @import("action.zig");
+const sourced_input = @import("sourced_input.zig");
+const tool_fulfillment = @import("tool_fulfillment.zig");
+const readiness_rule = @import("../../readiness_rule.zig");
+const tool_defs = @import("../../tool_record.zig");
+const turn_policy = @import("../../turn_policy.zig");
 const rules = @import("../rules/rule.zig");
 const store_schema = @import("../schema.zig");
 
@@ -45,8 +51,8 @@ const Row = struct {
 };
 
 /// Sessions from `from` on, in Session order: every one when `every`, else those that can have dispatch work (an
-/// open Turn, a queued input or an unresolved Action). One statement serves both the per-Session read (its own ref,
-/// every, one row) and the rebuild (all Sessions with work), since each prepared copy holds over 100 KB.
+/// open Turn, a queued input or an unresolved Action). The rebuild reads every Session with work; test builds read one
+/// Session (its own ref, every, one row) to check the plain reads against it.
 const readiness = rsql.Read(.{
     .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
         "SELECT session_ref FROM turn WHERE outcome_code IS NULL UNION " ++
@@ -62,6 +68,240 @@ const readiness = rsql.Read(.{
 fn readOpen(reader: anytype, visitor: anytype) void {
     reader.readEach(readiness, .{ .from = "", .every = false, .limit = std.math.maxInt(u63) }, std.math.maxInt(u64), visitor);
 }
+
+/// How many Sessions one set of plain reads names: a commit's touched Sessions are read this many at a time.
+pub const batch = 8;
+
+const Ref = Bounded(session_id.bytes);
+comptime {
+    std.debug.assert(session_id.bytes == change_ring.id_bytes);
+}
+
+/// The batch's Sessions, `session1` to `session8`; an unused place repeats the last Session.
+const Named = blk: {
+    var names: [batch][]const u8 = undefined;
+    for (&names, 1..) |*name, n| name.* = std.fmt.comptimePrint("session{d}", .{n});
+    break :blk @Struct(.auto, null, &names, &@as([batch]type, @splat(Ref)), &@splat(.{}));
+};
+
+fn named(ids: []const change_ring.Id) Named {
+    std.debug.assert(ids.len != 0 and ids.len <= batch);
+    var out: Named = undefined;
+    inline for (@typeInfo(Named).@"struct".field_names, 0..) |name, index| {
+        @field(out, name) = .{ .bytes = ids[@min(index, ids.len - 1)], .len = session_id.bytes };
+    }
+    return out;
+}
+
+/// ` IN (?1,...,?8)`: the batch's Sessions.
+const in_batch = blk: {
+    var list: []const u8 = "";
+    for (1..batch + 1) |n| list = list ++ (if (n == 1) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{n});
+    break :blk " IN (" ++ list ++ ")";
+};
+
+/// Per batch Session, rows joined to its open Turn, as `joins` reaches them.
+fn openTurnSql(comptime selected: []const u8, comptime joins: []const u8) []const u8 {
+    return "SELECT active.session_ref" ++ selected ++ " FROM turn active " ++ joins ++
+        "WHERE active.session_ref" ++ in_batch ++ " AND active.outcome_code IS NULL GROUP BY active.session_ref";
+}
+
+/// Each named Session with its open Turn, the Turn's current Operation, and the counts over them the rule needs.
+const session_facts = rsql.Read(.{
+    .sql = "WITH stopped AS (SELECT session_ref,max(admission_cutoff) AS cutoff FROM command WHERE session_ref" ++ in_batch ++ " GROUP BY session_ref)," ++
+        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "WHERE m.session_ref" ++ in_batch ++ " AND m.turn_id IS NULL AND (stopped.cutoff IS NULL OR m.admission_id>stopped.cutoff) GROUP BY m.session_ref)," ++
+        "owed AS (SELECT child_ref FROM session_stop_owed WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref)," ++
+        "selecting AS (" ++ openTurnSql("", "JOIN command source_stop ON source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id ") ++ ")," ++
+        "responded AS (" ++ openTurnSql("", "JOIN model_operation response ON response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0 ") ++ ")," ++
+        "proposed AS (" ++ openTurnSql(",count(*) AS proposals,sum(CASE WHEN tool_call.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END) AS unanswered", "JOIN model_output_item item ON item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3 " ++
+        "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=item.operation_id AND tool_call.session_ref=item.session_ref AND tool_call.item_ordinal=item.item_ordinal " ++
+        "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.session_ref=tool_call.session_ref AND action.call_ordinal=tool_call.call_ordinal ") ++ ")," ++
+        "called AS (" ++ openTurnSql(",count(*) AS calls", "JOIN model_tool_call tool_call ON tool_call.operation_id=active.operation_id AND tool_call.session_ref=active.session_ref ") ++ ") " ++
+        "SELECT s.session_ref,s.provider,i.import_id IS NOT NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued," ++
+        "active.operation_id AS operation,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
+        "selecting.session_ref IS NOT NULL AS selected,initial.retry_turn_id IS NOT NULL AS retry_start,responded.session_ref IS NOT NULL AS responded," ++
+        "current.operation_id IS NOT NULL AND current.session_ref=active.session_ref AS own,current.resolution_code,current.retry_due_at_ms,current.attempt_ordinal," ++
+        "coalesce(proposed.proposals,0) AS proposals,coalesce(called.calls,0) AS calls,coalesce(proposed.unanswered,0) AS unanswered " ++
+        "FROM session s LEFT JOIN history_import i ON i.session_ref=s.session_ref AND i.sealed_at IS NULL " ++
+        "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
+        "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
+        "LEFT JOIN model_operation current ON current.operation_id=active.operation_id " ++
+        "LEFT JOIN owed ON owed.child_ref=s.session_ref LEFT JOIN queued ON queued.session_ref=s.session_ref " ++
+        "LEFT JOIN selecting ON selecting.session_ref=s.session_ref LEFT JOIN responded ON responded.session_ref=s.session_ref " ++
+        "LEFT JOIN proposed ON proposed.session_ref=s.session_ref LEFT JOIN called ON called.session_ref=s.session_ref " ++
+        "WHERE s.session_ref" ++ in_batch,
+    .Args = Named,
+    .Row = SessionRow,
+    .cardinality = .each,
+});
+
+const SessionRow = struct {
+    session_ref: Ref,
+    provider: connection.Name,
+    importing: bool,
+    owed: bool,
+    queued: ?rsql.Positive,
+    /// Null when the Session has no open Turn.
+    operation: ?rsql.Positive,
+    continues: bool,
+    selected: bool,
+    retry_start: bool,
+    responded: bool,
+    own: bool,
+    resolution_code: ?Bounded(96),
+    retry_due_at_ms: ?u64,
+    /// Null when the open Turn's current Operation has no row.
+    attempt_ordinal: ?u64,
+    proposals: u64,
+    calls: u64,
+    unanswered: u64,
+};
+
+/// The highest action cutoff of each named Session's stops.
+const action_cutoffs_sql = "stopped AS (SELECT session_ref,max(action_cutoff) AS cutoff FROM command WHERE session_ref" ++ in_batch ++ " GROUP BY session_ref)";
+const action_stops_selected = "stopped.cutoff,selecting.command_key IS NOT NULL AS selected," ++ rules.render(action_domain.directStop("action")) ++ " AS direct";
+const action_stops_joins = "LEFT JOIN stopped ON stopped.session_ref=action.session_ref " ++
+    "LEFT JOIN command selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
+
+/// The named Sessions' authorized calls not attempted or resolved, once per offered tool their name matches.
+const unstarted_calls = rsql.Read(.{
+    .sql = "WITH " ++ action_cutoffs_sql ++ " SELECT action.session_ref,action.action_id,arguments.content_id IS NULL AS arguments_gone," ++
+        tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,action.background_position IS NOT NULL AS background,active.outcome_code IS NULL AS turn_open," ++
+        action_stops_selected ++ ",target.action_id IS NOT NULL AND target.resolution_code IS NULL AS waits " ++
+        action_domain.ready_call_from_sql ++ action_stops_joins ++
+        "LEFT JOIN action_stop waiting ON waiting.source_action_id=action.action_id LEFT JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
+        "WHERE action.session_ref" ++ in_batch ++ " AND action.authorized=1 AND action.attempt_ordinal=0 AND action.resolution_code IS NULL AND " ++ action_domain.offered_name_sql,
+    .Args = Named,
+    .Row = CallRow,
+    .cardinality = .each,
+});
+
+const CallRow = struct {
+    session_ref: Ref,
+    action_id: rsql.Positive,
+    arguments_gone: bool,
+    runner: tool_defs.Runner,
+    background: bool,
+    turn_open: bool,
+    cutoff: ?u64,
+    selected: bool,
+    direct: bool,
+    waits: bool,
+};
+
+/// The named Sessions' approvals not decided, with the position of each Session's newest person or peer Message.
+const undecided_approvals = rsql.Read(.{
+    .sql = "WITH " ++ action_cutoffs_sql ++ ",said AS (SELECT m.session_ref,max(m.admission_position) AS position FROM admission m " ++
+        "WHERE m.session_ref" ++ in_batch ++ " AND " ++ rules.render(sourced_input.message("m")) ++ " GROUP BY m.session_ref) " ++
+        "SELECT action.session_ref,action.action_id,action.approval_position,action.background_position IS NOT NULL AS background," ++
+        "active.outcome_code IS NULL AS turn_open,active.operation_id=operation.operation_id AS current," ++ action_stops_selected ++ ",said.position AS said " ++
+        "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+        action_stops_joins ++ "LEFT JOIN said ON said.session_ref=action.session_ref " ++
+        "WHERE action.session_ref" ++ in_batch ++ " AND action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL",
+    .Args = Named,
+    .Row = ApprovalRow,
+    .cardinality = .each,
+});
+
+const ApprovalRow = struct {
+    session_ref: Ref,
+    action_id: rsql.Positive,
+    approval_position: rsql.Positive,
+    background: bool,
+    turn_open: bool,
+    current: bool,
+    cutoff: ?u64,
+    selected: bool,
+    direct: bool,
+    said: ?rsql.Positive,
+};
+
+/// Queues the plain reads of one batch's Sessions into `into`.
+fn queueBatch(reader: anytype, into: *Batch) void {
+    const args = named(into.sessions);
+    for (into.found) |*found| found.* = .{};
+    reader.readEach(session_facts, args, batch, into);
+    reader.readEach(unstarted_calls, args, std.math.maxInt(u64), into);
+    reader.readEach(undecided_approvals, args, std.math.maxInt(u64), into);
+}
+
+/// What one Session's plain reads found, parsed into the rule's values as each row lands: the Session's own facts,
+/// if it has a row, with its provider by name until `served` places it, and its Actions folded.
+const Found = struct {
+    provider: connection.Name = undefined,
+    session: ?readiness_rule.Session = null,
+    work: readiness_rule.Work = .{},
+
+    fn readiness(found: *const Found, served: *const provider_route.Served) ?ready_set.Readiness {
+        var session = found.session orelse return null;
+        session.provider = bucketOf(served, found.provider.slice());
+        return readiness_rule.readiness(session, found.work);
+    }
+
+    fn sessionOf(row: *const SessionRow) readiness_rule.Session {
+        return .{
+            .provider = null,
+            .importing = row.importing,
+            .owed = row.owed,
+            .queued = key(row.queued),
+            .turn = if (row.operation) |operation| .{
+                .operation = operation.get(),
+                .continues = row.continues,
+                .selected = row.selected,
+                .retry_start = row.retry_start,
+                .responded = row.responded,
+                .current = if (row.attempt_ordinal) |attempt_ordinal| .{
+                    .own = row.own,
+                    .resolution = if (row.resolution_code) |code| .{ .resolved = turn_policy.Resolution.parse(code.slice()) } else .unresolved,
+                    .retry_due_at_ms = row.retry_due_at_ms,
+                    .attempt_ordinal = attempt_ordinal,
+                    .proposals = row.proposals,
+                    .calls = row.calls,
+                    .unanswered = row.unanswered,
+                } else null,
+            } else null,
+        };
+    }
+};
+
+/// One batch's Sessions and where their rows land.
+const Batch = struct {
+    sessions: []const change_ring.Id,
+    found: []Found,
+
+    pub fn visit(into: *Batch, row: anytype) bool {
+        const found = for (into.sessions, into.found) |*session, *place| {
+            if (std.mem.eql(u8, session, row.session_ref.slice())) break place;
+        } else return true;
+        switch (@TypeOf(row.*)) {
+            SessionRow => {
+                found.provider = row.provider;
+                found.session = Found.sessionOf(row);
+            },
+            CallRow => found.work.addCall(.{
+                .action = row.action_id.get(),
+                .arguments_gone = row.arguments_gone,
+                .runner = row.runner,
+                .background = row.background,
+                .turn_open = row.turn_open,
+                .stops = .{ .cutoff = row.cutoff, .selected = row.selected, .direct = row.direct },
+                .waits = row.waits,
+            }),
+            ApprovalRow => found.work.addApproval(.{
+                .action = row.action_id.get(),
+                .approval_position = row.approval_position.get(),
+                .background = row.background,
+                .turn_open = row.turn_open,
+                .current = row.current,
+                .stops = .{ .cutoff = row.cutoff, .selected = row.selected, .direct = row.direct },
+                .said = key(row.said),
+            }),
+            else => @compileError("a batch reads no " ++ @typeName(@TypeOf(row.*))),
+        }
+        return true;
+    }
+};
 
 /// Whether any open Turn waits to retry its Operation, and whether one such retry is scheduled: what the survey read
 /// before the ready set answered it, kept for the test oracle.
@@ -157,7 +397,8 @@ pub const Ready = struct {
     /// Where reads queued with a survey or a commit's tail land, applied by `settle` once they ran.
     const Reading = struct {
         sessions: [scope_room]change_ring.Id = undefined,
-        rows: [scope_room]Found = undefined,
+        found: [scope_room]Found = undefined,
+        batches: [scope_room / batch]Batch = undefined,
         filling: Filling = undefined,
     };
 
@@ -169,6 +410,9 @@ pub const Ready = struct {
     };
 
     pub const scope_room = 256;
+    comptime {
+        std.debug.assert(scope_room % batch == 0);
+    }
 
     pub fn deinit(ready: *Ready) void {
         ready.set.deinit(allocator);
@@ -212,9 +456,13 @@ pub const Ready = struct {
 
     fn queue(ready: *Ready, reader: anytype, scope_sessions: []const change_ring.Id, through: u64) Queued {
         std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &ready.reading.sessions));
-        for (ready.reading.sessions[0..scope_sessions.len], ready.reading.rows[0..scope_sessions.len]) |*id, *found| {
-            found.* = .{ .session = id.* };
-            reader.readEach(readiness, .{ .from = id, .every = true, .limit = 1 }, 1, found);
+        const reading = &ready.reading;
+        var start: usize = 0;
+        while (start < scope_sessions.len) : (start += batch) {
+            const end = @min(start + batch, scope_sessions.len);
+            const into = &reading.batches[start / batch];
+            into.* = .{ .sessions = reading.sessions[start..end], .found = reading.found[start..end] };
+            queueBatch(reader, into);
         }
         return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
     }
@@ -278,9 +526,8 @@ pub const Ready = struct {
         const reading = &ready.reading;
         switch (queued orelse return) {
             .sessions => |read| {
-                for (reading.sessions[0..read.len], reading.rows[0..read.len]) |id, *found| {
-                    const row: ?ready_set.Readiness = if (found.row) |*own| readinessOf(own, served) else null;
-                    ready.set.apply(allocator, id, row) catch return ready.distrust();
+                for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
+                    ready.set.apply(allocator, id, found.readiness(served)) catch return ready.distrust();
                 }
                 ready.through = read.through;
             },
@@ -291,19 +538,6 @@ pub const Ready = struct {
             },
         }
     }
-
-    /// One Session's row, if its read found the Session itself (it starts at the Session's ref, so it may find a later one).
-    const Found = struct {
-        session: change_ring.Id,
-        row: ?Row = null,
-
-        pub fn visit(found: *Found, row: *const Row) bool {
-            if (idOf(row)) |id| if (std.mem.eql(u8, &id, &found.session)) {
-                found.row = row.*;
-            };
-            return false;
-        }
-    };
 
     const Filling = struct {
         set: *ready_set.ReadySet,
@@ -320,6 +554,49 @@ pub const Ready = struct {
         }
     };
 };
+
+/// Test builds: up to a batch of Sessions' readiness found two ways, by the plain reads and the rule and by the
+/// `readiness` statement, for a test to check that they agree.
+pub const Probe = if (@import("builtin").is_test) struct {
+    ids: [batch]change_ring.Id = undefined,
+    found: [batch]Found = undefined,
+    plain: Batch = undefined,
+    statement: [batch]StatementRow = undefined,
+
+    /// Each Session's answers, plain and from the statement; null when the Session has no row.
+    pub const Answers = struct { plain: ?ready_set.Readiness, statement: ?ready_set.Readiness };
+
+    pub fn queue(probe: *Probe, reader: anytype, sessions: []const change_ring.Id) void {
+        @memcpy(probe.ids[0..sessions.len], sessions);
+        probe.plain = .{ .sessions = probe.ids[0..sessions.len], .found = probe.found[0..sessions.len] };
+        queueBatch(reader, &probe.plain);
+        for (probe.plain.sessions, probe.statement[0..sessions.len]) |*id, *row| {
+            row.* = .{ .session = id.* };
+            reader.readEach(readiness, .{ .from = id, .every = true, .limit = 1 }, 1, row);
+        }
+    }
+
+    pub fn answers(probe: *const Probe, at: usize, served: *const provider_route.Served) Answers {
+        return .{
+            .plain = probe.found[at].readiness(served),
+            .statement = if (probe.statement[at].row) |*row| readinessOf(row, served) else null,
+        };
+    }
+
+    /// One Session's `readiness` row, if its read found the Session itself (it starts at the Session's ref, so it
+    /// may find a later one).
+    const StatementRow = struct {
+        session: change_ring.Id,
+        row: ?Row = null,
+
+        pub fn visit(found: *StatementRow, row: *const Row) bool {
+            if (idOf(row)) |id| if (std.mem.eql(u8, &id, &found.session)) {
+                found.row = row.*;
+            };
+            return false;
+        }
+    };
+} else struct {};
 
 /// Test builds: a test's raw SQL between entries stands for a database team's hand edit, which no commit recorded and
 /// the ready set sees only when it is next rebuilt.

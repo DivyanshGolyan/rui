@@ -29,6 +29,7 @@ const session_list = @import("session_list.zig");
 const session_search = @import("session_search.zig");
 const activity_read = @import("activity_read.zig");
 const activity_facts = @import("activity_facts.zig");
+const history_import_limits = @import("history_import_limits.zig");
 
 pub const wire_version = @import("wire_version.zig").wire_version;
 pub const other_wire_version = @import("wire_version.zig").other_wire_version;
@@ -227,6 +228,9 @@ pub const Kind = enum {
     action_publish,
     app_call_claim,
     app_call_result,
+    history_import_begin,
+    history_import_item,
+    history_import_seal,
     observe_command,
     read_result,
     read_action,
@@ -313,6 +317,14 @@ pub const AppCallClaim = struct {
 pub const max_app_call_served = 64;
 
 pub const AppCallOutcome = enum { succeeded, failed };
+
+/// The foreign conversation a history import reads, as its reader names it: `system` and `id`
+/// key the import, `version` records the source format the reader read.
+pub const HistoryImportSource = struct {
+    system: Bounded(history_import_limits.max_system_bytes) = .{},
+    version: Bounded(history_import_limits.max_version_bytes) = .{},
+    id: Bounded(history_import_limits.max_source_id_bytes) = .{},
+};
 
 pub const ReadActionArguments = struct {
     store: Bounded(max_store_bytes) = .{},
@@ -836,6 +848,12 @@ fn RequestOf(comptime Custody: type) type {
         app_call_claim: AppCallClaim,
         /// The answer to a claimed call, settled only while `handle` still holds it.
         app_call_result: struct { store: Bounded(max_store_bytes) = .{}, handle: Bounded(32) = .{}, outcome: AppCallOutcome = .succeeded, text: ContentField = .{} },
+        /// Binds a fresh Session to one foreign conversation, or answers the import already bound to it.
+        history_import_begin: struct { store: Bounded(max_store_bytes) = .{}, session: Bounded(max_session_bytes) = .{}, source: HistoryImportSource = .{}, transcript_version: u32 = 0 },
+        /// One `transcript/1` item of an open import, as the line its reader wrote.
+        history_import_item: struct { store: Bounded(max_store_bytes) = .{}, session: Bounded(max_session_bytes) = .{}, import_id: u64 = 0, ordinal: u64 = 0, item: ContentField = .{} },
+        /// Ends an import once `item_count` items have landed.
+        history_import_seal: struct { store: Bounded(max_store_bytes) = .{}, import_id: u64 = 0, item_count: u64 = 0 },
         observe_command: ObserveCommand,
         read_result: ReadResult,
         read_action: @import("action_read.zig").Request,
@@ -866,7 +884,8 @@ fn RequestOf(comptime Custody: type) type {
                 .message => |*command| try command.removeTemporaryContent(io),
                 .action_publish => |*command| try command.text.removeTemporaryContent(io),
                 .app_call_result => |*command| try command.text.removeTemporaryContent(io),
-                .app_call_claim, .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
+                .history_import_item => |*command| try command.item.removeTemporaryContent(io),
+                .history_import_begin, .history_import_seal, .app_call_claim, .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
             }
         }
 
@@ -1012,6 +1031,18 @@ fn ParserOf(comptime Custody: type) type {
                 .app_call_result => {
                     out.* = .{ .app_call_result = .{ .store = store } };
                     try self.parseAppCallResult(&out.app_call_result, &members);
+                },
+                .history_import_begin => {
+                    out.* = .{ .history_import_begin = .{ .store = store } };
+                    try self.parseHistoryImportBegin(&out.history_import_begin, &members);
+                },
+                .history_import_item => {
+                    out.* = .{ .history_import_item = .{ .store = store } };
+                    try self.parseHistoryImportItem(&out.history_import_item, &members);
+                },
+                .history_import_seal => {
+                    out.* = .{ .history_import_seal = .{ .store = store } };
+                    try self.parseHistoryImportSeal(&out.history_import_seal, &members);
                 },
                 .read_action => {
                     out.* = .{ .read_action = .{ .store = store } };
@@ -1701,6 +1732,57 @@ fn ParserOf(comptime Custody: type) type {
             if (out.handle.len != 32) return error.InvalidJsonShape;
             // An Action's result is never empty, so an empty answer is the app's mistake, not the Host's.
             if (out.text.length == 0) return error.InvalidJsonShape;
+        }
+
+        fn parseHistoryImportBegin(self: *Parser, out: anytype, members: *Members) !void {
+            const Field = enum { session, source, transcript_version };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .session => try self.readSmallString(&out.session),
+                .source => {
+                    const Member = enum { system, version, id };
+                    try self.expectByte('{');
+                    var source_members: Members = .{};
+                    var source_seen: std.enums.EnumSet(Member) = .empty;
+                    while (try self.nextField(Member, &source_members, &source_seen)) |member| switch (member) {
+                        .system => try self.readSmallString(&out.source.system),
+                        .version => try self.readSmallString(&out.source.version),
+                        .id => try self.readSmallString(&out.source.id),
+                    };
+                    try require(Member, source_seen, &.{ .system, .version, .id });
+                },
+                .transcript_version => out.transcript_version = std.math.cast(u32, try self.readCanonicalU64()) orelse return error.InvalidJsonShape,
+            };
+            try require(Field, seen, &.{ .session, .source, .transcript_version });
+            if (!validSessionId(out.session.slice())) return error.InvalidSession;
+        }
+
+        fn parseHistoryImportItem(self: *Parser, out: anytype, members: *Members) !void {
+            const Field = enum { session, import_id, ordinal, value };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .session => try self.readSmallString(&out.session),
+                .import_id => out.import_id = try self.readCanonicalU64(),
+                .ordinal => out.ordinal = try self.readCanonicalU64(),
+                .value => {
+                    try self.readContentString(&out.item);
+                    out.item.state = .value;
+                },
+            };
+            try require(Field, seen, &.{ .session, .import_id, .ordinal, .value });
+            if (!validSessionId(out.session.slice())) return error.InvalidSession;
+            // A `transcript/1` item is a JSON object, so an empty line is the reader's mistake.
+            if (out.item.length == 0) return error.InvalidJsonShape;
+        }
+
+        fn parseHistoryImportSeal(self: *Parser, out: anytype, members: *Members) !void {
+            const Field = enum { import_id, item_count };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .import_id => out.import_id = try self.readCanonicalU64(),
+                .item_count => out.item_count = try self.readCanonicalU64(),
+            };
+            try require(Field, seen, &.{ .import_id, .item_count });
         }
 
         fn parsePublicParts(self: *Parser, out: *PublicParts, members: *Members) !void {
@@ -2439,7 +2521,7 @@ pub const max_action_value_bytes = @import("action_value_limits.zig").max_value_
 pub const action_publish_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"action_publish\",\"store\":", store_hole, ",\"handle\":", Hole{ .string = 32 }, ",\"key\":", key_hole, ",\"value\":", Hole{ .string = max_action_value_bytes }, "}" };
 /// Kinds whose body carries a `value` the ingress spools to a file.
 pub fn carriesValue(kind: Kind) bool {
-    return kind == .action_publish or kind == .app_call_result;
+    return kind == .action_publish or kind == .app_call_result or kind == .history_import_item;
 }
 
 pub const app_call_claim_request_head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"app_call_claim\",\"store\":", store_hole, ",\"lane\":", session_hole, ",\"line\":\"", Hole.decimal, "\",\"claim\":\"", Hole.decimal, "\",\"served\":[" };
@@ -2478,6 +2560,20 @@ pub const ClaimedAppCallJson = struct {
 pub const app_call_result_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"app_call_result\",\"store\":", store_hole, ",\"handle\":", Hole{ .string = 32 }, ",\"outcome\":\"", Hole{ .tag = AppCallOutcome }, "\",\"value\":", Hole{ .string = max_sqlite_content_bytes }, "}" };
 /// `settled` is false when the handle no longer holds the call: it was answered, cut off, stopped or expired.
 pub const app_call_result_reply = .{ "{\"settled\":", Hole.boolean, "}" };
+
+pub const history_import_begin_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"history_import_begin\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"source\":{\"system\":", Hole{ .string = history_import_limits.max_system_bytes }, ",\"version\":", Hole{ .string = history_import_limits.max_version_bytes }, ",\"id\":", Hole{ .string = history_import_limits.max_source_id_bytes }, "},\"transcript_version\":\"", Hole.decimal, "\"}" };
+/// Where the import stands: send items from `next_ordinal` on. `sealed` says it already ended.
+pub const history_import_begin_reply = .{ "{\"import_id\":\"", Hole.decimal, "\",\"next_ordinal\":\"", Hole.decimal, "\",\"sealed\":", Hole.boolean, "}" };
+
+/// `value` is one `transcript/1` line, as its reader wrote it.
+pub const history_import_item_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"history_import_item\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"import_id\":\"", Hole.decimal, "\",\"ordinal\":\"", Hole.decimal, "\",\"value\":", Hole{ .string = history_import_limits.max_item_bytes }, "}" };
+/// A 200 means the item landed; `dropped_reasoning` counts the reasoning parts the Host left out
+/// because another provider or model wrote them.
+pub const history_import_item_reply = .{ "{\"landed\":", Hole.boolean, ",\"dropped_reasoning\":\"", Hole.decimal, "\"}" };
+
+pub const history_import_seal_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"history_import_seal\",\"store\":", store_hole, ",\"import_id\":\"", Hole.decimal, "\",\"item_count\":\"", Hole.decimal, "\"}" };
+/// `sealed` is false when another count than `landed` items landed, so the import stays open.
+pub const history_import_seal_reply = .{ "{\"sealed\":", Hole.boolean, ",\"landed\":\"", Hole.decimal, "\"}" };
 pub const action_publish_reply = .{ "{\"action_id\":\"", Hole.decimal, "\",\"ordinal\":\"", Hole.decimal, "\",\"admission_id\":", Hole.optional_id, ",\"replayed\":", Hole.boolean, "}" };
 pub const observe_command_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"observe_command\",\"store\":", store_hole, ",\"key\":", key_hole };
