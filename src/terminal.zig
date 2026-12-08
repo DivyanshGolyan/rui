@@ -162,6 +162,11 @@ pub const Caps = struct {
         return self.unicode;
     }
 
+    /// The terminal shows no colour, so dimming falls back to the dim attribute.
+    pub fn colourless(self: Caps) bool {
+        return self.depth == .none;
+    }
+
     pub fn skin(self: Caps) Skin {
         const rgb = self.background orelse return .night;
         const luminance = 2126 * @as(u32, rgb[0]) + 7152 * @as(u32, rgb[1]) + 722 * @as(u32, rgb[2]);

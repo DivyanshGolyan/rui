@@ -59,6 +59,16 @@ pub const Frame = struct {
     pub fn slice(self: *const Frame) []const Target {
         return self.items[0..self.len];
     }
+    pub fn count(self: *const Frame) usize {
+        return self.len;
+    }
+    /// A modal candidate holds the keyboard: Tab and the root's own keys stay inside it.
+    pub fn isModal(self: *const Frame) bool {
+        return self.modal;
+    }
+    pub fn markModal(self: *Frame, modal: bool) void {
+        self.modal = modal;
+    }
 };
 
 pub const Move = enum { next, previous };
@@ -140,6 +150,28 @@ pub const State = struct {
     /// A bracketed paste is arriving: its keys are text, not commands.
     pub fn inPaste(self: State) bool {
         return self.pasting;
+    }
+
+    pub fn signInOpen(self: State) bool {
+        return self.layer.signInOpen();
+    }
+
+    /// No dialog covers the panes.
+    pub fn onMain(self: State) bool {
+        return self.layer == .main;
+    }
+
+    /// Whether keys go to the chat side (its input or a chat button) rather than the list side.
+    pub fn chatKeys(self: State) bool {
+        return switch (self.area) {
+            .main, .button => true,
+            .list, .settings_row => false,
+        };
+    }
+
+    /// The list itself has the keyboard, so the root shows the caret a list field drew.
+    pub fn listCaret(self: State) bool {
+        return self.area == .list;
     }
 
     pub fn clipboardDestination(self: State) ?u64 {
@@ -258,6 +290,28 @@ pub fn mainPane(state: State, session_open: bool, wide: bool) Pane {
         .sign_in => .sign_in,
     };
 }
+
+/// How the root lays its panes out: the pane in the main column, and whether the list sits beside it.
+pub const Layout = struct {
+    split: bool,
+    pane: Pane,
+};
+
+/// The layout the root's focus and clicks follow: a dialog's own pane when one is open.
+pub fn layout(state: State, session_open: bool, wide: bool) Layout {
+    const pane = mainPane(state, session_open, wide);
+    return .{ .split = wide and pane != .overview, .pane = pane };
+}
+
+/// The layout the root draws: a covering dialog keeps the panes behind it as they were.
+pub fn drawnLayout(state: State, session_open: bool, wide: bool) Layout {
+    if (state.onMain()) return layout(state, session_open, wide);
+    const pane = backgroundPane(state, session_open, wide);
+    return .{ .split = wide and pane != .overview, .pane = pane };
+}
+
+/// What a focus owner projects for one frame: how many candidates it wrote, and whether one is modal.
+pub const Projection = struct { len: usize, modal: bool = false };
 
 /// The main column's pane, which a covering layer draws over without changing.
 pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
@@ -1084,4 +1138,42 @@ test "keys reach the draft only on the main screen's main area with the draft fi
         try std.testing.expectEqual(if (area == .main) @as(?Field, field) else null, state.mainField());
         try std.testing.expectEqual(layer.settingsOpen(), state.settingsOpen());
     };
+}
+
+test "app_input root layout follows a dialog's pane for focus and keeps the panes behind it when drawn" {
+    const Case = struct { layer: Layer, area: @FieldType(State, "area"), session: bool, wide: bool, focus: Layout, drawn: Layout };
+    const cases = [_]Case{
+        .{ .layer = .main, .area = .main, .session = true, .wide = true, .focus = .{ .split = true, .pane = .session }, .drawn = .{ .split = true, .pane = .session } },
+        .{ .layer = .main, .area = .list, .session = true, .wide = false, .focus = .{ .split = false, .pane = .overview }, .drawn = .{ .split = false, .pane = .overview } },
+        .{ .layer = .main, .area = .main, .session = true, .wide = false, .focus = .{ .split = false, .pane = .session }, .drawn = .{ .split = false, .pane = .session } },
+        .{ .layer = .main, .area = .main, .session = false, .wide = true, .focus = .{ .split = false, .pane = .overview }, .drawn = .{ .split = false, .pane = .overview } },
+        .{ .layer = .settings, .area = .main, .session = true, .wide = true, .focus = .{ .split = true, .pane = .settings }, .drawn = .{ .split = true, .pane = .session } },
+        .{ .layer = .settings, .area = .list, .session = true, .wide = false, .focus = .{ .split = false, .pane = .settings }, .drawn = .{ .split = false, .pane = .overview } },
+        .{ .layer = .{ .sign_in = .{ .over = .main } }, .area = .main, .session = false, .wide = true, .focus = .{ .split = true, .pane = .sign_in }, .drawn = .{ .split = false, .pane = .overview } },
+    };
+    for (cases) |case| {
+        const state: State = .{ .layer = case.layer, .area = case.area };
+        try std.testing.expectEqualDeep(case.focus, layout(state, case.session, case.wide));
+        try std.testing.expectEqualDeep(case.drawn, drawnLayout(state, case.session, case.wide));
+        try std.testing.expectEqual(case.layer == .main, state.onMain());
+    }
+}
+
+test "app_input keys go to the chat side from its input or buttons, and the list shows its own caret" {
+    const Case = struct { area: @FieldType(State, "area"), chat: bool, caret: bool };
+    for ([_]Case{
+        .{ .area = .main, .chat = true, .caret = false },
+        .{ .area = .{ .button = .model }, .chat = true, .caret = false },
+        .{ .area = .list, .chat = false, .caret = true },
+        .{ .area = .settings_row, .chat = false, .caret = false },
+    }) |case| {
+        const state: State = .{ .area = case.area };
+        try std.testing.expectEqual(case.chat, state.chatKeys());
+        try std.testing.expectEqual(case.caret, state.listCaret());
+    }
+    var frame: Frame = .{};
+    frame.append(.list);
+    frame.markModal(true);
+    try std.testing.expectEqual(@as(usize, 1), frame.count());
+    try std.testing.expect(frame.isModal());
 }

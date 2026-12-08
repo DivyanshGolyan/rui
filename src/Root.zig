@@ -26,7 +26,7 @@ pub const Keys = struct {
 
 pub const Activate = *const fn (*anyopaque, *vxfw.EventContext) anyerror!void;
 pub const Candidate = struct { target: app_input.Target, widget: vxfw.Widget, activate: ?Activate = null, activation_context: ?*anyopaque = null };
-pub const Projection = struct { len: usize, modal: bool = false };
+pub const Projection = app_input.Projection;
 pub const FocusOwner = struct {
     context: *anyopaque,
     changed: *const fn (*anyopaque) void,
@@ -167,16 +167,11 @@ pub fn listVisible(self: *const Self) bool {
     return self.size.width > 0 and self.size.height > 0 and (layout.split or layout.pane == .overview);
 }
 
-const Layout = struct {
-    split: bool,
-    pane: app_input.Pane,
-};
+const Layout = app_input.Layout;
 
 fn chooseLayout(self: *const Self) Layout {
-    std.debug.assert(!self.input.layer.signInOpen() or self.sign_in != null);
-    const wide = self.size.width >= split_at;
-    const pane = app_input.mainPane(self.input, self.session != null, wide);
-    return .{ .split = wide and pane != .overview, .pane = pane };
+    std.debug.assert(!self.input.signInOpen() or self.sign_in != null);
+    return app_input.layout(self.input, self.session != null, self.size.width >= split_at);
 }
 
 pub fn closeMainPresentation(self: *Self) void {
@@ -189,7 +184,7 @@ pub fn closePresentations(self: *Self) void {
 }
 
 pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, first_command: usize) void {
-    if (self.input.layer == .main and self.input.mainFocused()) return;
+    if (self.input.onMain() and self.input.mainFocused()) return;
     var kept = first_command;
     for (ctx.cmds.items[first_command..]) |command| {
         if (command == .request_focus) continue;
@@ -200,7 +195,7 @@ pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, first_com
 }
 
 pub fn tickHiddenSettings(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (!self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
+    if (!self.input.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
 }
 
 pub fn openSession(self: *Self, ctx: *vxfw.EventContext, session: vxfw.Widget, keys: ?Keys) !void {
@@ -267,8 +262,8 @@ fn navigate(self: *Self, ctx: *vxfw.EventContext, request: app_input.Input) !voi
 fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
     const session_open = self.session != null;
     var frame = self.focus_frame;
-    frame.modal = if (self.focusOwner()) |owner| if (owner.modal) |modal| modal(owner.context) else frame.modal else false;
-    if (!self.input.layer.settingsOpen()) return .{ .session_open = session_open, .wide = self.size.width >= split_at, .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
+    frame.markModal(if (self.focusOwner()) |owner| if (owner.modal) |modal| modal(owner.context) else frame.isModal() else false);
+    if (!self.input.settingsOpen()) return .{ .session_open = session_open, .wide = self.size.width >= split_at, .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
     const page = &self.settings_page;
     return .{ .session_open = session_open, .settings = .{
         .reference_open = page.reference_open and page.connection_editor == null,
@@ -294,7 +289,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
         if (effects.field != null or routed != null) owner.changed(owner.context);
         ctx.redraw = true;
     };
-    if (effects.activate) |target| for (self.drawn_focus[0..self.focus_frame.len]) |candidate| {
+    if (effects.activate) |target| for (self.drawn_focus[0..self.focus_frame.count()]) |candidate| {
         if (candidate.target == target) {
             if (candidate.activate) |activate| try activate(candidate.activation_context orelse candidate.widget.userdata, ctx);
             break;
@@ -349,7 +344,7 @@ pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
     self.session = null;
     self.session_keys = null;
     self.session_focus = null;
-    if (!self.input.layer.settingsOpen()) self.settings_page.cancelChoice();
+    if (!self.input.settingsOpen()) self.settings_page.cancelChoice();
     try self.navigate(ctx, .session_closed);
     ctx.redraw = true;
 }
@@ -366,9 +361,9 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         ctx.redraw = true;
     }
     const searching = if (self.search) |search| search.presentation() != null else false;
-    if (searching and self.input.layer == .main and !self.input.listFocused() and self.session != null and !self.input.pasting and routed == .key_press and !self.facts(routed.key_press).frame.modal and @import("keypress.zig").named(routed.key_press) == .escape) {
+    if (searching and self.input.onMain() and !self.input.listFocused() and self.session != null and !self.input.inPaste() and routed == .key_press and !self.facts(routed.key_press).frame.isModal() and @import("keypress.zig").named(routed.key_press) == .escape) {
         if (self.overview_keys) |keys| {
-            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = self.input.pasting, .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
+            try keys.take(keys.context, ctx, routed, .{ .under = .main, .pasted = self.input.inPaste(), .wide = self.size.width >= split_at, .list_origin = self.input.listFocused() or self.session == null });
             ctx.consumeEvent();
             return;
         }
@@ -439,7 +434,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .init => {
             try ctx.requestFocus(self.overview);
             try self.overview.handleEvent(ctx, .init);
-            if (self.input.layer.signInOpen()) try ctx.requestFocus(self.sign_in.?);
+            if (self.input.signInOpen()) try ctx.requestFocus(self.sign_in.?);
             try ctx.tick(16, self.widget());
             ctx.redraw = true;
         },
@@ -455,7 +450,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.session) |session| try session.handleEvent(ctx, .tick);
             if (ctx.quit) return;
             self.keepBackgroundFocus(ctx, first_command);
-            if (self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
+            if (self.input.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.sign_in) |page| try page.handleEvent(ctx, .tick);
             if (ctx.quit) return;
@@ -485,7 +480,7 @@ fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
     if (self.focusOwner()) |owner| {
         var candidates: [std.enums.values(app_input.Target).len]Candidate = undefined;
         const projection = owner.candidates(owner.context, &candidates);
-        self.focus_frame.modal = projection.modal;
+        self.focus_frame.markModal(projection.modal);
         const Placed = struct { candidate: Candidate, row: i32, col: i32 };
         var placed: [std.enums.values(app_input.Target).len]Placed = undefined;
         var count: usize = 0;
@@ -501,7 +496,7 @@ fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
         std.mem.sort(Placed, placed[0..count], {}, Order.less);
         for (placed[0..count]) |item| self.appendFocus(item.candidate);
     }
-    for (self.drawn_focus[0..self.focus_frame.len], 0..) |candidate, i| self.focus_rects[i] = focusRect(surface, candidate.widget, 0, 0, surface.size.width, surface.size.height);
+    for (self.drawn_focus[0..self.focus_frame.count()], 0..) |candidate, i| self.focus_rects[i] = focusRect(surface, candidate.widget, 0, 0, surface.size.width, surface.size.height);
 }
 
 fn focusRect(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32, width: i32, height: i32) ?FocusRect {
@@ -524,7 +519,7 @@ fn clippedFocusRect(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i
 
 fn appendFocus(self: *Self, candidate: Candidate) void {
     if (std.mem.indexOfScalar(app_input.Target, self.focus_frame.slice(), candidate.target) != null) return;
-    self.drawn_focus[self.focus_frame.len] = candidate;
+    self.drawn_focus[self.focus_frame.count()] = candidate;
     self.focus_frame.append(candidate.target);
 }
 
@@ -616,12 +611,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (self.presentation_hold) |hold| if (hold.held(hold.context, size.width)) {
         return try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     };
-    const signing = self.input.layer.signInOpen();
-    const covering = signing or self.input.layer.settingsOpen();
+    const signing = self.input.signInOpen();
+    const covering = !self.input.onMain();
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
     const wide = size.width >= split_at;
-    const background_pane = app_input.backgroundPane(self.input, self.session != null, wide);
-    const layout: Layout = if (covering) .{ .pane = background_pane, .split = wide and background_pane != .overview } else self.chooseLayout();
+    const layout = app_input.drawnLayout(self.input, self.session != null, wide);
     const pane = switch (layout.pane) {
         .overview => self.overview,
         .session => self.session.?,
@@ -638,28 +632,22 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         break :split surface;
     } else try pane.draw(ctx);
     if (layout.split and !covering) {
-        const inactive = switch (self.input.area) {
-            .list, .settings_row => self.session.?,
-            .main, .button => self.list,
-        };
+        const inactive = if (self.input.chatKeys()) self.list else self.session.?;
         for (child.children) |pane_surface| if (pane_surface.surface.widget.eql(inactive)) {
-            @import("surface_dim.zig").dimSurface(pane_surface.surface, self.appCaps().depth == .none);
+            @import("surface_dim.zig").dimSurface(pane_surface.surface, self.appCaps().colourless());
             break;
         };
     }
     self.projectFocus(child, layout);
     // A dialog clears the screen: the pane behind is still laid out for focus, but only the dialog is shown.
-    const chat_keys = switch (self.input.area) {
-        .main, .button => true,
-        .list, .settings_row => false,
-    };
+    const chat_keys = self.input.chatKeys();
     // The cover takes the keys it answers, so it shows only while the keyboard is in the chat.
     const chat_cover: ?vxfw.Widget = if (covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
     session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
     self.frames += 1;
     // The list has no widget of its own to focus, so Root holds focus for it and shows the caret a list field drew.
-    const caret = if (!covering and self.input.area == .list) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
+    const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret };
 }
 
