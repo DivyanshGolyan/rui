@@ -1,6 +1,8 @@
 from pathlib import Path
+import os
 import re
 import subprocess
+import tempfile
 import textwrap
 import unittest
 
@@ -169,6 +171,36 @@ class StoreSchemaVersionTest(unittest.TestCase):
         self.assertIsNotNone(schema_bump_error(56, 54))
         self.assertEqual(edited_shipped_steps({53: "changed", 54: "new"}, {53: "original"}, 54), [53])
         self.assertEqual(edited_shipped_steps({53: "original", 54: "new"}, {53: "original"}, 54), [])
+
+    def test_a_stacked_pr_counts_from_the_branch_it_names_and_otherwise_from_main(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def run(*args):
+                return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            def commit(name):
+                (root / name).write_text(name)
+                run("add", name)
+                run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", name)
+                return run("rev-parse", "HEAD")
+
+            run("init", "-q", "-b", "main")
+            main = commit("main")
+            run("update-ref", "refs/remotes/origin/main", main)
+            parent = commit("parent")
+            run("update-ref", "refs/remotes/origin/parent", parent)
+            run("update-ref", "refs/remotes/origin/copy", parent)
+            commit("child")
+            saved = os.environ.get("GITHUB_BASE_REF")
+            try:
+                for base_ref, expected in (("parent", [parent]), ("main", [main]), ("", [main])):
+                    with self.subTest(base_ref=base_ref):
+                        os.environ["GITHUB_BASE_REF"] = base_ref
+                        self.assertEqual(stack_bases(root), expected, "a commit another branch holds is not a base")
+            finally:
+                os.environ["GITHUB_BASE_REF"] = saved or ""
 
     def test_schema_version_appends_without_rewriting_main_or_releases(self):
         base_commit = main_base(ROOT)

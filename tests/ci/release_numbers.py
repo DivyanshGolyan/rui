@@ -37,23 +37,14 @@ def main_base(root):
 
 
 def stack_bases(root):
-    """The commits a PR's own changes start from: every merge base with the PR it stacks on (CI's
-    GITHUB_BASE_REF, or locally the newest of its commits another remote branch holds), else main's merge base.
-    A stack that merged main on both levels has several merge bases."""
+    """The commits a PR's own changes start from: every merge base with the branch it stacks on, named by
+    GITHUB_BASE_REF (CI sets it; set it by hand to push a stacked PR), else main's merge base. A stack that merged
+    main on both levels has several merge bases."""
     base_ref = os.environ.get("GITHUB_BASE_REF")
-    if base_ref and base_ref != "main" and subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--verify", "-q", f"origin/{base_ref}"], capture_output=True).returncode == 0:
+    if base_ref and base_ref != "main":
         return git(root, "merge-base", "--all", "HEAD", f"origin/{base_ref}").split()
     main = main_base(root)
-    if main is None:
-        return []
-    own = subprocess.run(["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True,
-                         text=True).stdout.strip()
-    for commit in git(root, "rev-list", "-50", f"{main}..HEAD").split():
-        holders = git(root, "branch", "-r", "--contains", commit, "--format=%(refname:short)").split()
-        if any(ref not in (f"origin/{own}", "origin/HEAD", "origin") for ref in holders):
-            return [main, commit]
-    return [main]
+    return [] if main is None else [main]
 
 
 def has_file(root, revision, path):
