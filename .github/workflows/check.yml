@@ -383,6 +383,7 @@ jobs:
       candidate_artifact: ${{ steps.candidate_upload.outputs.artifact-id }}
       candidate_local: ${{ steps.fresh.outputs.local }}
       targets: ${{ steps.select.outputs.targets }}
+      carried: ${{ steps.select.outputs.carried }}
       linux_compile_targets: ${{ steps.select.outputs.linux_compile_targets }}
       native_targets: ${{ steps.select.outputs.native_targets }}
       native: ${{ steps.select.outputs.native }}
@@ -450,6 +451,9 @@ jobs:
           LINUX_TARGETS: ${{ inputs.linux_targets || '' }}
           NATIVE_TARGETS: ${{ inputs.native_targets || '' }}
           FULL_SELECTION: ${{ inputs.full_selection || inputs.cache_profile || false }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
@@ -460,6 +464,13 @@ jobs:
           cat selection.json
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
           git diff --check "$BASE" HEAD
+          CARRIED_FILE=$(mktemp)
+          export CARRIED_FILE
+          echo '{"carried": [], "from_run": null}' > "$CARRIED_FILE"
+          if [ "$EVENT_NAME" = pull_request ] && [ "$DRAFT" != true ]; then
+            python3 -B tests/ci/carry_results.py carried --selection selection.json \
+              --reach "${RUNNER_TEMP:-}/fixture-reach.json" > "$CARRIED_FILE" || echo '{"carried": [], "from_run": null}' > "$CARRIED_FILE"
+          fi
           python3 - <<'PY'
           import json, os, sys
           sys.path.insert(0, 'tests/ci')
@@ -472,13 +483,18 @@ jobs:
           result = plan(selection, event_name=os.environ['EVENT_NAME'],
                         draft=os.environ['DRAFT'] == 'true', promotion=os.environ['PROMOTION'] == 'true',
                         change_kind=kind, compile_only=os.environ['COMPILE_ONLY'] == 'true',
-                        full_selection=os.environ.get('FULL_SELECTION') == 'true', **focused)
+                        full_selection=os.environ.get('FULL_SELECTION') == 'true',
+                        carried=json.load(open(os.environ['CARRIED_FILE']))['carried'], **focused)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               print('candidate_ref=' + os.environ['CANDIDATE_REF'], file=f)
               for key, value in result.outputs.items():
                   print(key + '=' + (value if isinstance(value, str) else json.dumps(value)), file=f)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
               print('Selection (not acceptance):\n```json\n' + json.dumps(result.selection, indent=2) + '\n```', file=f)
+              carry = json.load(open(os.environ['CARRIED_FILE']))
+              if result.selection.get('carried'):
+                  print(f"Carried from run {carry['from_run']}, which passed them and the new diff cannot reach: "
+                        + ', '.join(result.selection['carried']), file=f)
           PY
       - name: Require PR Shape
         id: shape
@@ -740,6 +756,20 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tests/ci/live_engine_step.py verify mysql | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Record the targets this green job ran for the next push to carry
+        if: ${{ success() && github.event_name == 'pull_request' }}
+        env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          CARRIED: ${{ needs.plan.outputs.carried }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B tests/ci/carry_results.py record --out "$RUNNER_TEMP/pr-results.json" --head "$HEAD_SHA" --main "$(git rev-parse HEAD^1)" "$TARGETS" --carried "$CARRIED"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ success() && github.event_name == 'pull_request' }}
+        with:
+          name: pr-results
+          overwrite: true
+          path: ${{ runner.temp }}/pr-results.json
+          retention-days: 14
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

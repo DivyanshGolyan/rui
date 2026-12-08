@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute the existing selected DAGs, without caching their acceptance."""
+"""Execute the existing selected DAGs; the plan alone decides what a PR carries instead."""
 import argparse
 import json
 import os
