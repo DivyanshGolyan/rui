@@ -40,13 +40,13 @@ test "frozen context window schema 69 migration pins legacy policy and rolls bac
     try std.testing.expectEqual(@as(u32, 4), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation"));
     try store_schema.openExisting(std.testing.io, raw, root, null, null);
     try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
-    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE operation_id IN (1,3) AND context_window=1050000"));
-    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE operation_id IN (2,4) AND context_window=128000"));
-    try std.testing.expectEqual(@as(u32, 4), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE (operation_id=1 AND tool_set_id=4) OR (operation_id IN (2,3,4) AND tool_set_id=2)"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE operation_id=4 AND reasoning_effort='high' AND effort_source_revision=1 AND previous_reasoning_effort='low' AND effort_update=1 AND previous_effort_override='medium'"));
-    try std.testing.expectEqual(@as(u32, 4), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE (operation_id=1 AND latency_ms=13 AND first_event_ms=4) OR (operation_id=4 AND latency_ms=29 AND first_event_ms=7) OR (operation_id IN (2,3) AND latency_ms IS NULL AND first_event_ms IS NULL)"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at=1"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE operation_id=4 AND resolution_code='context_overflow' AND history_floor=3 AND history_level=2 AND history_dropped=4 AND output_reservation=8"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('model_operation') WHERE name='context_window' AND \"notnull\"=1 AND dflt_value IS NULL"));
+    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_call WHERE operation_id IN (1,3) AND context_window=1050000"));
+    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_call WHERE operation_id IN (2,4) AND context_window=128000"));
+    try std.testing.expectEqual(@as(u32, 4), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_call WHERE (operation_id=1 AND tool_set_id=4) OR (operation_id IN (2,3,4) AND tool_set_id=2)"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_call WHERE operation_id=4 AND reasoning_effort='high' AND effort_source_revision=1 AND previous_reasoning_effort='low' AND effort_update=1 AND previous_effort_override='medium'"));
+    try std.testing.expectEqual(@as(u32, 4), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_call WHERE (operation_id=1 AND latency_ms=13 AND first_event_ms=4) OR (operation_id=4 AND latency_ms=29 AND first_event_ms=7) OR (operation_id IN (2,3) AND latency_ms IS NULL AND first_event_ms IS NULL)"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_call WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at=1"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_call WHERE operation_id=4 AND resolution_code='context_overflow' AND history_floor=3 AND history_level=2 AND history_dropped=4 AND output_reservation=8"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('model_call') WHERE name='context_window' AND \"notnull\"=1 AND dflt_value IS NULL"));
     try store_schema.openExisting(std.testing.io, raw, root, null, null);
 }

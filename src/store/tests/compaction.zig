@@ -157,7 +157,7 @@ test "compaction overflow admits a new Operation without losing applied input" {
             const resolution = report.value.object.get("full").?.object.get("model_operations").?.array.items[0].object.get("resolution").?.object;
             try std.testing.expectEqualStrings("context_overflow", resolution.get("code").?.string);
             try std.testing.expectEqualStrings(detail, resolution.get("content").?.object.get("text").?.string);
-            try std.testing.expectEqual(original.operation_id, try store_testing.queryU64(&storage, "SELECT operation_id FROM model_operation WHERE request_id='compact-overflow-request' AND resolution_code='context_overflow' AND last_failure_code='context_overflow'", .{}));
+            try std.testing.expectEqual(original.operation_id, try store_testing.queryU64(&storage, "SELECT operation_id FROM model_call WHERE request_id='compact-overflow-request' AND resolution_code='context_overflow' AND last_failure_code='context_overflow'", .{}));
         }
     }.run);
 }
@@ -240,7 +240,7 @@ test "compaction success retains host inputs and ordered anchor suffix across re
             }
             try storage.settleModelAttemptFailure(exhausted, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
-            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code='context_overflow'", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code='context_overflow'", .{}));
             const observation = try store_testing.observeCommandForTesting(&storage, "input");
             try std.testing.expectEqualStrings("ResourceExceeded", observation.kind.message.?.queue.?.state.failed.code.slice());
         }
@@ -379,11 +379,11 @@ test "compaction exact threshold zero reservation and integer usage fallback" {
                 try submitTestMessage(&storage, &tmp, "two", "two", session.slice(), "");
                 try settleCallsForTestingWithFaults(&storage, &tmp, first, "usage-output", &.{}, .{}, usage);
                 if (index == 9) {
-                    try std.testing.expectEqual(@as(u64, std.math.maxInt(i64)), try store_testing.queryU64(&storage, "SELECT usage_output_tokens FROM model_operation WHERE output_item_count IS NOT NULL", .{}));
+                    try std.testing.expectEqual(@as(u64, std.math.maxInt(i64)), try store_testing.queryU64(&storage, "SELECT usage_output_tokens FROM model_call WHERE output_item_count IS NOT NULL", .{}));
                 }
                 if (index == 10) {
-                    try std.testing.expectEqual(@as(u64, 400), try store_testing.queryU64(&storage, "SELECT usage_uncached_tokens FROM model_operation WHERE output_item_count IS NOT NULL", .{}));
-                    try std.testing.expectEqual(@as(u64, 600), try store_testing.queryU64(&storage, "SELECT usage_cache_read_tokens FROM model_operation WHERE output_item_count IS NOT NULL", .{}));
+                    try std.testing.expectEqual(@as(u64, 400), try store_testing.queryU64(&storage, "SELECT usage_uncached_tokens FROM model_call WHERE output_item_count IS NOT NULL", .{}));
+                    try std.testing.expectEqual(@as(u64, 600), try store_testing.queryU64(&storage, "SELECT usage_cache_read_tokens FROM model_call WHERE output_item_count IS NOT NULL", .{}));
                 }
                 const compacts = index == 1 or index >= 7;
                 const estimate = (try testingContextEstimate(&storage, &tmp, session.slice())).?;
@@ -1259,7 +1259,7 @@ test "bounded compound admission freezes its pending prefix while later input ar
                 try meter.stop(.advancePartsPressure);
                 const work = meter.measured.get(.advancePartsPressure).?;
                 try std.testing.expect(work.rounds + work.content_rounds <= 1);
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE session_ref=?1", .{session.slice()}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
                 var key_buffer: [64]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "bounded-pressure-later-{d}", .{step});
                 try submitTestMessage(&storage, &tmp, key, key, session.slice(), "later");
@@ -1268,7 +1268,7 @@ test "bounded compound admission freezes its pending prefix while later input ar
             try std.testing.expect(result == .done and result.done != null);
             const binding = result.done.?.permit.binding;
             try std.testing.expectEqual(ModelOperationKind.assistant_response, try storage.modelOperationKind(binding));
-            try std.testing.expectEqual(cutoff, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
+            try std.testing.expectEqual(cutoff, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM model_call WHERE operation_id=?1", .{binding.operation_id}));
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{session.slice()}));
             try std.testing.expect(!preparation.pending() and preparation.kind == null and preparation.read.cursor == null);
         }
@@ -1298,7 +1298,7 @@ test "bounded compound admission invalidates revised and stopped work and releas
                     while (preparation.read.cursor == null) try std.testing.expect(try storage.admitModelAttemptStep(.message, .{}, null, preparation) == .progress);
                     preparation.deinit();
                     try std.testing.expect(!preparation.pending() and preparation.read.cursor == null);
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE session_ref=?1", .{session.slice()}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
                     continue;
                 }
                 while (!preparation.pendingReady()) try std.testing.expect(try storage.admitModelAttemptStep(.message, .{}, null, preparation) == .progress);
@@ -1317,7 +1317,7 @@ test "bounded compound admission invalidates revised and stopped work and releas
                     try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
                     try std.testing.expect(try storage.admitModelAttemptStep(.message, .{}, null, preparation) == .progress);
                     try std.testing.expect(preparation.revision > revision and !preparation.pendingReady());
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE session_ref=?1", .{session.slice()}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
                 }
             }
         }
@@ -1347,7 +1347,7 @@ test "canonical compound pressure fences a missing complete index before a pendi
                 try std.testing.expectEqual(under_limit, manifest_bytes < byte_limit);
                 try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{session.slice()});
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part", .{}));
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE session_ref=?1", .{session.slice()}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
                 try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.message, .{}));
                 try std.testing.expect(storage.isFenced());
             }

@@ -90,7 +90,7 @@ test "failed model settlement recovers uncertainty with a fresh consumed Attempt
         {
             const force_exhausted = try sqlite.prepare(
                 storage.sqliteDatabase(),
-                "UPDATE model_operation SET attempt_ordinal=4 WHERE operation_id=?1",
+                "UPDATE model_call SET attempt_ordinal=4 WHERE operation_id=?1",
             );
             defer _ = c.sqlite3_finalize(force_exhausted);
             try sqlite.bindU64(force_exhausted, 1, replacement_binding.operation_id);
@@ -141,7 +141,7 @@ test "HTTP status failures keep the settling Attempt's provider correlation" {
         var resolution: protocol.Bounded(protocol.max_code_bytes) = .{};
         var recorded: protocol.Bounded(256) = .{};
         {
-            const statement = try sqlite.prepare(storage.sqliteDatabase(), "SELECT coalesce(resolution_code,''),coalesce(request_id,'') FROM model_operation WHERE operation_id=?1");
+            const statement = try sqlite.prepare(storage.sqliteDatabase(), "SELECT coalesce(resolution_code,''),coalesce(request_id,'') FROM model_call WHERE operation_id=?1");
             defer _ = c.sqlite3_finalize(statement);
             try sqlite.bindU64(statement, 1, binding.operation_id);
             try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
@@ -151,7 +151,7 @@ test "HTTP status failures keep the settling Attempt's provider correlation" {
         if (ordinal < request_ids.len) {
             try std.testing.expectEqualStrings("", resolution.slice());
             try std.testing.expectEqualStrings("", recorded.slice());
-            try store_testing.sqlite_only.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
+            try store_testing.sqlite_only.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
             binding = (try admitRetryForTesting(&storage)).?.permit.binding;
         } else {
             try std.testing.expectEqualStrings("retry_exhausted", resolution.slice());
@@ -165,7 +165,7 @@ test "HTTP status failures keep the settling Attempt's provider correlation" {
     try ordinary.correlated.request_id.set("terminal-\"request\"-é");
     try storage.settleModelAttemptFailure(correlated, ordinary, .ordinary, .{});
     {
-        const statement = try sqlite.prepare(storage.sqliteDatabase(), "SELECT request_id FROM model_operation WHERE operation_id=?1");
+        const statement = try sqlite.prepare(storage.sqliteDatabase(), "SELECT request_id FROM model_call WHERE operation_id=?1");
         defer _ = c.sqlite3_finalize(statement);
         try sqlite.bindU64(statement, 1, correlated.operation_id);
         try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
@@ -177,7 +177,7 @@ test "HTTP status failures keep the settling Attempt's provider correlation" {
     try submitTestMessage(&storage, &tmp, "uncorrelated-input", "uncorrelated-message", session.slice(), "fail");
     const terminal = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try storage.settleModelAttemptFailure(terminal, .{ .correlated = .{ .code = "provider_http_401", .request_id = .{}, .report = .empty } }, .ordinary, .{});
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE request_id IS NULL AND resolution_code='provider_http_401'", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call WHERE request_id IS NULL AND resolution_code='provider_http_401'", .{}));
 }
 
 test "a refresh claim whose UPDATE changes no row answers false and does not fence, as on main" {
@@ -204,7 +204,7 @@ test "a refresh claim whose UPDATE changes no row answers false and does not fen
 
         pub fn step(t: *@This(), r: *transition.Round(@This()), ran: ?rounds.At) !transition.Next(@This()) {
             const next = try Inner.step(&t.inner, r, ran);
-            if (next == .commit) sqlite.exec(t.storage.sqliteDatabase(), "UPDATE model_operation SET auth_refresh_claimed=1") catch unreachable;
+            if (next == .commit) sqlite.exec(t.storage.sqliteDatabase(), "UPDATE model_call SET auth_refresh_claimed=1") catch unreachable;
             return next;
         }
 
@@ -223,7 +223,7 @@ test "a refresh claim whose UPDATE changes no row answers false and does not fen
         try std.testing.expect(!try entry.finishTransaction(store_core.Ordinary.attempt_binding, .{}, transition.run(&entry, Interposed, &interposed, .{})));
     }
     try std.testing.expect(!storage.isFenced());
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE auth_refresh_claimed=1", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call WHERE auth_refresh_claimed=1", .{}));
 }
 
 test "temporary model failures conserve allowance and exhaust after four Attempts" {
@@ -264,7 +264,7 @@ test "temporary model failures conserve allowance and exhaust after four Attempt
         const statement = try sqlite.prepare(
             storage.sqliteDatabase(),
             "SELECT resolution_code IS NULL AND retry_due_at_ms IS 0,retry_due_at_ms,last_failure_code,resolution_code " ++
-                "FROM model_operation WHERE operation_id=?1",
+                "FROM model_call WHERE operation_id=?1",
         );
         defer _ = c.sqlite3_finalize(statement);
         try sqlite.bindU64(statement, 1, first.operation_id);
@@ -278,7 +278,7 @@ test "temporary model failures conserve allowance and exhaust after four Attempt
     }
 
     {
-        const due = try sqlite.prepare(storage.sqliteDatabase(), "UPDATE model_operation SET retry_due_at_ms=1 WHERE operation_id=?1");
+        const due = try sqlite.prepare(storage.sqliteDatabase(), "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1");
         defer _ = c.sqlite3_finalize(due);
         try sqlite.bindU64(due, 1, first.operation_id);
         try sqlite.expectDone(due);
@@ -329,7 +329,7 @@ test "temporary model failures conserve allowance and exhaust after four Attempt
     const statement = try sqlite.prepare(
         storage.sqliteDatabase(),
         "SELECT attempt_ordinal,resolution_code IS NULL AND retry_due_at_ms IS 0,retry_due_at_ms,last_failure_code,resolution_code " ++
-            "FROM model_operation WHERE operation_id=?1",
+            "FROM model_call WHERE operation_id=?1",
     );
     defer _ = c.sqlite3_finalize(statement);
     try sqlite.bindU64(statement, 1, first.operation_id);
@@ -356,16 +356,16 @@ test "retry admission and exhausted recovery use their selection indexes" {
     const queries = [_]struct { sql: [:0]const u8, index: []const u8, no_temporary_sort: bool }{
         .{
             .sql = "EXPLAIN QUERY PLAN SELECT turn_id,operation_id,attempt_ordinal,retry_due_at_ms " ++
-                "FROM model_operation INDEXED BY model_operation_retry_due WHERE resolution_code IS NULL " ++
+                "FROM model_call INDEXED BY model_call_retry_due WHERE resolution_code IS NULL " ++
                 "AND attempt_ordinal<4 AND retry_due_at_ms<=99 ORDER BY operation_id LIMIT 64",
-            .index = "model_operation_retry_due",
+            .index = "model_call_retry_due",
             .no_temporary_sort = false,
         },
         .{
-            .sql = "EXPLAIN QUERY PLAN SELECT turn_id,operation_id FROM model_operation " ++
-                "INDEXED BY model_operation_retry_exhausted WHERE " ++ comptime rules.render(store_schema.retryExhausted("")) ++ " " ++
+            .sql = "EXPLAIN QUERY PLAN SELECT turn_id,operation_id FROM model_call " ++
+                "INDEXED BY model_call_retry_exhausted WHERE " ++ comptime rules.render(store_schema.retryExhausted("")) ++ " " ++
                 "ORDER BY operation_id LIMIT 64",
-            .index = "model_operation_retry_exhausted",
+            .index = "model_call_retry_exhausted",
             .no_temporary_sort = true,
         },
     };
@@ -397,7 +397,7 @@ fn insertTestingSessionsForOperations(database: *c.sqlite3) !void {
         "INSERT OR IGNORE INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id," ++
             "permission_mode,revision,next_position,created_at,created_seq,workspace_digest,workspace_key) " ++
             "SELECT session_ref,'/w','codex','m',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0,1,1,1,base+row_number() OVER (ORDER BY session_ref),zeroblob(32),base+1 " ++
-            "FROM (SELECT DISTINCT session_ref FROM model_operation),(SELECT coalesce(max(created_seq),0) AS base FROM session)",
+            "FROM (SELECT DISTINCT session_ref FROM model_call),(SELECT coalesce(max(created_seq),0) AS base FROM session)",
     );
     try store_testing.fixtureRevisions(database);
 }
@@ -430,21 +430,21 @@ test "retry due index excludes future population and preserves age ordering" {
     var age_control_costs: [3]i32 = undefined;
     try sqlite.exec(
         storage.sqliteDatabase(),
-        "CREATE INDEX test_model_operation_retry_age ON model_operation(operation_id) " ++
+        "CREATE INDEX test_model_operation_retry_age ON model_call(operation_id) " ++
             "WHERE resolution_code IS NULL AND attempt_ordinal<4",
     );
     const age_control_sql =
-        "SELECT turn_id,operation_id,attempt_ordinal,retry_due_at_ms FROM model_operation " ++
+        "SELECT turn_id,operation_id,attempt_ordinal,retry_due_at_ms FROM model_call " ++
         "INDEXED BY test_model_operation_retry_age WHERE resolution_code IS NULL AND attempt_ordinal<4 " ++
         "AND retry_due_at_ms<=?1 AND operation_id>?2 ORDER BY operation_id LIMIT 2";
     for ([_]usize{ 100, 1_000, 10_000 }, 0..) |future_count, index| {
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM model_operation", .{});
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM model_call", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
+                "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
                 "admission_position,attempt_ordinal,retry_due_at_ms,output_reservation,retry_scheduled_at,tool_set_id,context_window) " ++
                 "SELECT value,value,printf('%06d',value),1,1,1,1,9223372036854775807,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0 FROM sequence; " ++
-                "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
+                "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
                 "admission_position,attempt_ordinal,retry_due_at_ms,output_reservation,retry_scheduled_at,tool_set_id,context_window) VALUES" ++
                 "({1},{1},'0der00',1,1,1,1,99,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0),({2},{2},'ear1er',1,1,1,1,1,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0)",
             .{ future_count, future_count + 1, future_count + 2 },
@@ -462,10 +462,10 @@ test "retry due index excludes future population and preserves age ordering" {
 
     var due_costs: [3]i32 = undefined;
     for ([_]usize{ 10, 100, 1_000 }, 0..) |due_count, index| {
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM model_operation", .{});
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM model_call", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{d}) " ++
-                "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
+                "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
                 "admission_position,attempt_ordinal,retry_due_at_ms,output_reservation,retry_scheduled_at,tool_set_id,context_window) " ++
                 "SELECT value,value,printf('%06d',value),1,1,1,1,1,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0 FROM sequence",
             .{due_count},
@@ -478,8 +478,8 @@ test "retry due index excludes future population and preserves age ordering" {
     try std.testing.expect(due_costs[1] > due_costs[0]);
     try std.testing.expect(due_costs[2] > due_costs[1]);
 
-    try store_testing.sqlite_only.exec(&storage, "DELETE FROM model_operation", .{});
-    try store_testing.sqlite_only.exec(&storage, "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
+    try store_testing.sqlite_only.exec(&storage, "DELETE FROM model_call", .{});
+    try store_testing.sqlite_only.exec(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,attempt_ordinal,retry_due_at_ms,output_reservation,retry_scheduled_at,tool_set_id,context_window) VALUES" ++
         "(1,1,'000001',1,1,1,1,99,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0)," ++
         "(2,2,'000002',1,1,1,1,50,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0)," ++
@@ -502,7 +502,7 @@ const testing_401: ModelFailure = .{ .correlated = .{ .code = "provider_http_401
 
 fn settleTransientForTesting(storage: *Store, binding: AttemptBinding) !AttemptBinding {
     try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_temporary_http_503" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
-    try store_testing.sqlite_only.exec(storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE resolution_code IS NULL AND retry_due_at_ms!=0", .{});
+    try store_testing.sqlite_only.exec(storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL AND retry_due_at_ms!=0", .{});
     return (try admitRetryForTesting(storage)).?.permit.binding;
 }
 
@@ -518,10 +518,10 @@ test "a 401 forced refresh is claimed at most once per Operation across failures
     try submitTestMessage(&storage, &tmp, "refresh-a", "refresh-a", session.slice(), "a");
     const a1 = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try std.testing.expect(try storage.claimModelAuthRefresh(a1));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code IS NULL AND retry_due_at_ms=0 AND auth_refresh_claimed=1", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND retry_due_at_ms=0 AND auth_refresh_claimed=1", .{}));
     try std.testing.expect(!try storage.claimModelAuthRefresh(a1));
     try storage.settleModelAttemptFailure(a1, testing_401, .refreshed, .{});
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT count(*) FROM model_operation WHERE resolution_code IS NULL AND retry_due_at_ms!=0 AND last_failure_code='provider_http_401' AND retry_due_at_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND retry_due_at_ms!=0 AND last_failure_code='provider_http_401' AND retry_due_at_ms<=CAST(unixepoch('subsec')*1000 AS INTEGER)", .{}));
     const a2 = (try admitRetryForTesting(&storage)).?.permit.binding;
     try std.testing.expectEqual(@as(u64, 2), a2.attempt_ordinal);
     const a3 = try settleTransientForTesting(&storage, a2);
@@ -569,7 +569,7 @@ test "retry admission reads past a full page of active Operations" {
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     const insert = try std.testing.allocator.printSentinel(
         "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{d}) " ++
-            "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
+            "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
             "admission_position,attempt_ordinal,retry_due_at_ms,output_reservation,retry_scheduled_at,tool_set_id,context_window) " ++
             "SELECT value,value,printf('%06d',value),1,1,1,1,1,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0 FROM sequence",
         .{retry_admission_page_rows + 1},
@@ -602,7 +602,7 @@ test "retry transitions preserve age and settle one exhausted outcome per call" 
 
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     try store_testing.sqlite_only.exec(&storage, "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<201) " ++
-        "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
+        "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,attempt_ordinal,retry_due_at_ms,output_reservation,retry_scheduled_at,tool_set_id,context_window) " ++
         "SELECT value,value,printf('%06d',value),1,1,1,1," ++
         "CASE WHEN value<=100 THEN 9223372036854775807 ELSE 1 END,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session LIMIT 1),0 FROM sequence", .{});
@@ -653,7 +653,7 @@ test "retry transitions preserve age and settle one exhausted outcome per call" 
     try std.testing.expectEqual(@as(u64, 2), admitted.permit.binding.attempt_ordinal);
     try std.testing.expectEqual(@as(usize, 5150), comparisons);
 
-    try store_testing.sqlite_only.exec(&storage, "DELETE FROM model_operation", .{});
+    try store_testing.sqlite_only.exec(&storage, "DELETE FROM model_call", .{});
     for (6000..6102) |value| {
         var buffer: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&buffer, "exhausted-{d}", .{value});
@@ -663,7 +663,7 @@ test "retry transitions preserve age and settle one exhausted outcome per call" 
         try sqlite.bindU64(insert_turn, 1, value);
         try sqlite.bindText(insert_turn, 2, session.slice());
         try sqlite.expectDone(insert_turn);
-        const insert_operation = try sqlite.prepare(storage.sqliteDatabase(), "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
+        const insert_operation = try sqlite.prepare(storage.sqliteDatabase(), "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
             "admission_position,attempt_ordinal,retry_due_at_ms,output_reservation,attempt_at,tool_set_id,context_window) " ++
             "VALUES(?1,?1,?2,1,1,1,4,0,0,1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),0)");
         defer _ = c.sqlite3_finalize(insert_operation);
@@ -688,7 +688,7 @@ test "retry transitions preserve age and settle one exhausted outcome per call" 
     try std.testing.expectEqual(@as(usize, 5150), exhausted_comparisons);
     const outcomes = try sqlite.prepare(
         storage.sqliteDatabase(),
-        "SELECT operation_id,resolution_code FROM model_operation WHERE operation_id IN (6100,6101) ORDER BY operation_id",
+        "SELECT operation_id,resolution_code FROM model_call WHERE operation_id IN (6100,6101) ORDER BY operation_id",
     );
     defer _ = c.sqlite3_finalize(outcomes);
     try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(outcomes));

@@ -597,7 +597,7 @@ pub fn setLoadedToolsForTesting(storage: *Store, session: []const u8, source: []
 pub fn setLegacyNullEffortForTesting(storage: *Store, session: []const u8) !void {
     try exec(storage, "UPDATE session SET reasoning_effort=NULL WHERE session_ref=?1", .{session});
     try exec(storage, "UPDATE session_revision SET reasoning_effort=NULL WHERE session_ref=?1", .{session});
-    try exec(storage, "UPDATE model_operation SET previous_effort_override=NULL WHERE session_ref=?1", .{session});
+    try exec(storage, "UPDATE model_call SET previous_effort_override=NULL WHERE session_ref=?1", .{session});
 }
 
 pub fn setRevisionProviderForTesting(storage: *Store, session: []const u8, revision: u64, provider: []const u8) !void {
@@ -655,6 +655,13 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
     defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON") catch @panic("foreign keys stayed off");
     try exec(storage, sql, args);
 }
+
+/// The SET clause that leaves a kind-3 item proposing a call it never wrote. A call now sits on the item that proposes
+/// it and the Store's CHECK refuses one filed under another item kind, so this is the damage a test reaches for where it
+/// once moved a call away from its item (#2369).
+pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NULL,call_id_content_id=NULL," ++
+    "arguments_content_id=NULL,call_label=NULL,call_subject=NULL,field_metadata=NULL,rejection_code=NULL," ++
+    "rejection_content_id=NULL,acceptance_position=NULL,action_kind=NULL";
 
 pub const sqlite_only = struct {
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
@@ -1167,8 +1174,8 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
         var value: ?[]const u8 = field;
         if (is_content and std.mem.eql(u8, name, "digest")) {
             value = try canonicalDigest(arena, content_digests, field);
-        } else if (std.mem.eql(u8, name, "field_metadata")) {
-            const copy = try arena.dupe(u8, field orelse return error.CorruptStore);
+        } else if (std.mem.eql(u8, name, "field_metadata") and field != null) {
+            const copy = try arena.dupe(u8, field.?);
             var at: usize = 0;
             while (at + 40 <= copy.len) : (at += 40) {
                 if (content_digests.get(copy[at + 8 ..][0..32].*)) |canonical| @memcpy(copy[at + 8 ..][0..32], &canonical);
@@ -1564,8 +1571,8 @@ fn settleAnswerForTesting(
 pub fn setHistoryFloorForTesting(storage: *Store, operation: u64, text: []const u8, level: u64) !void {
     if (!@import("builtin").is_test) @compileError("test-only Store fixture");
     const digest = protocol.contentDigest(text);
-    try exec(storage, "UPDATE model_operation SET history_floor=(SELECT e.session_position FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
-        "WHERE e.session_ref=model_operation.session_ref AND c.digest=?2 AND c.private=0),history_level=?3,history_dropped=0 WHERE operation_id=?1", .{ operation, Blob{ .bytes = &digest }, level });
+    try exec(storage, "UPDATE model_call SET history_floor=(SELECT e.session_position FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
+        "WHERE e.session_ref=model_call.session_ref AND c.digest=?2 AND c.private=0),history_level=?3,history_dropped=0 WHERE operation_id=?1", .{ operation, Blob{ .bytes = &digest }, level });
 }
 
 pub fn turnEndedForTesting(storage: *Store, turn: u64, outcome: []const u8) !bool {

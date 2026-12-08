@@ -131,7 +131,7 @@ test "a cut-off call is offered again only while it is safe and has restarts lef
 const insert = rsql.Write(.{
     .sql = "INSERT INTO app_call(action_id,wait_ms,wait_until,restarts_left) SELECT ?1,tool.wait_ms,CASE WHEN ?4 THEN @now*1000+tool.wait_ms END," ++
         "CASE WHEN tool.replay='safe' THEN tool.restart_limit END " ++
-        "FROM model_operation operation JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
+        "FROM model_call operation JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE operation.operation_id=?2 AND tool.name=?3 AND tool.owner='app'",
     .Args = struct { action_id: u64, operation_id: u64, name: []const u8, ready: bool },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },

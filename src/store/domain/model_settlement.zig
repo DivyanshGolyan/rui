@@ -155,7 +155,7 @@ pub noinline fn readAttemptKind(entry: *const store_core.Entry, binding: Attempt
 const standing_columns = "o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved,o.interrupted_by_command_key IS NOT NULL AS interrupted";
 
 pub const attempt_standing = rsql.Read(.{
-    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction FROM model_operation o WHERE o.operation_id=?1",
+    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction FROM model_call o WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct { turn_id: i64, attempt_ordinal: i64, resolved: bool, interrupted: bool, compaction: bool },
     .cardinality = .optional,
@@ -196,7 +196,7 @@ const attempt_facts = rsql.Read(.{
         "CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) ELSE 0 END AS turn_open," ++
         "CASE WHEN ?3 THEN " ++ turn_domain.unowedChildrenSql("o.session_ref") ++ " ELSE 0 END AS unowed_children " ++
-        "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
+        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false },
     .Row = struct {
         turn_id: i64,
@@ -222,7 +222,7 @@ fn currentAttempt(facts: *const attempt_facts.Result, binding: AttemptBinding) e
 
 const attempt_session = rsql.Read(.{
     .sql = "SELECT " ++ standing_columns ++ "," ++ rsql.session_head_columns ++ " " ++
-        "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
+        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct { turn_id: i64, attempt_ordinal: i64, resolved: bool, interrupted: bool, session: rsql.SessionHead },
     .cardinality = .optional,
@@ -243,7 +243,7 @@ pub const AttemptSession = struct {
 };
 
 const superseding_control = rsql.Read(.{
-    .sql = "SELECT turn_id,attempt_ordinal,interrupted_by_command_key FROM model_operation WHERE operation_id=?1",
+    .sql = "SELECT turn_id,attempt_ordinal,interrupted_by_command_key FROM model_call WHERE operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct { turn_id: i64, attempt_ordinal: i64, interrupted_by_command_key: ?Bounded(idempotency_key.max_bytes) },
     .cardinality = .optional,
@@ -259,7 +259,7 @@ pub fn operationSupersededByControl(a: anytype, binding: AttemptBinding) !?Super
 }
 
 const claim_auth_refresh = rsql.Write(.{
-    .sql = "UPDATE model_operation SET auth_refresh_claimed=1 WHERE operation_id=?1 AND session_ref=@session(?3) " ++
+    .sql = "UPDATE model_call SET auth_refresh_claimed=1 WHERE operation_id=?1 AND session_ref=@session(?3) " ++
         "AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_ordinal=?2 AND auth_refresh_claimed=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("")),
     .Args = struct { operation_id: u64, attempt_ordinal: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.AuthRefreshUnclaimed } },
@@ -322,7 +322,7 @@ const schedule_retry = model_attempt.Write(.{
 });
 
 const refused_effort_source = rsql.Read(.{
-    .sql = "SELECT o.effort_source_revision AS revision FROM model_operation o WHERE o.operation_id=?1 AND " ++ operation_effort.refusalEligibleSql("o"),
+    .sql = "SELECT o.effort_source_revision AS revision FROM model_call o WHERE o.operation_id=?1 AND " ++ operation_effort.refusalEligibleSql("o"),
     .Args = struct { operation: u64 },
     .Row = struct { revision: rsql.Positive },
     .cardinality = .optional,
@@ -334,9 +334,11 @@ const insert_effort_refusal = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
-const insert_effort_refusal_report = rsql.Write(.{
-    .sql = "INSERT INTO session_change_report(session_ref,position,ordinal,report_code,report_message,report_code_cut,report_message_cut) VALUES(@session(?1),?2,0,?3,?4,?5,?6)",
-    .Args = struct { session: rsql.SessionHead, position: u64, report_code: ?[]const u8, report_message: ?[]const u8, report_code_cut: bool, report_message_cut: bool },
+/// What the provider said when it refused the effort, kept on the call that carried the refusal (#2369).
+const write_effort_refusal_report = rsql.Write(.{
+    .sql = "UPDATE model_call SET refusal_report_code=?3,refusal_report_message=?4,refusal_report_code_cut=?5,refusal_report_message_cut=?6 " ++
+        "WHERE operation_id=?2 AND session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, operation: u64, report_code: ?[]const u8, report_message: ?[]const u8, report_code_cut: bool, report_message_cut: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
@@ -349,9 +351,9 @@ const invalidate_effort_prefix = rsql.Write(.{
 fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, operation: u64, report: *const failure_report.Report) !void {
     const position = try (try a.positions(session)).take(1);
     a.write(insert_effort_refusal, .{ .session = session, .position = position, .revision = revision, .operation = operation });
-    if (!report.isEmpty()) a.write(insert_effort_refusal_report, .{
+    if (!report.isEmpty()) a.write(write_effort_refusal_report, .{
         .session = session,
-        .position = position,
+        .operation = operation,
         .report_code = if (report.code.text.len == 0) null else report.code.text.slice(),
         .report_message = if (report.message.text.len == 0) null else report.message.text.slice(),
         .report_code_cut = report.code.cut,
@@ -566,7 +568,7 @@ const exhausted_attempts = rsql.Read(.{
     .sql = "SELECT o.turn_id,o.operation_id," ++ rsql.session_head_columns ++ "," ++
         "EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) AS turn_open " ++
-        "FROM model_operation o @index(model_operation_retry_exhausted) JOIN session s ON s.session_ref=o.session_ref " ++
+        "FROM model_call o @index(model_call_retry_exhausted) JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " ORDER BY o.operation_id",
     .Args = struct {},
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
@@ -651,14 +653,14 @@ const success_facts = rsql.Read(.{
         "s.permission_mode,s.revision," ++
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         compaction_writer.hostWritesSql("o.session_ref", "o.settings_revision") ++ " AS host_writes " ++
-        "FROM model_operation o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
+        "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct { frozen_revision: ?rsql.Positive = null, rui_names: *Bounded(max_rui_names_bytes), mcp_names: *Bounded(tool_set.max_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), imported_set: bool = false, importing: bool = false, invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0, host_writes: bool = false },
     .cardinality = .optional,
 });
 
-const pending_session = "(SELECT session_ref FROM model_operation WHERE operation_id=?1)";
+const pending_session = "(SELECT session_ref FROM model_call WHERE operation_id=?1)";
 const pending_messages = rsql.Read(.{
     .sql = command_domain.pendingMessageCountSql(pending_session, "coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of(pending_session, .{}))) ++ ",0)"),
     .Args = struct { operation_id: u64 },
@@ -720,7 +722,7 @@ fn DuplicateItems(comptime width: usize) type {
 
 fn DuplicateCalls(comptime width: usize) type {
     return rsql.Read(.{
-        .sql = "SELECT c.digest FROM model_tool_call t " ++ content_domain.Field.join("c", "t.call_id_content_id") ++
+        .sql = "SELECT c.digest FROM model_output_item t " ++ content_domain.Field.join("c", "t.call_id_content_id") ++
             "WHERE t.operation_id=?1 AND c.private=0 AND c.digest IN (" ++ parameters(2, width) ++ ")",
         .Args = DigestArgs(&.{"operation_id"}, width),
         .Row = DuplicateRow,
@@ -790,8 +792,10 @@ const insert_item = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+/// A hosted call's target: part array 3 of its item, with the target's text as the part's content row (#2369).
 const insert_hosted_target = rsql.Write(.{
-    .sql = "INSERT INTO hosted_target(operation_id,item_ordinal,target_ordinal,content_id) VALUES(?1,?2,?3,?4)",
+    .sql = "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) " ++
+        "VALUES(?1,?2,?3,3,0,NULL,NULL,?4)",
     .Args = struct { operation_id: u64, item_ordinal: u64, target_ordinal: u64, content_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -803,9 +807,11 @@ const insert_entry = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-const insert_call = rsql.Write(.{
-    .sql = "INSERT INTO model_tool_call(operation_id,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id," ++
-        "rejection_code,rejection_content_id,acceptance_position,action_kind,label,subject,field_metadata,session_ref) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,@session(?14))",
+/// The call a kind-3 item proposes, written onto the item row the items pass already inserted (#2369).
+const update_call = rsql.Write(.{
+    .sql = "UPDATE model_output_item SET call_ordinal=?2,name_content_id=?4,call_id_content_id=?5,arguments_content_id=?6," ++
+        "rejection_code=?7,rejection_content_id=?8,acceptance_position=?9,action_kind=?10,call_label=?11,call_subject=?12,field_metadata=?13 " ++
+        "WHERE operation_id=?1 AND item_ordinal=?3 AND session_ref=@session(?14) AND item_kind=3 AND call_ordinal IS NULL",
     .Args = struct {
         operation_id: u64,
         call_ordinal: u64,
@@ -917,8 +923,8 @@ const DuplicateVisitor = struct {
 };
 
 const historical_names = rsql.Read(.{
-    .sql = "SELECT DISTINCT tool.name FROM model_operation o JOIN tool_set_member member ON " ++
-        "(member.tool_set_id IN (SELECT earlier.tool_set_id FROM model_operation earlier WHERE earlier.session_ref=o.session_ref AND earlier.admission_position<o.admission_position) " ++
+    .sql = "SELECT DISTINCT tool.name FROM model_call o JOIN tool_set_member member ON " ++
+        "(member.tool_set_id IN (SELECT earlier.tool_set_id FROM model_call earlier WHERE earlier.session_ref=o.session_ref AND earlier.admission_position<o.admission_position) " ++
         "OR member.tool_set_id IN (SELECT " ++ tool_set.offeredSetSql("r") ++ " FROM session_revision r WHERE r.session_ref=o.session_ref AND r.revision<o.settings_revision)) " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE o.operation_id=?1 AND tool.name IN (" ++ parameters(2, batch_items) ++ ")",
     .Args = NameArgs(),
@@ -1806,7 +1812,7 @@ const Settlement = struct {
         var subject: ?tool_record.Description = null;
         if (call_facts.subject()) |text| subject = try tool_record.Description.from(text);
 
-        a.write(insert_call, .{
+        a.write(update_call, .{
             .operation_id = s.binding.operation_id,
             .call_ordinal = s.imported_calls,
             .item_ordinal = record.ordinal,

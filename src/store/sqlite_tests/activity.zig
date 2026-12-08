@@ -62,11 +62,13 @@ test "activity revalidation takes the same steps however long a Session's histor
 
 test "public proposal structural corruption reads the activity page as a damaged Session" {
     const faults = [_][:0]const u8{
-        "UPDATE content SET private=1,payload=zeroblob(byte_length) WHERE content_id=(SELECT arguments_content_id FROM model_tool_call WHERE call_ordinal=0)",
-        "DELETE FROM model_tool_call WHERE call_ordinal=0",
+        "UPDATE content SET private=1,payload=zeroblob(byte_length) WHERE content_id=(SELECT arguments_content_id FROM model_output_item WHERE call_ordinal=0)",
+        // A call sits on the kind-3 item that proposes it, so a call that is not there is now a kind-3 item whose call
+        // was never written; a deleted item takes its own proposal with it and contradicts nothing (#2369).
+        "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE call_ordinal=0",
         "UPDATE turn SET session_ref='f0re1g'",
-        "UPDATE model_tool_call SET name_content_id=(SELECT call_id_content_id FROM model_tool_call WHERE call_ordinal=1) WHERE call_ordinal=0",
-        "UPDATE content SET digest=zeroblob(32) WHERE content_id=(SELECT arguments_content_id FROM model_tool_call WHERE call_ordinal=0)",
+        "UPDATE model_output_item SET name_content_id=(SELECT call_id_content_id FROM model_output_item WHERE call_ordinal=1) WHERE call_ordinal=0",
+        "UPDATE content SET digest=zeroblob(32) WHERE content_id=(SELECT arguments_content_id FROM model_output_item WHERE call_ordinal=0)",
     };
     for (faults) |fault| {
         var tmp = std.testing.tmpDir(.{});
@@ -218,7 +220,7 @@ test "a saved tool label reads as one line on every route, and only invalid UTF-
                 try std.testing.expectEqual(@as(usize, 3), (try store_core.activityPageForTesting(&storage, rows)).count);
             }
             var sql: [256]u8 = undefined;
-            try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&sql, "UPDATE model_tool_call SET label={s} WHERE call_ordinal=0", .{description.sql}, 0));
+            try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&sql, "UPDATE model_output_item SET call_label={s} WHERE call_ordinal=0", .{description.sql}, 0));
             try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
             const result: anyerror!void = switch (route) {
                 .current, .full => if (testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, if (route == .full) .full else .current)) |bytes| blk: {
@@ -322,12 +324,11 @@ test "an Activity page costs the same steps after 32 or 10,000 earlier rows" {
                 "SELECT value,next_position+4*(value-1) AS position,instructions_content_id AS content FROM sequence,session; " ++
                 "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
                 "SELECT value,'{1s}',printf('history-%d',value),value,content,position,1,1 FROM history; " ++
-                "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
+                "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT value,value,'{1s}',1,value,position,0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref='{1s}'),0 FROM history; " ++
-                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
-                "SELECT value,0,'{1s}',position+1,3,1,zeroblob(32),0,content,0 FROM history; " ++
-                "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
-                "SELECT value,'{1s}',0,0,content,content,content,zeroblob(120),'unknown_tool',content,position+2 FROM history; " ++
+                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+                "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
+                "SELECT value,0,'{1s}',position+1,3,1,zeroblob(32),0,content,0,0,content,content,content,zeroblob(120),'unknown_tool',content,position+2 FROM history; " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 "SELECT value,'{1s}',value,value,value,'completed',position+3,1 FROM history; " ++
                 "UPDATE session SET next_position=next_position+4*{0}; DROP TABLE history",
@@ -416,12 +417,11 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "SELECT 1000+value AS value,next_position+3*(value-1) AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
-                "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
+                "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT value,value,'{1s}',1,value,position,0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref='{1s}'),0 FROM history; " ++
-                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
-                "SELECT value,0,'{1s}',position,3,1,zeroblob(32),0,content,0 FROM history; " ++
-                "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
-                "SELECT value,'{1s}',0,0,content,content,content,zeroblob(120),'unknown_tool',content,position+1 FROM history; " ++
+                "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+                "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
+                "SELECT value,0,'{1s}',position,3,1,zeroblob(32),0,content,0,0,content,content,content,zeroblob(120),'unknown_tool',content,position+1 FROM history; " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 "SELECT value,'{1s}',value,value,value,'cancelled',position+2,1 FROM history; " ++
                 "UPDATE session SET next_position=next_position+3*{0} WHERE session_ref='{1s}'; DROP TABLE history",
@@ -534,8 +534,10 @@ test "activity judges every candidate Operation's tool outcomes, not only its ke
         try std.testing.expectEqual(@min(@as(u64, protocol.CallActivity.max_entries), call_activity.total), @as(u64, call_activity.count));
         try std.testing.expect(call_activity.total > protocol.CallActivity.max_entries);
         if (shape == .many_operations) try std.testing.expect(page.aggregates.?.call_activity.total > 32);
-        try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE (operation_id,item_ordinal)=" ++
-            "(SELECT operation_id,item_ordinal FROM model_tool_call WHERE (operation_id,call_ordinal)" ++ side ++ "(?1,?2) ORDER BY operation_id DESC,call_ordinal DESC LIMIT 1)", .{ call_activity.entries[0].operation, call_activity.entries[0].ordinal });
+        // A call sits on the kind-3 item that proposes it, so the damage is the call's own certificate: an Operation
+        // whose call is not written at all is no candidate for an outcome and the page waits for it instead (#2369).
+        try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET field_metadata=zeroblob(120) WHERE (operation_id,item_ordinal)=" ++
+            "(SELECT operation_id,item_ordinal FROM model_output_item WHERE (operation_id,call_ordinal)" ++ side ++ "(?1,?2) ORDER BY operation_id DESC,call_ordinal DESC LIMIT 1)", .{ call_activity.entries[0].operation, call_activity.entries[0].ordinal });
         try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
         try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
         try std.testing.expect(!storage.isFenced());
@@ -565,7 +567,7 @@ test "activity carries the newest window of calls across many Operations, ascend
     const page = try store_core.activityPageForTesting(&storage, request);
     const call_activity = page.aggregates.?.call_activity;
     // Calls at or before the page's last item are presented in the page, so the total is the calls accepted after `as_of`.
-    const awaiting = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE acceptance_position>?1", .{page.aggregates.?.as_of});
+    const awaiting = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE acceptance_position>?1", .{page.aggregates.?.as_of});
     try std.testing.expectEqual(awaiting, call_activity.total);
     try std.testing.expect(call_activity.total > protocol.CallActivity.max_entries);
     try std.testing.expectEqual(@as(usize, protocol.CallActivity.max_entries), call_activity.count);
@@ -585,8 +587,11 @@ test "the tool outcome rule counts an Operation's calls against its call items" 
     const session = try configureTestSessionAsk(&storage, "count-config");
     try submitTestMessage(&storage, &tmp, "count-input", "input", session.slice(), "propose");
     try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "count-calls");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE item_kind=3 AND item_ordinal=" ++
-        "(SELECT item_ordinal FROM model_tool_call WHERE call_ordinal=1)", .{});
+    // A call sits on the kind-3 item that proposes it, so the counted damage is now a kind-3 item whose call was
+    // never written; a call filed under another item kind is refused by the Store's CHECK (#2369).
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
+    try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE call_ordinal=1", .{});
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
     try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
     try std.testing.expect(!storage.isFenced());

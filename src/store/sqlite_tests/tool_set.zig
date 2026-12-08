@@ -75,7 +75,7 @@ test "loaded tools hide configured tools from frozen requests reports and call s
         .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\"}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "loaded-hidden-metadata", &calls);
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE call_ordinal=0 AND rejection_code='unknown_tool' AND label='Run'", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=0 AND rejection_code='unknown_tool' AND call_label='Run'", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
 }
 
@@ -268,7 +268,7 @@ test "a Session offering an MCP server's tool is listed, reported and settled" {
     };
     try settleCallsForTesting(&storage, &tmp, binding, "mcp-metadata", &calls);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE call_ordinal=0", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE call_ordinal=1 AND rejection_code IS NULL AND action_kind=1", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=1 AND rejection_code IS NULL AND action_kind=1", .{}));
 
     const offered = "\"tools\":[\"bash\",\"fetch_page\"]";
     for ([_]protocol.ReportProfile{ .current, .full }) |profile| {

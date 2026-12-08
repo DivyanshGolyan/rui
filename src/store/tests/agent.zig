@@ -1332,14 +1332,14 @@ const SubjectFixture = struct {
             .peer = peer,
             .model = model,
             .recovery_model = recovery_model,
-            .message_name = try store_testing.queryU64(storage, "SELECT name_content_id FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=0", .{model.operation_id}),
-            .transcript_name = try store_testing.queryU64(storage, "SELECT name_content_id FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=2", .{model.operation_id}),
+            .message_name = try store_testing.queryU64(storage, "SELECT name_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal=0", .{model.operation_id}),
+            .transcript_name = try store_testing.queryU64(storage, "SELECT name_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal=2", .{model.operation_id}),
         };
     }
 
     fn recovered(self: *const SubjectFixture, storage: *Store, name: u64, subject: ?[]const u8) !void {
-        if (subject) |named| return store_testing.exec(storage, "UPDATE model_tool_call SET name_content_id=?1,label=NULL,subject=?2 WHERE operation_id=?3 AND call_ordinal=1", .{ name, named, self.recovery_model.operation_id });
-        try store_testing.exec(storage, "UPDATE model_tool_call SET name_content_id=?1,label=NULL,subject=NULL WHERE operation_id=?2 AND call_ordinal=1", .{ name, self.recovery_model.operation_id });
+        if (subject) |named| return store_testing.exec(storage, "UPDATE model_output_item SET name_content_id=?1,call_label=NULL,call_subject=?2 WHERE operation_id=?3 AND call_ordinal=1", .{ name, named, self.recovery_model.operation_id });
+        try store_testing.exec(storage, "UPDATE model_output_item SET name_content_id=?1,call_label=NULL,call_subject=NULL WHERE operation_id=?2 AND call_ordinal=1", .{ name, self.recovery_model.operation_id });
     }
 };
 
@@ -1383,8 +1383,8 @@ fn Damaged(comptime damage: CallDamage, comptime reader: CallReader) type {
             const operation = if (reader == .recovery) fixture.recovery_model.operation_id else fixture.model.operation_id;
             const call: u64 = if (reader == .recovery) 1 else 0;
             switch (damage) {
-                .subject => try store_testing.exec(&storage, "UPDATE model_tool_call SET name_content_id=?1,label=NULL,subject=?2 WHERE operation_id=?3 AND call_ordinal=?4", .{ fixture.message_name, "b\nd!!!", operation, call }),
-                .name => try store_testing.exec(&storage, "UPDATE model_tool_call SET name_content_id=?1 WHERE operation_id=?2 AND call_ordinal=?3", .{ long_name, operation, call }),
+                .subject => try store_testing.exec(&storage, "UPDATE model_output_item SET name_content_id=?1,call_label=NULL,call_subject=?2 WHERE operation_id=?3 AND call_ordinal=?4", .{ fixture.message_name, "b\nd!!!", operation, call }),
+                .name => try store_testing.exec(&storage, "UPDATE model_output_item SET name_content_id=?1 WHERE operation_id=?2 AND call_ordinal=?3", .{ long_name, operation, call }),
             }
             switch (reader) {
                 .activity => {

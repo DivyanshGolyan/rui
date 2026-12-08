@@ -79,10 +79,10 @@ const floor_facts = rsql.Read(.{
     .sql = "SELECT current.session_ref,current.admission_position,current.history_floor,current.history_level,base.history_floor AS base_floor,coalesce(base.admission_position,0) AS frontier," ++
         "coalesce((SELECT min(first.session_position) FROM conversation_entry first @index(conversation_entry_history) " ++
         "WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) AS first_message," ++
-        "current.output_reservation,current.context_window," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWrittenSql("base") ++ " AS base_host FROM model_operation current " ++
+        "current.output_reservation,current.context_window," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWrittenSql("base") ++ " AS base_host FROM model_call current " ++
         "JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
-        "LEFT JOIN model_operation base ON base.operation_id=(SELECT selected.operation_id " ++
-        "FROM model_operation selected @index(model_operation_compaction_bases) WHERE selected.session_ref=current.session_ref AND selected.purpose=1 " ++
+        "LEFT JOIN model_call base ON base.operation_id=(SELECT selected.operation_id " ++
+        "FROM model_call selected @index(model_call_compaction_bases) WHERE selected.session_ref=current.session_ref AND selected.purpose=1 " ++
         "AND " ++ store_schema.resolutionIs("selected.resolution_code", .compacted) ++ " AND selected.admission_position<current.admission_position " ++
         "ORDER BY selected.admission_position DESC LIMIT 1) " ++
         "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
@@ -117,26 +117,26 @@ pub fn firstMessageSkillSql(comptime e: []const u8, comptime first_message: []co
 }
 
 pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length,0) + " ++
+    // A hosted call's targets share the part table but never replay, so the estimate leaves part array 3 out.
     "(SELECT coalesce(sum(coalesce(p.text_length,text.byte_length,0)+coalesce(bag.byte_length,0)),0) FROM model_output_part p " ++
     content_domain.Field.join("text", "p.text_content_id") ++ content_domain.Field.join("bag", "p.extras_content_id") ++
-    "WHERE p.operation_id=i.operation_id AND p.item_ordinal=i.item_ordinal) + " ++
-    "coalesce((SELECT name.byte_length+call_id.byte_length+arguments.byte_length FROM model_tool_call tool_call " ++
-    content_domain.Field.join("name", "tool_call.name_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++
-    content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
-    "WHERE tool_call.operation_id=i.operation_id AND tool_call.item_ordinal=i.item_ordinal AND tool_call.session_ref=i.session_ref),0)),0) " ++
-    "FROM model_output_item i " ++ content_domain.Field.join("item_extras", "i.extras_content_id");
+    "WHERE p.operation_id=i.operation_id AND p.item_ordinal=i.item_ordinal AND p.part_array<>3) + " ++
+    "coalesce(name.byte_length+call_id.byte_length+arguments.byte_length,0)),0) " ++
+    "FROM model_output_item i " ++ content_domain.Field.join("item_extras", "i.extras_content_id") ++
+    content_domain.Field.join("name", "i.name_content_id") ++ content_domain.Field.join("call_id", "i.call_id_content_id") ++
+    content_domain.Field.join("arguments", "i.arguments_content_id");
 
 const units = rsql.Read(.{
     // A message or skill body a database team deleted (#2371) weighs nothing, as its empty stand-in does.
     .sql = "SELECT e.session_position AS start,input.content_id,input.form,input.digest,input.byte_length,coalesce(input.byte_length,0)+coalesce((SELECT sum(body.byte_length) FROM context_capture skill " ++
-        content_domain.Field.join("body", "skill.content_id") ++ "WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_operation current " ++
+        content_domain.Field.join("body", "skill.content_id") ++ "WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_call current " ++
         "JOIN conversation_entry e @index(conversation_entry_history) ON e.session_ref=current.session_ref " ++
         content_domain.Field.join("input", "e.content_id") ++
         "WHERE current.operation_id=?1 AND e.session_position<?2 AND e.session_position>?3 AND e.entry_kind=1 AND e.session_position!=?4 UNION ALL " ++
         "SELECT o.admission_position,NULL,(SELECT max(result.form) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++ "WHERE a.parent_operation_id=o.operation_id),NULL,NULL,(" ++ item_bytes_sql ++ " WHERE i.operation_id=o.operation_id)+" ++
         "coalesce((SELECT sum(result.byte_length) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++
-        "WHERE a.parent_operation_id=o.operation_id),0) FROM model_operation current " ++
-        "JOIN model_operation o @index(model_operation_context_history) ON o.session_ref=current.session_ref " ++
+        "WHERE a.parent_operation_id=o.operation_id),0) FROM model_call current " ++
+        "JOIN model_call o @index(model_call_context_history) ON o.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND o.admission_position<?2 AND o.admission_position>?3 AND o.admission_position>?5 AND " ++
         store_schema.oneOf("o.resolution_code", &store_schema.accepted_resolutions) ++ " AND o.purpose=0 " ++
         std.fmt.comptimePrint("ORDER BY 1 DESC LIMIT {d}", .{page_rows}),
@@ -147,8 +147,8 @@ const units = rsql.Read(.{
 });
 
 const result_parts = rsql.Read(.{
-    .sql = "SELECT a.action_id,c.content_id,c.form,c.digest,c.byte_length FROM model_operation current " ++
-        "JOIN model_operation parent ON parent.session_ref=current.session_ref AND parent.admission_position=?2 " ++
+    .sql = "SELECT a.action_id,c.content_id,c.form,c.digest,c.byte_length FROM model_call current " ++
+        "JOIN model_call parent ON parent.session_ref=current.session_ref AND parent.admission_position=?2 " ++
         "JOIN action_operation a ON a.parent_operation_id=parent.operation_id " ++
         content_domain.Field.join("c", rules.render(tool_fulfillment.actionContent("a"))) ++
         "WHERE current.operation_id=?1 AND a.action_id>?3 AND c.form<>0 ORDER BY a.action_id LIMIT 16",
@@ -158,7 +158,7 @@ const result_parts = rsql.Read(.{
 });
 
 const base_floor_read = rsql.Read(.{
-    .sql = "SELECT base.history_floor," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWrittenSql("base") ++ " AS host FROM model_operation base @index(model_operation_compaction_bases) " ++
+    .sql = "SELECT base.history_floor," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWrittenSql("base") ++ " AS host FROM model_call base @index(model_call_compaction_bases) " ++
         "JOIN session_revision r ON r.session_ref=base.session_ref AND r.revision=base.settings_revision " ++
         "WHERE base.session_ref=?1 AND base.purpose=1 AND " ++
         store_schema.resolutionIs("base.resolution_code", .compacted) ++ " AND base.admission_position<?2 ORDER BY base.admission_position DESC LIMIT 1",
@@ -375,7 +375,7 @@ pub const Preparation = struct {
 };
 
 const dropped_entries = rsql.Read(.{
-    .sql = "SELECT count(*) AS dropped FROM model_operation current " ++
+    .sql = "SELECT count(*) AS dropped FROM model_call current " ++
         "JOIN conversation_entry e @index(conversation_entry_history) ON e.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<=?3 AND e.entry_kind NOT IN (2,5) AND e.session_position!=?4 " ++
         "AND NOT " ++ firstMessageSkillSql("e", "?4"),

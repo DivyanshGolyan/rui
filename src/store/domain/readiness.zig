@@ -115,7 +115,7 @@ const undecided_approvals = rsql.Read(.{
         "WHERE m.session_ref" ++ in_batch ++ " AND " ++ rules.render(sourced_input.message("m")) ++ " GROUP BY m.session_ref) " ++
         "SELECT action.session_ref,action.action_id,action.approval_position,action.background_position IS NOT NULL AS background," ++
         "active.outcome_code IS NULL AS turn_open,active.operation_id=operation.operation_id AS current," ++ action_stops_selected ++ ",said.position AS said " ++
-        "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+        "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
         action_stops_joins ++ "LEFT JOIN said ON said.session_ref=action.session_ref " ++
         "WHERE action.session_ref" ++ in_batch ++ " AND action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL",
     .Args = Named,
@@ -206,10 +206,10 @@ const Batch = struct {
 /// Whether any open Turn waits to retry its Operation, and whether one such retry is scheduled: what the survey read
 /// before the ready set answered it, kept for the test oracle.
 const retrying_attempt = rsql.Read(.{
-    .sql = "SELECT 1 AS retrying,EXISTS(SELECT 1 FROM model_operation waiting @index(model_operation_retry_due) " ++
+    .sql = "SELECT 1 AS retrying,EXISTS(SELECT 1 FROM model_call waiting @index(model_call_retry_due) " ++
         "JOIN turn waiting_turn ON waiting_turn.operation_id=waiting.operation_id AND waiting_turn.outcome_code IS NULL " ++
         "WHERE waiting.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0) AS waiting " ++
-        "FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
+        "FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
         "WHERE active.outcome_code IS NULL AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL LIMIT 1",
     .Args = struct {},
     .Row = struct { retrying: u64, waiting: bool },

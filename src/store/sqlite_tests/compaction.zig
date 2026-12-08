@@ -80,7 +80,7 @@ test "a compaction's floor counts the output bytes a request sends, and none its
         if (covered) {
             try std.testing.expect(room == null);
         } else {
-            const position = try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT admission_position FROM model_operation WHERE operation_id=?1", .{answered.operation_id});
+            const position = try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT admission_position FROM model_call WHERE operation_id=?1", .{answered.operation_id});
             try std.testing.expectEqual(@as(u8, 2), room.?.choice.level);
             try std.testing.expect(room.?.choice.floor >= position);
         }
@@ -146,7 +146,7 @@ test "a compaction's floor read costs the same however long its Session's histor
         }
     };
     try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE conversation_entry SET session_position=session_position+3000 WHERE session_ref=?1", .{session.slice()});
-    try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE model_operation SET admission_position=admission_position+3000 WHERE session_ref=?1", .{session.slice()});
+    try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE model_call SET admission_position=admission_position+3000 WHERE session_ref=?1", .{session.slice()});
     try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE session SET next_position=next_position+3000 WHERE session_ref=?1", .{session.slice()});
     try Walk.addOlder(&storage, session.slice(), 1);
     const thousand = try Walk.steps(&storage, compaction.operation_id);
@@ -371,7 +371,7 @@ test "a floor rejects unknown Message content forms instead of dropping their un
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
     try std.testing.expectError(error.CorruptStore, storage.settleModelAttemptFailure(compaction, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{}));
     try std.testing.expect(storage.isFenced());
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND history_floor IS NULL AND history_level IS NULL AND resolution_code IS NULL", .{compaction.operation_id}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT count(*) FROM model_call WHERE operation_id=?1 AND history_floor IS NULL AND history_level IS NULL AND resolution_code IS NULL", .{compaction.operation_id}));
 }
 
 test "a compaction's floor weighs compound Action Resolutions as a whole Tool Result group" {
@@ -422,7 +422,7 @@ test "a compaction's floor weighs compound Action Resolutions as a whole Tool Re
         try std.testing.expect(candidate != null);
         const room = candidate.?;
         try std.testing.expectEqual(@as(u8, 2), room.choice.level);
-        const continuation_position = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_operation WHERE operation_id=?1", .{continuation.operation_id});
+        const continuation_position = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_call WHERE operation_id=?1", .{continuation.operation_id});
         try std.testing.expectEqual(continuation_position - 1, room.choice.floor);
         try storage.settleModelAttemptFailure(compaction, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
         const retry = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

@@ -217,7 +217,7 @@ test "a Session saved with a retired built-in is offered, listed and resaved wit
 
     try submitTestMessage(&storage, &tmp, "retired-input", "retired-input", session.slice(), "hello");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    const frozen = "(SELECT tool_set_id FROM model_operation WHERE operation_id=?1)";
+    const frozen = "(SELECT tool_set_id FROM model_call WHERE operation_id=?1)";
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member m JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE m.tool_set_id=" ++ frozen ++ " AND t.name='read_action'", .{binding.operation_id}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member m WHERE m.tool_set_id=" ++ frozen, .{binding.operation_id}));
 

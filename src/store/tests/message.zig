@@ -1262,7 +1262,7 @@ test "INS-12 every public reader projects parts with their owner" {
                     try store_testing.exec(&storage, "UPDATE model_output_item SET message_content_id=?1 WHERE operation_id=?2 AND item_kind=2", .{ content, binding.operation_id });
                     try store_testing.exec(&storage, "UPDATE conversation_entry SET content_id=?1 WHERE source_operation_id=?2 AND entry_kind=3", .{ content, binding.operation_id });
                 },
-                .rejection => try store_testing.exec(&storage, "UPDATE model_tool_call SET rejection_content_id=?1 WHERE operation_id=?2 AND call_ordinal=0", .{ content, binding.operation_id }),
+                .rejection => try store_testing.exec(&storage, "UPDATE model_output_item SET rejection_content_id=?1 WHERE operation_id=?2 AND call_ordinal=0", .{ content, binding.operation_id }),
             }
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));

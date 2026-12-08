@@ -49,7 +49,7 @@ test "frozen context window lookup work is independent of catalog population" {
                 break :blk (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             };
             const expected = if (variant == .late) saved_window else product_defaults.unlisted_context_window;
-            try std.testing.expectEqual(@as(u64, expected), try store_testing.sqlite_only.queryU64(&storage, "SELECT context_window FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
+            try std.testing.expectEqual(@as(u64, expected), try store_testing.sqlite_only.queryU64(&storage, "SELECT context_window FROM model_call WHERE operation_id=?1", .{binding.operation_id}));
             return .{ .configuration = configuration_steps.steps, .admission = admission_steps.steps };
         }
     };

@@ -234,7 +234,7 @@ pub fn reasoningEffortOverrideSql(comptime revision: []const u8) []const u8 {
 }
 
 pub fn previousReasoningEffortSql(comptime revision: []const u8) []const u8 {
-    return "CASE WHEN " ++ revision ++ ".reasoning_effort IS NULL OR " ++ hasEffortRefusalSql(revision) ++ " THEN (SELECT " ++ operation_effort.effectiveSql("legacy") ++ " FROM model_operation legacy @index(model_operation_admission) WHERE legacy.session_ref=" ++ revision ++ ".session_ref AND legacy.settings_revision<=" ++ revision ++ ".revision ORDER BY legacy.admission_position DESC LIMIT 1) END";
+    return "CASE WHEN " ++ revision ++ ".reasoning_effort IS NULL OR " ++ hasEffortRefusalSql(revision) ++ " THEN (SELECT " ++ operation_effort.effectiveSql("legacy") ++ " FROM model_call legacy @index(model_call_admission) WHERE legacy.session_ref=" ++ revision ++ ".session_ref AND legacy.settings_revision<=" ++ revision ++ ".revision ORDER BY legacy.admission_position DESC LIMIT 1) END";
 }
 
 pub fn planConfigurationUpdate(

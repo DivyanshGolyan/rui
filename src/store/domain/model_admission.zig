@@ -49,18 +49,17 @@ const accepted_resolutions = store_schema.accepted_resolutions;
 
 pub const ModelAdmissionKind = admission_rule.Kind;
 pub const AdmissionProgress = union(enum) { progress, done: ?AttemptAdmission };
+/// Each proposed call is its own kind-3 item (#2369), so one pass over those items answers both whether the Operation
+/// proposed anything and whether every proposal reached its outcome, once every call is written.
 const complete_tool_results_sql =
     store_schema.resolutionIs("current.resolution_code", .tool_proposals) ++ " AND EXISTS(" ++
     " SELECT 1 FROM model_output_item item WHERE item.operation_id=current.operation_id AND item.item_ordinal>=0 AND item.session_ref=current.session_ref AND item.item_kind=3" ++
-    ") AND (SELECT count(*) FROM model_tool_call tool_call WHERE tool_call.operation_id=current.operation_id AND tool_call.session_ref=current.session_ref)=(" ++
-    " SELECT count(*) FROM model_output_item item WHERE item.operation_id=current.operation_id AND item.item_ordinal>=0 AND item.session_ref=current.session_ref AND item.item_kind=3" ++
-    ") AND NOT EXISTS(" ++
-    " SELECT 1 FROM model_output_item item LEFT JOIN model_tool_call tool_call " ++
-    " ON tool_call.operation_id=item.operation_id AND tool_call.session_ref=item.session_ref AND tool_call.item_ordinal=item.item_ordinal " ++
-    " LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id " ++
-    " AND action.session_ref=tool_call.session_ref AND action.call_ordinal=tool_call.call_ordinal" ++
+    ") AND " ++ reads_domain.callsWrittenSql("current.operation_id", "current.session_ref") ++ " AND NOT EXISTS(" ++
+    " SELECT 1 FROM model_output_item item " ++
+    " LEFT JOIN action_operation action ON action.parent_operation_id=item.operation_id " ++
+    " AND action.session_ref=item.session_ref AND action.call_ordinal=item.call_ordinal" ++
     " WHERE item.operation_id=current.operation_id AND item.item_ordinal>=0 AND item.session_ref=current.session_ref AND item.item_kind=3 " ++
-    "AND tool_call.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL" ++
+    "AND item.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL" ++
     ")";
 const continues_with_input_sql =
     "(" ++ store_schema.oneOf("current.resolution_code", &turn_policy.continues_with_input) ++ " OR (" ++ complete_tool_results_sql ++ "))";
@@ -76,10 +75,10 @@ fn queuedInput(comptime message: []const u8) rules.Expr {
 const queued_input_sql = rules.render(queuedInput("m"));
 // A retry that starts with compaction still owes its first response to the saved Conversation.
 const takes_later_input_sql = "NOT EXISTS(SELECT 1 FROM admission initial WHERE initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref AND initial.retry_turn_id IS NOT NULL " ++
-    "AND active.continuation_operation_id=active.operation_id AND NOT EXISTS(SELECT 1 FROM model_operation response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0))";
+    "AND active.continuation_operation_id=active.operation_id AND NOT EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0))";
 const open_turn_takes_input_sql =
     "EXISTS(" ++
-    " SELECT 1 FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id AND current.session_ref=active.session_ref " ++
+    " SELECT 1 FROM turn active JOIN model_call current ON current.operation_id=active.operation_id AND current.session_ref=active.session_ref " ++
     " WHERE active.session_ref=m.session_ref AND active.outcome_code IS NULL " ++
     " AND " ++ takes_later_input_sql ++ " AND " ++ continues_with_input_sql ++
     ")";
@@ -120,7 +119,7 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
         .sql = "WITH candidate AS (" ++ runnableCandidateSql(eligibility, scope) ++ ") " ++
             "SELECT " ++ rsql.session_head_columns ++ ",min(m.admission_id) AS first_admission,max(m.admission_id) AS cutoff,count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
             "coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skills," ++
-            "(SELECT active.turn_id FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
+            "(SELECT active.turn_id FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
             "WHERE active.session_ref=m.session_ref AND active.outcome_code IS NULL " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
             "FROM candidate chosen JOIN admission m @index(admission_session_order) " ++
@@ -171,12 +170,12 @@ const continuation_ready_sql = "active.outcome_code IS NULL AND active.continuat
 
 /// Whether the Session's open Turn waits to retry its current Operation, and whether that retry is scheduled.
 pub fn retryingSql(comptime session: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
+    return "EXISTS(SELECT 1 FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
         "WHERE active.session_ref=" ++ session ++ " AND active.outcome_code IS NULL AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL)";
 }
 
 pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM turn waiting_turn JOIN model_operation waiting ON waiting.operation_id=waiting_turn.operation_id " ++
+    return "EXISTS(SELECT 1 FROM turn waiting_turn JOIN model_call waiting ON waiting.operation_id=waiting_turn.operation_id " ++
         "WHERE waiting_turn.session_ref=" ++ session ++ " AND waiting_turn.outcome_code IS NULL AND waiting.resolution_code IS NULL AND " ++
         rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0)";
 }
@@ -251,7 +250,7 @@ pub const Probe = if (@import("builtin").is_test) struct {
 pub const retry_admission_page_rows: usize = 101;
 const retry_admission_select_text = std.fmt.comptimePrint(
     "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms," ++ rsql.session_head_columns ++ " " ++
-        "FROM model_operation o @index(model_operation_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
+        "FROM model_call o @index(model_call_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
         "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.operation_id LIMIT {d}",
@@ -266,7 +265,7 @@ pub const AttemptAdmission = struct {
 
 const latest_turn = rsql.Read(.{
     .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWrittenSql("current") ++ " AS host " ++
-        "FROM turn latest @index(turn_session_latest) LEFT JOIN model_operation current ON current.operation_id=latest.operation_id " ++
+        "FROM turn latest @index(turn_session_latest) LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "WHERE latest.session_ref=?1 ORDER BY latest.turn_id DESC LIMIT 1",
     .Args = struct { session: []const u8 },
@@ -448,7 +447,7 @@ fn latestUsageSql(comptime session: []const u8, comptime request: replay_wire.Si
     return "SELECT o.history_floor AS usage_floor,o.usage_uncached_tokens AS uncached,o.usage_cache_read_tokens AS cache_read,o.usage_cache_write_tokens AS cache_write," ++
         "o.usage_output_tokens AS output,coalesce((SELECT max(i.session_position) FROM model_output_item i WHERE i.operation_id=o.operation_id),o.admission_position) AS usage_position," ++
         "o.admission_position AS result_admission " ++
-        "FROM model_operation o JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
+        "FROM model_call o JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "WHERE o.session_ref=" ++ session ++ " AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ " " ++
         "AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("r"), request) ++ " ORDER BY o.admission_position DESC LIMIT 1";
 }
@@ -466,10 +465,10 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
         entries orelse historyBytesSql(session, usage_position, aggregate),
         "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
             "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
-            "FROM model_operation b @index(model_operation_compaction_bases) CROSS JOIN model_output_item anchor ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
+            "FROM model_call b @index(model_call_compaction_bases) CROSS JOIN model_output_item anchor ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
             "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b") ++ "),0)))",
-        "(SELECT coalesce(sum(c.byte_length),0) FROM model_operation o @index(model_operation_context_history) " ++
-            "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref " ++
+        "(SELECT coalesce(sum(c.byte_length),0) FROM model_call o @index(model_call_context_history) " ++
+            "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref AND tool_call.item_kind=3 " ++
             content_domain.Field.joinStored("c", "tool_call.rejection_content_id") ++ "WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
             "AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ " AND tool_call.acceptance_position>" ++ later ++ ")",
         "((SELECT " ++ aggregate ++ " FROM action_operation a " ++ content_domain.Field.joinStored("c", "a.background_content_id") ++
@@ -491,7 +490,7 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
 }
 
 fn baseCteSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
-    return "base AS (SELECT candidate.operation_id,candidate.admission_position,candidate.history_floor,candidate.session_ref,candidate.settings_revision FROM context_session context JOIN model_operation candidate ON candidate.operation_id=" ++
+    return "base AS (SELECT candidate.operation_id,candidate.admission_position,candidate.history_floor,candidate.session_ref,candidate.settings_revision FROM context_session context JOIN model_call candidate ON candidate.operation_id=" ++
         historical_domain.newestBaseSql(session, boundary) ++ ")";
 }
 
@@ -500,7 +499,7 @@ fn changedSinceBaseSql(comptime session: []const u8, comptime boundary: []const 
         "WHERE NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
         "AND e.entry_kind IN (1,2,4,5) AND e.session_position>base.admission_position AND e.session_position<" ++ boundary ++ ") " ++
         "AND NOT EXISTS(SELECT 1 FROM model_output_item item @index(model_output_history) " ++
-        "CROSS JOIN model_operation suffix ON suffix.operation_id=item.operation_id " ++
+        "CROSS JOIN model_call suffix ON suffix.operation_id=item.operation_id " ++
         "WHERE item.session_ref=" ++ session ++ " AND suffix.session_ref=" ++ session ++ " AND suffix.purpose=0 " ++
         "AND item.session_position>base.admission_position AND item.session_position<" ++ boundary ++ "))";
 }
@@ -514,7 +513,7 @@ pub const context_changed = rsql.Read(.{
         "," ++ replay_wire.operationBindingSql("request_revision") ++ "," ++
         compaction_writer.hostWritesSql("request_operation.session_ref", "request_operation.settings_revision") ++ " AS host_compacts" ++
         " FROM since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
-        " LEFT JOIN model_operation request_operation ON request_operation.session_ref=?1 AND request_operation.admission_position=?2" ++
+        " LEFT JOIN model_call request_operation ON request_operation.session_ref=?1 AND request_operation.admission_position=?2" ++
         " LEFT JOIN session_revision request_revision ON request_revision.session_ref=request_operation.session_ref AND request_revision.revision=request_operation.settings_revision",
     .Args = struct { session: []const u8, boundary: u64 },
     .Row = struct {
@@ -539,7 +538,7 @@ pub fn contextChanged(context: *const context_changed.Row) error{CorruptStore}!b
 }
 
 fn disagreeingContinuationSql(comptime scope: []const u8) []const u8 {
-    return "SELECT 1 AS disagrees FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
+    return "SELECT 1 AS disagrees FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
         "WHERE " ++ scope ++ "active.outcome_code IS NULL AND @same(active.continuation_operation_id,active.operation_id)<>" ++
         "(CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END) LIMIT 1";
 }
@@ -589,7 +588,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
 fn factsJoinsSql(comptime session: []const u8) []const u8 {
     return " LEFT JOIN turn latest ON latest.turn_id=(SELECT t.turn_id FROM turn t @index(turn_session_latest) " ++
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1) " ++
-        "LEFT JOIN model_operation current ON current.operation_id=latest.operation_id " ++
+        "LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision";
 }
 
@@ -602,7 +601,7 @@ fn contextCtesSql(comptime scope: []const u8) []const u8 {
         "usage_base.admission_position AS usage_base_position," ++
         "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ "," ++ compaction_writer.hostWrittenSql("usage_base") ++ " AS usage_base_host " ++
         "FROM context_session context CROSS JOIN since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
-        "LEFT JOIN latest_usage saved ON 1 LEFT JOIN model_operation usage_base ON usage_base.operation_id=" ++
+        "LEFT JOIN latest_usage saved ON 1 LEFT JOIN model_call usage_base ON usage_base.operation_id=" ++
         historical_domain.newestBaseSql(session, "saved.result_admission") ++
         " LEFT JOIN session_revision usage_revision ON usage_revision.session_ref=usage_base.session_ref AND usage_revision.revision=usage_base.settings_revision)";
 }
@@ -1082,7 +1081,7 @@ const project_instructions = rsql.Write(.{
 });
 
 const insert_operation = rsql.Write(.{
-    .sql = "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
+    .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override) " ++
         "SELECT ?1,?2,selected_revision.session_ref,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?17," ++
         model_facts_domain.contextWindowSql("?14", "?15", "?16") ++ "," ++ model_facts_domain.outputLimitSql("?14", "?18", "?19") ++ "," ++
@@ -1131,12 +1130,12 @@ pub const imported_opening = rsql.Read(.{
         "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
         "THEN (CASE WHEN " ++ continues_with_input_sql ++ " THEN 1 ELSE 0 END) " ++
         "WHEN active.continuation_operation_id=active.operation_id THEN 1 ELSE 0 END " ++
-        "FROM model_operation current WHERE current.operation_id=active.operation_id AND current.session_ref=active.session_ref),0) AS open_continues," ++
+        "FROM model_call current WHERE current.operation_id=active.operation_id AND current.session_ref=active.session_ref),0) AS open_continues," ++
         "EXISTS(SELECT 1 FROM tool_set offered WHERE offered.tool_set_id=?2) AND NOT EXISTS(SELECT 1 FROM tool_set_member member " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?2 AND tool.owner<>'imported') AS imported_tools," ++
         "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt " ++
         "FROM session s LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
-        "LEFT JOIN model_operation pending ON pending.session_ref=s.session_ref AND pending.resolution_code IS NULL WHERE s.session_ref=?1",
+        "LEFT JOIN model_call pending ON pending.session_ref=s.session_ref AND pending.resolution_code IS NULL WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, tool_set_id: u64 },
     .Row = struct {
         session: rsql.SessionHead,
@@ -1726,7 +1725,7 @@ const due_retries = rsql.Read(.{
 });
 
 const next_scheduled_retry = rsql.Read(.{
-    .sql = "SELECT o.retry_due_at_ms FROM model_operation o @index(model_operation_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
+    .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry_due) JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
         "AND o.retry_due_at_ms>?1 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.retry_due_at_ms LIMIT 1",
@@ -1738,7 +1737,7 @@ const next_scheduled_retry = rsql.Read(.{
 pub const retry_admission_select_sql = due_retries.sql;
 
 const retry_attempt = rsql.Write(.{
-    .sql = "UPDATE model_operation SET " ++ model_attempt.replacement_sql ++ ",attempt_ordinal=?2,retry_due_at_ms=0,attempt_at=@now,retry_scheduled_at=NULL " ++
+    .sql = "UPDATE model_call SET " ++ model_attempt.replacement_sql ++ ",attempt_ordinal=?2,retry_due_at_ms=0,attempt_at=@now,retry_scheduled_at=NULL " ++
         "WHERE operation_id=?1 AND session_ref=@session(?6) AND turn_id=?3 AND resolution_code IS NULL " ++
         "AND attempt_ordinal=?4 AND " ++ rules.render(store_schema.retryAllowanceOpen("")) ++ " AND retry_due_at_ms<=?5",
     .Args = struct { operation_id: u64, replacement: u64, turn_id: u64, attempt_ordinal: u64, now_ms: u64, session: rsql.SessionHead },
@@ -1837,7 +1836,7 @@ pub const AdmitRetry = struct {
 };
 
 fn blockedOperationsSql(comptime filter: []const u8) []const u8 {
-    return "FROM turn active JOIN model_operation operation ON operation.operation_id=active.operation_id " ++
+    return "FROM turn active JOIN model_call operation ON operation.operation_id=active.operation_id " ++
         "WHERE " ++ filter ++ "active.outcome_code IS NULL AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
 }
 

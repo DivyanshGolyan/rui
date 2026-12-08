@@ -523,7 +523,7 @@ test "continued accepted output allows model revisions and keeps public text rea
     {
         const resolution = try sqlite.prepare(
             storage.sqliteDatabase(),
-            "SELECT resolution_code FROM model_operation WHERE operation_id=?1",
+            "SELECT resolution_code FROM model_call WHERE operation_id=?1",
         );
         defer _ = c.sqlite3_finalize(resolution);
         try sqlite.bindU64(resolution, 1, binding.operation_id);
@@ -544,7 +544,7 @@ test "continued accepted output allows model revisions and keeps public text rea
 
     const completion_binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try storage.settleModelSuccess(completion_binding, &output, .{});
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code='answer'", .{}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code='answer'", .{}));
     try expectModelRevisions(&storage, created_session_0.slice(), "after-output");
     const completed = (try store_testing.observeCommandForTesting(&storage, "continued-first")).kind.message.?.queue.?;
     const completion = switch (completed.state) {
@@ -605,7 +605,7 @@ test "runnable discovery measures eligible ineligible and history populations in
         };
 
         fn reset(database: *c.sqlite3, eligible: usize, ineligible: usize, history: usize) !void {
-            try sqlite.exec(database, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM model_operation; DELETE FROM turn; DELETE FROM session_revision; DELETE FROM session");
+            try sqlite.exec(database, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM model_call; DELETE FROM turn; DELETE FROM session_revision; DELETE FROM session");
             if (ineligible != 0) {
                 try sqlite.exec(
                     database,
@@ -745,13 +745,13 @@ test "model admission work excludes failed historical Operation population" {
             const session = try configureTestSession(&storage, "config");
             try submitTestMessage(&storage, &tmp, "input", "input", session.slice(), "retain");
             const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try store_testing.sqlite_only.exec(&storage, "UPDATE model_operation SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
+            try store_testing.sqlite_only.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
             const insert = try sqlite.prepare(storage.sqliteDatabase(), "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL " ++
                 "SELECT value+1 FROM sequence WHERE value<?1) " ++
-                "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose," ++
+                "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose," ++
                 "output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT 100+value,current.turn_id,current.session_ref,current.settings_revision,current.input_cutoff,100+value,value%2," ++
-                "0,1,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_operation current WHERE current.operation_id=?2");
+                "0,1,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_call current WHERE current.operation_id=?2");
             defer _ = c.sqlite3_finalize(insert);
             try sqlite.bindU64(insert, 1, population);
             try sqlite.bindU64(insert, 2, current.operation_id);
@@ -1041,7 +1041,7 @@ test "a model admission whose Session moves between its selection and its facts 
     try std.testing.expectEqual(@as(u64, 1), interleave.ran);
     try std.testing.expectError(error.SelectionChanged, admitted);
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_operation", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NOT NULL", .{}));
 }
 

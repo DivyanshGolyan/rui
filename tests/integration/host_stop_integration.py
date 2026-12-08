@@ -174,7 +174,7 @@ def mixed_effect_drain(provider_first):
             assert status(store) == "unavailable"
             assert list((store / "scratch").iterdir()) == [], "mixed shutdown retained scratch"
             assert bash_fixture.rows(store, "SELECT attempt_ordinal,resolution_code FROM action_operation") == [(1, "infrastructure_shutdown")]
-            assert bash_fixture.rows(store, "SELECT session_ref,attempt_ordinal,resolution_code FROM model_operation ORDER BY session_ref") == sorted([
+            assert bash_fixture.rows(store, "SELECT session_ref,attempt_ordinal,resolution_code FROM model_call ORDER BY session_ref") == sorted([
                 (bash_session, 1, "tool_proposals"), (provider_session, 1, None),
             ])
             print(f"mixed Host stop passed: {order}, TERM and exactly-once Bash cleanup; Host exited with the peer still holding, scratch=0")
@@ -287,7 +287,7 @@ def drain_stop():
                 assert (store / "host.stopped").read_text() == reply["drain"], name
                 host.wait(timeout=10)
                 if name == "finish":
-                    assert bash_fixture.rows(store, "SELECT count(*) FROM model_operation WHERE resolution_code IS NULL") == [(0,)], "the drain cut the running model call"
+                    assert bash_fixture.rows(store, "SELECT count(*) FROM model_call WHERE resolution_code IS NULL") == [(0,)], "the drain cut the running model call"
                 if name == "deadline":
                     assert 2 <= elapsed < 15, elapsed
                 if name in ("idle", "approval", "superseded"):

@@ -17,7 +17,7 @@ pub fn refusalEligibleSql(comptime operation: []const u8) []const u8 {
 }
 
 fn priorSql(comptime projection: []const u8, comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
-    return "(SELECT " ++ projection ++ " FROM model_operation prior_effort @index(model_operation_admission) JOIN session_revision prior_model ON prior_model.session_ref=prior_effort.session_ref AND prior_model.revision=prior_effort.settings_revision WHERE prior_effort.session_ref=" ++ session ++ " AND prior_effort.admission_position<" ++ boundary ++ " AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("prior_model"), request) ++ " ORDER BY prior_effort.admission_position DESC LIMIT 1)";
+    return "(SELECT " ++ projection ++ " FROM model_call prior_effort @index(model_call_admission) JOIN session_revision prior_model ON prior_model.session_ref=prior_effort.session_ref AND prior_model.revision=prior_effort.settings_revision WHERE prior_effort.session_ref=" ++ session ++ " AND prior_effort.admission_position<" ++ boundary ++ " AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("prior_model"), request) ++ " ORDER BY prior_effort.admission_position DESC LIMIT 1)";
 }
 
 pub fn previousSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
@@ -25,7 +25,7 @@ pub fn previousSql(comptime session: []const u8, comptime boundary: []const u8, 
 }
 
 pub fn sourceOverrideSql(comptime session: []const u8, comptime source: []const u8) []const u8 {
-    return "(SELECT CASE WHEN choice.refused_operation_id IS NOT NULL THEN refused.previous_effort_override ELSE choice.reasoning_effort END FROM session_revision choice LEFT JOIN model_operation refused ON refused.operation_id=choice.refused_operation_id AND refused.session_ref=choice.session_ref WHERE choice.session_ref=" ++ session ++ " AND choice.revision=" ++ source ++ ")";
+    return "(SELECT CASE WHEN choice.refused_operation_id IS NOT NULL THEN refused.previous_effort_override ELSE choice.reasoning_effort END FROM session_revision choice LEFT JOIN model_call refused ON refused.operation_id=choice.refused_operation_id AND refused.session_ref=choice.session_ref WHERE choice.session_ref=" ++ session ++ " AND choice.revision=" ++ source ++ ")";
 }
 
 pub fn previousOverrideSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {

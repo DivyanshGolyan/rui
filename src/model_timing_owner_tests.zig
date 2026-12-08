@@ -148,12 +148,12 @@ test "model resolution owner captures timings for success failure interruption s
                     }
                     Clock.milliseconds = 500;
                     if (phase == .replacement_prelaunch) {
-                        try fixture.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE operation_id=?1", .{binding.operation_id});
+                        try fixture.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{binding.operation_id});
                         admitted = (try storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
                         token = custody.reserve().?;
                         binding = try custody.attach(token, &admitted.permit);
                         attached = true;
-                        try std.testing.expectEqual(@as(u64, 1), try fixture.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND latency_ms IS NULL AND first_event_ms IS NULL", .{binding.operation_id}));
+                        try std.testing.expectEqual(@as(u64, 1), try fixture.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND latency_ms IS NULL AND first_event_ms IS NULL", .{binding.operation_id}));
                         transfer.stream = .idle;
                         transfer.reactor = &reactor;
                         transfer.timing = try custody.modelTiming(token);
