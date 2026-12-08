@@ -133,6 +133,41 @@ pub fn exit(settled: Settled, ended: anyerror!Outcome, leaving: Leaving) Exit {
     };
 }
 
+/// How leaving a chat ends: the error it returns and the one notice that says how to resume. The departure guide
+/// already names the resume command, so a failure that prints it gets no second hint.
+pub const Close = struct {
+    notice: enum { none, guide, hint },
+    err: ?anyerror = null,
+
+    /// `ended` is how the chat ended when no screen ran it; `departure` is what its screen reported.
+    pub fn of(ended: anyerror!void, departure: ?Exit) Close {
+        const settled = departure orelse return if (ended) |_| .{ .notice = .none } else |err| .{ .notice = .hint, .err = err };
+        const end = settled.end catch |err| return .{ .notice = if (settled.failure_notice) .guide else .hint, .err = err };
+        return switch (end) {
+            .detached, .interrupted => .{ .notice = .guide },
+            .returned, .new_session => unreachable,
+        };
+    }
+};
+
+test "leaving a chat prints one resume notice" {
+    const Case = struct { ended: anyerror!void = {}, end: ?(anyerror!Outcome) = null, failure_notice: bool = false, want: Close };
+    const cases = [_]Case{
+        .{ .want = .{ .notice = .none } },
+        .{ .ended = error.Lent, .want = .{ .notice = .hint, .err = error.Lent } },
+        .{ .end = .detached, .want = .{ .notice = .guide } },
+        .{ .end = .interrupted, .ended = error.Ignored, .want = .{ .notice = .guide } },
+        .{ .end = error.Lent, .want = .{ .notice = .hint, .err = error.Lent } },
+        .{ .end = error.Lent, .failure_notice = true, .want = .{ .notice = .guide, .err = error.Lent } },
+    };
+    for (cases) |case| {
+        const departure: ?Exit = if (case.end) |end| .{ .end = end, .action = 7, .failure = null, .recovery_before_notice = false, .failure_notice = case.failure_notice, .has_guidance = false } else null;
+        const got = Close.of(case.ended, departure);
+        try std.testing.expectEqual(case.want.notice, got.notice);
+        try std.testing.expectEqual(case.want.err, got.err);
+    }
+}
+
 test "departure settlement precedence and reader exit policies retain independent facts" {
     for ([_]Mode{ .active, .inspection, .final_exit }) |mode| {
         const settled: Settled = .{ .restored = error.TerminalRestoreFailed, .reader = .absent, .admission_error = error.CanonicalStoreFailure };

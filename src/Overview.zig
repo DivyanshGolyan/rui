@@ -2333,24 +2333,17 @@ fn departureText(self: *const Self, out: *std.Io.Writer) void {
 
 fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !void {
     const session: ?[]const u8 = if (left.session[0] != 0) &left.session else null;
-    const store = self.options.store;
-    const outcome: anyerror!void = run: {
-        const frontend = left.frontend orelse {
-            _ = left.ended catch |err| break :run err;
-            break :run {};
-        };
-        const departure = settled.?;
-        frontend.writeDeparture(departure);
-        const end = departure.end catch |err| {
-            if (departure.failure_notice) TerminalApp.detached(store, session, departure.action);
-            break :run err;
-        };
-        switch (end) {
-            .detached, .interrupted => TerminalApp.detached(store, session, departure.action),
-            .returned, .new_session => unreachable,
-        }
-    };
-    return outcome catch |err| self.failed(err, if (session != null) left.session else null);
+    const departure: ?SessionFrontend.Departure = if (left.frontend) |frontend| written: {
+        frontend.writeDeparture(settled.?);
+        break :written settled.?;
+    } else null;
+    const leave = SessionFrontend.Close.of(if (left.ended) |_| {} else |err| err, departure);
+    switch (leave.notice) {
+        .none => {},
+        .guide => TerminalApp.detached(self.options.store, session, departure.?.action),
+        .hint => return self.failed(leave.err.?, if (session != null) left.session else null),
+    }
+    if (leave.err) |err| return err;
 }
 
 /// Applies a Host read. Only a read host_link asked for (`asked`) answers it, so a read already
