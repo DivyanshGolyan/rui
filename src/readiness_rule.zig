@@ -1,7 +1,8 @@
 //! Which dispatch work a Session holds, decided from facts its own rows state: the oldest input it would take, the
 //! continuation its open Turn owes, the oldest call ready in each lane, the oldest approval a later Message declined,
-//! and whether its open Turn waits to retry. store/domain/readiness.zig reads the facts; its `readiness` statement
-//! derives the same answer in SQL and is this rule's test oracle.
+//! and whether its open Turn waits to retry; and whether those facts agree. store/domain/readiness.zig reads the
+//! facts; its `readiness` statement derives the same answer in SQL and is this rule's test oracle, as the dispatch
+//! survey's scoped idle statements are for `consistent`.
 const std = @import("std");
 const ready_set = @import("ready_set.zig");
 const retry_policy = @import("retry_policy.zig");
@@ -42,11 +43,12 @@ pub const Current = struct {
     resolution: Resolution,
     retry_due_at_ms: ?u64,
     attempt_ordinal: u64,
-    /// Its tool-call output items, its tool calls, and the tool-call items whose call was neither rejected nor given
-    /// a result (backgrounded or accepted).
+    /// Its tool-call output items, its tool calls, the tool-call items whose call was neither rejected nor given a
+    /// result (backgrounded or accepted), and those whose call is missing or neither rejected nor bound to an Action.
     proposals: u64,
     calls: u64,
     unanswered: u64,
+    unbound: u64,
 };
 
 pub const Resolution = union(enum) {
@@ -176,12 +178,32 @@ fn takesInput(turn: Turn) bool {
 }
 
 fn continuesWithInput(current: Current) bool {
+    return continuesIn(current, &turn_policy.continues_with_input);
+}
+
+fn continuesIn(current: Current, comptime codes: []const turn_policy.Resolution) bool {
     const code = switch (current.resolution) {
         .unresolved => return false,
         .resolved => |code| code orelse return false,
     };
-    if (turn_policy.contains(&turn_policy.continues_with_input, code)) return true;
+    if (turn_policy.contains(codes, code)) return true;
     return code == .tool_proposals and current.proposals != 0 and current.calls == current.proposals and current.unanswered == 0;
+}
+
+/// Whether an open Turn's facts agree as every commit writes them: its continuation marker names its current
+/// Operation exactly when that Operation continues without input, and an Operation that proposed tool calls holds one
+/// call per proposal, each rejected or bound to its Action. A Turn whose facts disagree would wait forever or continue
+/// before its calls end, so the Store is damaged. A current Operation with no row states nothing to disagree with; one
+/// of another Session is damage.
+pub fn consistent(turn: Turn) bool {
+    const current = turn.current orelse return true;
+    if (!current.own) return false;
+    if (turn.continues != continuesIn(current, &turn_policy.continues_without_input)) return false;
+    const proposed = switch (current.resolution) {
+        .unresolved => false,
+        .resolved => |code| code == .tool_proposals,
+    };
+    return !proposed or (current.proposals != 0 and current.calls == current.proposals and current.unbound == 0);
 }
 
 const idle: Session = .{ .provider = 0, .importing = false, .owed = false, .queued = 7, .turn = null };
@@ -193,7 +215,7 @@ fn openTurn(resolution: Resolution) Turn {
         .selected = false,
         .retry_start = false,
         .responded = true,
-        .current = .{ .own = true, .resolution = resolution, .retry_due_at_ms = null, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0 },
+        .current = .{ .own = true, .resolution = resolution, .retry_due_at_ms = null, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 },
     };
 }
 
@@ -249,6 +271,47 @@ test "tool proposals continue with input only when every proposal has a call and
         turn.current.?.unanswered = case.unanswered;
         try std.testing.expectEqual(case.takes, readiness(withTurn(turn), .{}).open_turn_message != null);
     }
+}
+
+test "an open Turn's facts agree when its marker names exactly an Operation that continues without input, and proposals are whole" {
+    const Calls = struct { proposals: u64, calls: u64, unanswered: u64, unbound: u64 };
+    const answered: Calls = .{ .proposals = 2, .calls = 2, .unanswered = 0, .unbound = 0 };
+    const running: Calls = .{ .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 0 };
+    const no_proposals: Calls = .{ .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 };
+    const extra_call: Calls = .{ .proposals = 2, .calls = 3, .unanswered = 0, .unbound = 0 };
+    const missing_call: Calls = .{ .proposals = 2, .calls = 1, .unanswered = 1, .unbound = 1 };
+    const missing_action: Calls = .{ .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 1 };
+    const Case = struct { resolution: Resolution, calls: Calls = no_proposals, marked: ?bool };
+    const cases = [_]Case{
+        .{ .resolution = .unresolved, .marked = false },
+        .{ .resolution = .{ .resolved = null }, .marked = false },
+        .{ .resolution = .{ .resolved = .answer }, .marked = true },
+        .{ .resolution = .{ .resolved = .compacted }, .marked = true },
+        .{ .resolution = .{ .resolved = .context_overflow }, .marked = true },
+        .{ .resolution = .{ .resolved = .interrupted }, .marked = false },
+        .{ .resolution = .{ .resolved = .tool_proposals }, .calls = answered, .marked = true },
+        .{ .resolution = .{ .resolved = .tool_proposals }, .calls = running, .marked = false },
+        .{ .resolution = .{ .resolved = .tool_proposals }, .calls = no_proposals, .marked = null },
+        .{ .resolution = .{ .resolved = .tool_proposals }, .calls = extra_call, .marked = null },
+        .{ .resolution = .{ .resolved = .tool_proposals }, .calls = missing_call, .marked = null },
+        .{ .resolution = .{ .resolved = .tool_proposals }, .calls = missing_action, .marked = null },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |continues| {
+        var turn = openTurn(case.resolution);
+        turn.continues = continues;
+        turn.current.?.proposals = case.calls.proposals;
+        turn.current.?.calls = case.calls.calls;
+        turn.current.?.unanswered = case.calls.unanswered;
+        turn.current.?.unbound = case.calls.unbound;
+        const agrees = if (case.marked) |marked| marked == continues else false;
+        try std.testing.expectEqual(agrees, consistent(turn));
+        var foreign = turn;
+        foreign.current.?.own = false;
+        try std.testing.expect(!consistent(foreign));
+        var missing = turn;
+        missing.current = null;
+        try std.testing.expect(consistent(missing));
+    };
 }
 
 test "an unsealed import and an owed stop hold queued input back, and an owed stop drops every Action" {
