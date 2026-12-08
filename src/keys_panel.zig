@@ -8,13 +8,14 @@ const view = @import("overview_view.zig");
 const Dialog = @import("Dialog.zig");
 
 /// The Keys page rows: the shared keys, then each screen's letter keys under the screen's heading.
-/// A spacer makes every heading start the left column of the two-column flow.
+/// A heading sits in the meaning column with an empty key, so the key column stays as wide as the keys themselves.
+/// A spacer makes every heading start the left column of the two-column flow. Headings and spacers are not selectable.
 pub const fields: []const Panel.Field = blk: {
     var rows: []const Panel.Field = &.{};
     for (keymap.list) |row| rows = rows ++ [_]Panel.Field{.{ .label = row.key, .value = row.meaning }};
     for (std.enums.values(keymap.Screen)) |screen| {
-        if (rows.len % 2 == 1) rows = rows ++ [_]Panel.Field{.{ .label = "", .value = "" }};
-        rows = rows ++ [_]Panel.Field{.{ .label = keymap.screenTitle(screen), .value = "" }};
+        if (rows.len % 2 == 1) rows = rows ++ [_]Panel.Field{.{ .label = "", .value = "", .selectable = false }};
+        rows = rows ++ [_]Panel.Field{.{ .label = "", .value = keymap.screenTitle(screen), .selectable = false }};
         for (keymap.screen_rows) |row| {
             if (row.screen != screen) continue;
             rows = rows ++ [_]Panel.Field{.{ .label = std.fmt.comptimePrint("{u}", .{row.letter}), .value = row.meaning }};
@@ -65,7 +66,7 @@ test "Keys panel lists each screen's letter keys under its heading, in table ord
     const reference = panel(.{});
     for (std.enums.values(keymap.Screen)) |screen| {
         const heading = for (reference.fields, 0..) |field, index| {
-            if (std.mem.eql(u8, field.label, keymap.screenTitle(screen))) break index;
+            if (std.mem.eql(u8, field.value, keymap.screenTitle(screen))) break index;
         } else return error.TestUnexpectedResult;
         var at = heading + 1;
         for (keymap.screen_rows) |row| {
@@ -91,11 +92,9 @@ test "Keys panel renders shared rows in two columns at 140 and one column at 46"
             const count = @min(columns, fields.len - index);
             var after: usize = 0;
             for (fields[index..][0..count]) |field| {
-                // A one-column row at 46 cuts long meanings, so only the first word of each must show there.
-                const shown = if (width == 140) field.value else field.value[0 .. std.mem.indexOfScalar(u8, field.value, ' ') orelse field.value.len];
                 const label = std.mem.indexOfPos(u8, line, after, field.label) orelse return error.TestUnexpectedResult;
-                const meaning = std.mem.indexOfPos(u8, line, label + field.label.len, shown) orelse return error.TestUnexpectedResult;
-                after = meaning + shown.len;
+                const meaning = std.mem.indexOfPos(u8, line, label + field.label.len, field.value) orelse return error.TestUnexpectedResult;
+                after = meaning + field.value.len;
             }
             index += count;
         }
@@ -187,5 +186,21 @@ test "SUI-206 the keys panel takes the dialog palette at every colour depth, and
         try std.testing.expect(std.meta.eql(look.ground.bg, plain.bg));
         try std.testing.expectEqual(look.ground.reverse, plain.reverse);
         try std.testing.expectEqual(look.ground.ul_style, plain.ul_style);
+    };
+}
+
+test "Keys page headings and spacers are the only rows that are not selectable, and ↓ and ↑ never select one from any start row" {
+    for (fields) |field| try std.testing.expectEqual(field.label.len > 0, field.selectable);
+    for (0..fields.len) |start| for ([_]u21{ vaxis.Key.down, vaxis.Key.up }) |codepoint| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var list = panel(.{});
+        list.selected = start;
+        var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        const context: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 20 }, .cell_size = .{} };
+        _ = try list.widget().draw(context);
+        try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = codepoint } });
+        _ = try list.widget().draw(context);
+        try std.testing.expect(fields[list.selected].selectable);
     };
 }
