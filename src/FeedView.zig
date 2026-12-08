@@ -14,6 +14,7 @@ const Self = @This();
 const SessionInput = @import("SessionInput.zig");
 const Hover = @import("widgets/Hover.zig");
 const PendingText = @import("TerminalText.zig");
+const part_text = @import("part_text.zig");
 const Caps = @import("terminal.zig").Caps;
 const style = @import("widget_style.zig");
 const display_text = @import("display_text.zig");
@@ -73,7 +74,8 @@ const TileImages = struct {
     tiles: [max_tile_images]Tile = undefined,
     len: usize = 0,
 };
-const Tile = struct { row: i32, col: i32, size: vxfw.Size, at: usize, count: usize };
+/// `drawn` is false for a slot shown as its label; only a drawn tile opens its image.
+const Tile = struct { row: i32, col: i32, size: vxfw.Size, at: usize, count: usize, drawn: bool };
 
 pub const Handler = struct {
     userdata: *anyopaque,
@@ -424,7 +426,8 @@ pub const Thumbnails = struct {
     at: *const fn (*anyopaque, [32]u8) ?vaxis.Image,
 };
 
-/// The images whose tiles the last draw showed, in draw order. A present does not clear them: they stay until the next draw.
+/// The listed images whose slots the last draw showed, as a tile or a label, in draw order.
+/// A present does not clear them: they stay until the next draw, so the composer can reconcile their thumbnails first.
 pub fn tileImages(self: *const Self) []const resident.Image {
     return self.tile_images.items[0..self.tile_images.len];
 }
@@ -436,9 +439,10 @@ fn keepTileImage(self: *Self, image: resident.Image, tile: Tile) void {
     self.tile_images.len += 1;
 }
 
-/// The history image whose drawn tile covers `at`, from the last draw.
+/// The history image whose drawn tile covers `at`, from the last draw; a label or blank cell opens nothing.
 fn tileAt(self: *const Self, at: Cell) ?Opened {
     for (self.tile_images.tiles[0..self.tile_images.len], self.tile_images.items[0..self.tile_images.len]) |tile, image| {
+        if (!tile.drawn) continue;
         const inside = at.row >= tile.row and at.row < tile.row + tile.size.height and at.col >= tile.col and at.col < tile.col + tile.size.width;
         if (inside) return .{ .digest = image.digest, .at = tile.at, .count = tile.count };
     }
@@ -464,12 +468,14 @@ fn bandOnScreen(band: []const ?viewport.Position, offset: usize) bool {
 }
 
 /// Draws each sent message's image tiles over its history band, one sub-surface per tile, when the whole band is on screen.
-/// A band cut by the top or bottom edge stays blank; a tile whose thumbnail is not yet known leaves its columns blank.
+/// This is the one owner of what a slot shows: its tile when the thumbnail is known, else its compact "[Image N]" label in the same place.
+/// A row that lists no images draws labels for its `total` images, or one "[Image 1]" when the total is unknown.
+/// A band cut by the top or bottom edge stays blank.
 fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.mem.Allocator.Error!void {
     self.tile_images.len = 0;
-    const thumbnails = self.props.thumbnails orelse return;
+    if (self.size.width == 0 or self.size.height == 0) return;
+    const thumbnails = self.props.thumbnails;
     const cell = ctx.cell_size;
-    if (cell.width == 0 or cell.height == 0 or self.size.width == 0 or self.size.height == 0) return;
     const rows = try ctx.arena.alloc(?viewport.Position, self.size.height);
     @memset(rows, null);
     var iterator = self.laidRows();
@@ -479,34 +485,39 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     for (rows, 0..) |first, r| {
         const at = first orelse continue;
         if (at.row != 1 or !self.window.document.tiled(at.offset) or !bandOnScreen(rows[r..], at.offset)) continue;
-        const images = self.imagesAt(at.offset) orelse continue;
+        const images = self.imagesAt(at.offset) orelse resident.Images{};
         const held = images.slice();
-        if (held.len == 0) continue;
+        const slots: usize = if (held.len > 0) held.len else @min(@max(images.total, 1), resident.max_row_images);
         var widths: [resident.max_row_images]u16 = undefined;
-        for (held, 0..) |image, index| widths[index] = tile_layout.tileSize(image.media.width, image.media.height, cell).width;
-        const shown = tile_layout.tilesShown(widths[0..held.len], images.total, text.width);
+        for (widths[0..slots], 0..) |*cols, index| cols.* = slotSize(listedAt(held, index), index + 1, cell).width;
+        const shown = tile_layout.tilesShown(widths[0..slots], images.total, text.width);
         var column: u16 = text.x;
-        for (held[0..shown], 0..) |image, index| {
-            const size = tile_layout.tileSize(image.media.width, image.media.height, cell);
-            defer column += size.width + tile_layout.tile_gap;
-            self.keepTileImage(image, .{ .row = @intCast(r), .col = column, .size = size, .at = index, .count = images.total });
-            const thumbnail = thumbnails.at(thumbnails.userdata, image.digest) orelse continue;
-            const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
-            placement.* = .{ .img_id = thumbnail.id, .options = .{ .size = .{ .cols = size.width, .rows = size.height } } };
-            const tile = try vxfw.Surface.init(ctx.cell_arena, tileWidget(self), size);
-            @memset(tile.buffer, .{ .style = self.look.style });
-            tile.writeCell(0, 0, .{ .image = placement, .style = self.look.style });
-            try tiles.append(ctx.arena, .{ .origin = .{ .row = @intCast(r), .col = column }, .surface = tile, .z_index = 1 });
+        for (0..shown) |index| {
+            const listed = listedAt(held, index);
+            const size = slotSize(listed, index + 1, cell);
+            const slot_column = column;
+            column += size.width + tile_layout.tile_gap;
+            var thumbnail: ?vaxis.Image = null;
+            if (listed) |image| if (cellSized(cell)) if (thumbnails) |hook| {
+                thumbnail = hook.at(hook.userdata, image.digest);
+                self.keepTileImage(image, .{ .row = @intCast(r), .col = slot_column, .size = size, .at = index, .count = images.total, .drawn = thumbnail != null });
+            };
+            if (thumbnail) |known| {
+                const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
+                placement.* = .{ .img_id = known.id, .options = .{ .size = .{ .cols = size.width, .rows = size.height } } };
+                const tile = try vxfw.Surface.init(ctx.cell_arena, tileWidget(self), size);
+                @memset(tile.buffer, .{ .style = self.look.style });
+                tile.writeCell(0, 0, .{ .image = placement, .style = self.look.style });
+                try tiles.append(ctx.arena, .{ .origin = .{ .row = @intCast(r), .col = slot_column }, .surface = tile, .z_index = 1 });
+            } else {
+                const label = try ctx.arena.alloc(u8, part_text.max_compact_label_bytes);
+                const end = @as(usize, slot_column) + size.width + tile_layout.tile_gap;
+                self.writeText(surface, r + 1, slot_column, end, part_text.compactLabel(@intCast(index + 1), label));
+            }
         }
         if (shown < images.total) {
             const more = try std.fmt.allocPrint(ctx.arena, "+{d}", .{images.total - shown});
-            for (more, 0..) |_, index| {
-                const x = column + index;
-                if (x >= @as(usize, surface.size.width)) break;
-                const cell_at = &surface.buffer[(r + 1) * surface.size.width + x];
-                cell_at.char = .{ .grapheme = more[index .. index + 1], .width = 1 };
-                cell_at.style.fg = self.look.quiet.fg;
-            }
+            self.writeText(surface, r + 1, column, surface.size.width, more);
         }
     }
     if (tiles.items.len == 0) return;
@@ -514,6 +525,39 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     @memcpy(merged[0..surface.children.len], surface.children);
     @memcpy(merged[surface.children.len..], tiles.items);
     surface.children = merged;
+}
+
+/// Whether a cell has the pixel size a tile is fitted by; with none, every slot is drawn as its label.
+fn cellSized(cell: vxfw.Size) bool {
+    return cell.width != 0 and cell.height != 0;
+}
+
+/// The image a slot lists, or null for a slot of a row that lists fewer images than it counts.
+fn listedAt(held: []const resident.Image, index: usize) ?resident.Image {
+    return if (index < held.len) held[index] else null;
+}
+
+/// The columns a slot takes: its tile's when the image is listed and a tile can be sized, else its label's.
+fn slotSize(listed: ?resident.Image, number: usize, cell: vxfw.Size) vxfw.Size {
+    if (listed) |image| if (cellSized(cell)) return tile_layout.tileSize(image.media.width, image.media.height, cell);
+    return .{ .width = labelCols(number), .height = tile_layout.thumbnail_rows };
+}
+
+/// The columns the compact label of the image numbered `number` takes.
+fn labelCols(number: usize) u16 {
+    var buf: [part_text.max_compact_label_bytes]u8 = undefined;
+    return @intCast(part_text.compactLabel(@intCast(number), &buf).len);
+}
+
+/// Writes `text` one ASCII cell per byte on `row` from `column`, stopping before `end` and at the surface's edge.
+fn writeText(self: *const Self, surface: *vxfw.Surface, row: usize, column: usize, end: usize, text: []const u8) void {
+    for (text, 0..) |_, index| {
+        const x = column + index;
+        if (x >= end or x >= @as(usize, surface.size.width)) break;
+        const cell_at = &surface.buffer[row * surface.size.width + x];
+        cell_at.char = .{ .grapheme = text[index .. index + 1], .width = 1 };
+        cell_at.style.fg = self.look.quiet.fg;
+    }
 }
 
 /// A tile's widget has no event handler, so a click on a tile reaches the feed once, at the feed's cell, not again at the tile's.
@@ -2968,6 +3012,121 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
+}
+
+/// Thumbnails for digests whose first byte is 1 only; every other digest has none, as a JPEG or a file with missing bytes does.
+const FirstThumbnailOnly = struct {
+    fn at(_: *anyopaque, digest: [32]u8) ?vaxis.Image {
+        return if (digest[0] == 1) vaxis.Image.init(7, 4, 3) else null;
+    }
+};
+
+const SlotLabel = struct { col: u16, number: u8 };
+
+/// One tiled message's slots: the images it lists, its total, and the tile columns and labels a draw must show on its band.
+const SlotCase = struct {
+    listed: []const resident.Image,
+    total: u32,
+    tiles: []const u16 = &.{},
+    labels: []const SlotLabel = &.{},
+    kept: usize,
+};
+
+fn expectTextAt(surface: vxfw.Surface, row: usize, col: usize, text: []const u8) !void {
+    for (text, 0..) |byte, index| try std.testing.expectEqualStrings(&[_]u8{byte}, testCell(surface, row, col + index));
+}
+
+test "a history slot shows its tile, or its [Image N] label where no thumbnail is known, and only a tile opens" {
+    // One tiled message at 80x8 with 10x20 cells: a tile is 8 columns wide, a label takes its text's columns, and slots are 3 columns apart.
+    // The band starts on row 1, so tiles sit there and labels on row 2. Digest byte 1 has a thumbnail; the other digests do not.
+    const cases = [_]SlotCase{
+        // A thumbnail is known: one tile and no label.
+        .{ .listed = &.{.{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } }}, .total = 1, .tiles = &.{22}, .kept = 1 },
+        // A JPEG has no thumbnail: its slot is the label "[Image 1]", and no tile is drawn.
+        .{ .listed = &.{.{ .digest = @splat(2), .media = .{ .format = .jpeg, .width = 4, .height = 3 } }}, .total = 1, .labels = &.{.{ .col = 22, .number = 1 }}, .kept = 1 },
+        // Missing bytes have no thumbnail just as a JPEG does: the same label, from the same hook answer.
+        .{ .listed = &.{.{ .digest = @splat(2), .media = .{ .format = .png, .width = 4, .height = 3 } }}, .total = 1, .labels = &.{.{ .col = 22, .number = 1 }}, .kept = 1 },
+        // A known tile and a label share the row: the label starts after the tile's columns and its gap.
+        .{
+            .listed = &.{
+                .{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } },
+                .{ .digest = @splat(2), .media = .{ .format = .jpeg, .width = 4, .height = 3 } },
+            },
+            .total = 2,
+            .tiles = &.{22},
+            .labels = &.{.{ .col = 33, .number = 2 }},
+            .kept = 2,
+        },
+        // A row that lists no images but counts three draws a label for each, one slot apart.
+        .{ .listed = &.{}, .total = 3, .labels = &.{ .{ .col = 22, .number = 1 }, .{ .col = 34, .number = 2 }, .{ .col = 46, .number = 3 } }, .kept = 0 },
+        // A row that lists no images and no total draws one "[Image 1]".
+        .{ .listed = &.{}, .total = 0, .labels = &.{.{ .col = 22, .number = 1 }}, .kept = 0 },
+    };
+    for (cases) |case| {
+        var document: viewport.Sized(512, true) = .{};
+        try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
+        try document.prepare();
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        var images: resident.Images = .{};
+        for (case.listed) |image| images.add(image);
+        images.total = case.total;
+        try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document), .images = images }});
+        var anchor: Feed = .{};
+        var none: u8 = 0;
+        var view: Self = .{ .window = window, .anchor = &anchor };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = .none }, .thumbnails = .{ .userdata = &none, .at = FirstThumbnailOnly.at } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const frame = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
+        try std.testing.expectEqual(case.tiles.len, frame.children.len);
+        for (frame.children, case.tiles) |tile, col| {
+            try std.testing.expectEqual(@as(u16, 1), tile.origin.row);
+            try std.testing.expectEqual(col, tile.origin.col);
+        }
+        for (case.labels) |label| {
+            var text: [part_text.max_compact_label_bytes]u8 = undefined;
+            try expectTextAt(frame, 2, label.col, part_text.compactLabel(label.number, &text));
+        }
+        try std.testing.expectEqual(case.kept, view.tileImages().len);
+    }
+}
+
+test "on a mixed row a label opens nothing, and the known tile opens once" {
+    // The mixed row of the test above: a known tile at column 22 and the label "[Image 2]" from column 33.
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
+    try document.prepare();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var images: resident.Images = .{};
+    images.add(.{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    images.add(.{ .digest = @splat(2), .media = .{ .format = .jpeg, .width = 4, .height = 3 } });
+    images.total = 2;
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document), .images = images }});
+    var anchor: Feed = .{};
+    var clicks: TileClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    var none: u8 = 0;
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .none }, .thumbnails = .{ .userdata = &none, .at = FirstThumbnailOnly.at } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(std.testing.allocator);
+
+    // Press and release on the label's cells open nothing.
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 35 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 35 }, .release);
+    try std.testing.expectEqual(@as(usize, 0), clicks.count);
+
+    // Press and release on the known tile open its image, the first of two.
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 25 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 25 }, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+    try std.testing.expectEqual(@as(u8, 1), clicks.first);
+    try std.testing.expectEqual(@as(usize, 0), clicks.at);
+    try std.testing.expectEqual(@as(usize, 2), clicks.total);
 }
 
 test "a drawn tile is a child with no event handler, so a click reaches the feed once" {

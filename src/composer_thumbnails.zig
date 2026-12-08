@@ -8,8 +8,9 @@ const Self = @This();
 /// A held image: the draft's pasted images first, then the history images on screen. Its bytes are named by `digest`.
 pub const Held = tile_layout.Held;
 
-/// A held image the terminal was sent; `image` is null when sending failed, so the image is not sent again while held.
-const Entry = struct { digest: [32]u8, image: ?vaxis.Image };
+/// A held image the terminal was asked for; `image` is null when sending failed or its bytes could not be read. Neither is
+/// asked again while held: a failed send waits for the image to be dropped, and unread bytes wait for `clearUnread`.
+const Entry = struct { digest: [32]u8, image: ?vaxis.Image, unread: bool = false };
 
 /// The thumbnails the terminal holds at once. Images past the first `max_tiles` held get no thumbnail, so the terminal's
 /// memory does not grow with the draft's cap or the history on screen.
@@ -38,24 +39,27 @@ pub fn reconcile(self: *Self, gpa: std.mem.Allocator, held: []const Held, termin
         }
         const media = image.media;
         if (media.format != .png or media.width > std.math.maxInt(u16) or media.height > std.math.maxInt(u16)) continue;
-        // A terminal without graphics answers null at no cost, so it is asked again; a failed send is remembered and not retried.
-        // Bytes that cannot be read are not remembered either, so the next reconcile asks for them again.
+        // A terminal without graphics answers null at no cost, so it is asked again.
         var unread = false;
-        const sent: ?vaxis.Image = if (terminal.upload(gpa, Png(@TypeOf(files)){ .files = files, .digest = image.digest, .unread = &unread }, @intCast(media.width), @intCast(media.height))) |answer|
-            answer orelse continue
-        else |err| failed: {
-            if (unread) continue;
-            std.log.warn("sending an image thumbnail to the terminal: {}", .{err});
-            break :failed null;
+        const answer = terminal.upload(gpa, Png(@TypeOf(files)){ .files = files, .digest = image.digest, .unread = &unread }, @intCast(media.width), @intCast(media.height)) catch |err| {
+            // Bytes that could not be read are remembered as unread, so they are not read again until `clearUnread`.
+            if (!unread) std.log.warn("sending an image thumbnail to the terminal: {}", .{err});
+            self.store(image.digest, null, unread);
+            continue;
         };
-        // Every entry outside the window was forgotten above, so a shown image without one finds a free slot.
-        for (&self.entries) |*slot| if (slot.* == null) {
-            slot.* = .{ .digest = image.digest, .image = sent };
-            break;
-        };
+        const sent = answer orelse continue;
+        self.store(image.digest, sent, false);
         thumbnail.* = sent;
     }
     return shown;
+}
+
+/// Forgets the held images whose bytes could not be read, so the next reconcile reads them again. Called when new bytes
+/// may have arrived, such as when a read of the chat's feed ends.
+pub fn clearUnread(self: *Self) void {
+    for (&self.entries) |*slot| if (slot.*) |entry| {
+        if (entry.unread) slot.* = null;
+    };
 }
 
 /// The thumbnail the terminal holds for a held image by its digest, null while it has none.
@@ -77,6 +81,15 @@ fn Png(comptime Files: type) type {
             };
         }
     };
+}
+
+/// Remembers a held image's outcome in a free slot. Every entry outside the window was forgotten by `reconcile`, so one is free.
+fn store(self: *Self, digest: [32]u8, image: ?vaxis.Image, unread: bool) void {
+    for (&self.entries) |*slot| if (slot.* == null) {
+        slot.* = .{ .digest = digest, .image = image, .unread = unread };
+        return;
+    };
+    unreachable;
 }
 
 fn remembered(self: *const Self, digest: [32]u8) ?Entry {
@@ -118,12 +131,17 @@ const good_files = struct {
     }
 }{};
 
-/// Every held image's bytes are missing, as a file the draft image store lost would be.
-const missing_files = struct {
-    fn read(_: @This(), _: std.mem.Allocator, _: [32]u8) ![]u8 {
-        return error.FileNotFound;
+/// Counts the reads of every held image's bytes; the bytes are missing until `missing` is cleared.
+const CountingFiles = struct {
+    reads: u32 = 0,
+    missing: bool = true,
+
+    pub fn read(self: *CountingFiles, gpa: std.mem.Allocator, _: [32]u8) ![]u8 {
+        self.reads += 1;
+        if (self.missing) return error.FileNotFound;
+        return gpa.dupe(u8, "p");
     }
-}{};
+};
 
 fn testImage(format: @import("input_media.zig").Format, seed: u8) Held {
     return .{ .digest = @splat(seed), .media = .{ .format = format, .width = 3, .height = 2 } };
@@ -219,18 +237,33 @@ test "one upload per digest serves a draft image and a history image of the same
     try std.testing.expectEqual(null, thumbnails.lookup(@splat(9)));
 }
 
-test "missing bytes show no tile, are not remembered as failed, and are read again by the next reconcile" {
+test "an unread digest is read once across reconciles until clearUnread, then read again" {
     const gpa = std.testing.allocator;
     var terminal: FakeTerminal = .{};
     defer terminal.forgotten.deinit(gpa);
     var thumbnails: Self = .{};
     const a = testImage(.png, 1);
+    var files: CountingFiles = .{};
 
-    try std.testing.expectEqual(null, thumbnails.reconcile(gpa, &.{a}, &terminal, missing_files)[0]);
+    // Missing bytes show no tile and no lookup, and the reconciles that follow do not read them again.
+    try std.testing.expectEqual(null, thumbnails.reconcile(gpa, &.{a}, &terminal, &files)[0]);
+    try std.testing.expectEqual(null, thumbnails.reconcile(gpa, &.{a}, &terminal, &files)[0]);
+    try std.testing.expectEqual(null, thumbnails.reconcile(gpa, &.{a}, &terminal, &files)[0]);
+    try std.testing.expectEqual(1, files.reads);
     try std.testing.expectEqual(0, terminal.uploads);
     try std.testing.expectEqual(null, thumbnails.lookup(a.digest));
 
-    // The file is back: the next reconcile reads it and sends it.
-    try std.testing.expectEqual(1, thumbnails.reconcile(gpa, &.{a}, &terminal, good_files)[0].?.id);
+    // Clearing the unread marks lets the next reconcile read the digest once more; the bytes are still missing.
+    thumbnails.clearUnread();
+    try std.testing.expectEqual(null, thumbnails.reconcile(gpa, &.{a}, &terminal, &files)[0]);
+    try std.testing.expectEqual(2, files.reads);
+    _ = thumbnails.reconcile(gpa, &.{a}, &terminal, &files);
+    try std.testing.expectEqual(2, files.reads);
+
+    // The file is back: after the next clear the reconcile reads it and sends it.
+    files.missing = false;
+    thumbnails.clearUnread();
+    try std.testing.expectEqual(1, thumbnails.reconcile(gpa, &.{a}, &terminal, &files)[0].?.id);
+    try std.testing.expectEqual(3, files.reads);
     try std.testing.expectEqual(1, terminal.uploads);
 }

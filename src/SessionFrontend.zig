@@ -443,6 +443,8 @@ pub const AppHooks = struct {
     keep_image: ?*const fn (*anyopaque, Input.Image, []const u8) anyerror!void = null,
     /// Brings the terminal's thumbnails in line with the held images and returns the draft's, in order.
     thumbnails: ?*const fn (*anyopaque, []const feed_window.Image) composer_thumbnails.Shown = null,
+    /// Lets the thumbnails read again the held images whose bytes could not be read, once a feed read has ended.
+    thumbnails_retry: ?*const fn (*anyopaque) void = null,
     /// The thumbnail the terminal holds for a history image by its digest, as the last reconcile left it.
     thumbnail_at: ?*const fn (*anyopaque, [32]u8) ?vaxis.Image = null,
     notice: ?Say = null,
@@ -4407,6 +4409,8 @@ fn joinReader(self: *Self) ReadEnd {
     const joined = self.reader.joinRead();
     const progress: ReadEnd.Progress = .{ .phase = self.job.request.phase, .rendering = self.job.result.rendering };
     const end: ReadEnd = if (joined.outcome) |_| .complete else |err| if (err == error.Cancelled) .{ .cancelled = progress } else .{ .failed = .{ .err = err, .progress = progress } };
+    // A scan that ended may have brought bytes for the held images it could not read, so their next reconcile reads them again.
+    if (self.job.request.feed_read == .scan) if (self.app_hooks.thumbnails_retry) |retry| retry(self.app_hooks.context);
     if (joined.read_failure) |failure| {
         self.reading.diagnostic.update(.{ .joined = .{
             .failure = failure,

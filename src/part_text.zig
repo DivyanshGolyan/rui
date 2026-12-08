@@ -15,12 +15,18 @@ pub fn placeholder(number: u32, image: input_parts.Image, bytes: u64, out: *[max
     return displayPlaceholder(.detailed, number, image, bytes, out);
 }
 
+/// The most bytes a compact label takes, for the largest image number a row can count.
+pub const max_compact_label_bytes = "[Image ".len + 10 + "]".len;
+
+/// The compact "[Image N]" label of the image numbered `number` (counted from 1), written into `out`.
+pub fn compactLabel(number: u32, out: []u8) []const u8 {
+    if (number == 1) return first_image;
+    return std.fmt.bufPrint(out, "[Image {d}]", .{number}) catch unreachable;
+}
+
 pub fn displayPlaceholder(labels: Labels, number: u32, image: input_parts.Image, bytes: u64, out: *[max_placeholder_bytes]u8) []const u8 {
     if (labels == .hidden) return out[0..0];
-    if (labels == .compact) {
-        if (number == 1) return first_image;
-        return std.fmt.bufPrint(out, "[Image {d}]", .{number}) catch unreachable;
-    }
+    if (labels == .compact) return compactLabel(number, out);
     var size: [24]u8 = undefined;
     const format = switch (image.media.format) {
         .png => "PNG",
