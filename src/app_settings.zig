@@ -2093,7 +2093,7 @@ test "Connections Settings actions use the drawn saved revision across a refresh
 }
 
 test "Connection draft Test settlement preserves the current form ticket" {
-    var page: Self = .{ .requests.check = 2 };
+    var page: Self = .{ .requests = .{ .check = 2 } };
     page.updateConnections(.{ .checked = .{ .ticket = 1, .result = .{ .observed = .available } } });
     try std.testing.expectEqual(@as(?u64, 2), page.requests.check);
     page.updateConnections(.{ .checked = .{ .ticket = 2, .result = error.Cancelled } });
