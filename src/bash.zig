@@ -80,6 +80,9 @@ const BashObservation = extern struct {
 extern fn rui_bash_observe(pid: c_int, observation: *BashObservation) c_int;
 extern fn rui_bash_reap(pid: c_int, observation: *BashObservation) c_int;
 extern fn rui_bash_exit_watch(pid: c_int) c_int;
+extern fn rui_bash_ready_set() c_int;
+extern fn rui_bash_ready_watch(set: c_int, fd: c_int, token: u32) c_int;
+extern fn rui_bash_ready_take(set: c_int, tokens: [*]u32, capacity: c_int) c_int;
 extern fn rui_bash_pipe_queued_bytes(fd: c_int, bytes: *u64) c_int;
 extern fn rui_bash_group_absent(pgid: c_int) c_int;
 extern fn rui_bash_group_holds_only(pgid: c_int, leader: c_int) c_int;
@@ -87,6 +90,30 @@ extern fn rui_bash_groups_alone(pgids: [*]const c_int, leaders: [*]const c_int, 
 
 /// Group checks one loop pass hands to a single `groupsAlone` call.
 pub const group_check_batch = 64;
+
+/// Where an exited leader's group check stands: `owed` once the leader is seen to exit, `asked`
+/// once a scanner on another thread has it, `none` again once answered.
+pub const GroupCheckState = enum {
+    none,
+    owed,
+    asked,
+
+    pub const Event = enum { leader_exited, asked, answered };
+
+    pub fn apply(self: *GroupCheckState, event: Event) void {
+        self.* = switch (event) {
+            .leader_exited => .owed,
+            .asked => asked: {
+                std.debug.assert(self.* == .owed);
+                break :asked .asked;
+            },
+            .answered => answered: {
+                std.debug.assert(self.* != .none);
+                break :answered .none;
+            },
+        };
+    }
+};
 
 pub const GroupCheck = struct {
     pgid: std.process.Child.Id,
@@ -107,6 +134,45 @@ pub fn groupsAlone(checks: []const GroupCheck, alone: []bool) void {
     const status = rui_bash_groups_alone(&pgids, &leaders, checks.len, &answers);
     for (alone[0..checks.len], 0..) |*value, index| value.* = status == 0 and answers[index] == 1;
 }
+/// Every running command's pipes and exit watch, registered once at launch, so a pass asks one
+/// descriptor which commands turned readable instead of polling all of them. Closing a
+/// registered descriptor drops its registration, so nothing is ever unregistered by hand.
+pub const ReadySet = struct {
+    handle: std.posix.fd_t,
+
+    pub fn open() !ReadySet {
+        const handle = rui_bash_ready_set();
+        if (handle < 0) return error.BashReadySetFailed;
+        return .{ .handle = handle };
+    }
+
+    pub fn close(self: ReadySet) void {
+        _ = std.c.close(self.handle);
+    }
+
+    /// Registers what `execution` waits on under `token` and marks it watched. A command left
+    /// unwatched is never quiet, so it is serviced every pass instead.
+    pub fn watch(self: ReadySet, execution: *Execution, token: u32) void {
+        std.debug.assert(!execution.watched);
+        const exit_watch = execution.exit_watch orelse return;
+        for (std.enums.values(BashLifecycle.Stream)) |stream| {
+            if (execution.lifecycle.view().pipes.get(stream) == .closed) continue;
+            const pipe = execution.pipes.get(stream) orelse return;
+            if (rui_bash_ready_watch(self.handle, pipe.handle, token) != 0) return;
+        }
+        if (rui_bash_ready_watch(self.handle, exit_watch, token) != 0) return;
+        execution.watched = true;
+    }
+
+    /// The tokens of readable descriptors, one per descriptor, so a token can repeat. Null when
+    /// the set could not be read: the caller then services every quiet command.
+    pub fn take(self: ReadySet, tokens: []u32) ?[]u32 {
+        const count = rui_bash_ready_take(self.handle, tokens.ptr, @intCast(tokens.len));
+        if (count < 0) return null;
+        return tokens[0..@intCast(count)];
+    }
+};
+
 extern fn rui_bash_spawn(
     path: [*:0]const u8,
     argv: [*:null]const ?[*:0]const u8,
@@ -445,6 +511,8 @@ pub const Execution = struct {
     /// Readable once the leader exits; held until the leader is reaped. Without one, the
     /// command is serviced every pass instead of waiting quietly.
     exit_watch: ?std.posix.fd_t = null,
+    /// Set once a `ReadySet` holds every open pipe and the exit watch.
+    watched: bool = false,
     pgid: std.process.Child.Id,
     pipes: std.enums.EnumArray(BashLifecycle.Stream, ?std.Io.File),
     stdout_capture: OwnedFile,
@@ -455,9 +523,10 @@ pub const Execution = struct {
     read_fault_used: bool = false,
     service_fault_used: bool = false,
     reported_cutoff: bool = false,
-    /// Set when observeLeader sees an exited leader whose group still needs a check. The next
-    /// pass answers it with `answerGroupCheck`, and reapLeader waits for that answer.
-    group_check_owed: bool = false,
+    /// `owed` once observeLeader sees an exited leader whose group still needs a check; `asked`
+    /// once the check is handed to a scanner on another thread. reapLeader waits for the answer
+    /// (`answerGroupCheck`), so the unreaped leader keeps the group id from being reused meanwhile.
+    group_check: GroupCheckState = .none,
     stdin_capture: ?OwnedFile = null,
     /// The Session the command runs for, whose AGENTS.md captures its places extend.
     session: protocol.Bounded(protocol.max_session_bytes) = .{},
@@ -504,20 +573,18 @@ pub const Execution = struct {
         fault: ?anyerror,
     };
 
-    /// While its leader has not been seen to exit and its deadline lies ahead, a running command
-    /// changes only when one of these turns readable: an open pipe or the leader's exit watch.
-    /// Servicing it before then reads nothing. Null when it must be serviced now.
-    pub fn quietDescriptors(self: *const Execution, now: std.Io.Clock.Timestamp) ?[3]?std.posix.fd_t {
+    /// While its leader has not been seen to exit and its deadline lies ahead, a watched running
+    /// command changes only when its `ReadySet` reports an open pipe or the exit watch readable.
+    /// Servicing it before then reads nothing. False when it must be serviced now.
+    pub fn quiet(self: *const Execution, now: std.Io.Clock.Timestamp) bool {
         const seen = self.lifecycle.view();
-        if (seen.phase != .running or !std.meta.eql(self.faults, Faults{})) return null;
-        if (deadline.reached(now, seen.deadline.?)) return null;
-        var descriptors: [3]?std.posix.fd_t = .{ null, null, self.exit_watch orelse return null };
-        for (std.enums.values(BashLifecycle.Stream), 0..) |stream, index| {
-            if (seen.pipes.get(stream) == .closed) continue;
-            if (seen.pipes.get(stream) != .reading) return null;
-            descriptors[index] = self.pipes.get(stream).?.handle;
+        if (!self.watched or seen.phase != .running or !std.meta.eql(self.faults, Faults{})) return false;
+        if (deadline.reached(now, seen.deadline.?)) return false;
+        for (std.enums.values(BashLifecycle.Stream)) |stream| {
+            const state = seen.pipes.get(stream);
+            if (state != .closed and state != .reading) return false;
         }
-        return descriptors;
+        return true;
     }
 
     pub fn service(self: *Execution, scratch: Scratch, window: []u8) ServiceResult {
@@ -539,8 +606,8 @@ pub const Execution = struct {
             self.requestInfrastructureShutdown(now);
         }
         var made_progress = false;
-        // A check still owed here was not answered by a pass's shared batch (a caller that services
-        // this Execution alone), so it answers its own and never waits on someone else to reap.
+        // A check still owed here was neither asked of a scanner nor answered by a pass's shared
+        // batch (a caller that services this Execution alone), so it answers its own.
         if (self.owedGroupCheck()) |check| {
             var alone: [1]bool = undefined;
             groupsAlone(&.{check}, &alone);
@@ -788,28 +855,38 @@ pub const Execution = struct {
             },
         };
         self.sendSignal(self.lifecycle.apply(.{ .leader = .{ .term = term, .at = now } }).signal);
-        if (source == .live and self.lifecycle.view().awaits_group) self.group_check_owed = true;
+        if (source == .live and self.lifecycle.view().awaits_group) self.group_check.apply(.leader_exited);
         return true;
     }
 
-    /// The group check this Execution is waiting on, for the pass's shared batch.
+    /// The group check this Execution is waiting on and nobody has been asked yet.
     pub fn owedGroupCheck(self: *const Execution) ?GroupCheck {
-        if (!self.group_check_owed) return null;
+        if (self.group_check != .owed) return null;
+        return .{ .pgid = self.pgid, .leader = self.leader.? };
+    }
+
+    /// Records that the owed check went to a scanner, so this Execution stops answering it itself.
+    pub fn askedGroupCheck(self: *Execution) void {
+        self.group_check.apply(.asked);
+    }
+
+    /// The check a scanner is answering, if this Execution still waits for it.
+    pub fn awaitedGroupCheck(self: *const Execution) ?GroupCheck {
+        if (self.group_check != .asked) return null;
         return .{ .pgid = self.pgid, .leader = self.leader.? };
     }
 
     /// Takes the batch's answer. An alone group ends the grace as `group_only_leader` does, unless
     /// the lifecycle has moved on since the check was owed. Returns true when a signal was applied.
     pub fn answerGroupCheck(self: *Execution, alone: bool) bool {
-        std.debug.assert(self.group_check_owed);
-        self.group_check_owed = false;
+        self.group_check.apply(.answered);
         if (!alone or !self.lifecycle.view().awaits_group) return false;
         self.sendSignal(self.lifecycle.apply(.group_only_leader).signal);
         return true;
     }
 
     fn reapLeader(self: *Execution, scratch: Scratch, now: std.Io.Clock.Timestamp) !bool {
-        if (self.lifecycle.view().phase != .reaping or self.group_check_owed) return false;
+        if (self.lifecycle.view().phase != .reaping or self.group_check != .none) return false;
         if (self.lifecycleFaultActive(scratch, .reap)) return error.InjectedBashReapFailure;
         var observation: BashObservation = undefined;
         const result = if (self.lifecycleFaultActive(scratch, .reap_watchdog))
@@ -1141,14 +1218,14 @@ fn runningWithDeadline(started: std.Io.Clock.Timestamp, timeout_ms: u64) Executi
     };
 }
 
-test "only a running command with no fault, its deadline ahead, an exit watch and every pipe reading or closed waits quietly" {
+test "only a watched running command with no fault, its deadline ahead and every pipe reading or closed waits quietly" {
     const started: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(1_000_000_000), .clock = .awake };
     const ahead = deadline.after(started, 50);
     const reached = deadline.after(started, 100);
     const Phase = enum { running, grace, reaping, checking_group, gone };
     const Pipes = enum { reading, stdout_closed, closed, stdout_tail };
     const Fault = enum { none, service, lifecycle };
-    for (std.enums.values(Phase)) |phase| for (std.enums.values(Pipes)) |pipes| for (std.enums.values(Fault)) |fault| for ([_]bool{ false, true }) |due| for ([_]?std.posix.fd_t{ null, 9 }) |watch| {
+    for (std.enums.values(Phase)) |phase| for (std.enums.values(Pipes)) |pipes| for (std.enums.values(Fault)) |fault| for ([_]bool{ false, true }) |due| for ([_]bool{ false, true }) |watched| {
         var lifecycle: BashLifecycle = switch (phase) {
             .running, .grace => .start(started, 100),
             .reaping => reapingLifecycle(started, .stopped),
@@ -1165,7 +1242,8 @@ test "only a running command with no fault, its deadline ahead, an exit watch an
         var execution: Execution = .{
             .lifecycle = lifecycle,
             .leader = 1,
-            .exit_watch = watch,
+            .exit_watch = 9,
+            .watched = watched,
             .pgid = 1,
             .pipes = .initFill(null),
             .stdout_capture = undefined,
@@ -1178,17 +1256,8 @@ test "only a running command with no fault, its deadline ahead, an exit watch an
                 .lifecycle => .{ .lifecycle = .signal },
             },
         };
-        for (std.enums.values(BashLifecycle.Stream), [_]std.posix.fd_t{ 7, 8 }) |stream, fd| {
-            if (execution.lifecycle.view().pipes.get(stream) != .closed) execution.pipes.set(stream, .{ .handle = fd, .flags = .{ .nonblocking = false } });
-        }
-        const quiet = phase == .running and fault == .none and !due and pipes != .stdout_tail and watch != null;
-        const result = execution.quietDescriptors(if (due) reached else ahead);
-        try std.testing.expectEqual(quiet, result != null);
-        if (result) |descriptors| {
-            try std.testing.expectEqual(@as(?std.posix.fd_t, if (pipes == .reading) 7 else null), descriptors[0]);
-            try std.testing.expectEqual(@as(?std.posix.fd_t, if (pipes == .closed) null else 8), descriptors[1]);
-            try std.testing.expectEqual(watch, descriptors[2]);
-        }
+        const quiet = phase == .running and fault == .none and !due and pipes != .stdout_tail and watched;
+        try std.testing.expectEqual(quiet, execution.quiet(if (due) reached else ahead));
     };
 }
 
@@ -1213,6 +1282,69 @@ test "a leader's exit watch stays quiet while it runs and turns readable once it
     try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&entry, 0));
     _ = std.c.kill(leader, std.posix.SIG.KILL);
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&entry, 5000));
+    var observation: BashObservation = undefined;
+    try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(leader, &observation));
+    reaped = true;
+}
+
+test "a ready set reports a watched command only once a pipe or its leader's exit is readable" {
+    const Sleeper = struct {
+        extern "c" fn pause() c_int;
+    };
+    var stdout_fds: [2]c_int = undefined;
+    var stderr_fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&stdout_fds));
+    defer for (stdout_fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&stderr_fds));
+    defer for (stderr_fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    const leader = std.c.fork();
+    if (leader < 0) return error.TestForkFailed;
+    if (leader == 0) while (true) {
+        _ = Sleeper.pause();
+    };
+    var reaped = false;
+    defer if (!reaped) {
+        _ = std.c.kill(leader, std.posix.SIG.KILL);
+        _ = std.c.waitpid(leader, null, 0);
+    };
+    const exit_watch = rui_bash_exit_watch(leader);
+    try std.testing.expect(exit_watch >= 0);
+    defer _ = std.c.close(exit_watch);
+    const started: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(1_000_000_000), .clock = .awake };
+    var execution: Execution = .{
+        .lifecycle = .start(started, 100),
+        .leader = leader,
+        .exit_watch = exit_watch,
+        .pgid = leader,
+        .pipes = .init(.{
+            .stdout = .{ .handle = stdout_fds[0], .flags = .{ .nonblocking = false } },
+            .stderr = .{ .handle = stderr_fds[0], .flags = .{ .nonblocking = false } },
+        }),
+        .stdout_capture = undefined,
+        .stderr_capture = undefined,
+        .started = started,
+        .timeout_ms = 100,
+        .faults = .{},
+    };
+    const set: ReadySet = try .open();
+    defer set.close();
+    set.watch(&execution, 41);
+    try std.testing.expect(execution.watched);
+    var tokens: [8]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), set.take(&tokens).?.len);
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(stderr_fds[1], "x", 1));
+    try std.testing.expectEqualSlices(u32, &.{41}, set.take(&tokens).?);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 1), std.c.read(stderr_fds[0], &byte, 1));
+    try std.testing.expectEqual(@as(usize, 0), set.take(&tokens).?.len);
+    _ = std.c.kill(leader, std.posix.SIG.KILL);
+    var set_entry = [_]std.posix.pollfd{.{ .fd = set.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&set_entry, 5000));
+    try std.testing.expectEqualSlices(u32, &.{41}, set.take(&tokens).?);
     var observation: BashObservation = undefined;
     try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(leader, &observation));
     reaped = true;

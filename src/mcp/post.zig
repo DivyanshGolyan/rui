@@ -1,5 +1,4 @@
 const std = @import("std");
-const http1 = @import("http1").request;
 const document = @import("../codecs/json_document.zig");
 const headers = @import("headers.zig");
 
@@ -9,11 +8,12 @@ pub const protocol_version = message.protocol_version;
 pub const Error = headers.Error;
 pub const Client = message.Client;
 pub const Caller = message.Caller;
+pub const Head = headers.Head;
 
-pub const Server = struct {
-    target: http1.Target,
-    bearer_token: []const u8,
-    label: []const u8 = "",
+/// One MCP POST: its header fields and JSON body, both in the writer's buffer.
+pub const Request = struct {
+    head: Head,
+    body: []const u8,
 };
 
 pub const Call = struct {
@@ -23,89 +23,94 @@ pub const Call = struct {
     caller: Caller,
 };
 
-pub fn writeList(writer: *std.Io.Writer, server: Server, client: Client, id: u64, cursor: ?[]const u8) Error!void {
+pub fn writeList(writer: *std.Io.Writer, bearer_token: []const u8, client: Client, id: u64, cursor: ?[]const u8) Error!Request {
     const body: message.List = .{ .client = client, .id = id, .cursor = cursor };
-    try writeHead(writer, server, "tools/list", null, null, body.length());
-    try body.write(writer);
+    return finish(writer, try writeHead(writer, bearer_token, "tools/list", null), body);
 }
 
-pub fn writeListen(writer: *std.Io.Writer, server: Server, client: Client, id: u64) Error!void {
+pub fn writeListen(writer: *std.Io.Writer, bearer_token: []const u8, client: Client, id: u64) Error!Request {
     const body: message.Listen = .{ .client = client, .id = id };
-    try writeHead(writer, server, "subscriptions/listen", null, null, body.length());
-    try body.write(writer);
+    return finish(writer, try writeHead(writer, bearer_token, "subscriptions/listen", null), body);
 }
 
-pub fn writeCall(writer: *std.Io.Writer, server: Server, client: Client, id: u64, call: Call) Error!void {
+pub fn writeCall(writer: *std.Io.Writer, bearer_token: []const u8, client: Client, id: u64, call: Call) Error!Request {
     const body: message.Call = .{ .client = client, .id = id, .name = call.name, .arguments = call.arguments, .caller = call.caller };
-    try writeHead(writer, server, "tools/call", call.name, call, body.length());
-    try body.write(writer);
+    return finish(writer, try writeHead(writer, bearer_token, "tools/call", call), body);
 }
 
-pub fn writeTask(writer: *std.Io.Writer, server: Server, client: Client, id: u64, method: message.Task.Method, task_id: []const u8) Error!void {
+pub fn writeTask(writer: *std.Io.Writer, bearer_token: []const u8, client: Client, id: u64, method: message.Task.Method, task_id: []const u8) Error!Request {
     const body: message.Task = .{ .client = client, .id = id, .method = method, .task_id = task_id };
-    try writeHead(writer, server, method.name(), null, null, body.length());
+    return finish(writer, try writeHead(writer, bearer_token, method.name(), null), body);
+}
+
+fn finish(writer: *std.Io.Writer, head: Head, body: anytype) Error!Request {
+    const at = writer.end;
     try body.write(writer);
+    return .{ .head = head, .body = writer.buffer[at..writer.end] };
 }
 
-pub fn length(comptime write: anytype, args: anytype) Error!usize {
-    var counter: std.Io.Writer.Discarding = .init(&.{});
-    try @call(.auto, write, .{&counter.writer} ++ args);
-    return @intCast(counter.fullCount());
+fn writeHead(writer: *std.Io.Writer, bearer_token: []const u8, method: []const u8, call: ?Call) Error!Head {
+    var head: Head = .{};
+    try head.add(writer, "Accept", "application/json, text/event-stream", false);
+    try head.add(writer, "Content-Type", "application/json", false);
+    try head.add(writer, "MCP-Protocol-Version", protocol_version, false);
+    try head.add(writer, "Mcp-Method", method, false);
+    if (call) |found| {
+        try headers.writeValue(&head, writer, "Mcp-Name", found.name);
+        try headers.writeParams(&head, writer, found.input_schema, found.arguments);
+    }
+    try writeBearer(&head, writer, bearer_token);
+    return head;
 }
 
-fn writeHead(writer: *std.Io.Writer, server: Server, method: []const u8, name: ?[]const u8, call: ?Call, body_length: usize) Error!void {
-    try http1.beginPost(writer, server.target);
-    try http1.writeField(writer, .{ .name = "Accept", .value = "application/json, text/event-stream" });
-    try http1.writeField(writer, .{ .name = "Content-Type", .value = "application/json" });
-    try http1.writeField(writer, .{ .name = "MCP-Protocol-Version", .value = protocol_version });
-    try http1.writeField(writer, .{ .name = "Mcp-Method", .value = method });
-    if (name) |tool| try headers.writeValue(writer, "Mcp-Name", tool);
-    if (call) |found| try headers.writeParams(writer, found.input_schema, found.arguments);
-    try writeBearer(writer, server.bearer_token);
-    try http1.endPost(writer, body_length);
-}
-
-fn writeBearer(writer: *std.Io.Writer, token: []const u8) Error!void {
+/// An empty token sends no Authorization: the server needs none, or its 401 says
+/// how to sign in.
+fn writeBearer(head: *Head, writer: *std.Io.Writer, token: []const u8) Error!void {
+    if (token.len == 0) return;
     var value: [7 + headers.max_value_bytes]u8 = undefined;
     if (token.len > headers.max_value_bytes) return error.HeaderValueTooLong;
     @memcpy(value[0..7], "Bearer ");
     @memcpy(value[7..][0..token.len], token);
-    try http1.writeField(writer, .{ .name = "Authorization", .value = value[0 .. 7 + token.len] });
+    try head.add(writer, "Authorization", value[0 .. 7 + token.len], true);
 }
 
-const test_server: Server = .{
-    .target = .{ .family = .ipv4, .address = .{ 127, 0, 0, 1 } ++ @as([12]u8, @splat(0)), .port = 3000, .authority = "127.0.0.1:3000", .path = "/api/mcp" },
-    .bearer_token = "secret-token",
-};
+const test_token = "secret-token";
 const test_client: Client = .{ .name = "rui", .version = "test-version" };
 
-fn expectRequest(expected_head: []const u8, expected_body: []const u8, request: []const u8) !void {
-    const split = std.mem.indexOf(u8, request, "\r\n\r\n").? + 4;
-    try std.testing.expectEqualStrings(expected_head, request[0..split]);
-    try std.testing.expectEqualStrings(expected_body, request[split..]);
-    try document.check(request[split..]);
+fn expectRequest(expected_head: []const u8, expected_body: []const u8, request: Request) !void {
+    var rendered: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(expected_head, try headers.render(&request.head, &rendered));
+    try std.testing.expectEqualStrings(expected_body, request.body);
+    try document.check(request.body);
+    try std.testing.expect(request.head.slice()[request.head.len - 1].sensitive);
 }
 
 test "a tools/list request carries the version in a header and in _meta" {
     var buffer: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    try writeList(&writer, test_server, test_client, 1, null);
+    const request = try writeList(&writer, test_token, test_client, 1, null);
     const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{" ++
         "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
         "\"io.modelcontextprotocol/clientCapabilities\":{}," ++
         "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}}}}";
-    try expectRequest("POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n" ++
-        "Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n" ++
-        "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n" ++
-        "Authorization: Bearer secret-token\r\n" ++
-        std.fmt.comptimePrint("Content-Length: {d}\r\n", .{body.len}) ++ "Connection: close\r\n\r\n", body, writer.buffered());
-    try std.testing.expectEqual(writer.buffered().len, try length(writeList, .{ test_server, test_client, @as(u64, 1), @as(?[]const u8, null) }));
+    try expectRequest("accept: application/json, text/event-stream\r\ncontent-type: application/json\r\n" ++
+        "mcp-protocol-version: 2026-07-28\r\nmcp-method: tools/list\r\n" ++
+        "authorization: Bearer secret-token\r\n", body, request);
 
     writer = .fixed(&buffer);
-    try writeList(&writer, test_server, test_client, 2, "page\\u0032");
-    const request = writer.buffered();
-    try std.testing.expect(std.mem.endsWith(u8, request, "}},\"cursor\":\"page\\u0032\"}}"));
-    try document.check(request[std.mem.indexOf(u8, request, "\r\n\r\n").? + 4 ..]);
+    const paged = try writeList(&writer, test_token, test_client, 2, "page\\u0032");
+    try std.testing.expect(std.mem.endsWith(u8, paged.body, "}},\"cursor\":\"page\\u0032\"}}"));
+    try document.check(paged.body);
+}
+
+test "a server configured without a token is asked without Authorization" {
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    const request = try writeList(&writer, "", test_client, 1, null);
+    var rendered: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings("accept: application/json, text/event-stream\r\ncontent-type: application/json\r\n" ++
+        "mcp-protocol-version: 2026-07-28\r\nmcp-method: tools/list\r\n", try headers.render(&request.head, &rendered));
+    for (request.head.slice()) |field| try std.testing.expect(!field.sensitive);
 }
 
 test "a tools/call request names the tool and its caller, and mirrors its fields" {
@@ -118,7 +123,7 @@ test "a tools/call request names the tool and its caller, and mirrors its fields
     };
     var buffer: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    try writeCall(&writer, test_server, test_client, 9, call);
+    const request = try writeCall(&writer, test_token, test_client, 9, call);
     const body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"_meta\":{" ++
         "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
         "\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}," ++
@@ -126,12 +131,9 @@ test "a tools/call request names the tool and its caller, and mirrors its fields
         "\"dev.rui/sessionId\":\"ses_child\",\"dev.rui/parentSessionId\":\"ses_parent\"," ++
         "\"dev.rui/rootSessionId\":\"ses_root\",\"dev.rui/turnId\":\"turn_7\"}," ++
         "\"name\":\"execute_sql\",\"arguments\":{\"region\":\"us-west1\",\"q\":\"select \\\"1\\\"\"}}}";
-    try expectRequest("POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n" ++
-        "Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n" ++
-        "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: execute_sql\r\n" ++
-        "Mcp-Param-Region: us-west1\r\nAuthorization: Bearer secret-token\r\n" ++
-        std.fmt.comptimePrint("Content-Length: {d}\r\n", .{body.len}) ++ "Connection: close\r\n\r\n", body, writer.buffered());
-    try std.testing.expectEqual(writer.buffered().len, try length(writeCall, .{ test_server, test_client, @as(u64, 9), call }));
+    try expectRequest("accept: application/json, text/event-stream\r\ncontent-type: application/json\r\n" ++
+        "mcp-protocol-version: 2026-07-28\r\nmcp-method: tools/call\r\nmcp-name: execute_sql\r\n" ++
+        "mcp-param-region: us-west1\r\nauthorization: Bearer secret-token\r\n", body, request);
 }
 
 test "a root Session sends no parent, and an unsafe name is base64" {
@@ -143,54 +145,44 @@ test "a root Session sends no parent, and an unsafe name is base64" {
     };
     var buffer: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    try writeCall(&writer, test_server, test_client, 3, call);
-    const request = writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, request, "\r\nMcp-Name: =?base64?Y2Fmw6k=?=\r\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, request, "parentSessionId") == null);
-    try std.testing.expect(std.mem.indexOf(u8, request, "\"dev.rui/sessionId\":\"ses_root\",\"dev.rui/rootSessionId\":\"ses_root\"") != null);
-    try std.testing.expect(std.mem.endsWith(u8, request, "\"name\":\"caf\xc3\xa9\",\"arguments\":{}}}"));
+    const request = try writeCall(&writer, test_token, test_client, 3, call);
+    try std.testing.expectEqualStrings("=?base64?Y2Fmw6k=?=", request.head.find("mcp-name").?);
+    try std.testing.expect(std.mem.indexOf(u8, request.body, "parentSessionId") == null);
+    try std.testing.expect(std.mem.indexOf(u8, request.body, "\"dev.rui/sessionId\":\"ses_root\",\"dev.rui/rootSessionId\":\"ses_root\"") != null);
+    try std.testing.expect(std.mem.endsWith(u8, request.body, "\"name\":\"caf\xc3\xa9\",\"arguments\":{}}}"));
 }
 
 test "EXR-77 a subscriptions/listen request asks for tool list changes with the same headers and meta" {
     var buffer: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    try writeListen(&writer, test_server, test_client, 1);
+    const request = try writeListen(&writer, test_token, test_client, 1);
     const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"subscriptions/listen\",\"params\":{\"_meta\":{" ++
         "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
         "\"io.modelcontextprotocol/clientCapabilities\":{}," ++
         "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}}," ++
         "\"notifications\":{\"toolsListChanged\":true}}}";
-    try expectRequest("POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n" ++
-        "Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n" ++
-        "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: subscriptions/listen\r\n" ++
-        "Authorization: Bearer secret-token\r\n" ++
-        std.fmt.comptimePrint("Content-Length: {d}\r\n", .{body.len}) ++ "Connection: close\r\n\r\n", body, writer.buffered());
-    try std.testing.expectEqual(writer.buffered().len, try length(writeListen, .{ test_server, test_client, @as(u64, 1) }));
+    try expectRequest("accept: application/json, text/event-stream\r\ncontent-type: application/json\r\n" ++
+        "mcp-protocol-version: 2026-07-28\r\nmcp-method: subscriptions/listen\r\n" ++
+        "authorization: Bearer secret-token\r\n", body, request);
 }
 
 test "a tasks/get request carries the method header and the task id" {
     var buffer: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    try writeTask(&writer, test_server, test_client, 6, .get, "t-1");
+    const request = try writeTask(&writer, test_token, test_client, 6, .get, "t-1");
     const body = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tasks/get\",\"params\":{\"_meta\":{" ++
         "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"," ++
         "\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}," ++
         "\"io.modelcontextprotocol/clientInfo\":{\"name\":\"rui\",\"version\":\"test-version\"}},\"taskId\":\"t-1\"}}";
-    try expectRequest("POST /api/mcp HTTP/1.1\r\nHost: 127.0.0.1:3000\r\n" ++
-        "Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n" ++
-        "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tasks/get\r\n" ++
-        "Authorization: Bearer secret-token\r\n" ++
-        std.fmt.comptimePrint("Content-Length: {d}\r\n", .{body.len}) ++ "Connection: close\r\n\r\n", body, writer.buffered());
-    try std.testing.expectEqual(writer.buffered().len, try length(writeTask, .{ test_server, test_client, @as(u64, 6), message.Task.Method.get, @as([]const u8, "t-1") }));
+    try expectRequest("accept: application/json, text/event-stream\r\ncontent-type: application/json\r\n" ++
+        "mcp-protocol-version: 2026-07-28\r\nmcp-method: tasks/get\r\n" ++
+        "authorization: Bearer secret-token\r\n", body, request);
 }
 
 test "a token that cannot be a header value is refused" {
     var buffer: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    var server = test_server;
-    server.bearer_token = "bad\r\ntoken";
-    try std.testing.expectError(error.InvalidField, writeList(&writer, server, test_client, 1, null));
+    try std.testing.expectError(error.InvalidField, writeList(&writer, "bad\r\ntoken", test_client, 1, null));
     const long: [headers.max_value_bytes + 1]u8 = @splat('t');
-    server.bearer_token = &long;
-    try std.testing.expectError(error.HeaderValueTooLong, writeList(&writer, server, test_client, 1, null));
+    try std.testing.expectError(error.HeaderValueTooLong, writeList(&writer, &long, test_client, 1, null));
 }

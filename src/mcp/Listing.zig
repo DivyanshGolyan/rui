@@ -1,6 +1,6 @@
 const std = @import("std");
-const http1 = @import("http1").request;
 const Request = @import("Request.zig");
+const Transport = @import("Transport.zig");
 const Connection = @import("Connection.zig");
 const post = @import("post.zig");
 const reply = @import("reply.zig");
@@ -38,13 +38,13 @@ pub const Outcome = union(enum) {
     unavailable,
 };
 
-pub const Target = union(enum) { http: post.Server, stdio: *Connection };
+pub const Target = union(enum) { http: Transport.Server, stdio: *Connection };
 
 client: post.Client,
 label: []const u8,
 storage: Storage,
 current: union(enum) {
-    http: struct { server: post.Server, request: Request = undefined },
+    http: struct { server: Transport.Server, request: Request = undefined },
     stdio: struct { connection: *Connection, ticket: Connection.Ticket = undefined },
 },
 page_open: bool,
@@ -86,12 +86,9 @@ pub fn deinit(self: *Listing, now_ms: u64) void {
     self.page_open = false;
 }
 
-pub fn fd(self: *const Listing) std.posix.fd_t {
-    return if (self.current == .http) self.current.http.request.fd() else -1;
-}
-
-pub fn events(self: *const Listing) i16 {
-    return if (self.current == .http) self.current.http.request.events() else 0;
+/// Whether a page is being fetched over the Host's MCP HTTP client.
+pub fn overHttp(self: *const Listing) bool {
+    return self.page_open and self.current == .http;
 }
 
 pub fn entries(self: *const Listing) []const Entry {
@@ -113,11 +110,11 @@ fn openPage(self: *Listing) !void {
     switch (self.current) {
         .http => |*http| {
             var writer: std.Io.Writer = .fixed(self.storage.request);
-            post.writeList(&writer, http.server, self.client, self.pages, cursor) catch |err| switch (err) {
+            const request = post.writeList(&writer, http.server.bearer_token, self.client, self.pages, cursor) catch |err| switch (err) {
                 error.WriteFailed => return error.NoRoom,
                 else => |other| return other,
             };
-            try http.request.init(http.server.target, writer.buffered(), self.pages, self.storage.answer);
+            try http.request.init(http.server, request, self.pages, self.storage.answer);
         },
         .stdio => |*stdio| stdio.ticket = try stdio.connection.queue(.{ .list = cursor }),
     }
@@ -222,22 +219,20 @@ fn functionName(name: []const u8) bool {
 
 const Script = @import("test_server.zig");
 
-fn target(script: *const Script, buffer: []u8) !http1.Target {
-    return http1.parseTarget(try std.fmt.bufPrint(buffer, "http://127.0.0.1:{d}/mcp", .{script.port}));
-}
-
 fn run(script: *Script, storage: Storage, listing: *Listing) !Outcome {
     try script.start();
     defer script.stop();
-    var url: [64]u8 = undefined;
-    try listing.init(.{ .http = .{ .target = try target(script, &url), .bearer_token = "t" } }, "test", .{ .name = "rui", .version = "test" }, storage);
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    try listing.init(.{ .http = try transport.testingServer(script.port, "t") }, "test", .{ .name = "rui", .version = "test" }, storage);
     defer listing.deinit(0);
-    while (true) {
+    for (0..1000) |_| {
         const outcome = try listing.advance(0);
         if (outcome != .waiting) return outcome;
-        var poll_fd = [_]std.c.pollfd{.{ .fd = listing.fd(), .events = listing.events(), .revents = 0 }};
-        if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
+        transport.wait(10);
     }
+    return error.ConnectionLost;
 }
 
 const TestRoom = struct {

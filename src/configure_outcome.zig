@@ -26,7 +26,25 @@ pub const Remember = struct {
 
 pub const Confirmed = struct { revision: ?u64, accepted: Accepted, default_effort: EffortEdit = .keep };
 
-pub const Completion = struct { outcome: Outcome = .not_sent, default_effort: EffortEdit = .keep };
+/// How a save of the chat's settings ended, as the info panel shows it.
+pub const Settled = enum { saved, failed, unconfirmed };
+
+pub const Completion = struct {
+    outcome: Outcome = .not_sent,
+    default_effort: EffortEdit = .keep,
+
+    pub fn settled(self: Completion) Settled {
+        return switch (self.outcome) {
+            .accepted => .saved,
+            .rejected, .not_sent => .failed,
+            .unconfirmed => .unconfirmed,
+        };
+    }
+
+    pub fn accepted(self: Completion) bool {
+        return self.outcome == .accepted;
+    }
+};
 
 pub const Outcome = union(enum) {
     accepted: ?Accepted,
@@ -48,5 +66,20 @@ test "SUI-135 configure failure retains the original key exactly when the outcom
             try std.testing.expectEqual(key, actual.unconfirmed.key);
             try std.testing.expect(actual.unconfirmed.store.eql("/store-a"));
         } else try std.testing.expect(actual == .not_sent);
+    }
+}
+
+test "a configure saves when accepted, fails when refused or never sent, and stays unconfirmed when the Host may have it" {
+    const original: Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store-a") };
+    const cases = [_]struct { outcome: Outcome, settled: Settled }{
+        .{ .outcome = .{ .accepted = null }, .settled = .saved },
+        .{ .outcome = .rejected, .settled = .failed },
+        .{ .outcome = .not_sent, .settled = .failed },
+        .{ .outcome = .{ .unconfirmed = original }, .settled = .unconfirmed },
+    };
+    for (cases) |case| {
+        const completion: Completion = .{ .outcome = case.outcome };
+        try std.testing.expectEqual(case.settled, completion.settled());
+        try std.testing.expectEqual(case.settled == .saved, completion.accepted());
     }
 }

@@ -7,7 +7,7 @@ import threading
 import model_fixture as fixture
 from host_process import wait_for
 from overview_fixture import world
-from terminal_screen import card_inside, chat_footer_shown, names_chat
+from terminal_screen import NEW_ICON, card_inside, chat_footer_shown, names_chat
 
 MODEL = "gpt-6-luna"
 WIDTH = 99
@@ -63,9 +63,9 @@ def line_of(frame, predicate, description):
 
 
 def click_new_chat(screen, frame):
-    """Click the `+` new-chat mark at the right end of the tab row."""
+    """Click the `✚` New button at the right end of the tab row."""
     row = line_of(frame, lambda line: "Chats  Archived" in line, "tab row")
-    screen.click(frame.split("\n")[row - 1].rindex("+") + 1, row)
+    screen.click(frame.split("\n")[row - 1].rindex(NEW_ICON) + 1, row)
 
 
 def click_label(screen, frame, label):

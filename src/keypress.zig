@@ -48,6 +48,10 @@ pub fn isEnter(value: vaxis.Key) bool {
     return value.matchExact(vaxis.Key.enter, .{});
 }
 
+pub fn isDelete(value: vaxis.Key) bool {
+    return value.matchExact(vaxis.Key.delete, .{});
+}
+
 pub fn classify(value: vaxis.Key) Press {
     // Every binding matches exact modifiers. Vaxis's looser match accepts a
     // key's associated text or shifted key and drops Shift, so Ctrl-Shift-J
@@ -201,6 +205,14 @@ test "Option session navigation rejects additional chord modifiers" {
             try std.testing.expect(classify(key) == .chord);
         }
     }
+}
+
+test "Delete is read exactly and keeps its forward edit in the draft" {
+    const delete: vaxis.Key = .{ .codepoint = vaxis.Key.delete };
+    try std.testing.expect(isDelete(delete));
+    try std.testing.expectEqual(Press{ .edit = .delete_next }, classify(delete));
+    try std.testing.expect(!isDelete(.{ .codepoint = vaxis.Key.delete, .mods = .{ .shift = true } }));
+    try std.testing.expect(!isDelete(.{ .codepoint = vaxis.Key.backspace }));
 }
 
 test "Tab names are central while the draft retains its Tab edit" {

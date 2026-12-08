@@ -717,6 +717,7 @@ pub const TestingWalSyncFault = struct {
     wal: *c.sqlite3_file,
     original: [*c]const c.sqlite3_io_methods,
     methods: c.sqlite3_io_methods,
+    thread_fault: *std.atomic.Value(bool),
 
     pub fn arm(self: *TestingWalSyncFault, storage: *Store) !void {
         var file: ?*c.sqlite3_file = null;
@@ -724,13 +725,16 @@ pub const TestingWalSyncFault = struct {
         try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), result);
         const wal = file orelse return error.MissingTestWal;
         if (wal.pMethods == null) return error.MissingTestWal;
-        self.* = .{ .wal = wal, .original = wal.pMethods, .methods = wal.pMethods.* };
+        self.* = .{ .wal = wal, .original = wal.pMethods, .methods = wal.pMethods.*, .thread_fault = undefined };
         self.methods.xSync = failSync;
         wal.pMethods = &self.methods;
+        self.thread_fault = &storage.syncerForTesting().testing_fault;
+        self.thread_fault.store(true, .release);
     }
 
     pub fn disarm(self: *TestingWalSyncFault) void {
         self.wal.pMethods = self.original;
+        self.thread_fault.store(false, .release);
     }
 
     fn failSync(_: [*c]c.sqlite3_file, _: c_int) callconv(.c) c_int {
@@ -1538,6 +1542,29 @@ pub fn settleAnswerTestTurn(
     comptime name: []const u8,
     parts: []const TestingAnswerPart,
 ) !void {
+    return settleAnswerForTesting(storage, tmp, binding, name, parts, null);
+}
+
+/// Settles an imported assistant item's Operation with an answer of `parts`; see `Store.settleImportedOperation`.
+pub fn settleImportedAnswerForTesting(
+    storage: *Store,
+    tmp: *std.testing.TmpDir,
+    binding: AttemptBinding,
+    comptime name: []const u8,
+    parts: []const TestingAnswerPart,
+    item: @import("domain/model_settlement.zig").ImportedItem,
+) !void {
+    return settleAnswerForTesting(storage, tmp, binding, name, parts, item);
+}
+
+fn settleAnswerForTesting(
+    storage: *Store,
+    tmp: *std.testing.TmpDir,
+    binding: AttemptBinding,
+    comptime name: []const u8,
+    parts: []const TestingAnswerPart,
+    imported: ?@import("domain/model_settlement.zig").ImportedItem,
+) !void {
     var capacity: usize = 128;
     for (parts) |part| capacity += part.encoded.len + 32;
     const source_buffer = try std.testing.allocator.alloc(u8, capacity);
@@ -1579,6 +1606,7 @@ pub fn settleAnswerTestTurn(
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
     };
+    if (imported) |item| return storage.settleImportedOperation(binding, &output, item, .{});
     try storage.settleModelSuccess(binding, &output, .{});
 }
 

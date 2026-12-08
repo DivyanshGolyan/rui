@@ -63,6 +63,7 @@ const search_sessions = @import("search_sessions_tool.zig");
 const session_skills = @import("session_skills.zig");
 const agents_md = @import("agents_md.zig");
 const bash_paths = @import("bash_paths.zig");
+const bash_group_scan = @import("bash_group_scan.zig");
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
 const AuthWorker = struct {
     io: std.Io,
@@ -169,6 +170,11 @@ const Run = struct {
     turn_states: turn_states_module.PerConnection = undefined,
     history_memos: model_adapter.HistoryMemos = .{},
     bash_work: []BashWork = &.{},
+    /// Readiness of running Bash commands' pipes and exit watches. Without it every command
+    /// is serviced every pass.
+    bash_ready: ?bash.ReadySet = null,
+    /// Answers group checks on its own thread. Without it each pass scans for its own checks.
+    bash_groups: ?*bash_group_scan.Scanner = null,
     /// What each running Bash command names, by custody token, from launch to settlement.
     bash_places: []bash_paths.Places = &.{},
     /// Each running call's slot, at its custody token's index.
@@ -398,6 +404,8 @@ const ProviderSlot = struct {
     /// The connection's own rules for reading a refused request; they live as long as the run's settings.
     refusals: []const connection.RefusalRule = &.{},
     transfer: provider.Transfer = undefined,
+    /// Nonzero while the request waits for this ticket's sync before it is handed to the transport.
+    awaiting_sync: store_module.Ticket = 0,
 };
 
 fn transferFailureCode(rejection: providers.Credential.Rejection, failure: execution.TransferFailure, buffer: *[96]u8) []const u8 {
@@ -434,7 +442,14 @@ const BashPreparedCleanupSlot = struct {
 
 const BashPreparingSlot = struct {
     attempt: action_attempt.Attempt,
+    /// Nonzero once the Bash is prepared and waits for this ticket's sync before it starts.
+    awaiting_sync: store_module.Ticket = 0,
 };
+
+/// What a preparing Bash holds: its preparation, or once prepared and waiting for its sync, the prepared Bash.
+fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.PreparedCleanup {
+    return if (slot.bash_preparing.awaiting_sync != 0) workspace.bash_prepared.takeCleanup() else workspace.bash_preparation.cancel();
+}
 
 const bash_labels: action_attempt.Labels = .{
     .admission = "Bash Attempt admission",
@@ -878,6 +893,11 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.calls.release();
     }
     const call_capacity = run.calls.slots.items.len;
+    run.bash_ready = bash.ReadySet.open() catch null;
+    defer if (run.bash_ready) |set| {
+        set.close();
+        run.bash_ready = null;
+    };
     run.turn_states.init(served_names, run.shared.usage);
     defer run.turn_states.deinit();
     // Fix each table's base before the transport thread starts; coverNextCall then only publishes lengths.
@@ -984,6 +1004,12 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     };
     if (reactor != null) run.scratch_budget = budget;
     defer run.scratch_budget = null;
+    const group_scan = startBashGroupScan(&run, child_wake.event);
+    defer if (group_scan) |thread| {
+        run.bash_groups.?.stop(thread);
+        run.shared.allocator.destroy(run.bash_groups.?);
+        run.bash_groups = null;
+    };
     var mcp_calls: server_mcp.Calls = .{};
     var github_pr_watches: server_github_pr_watch.Calls = .{ .environment = run.shared.github_environment };
     github_pr_watches.useFixtureOrigin(run.shared.probes.githubFixtureOrigin());
@@ -1023,7 +1049,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| {
-                run.shared.store.settleForLines() catch |err| {
+                run.shared.store.requestSyncForLines() catch |err| {
                     run.shared.lifecycle.fenceDispatch("live line settlement", err);
                     break;
                 };
@@ -1175,7 +1201,11 @@ const NativeTurn = struct {
     pub noinline fn reconcileControls(self: *NativeTurn) void {
         self.workspace.model_admission.deinit();
         cancelSupersededTransfers(self.run, self.workspace);
-        stopSupersededBash(self.run, &self.workspace.bash_preparation);
+        stopSupersededBash(self.run, self.workspace);
+    }
+
+    pub noinline fn advanceDurableLaunches(self: *NativeTurn) bool {
+        return callAdvanceDurableLaunches(self.run, self.reactor);
     }
 
     pub noinline fn advanceBashPreparation(self: *NativeTurn) bool {
@@ -1665,6 +1695,7 @@ fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingS
 const callServiceOneCompletion = serviceOneCompletion;
 const callAdvanceBashPreparation = advanceBashPreparation;
 const callAdvanceModelPreparation = advanceModelPreparation;
+const callAdvanceDurableLaunches = advanceDurableLaunches;
 const callAdvanceRetainedCleanup = advanceRetainedCleanup;
 
 fn serviceOneCompletion(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace) bool {
@@ -1954,25 +1985,81 @@ fn bashScratch(run: *Run) bash.Scratch {
     };
 }
 
-/// A running Bash whose pipes are quiet and whose leader has not exited costs one shared
-/// poll entry per pass instead of its own reads and waitid: with hundreds of commands
-/// running, per-command probing every pass was a fifth of the loop. A child's exit wakes
-/// only its own command, through its exit watch.
+/// A quiet running Bash is touched only when the pass's `ReadySet` reports one of its pipes or
+/// its exit watch readable: with hundreds of commands running, polling each one's descriptors
+/// every pass was a tenth of the loop. Every other Bash is serviced every pass.
 fn advanceBash(run: *Run, workspace: *Workspace) bool {
+    var made_progress = takeBashGroupAnswers(run);
     const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
-    var quiet: QuietBash = .{};
-    var made_progress = false;
+    var checks: BashGroupChecks = .{};
     var walk = run.slots.each(.bash);
     while (walk.next()) |slot| {
-        if (slot.bash.execution.quietDescriptors(now)) |descriptors| {
-            if (!quiet.fits(descriptors)) made_progress = quiet.serviceReady(run, workspace) or made_progress;
-            quiet.add(slot, descriptors);
-        } else {
-            made_progress = serviceBash(run, slot, workspace) or made_progress;
+        if (slot.bash.execution.quiet(now)) continue;
+        made_progress = serviceBashGathering(run, slot, workspace, &checks) or made_progress;
+    }
+    var buffer: [256]u32 = undefined;
+    const ready: ?[]u32 = if (run.bash_ready) |set| set.take(&buffer) else &.{};
+    if (ready) |tokens| {
+        std.mem.sortUnstable(u32, tokens, {}, std.sort.asc(u32));
+        var last: ?u32 = null;
+        for (tokens) |token| {
+            if (last == token) continue;
+            last = token;
+            const slot = run.slots.at(token);
+            if (slot.* != .bash or !slot.bash.execution.quiet(now)) continue;
+            made_progress = serviceBashGathering(run, slot, workspace, &checks) or made_progress;
+        }
+    } else {
+        var quiet_walk = run.slots.each(.bash);
+        while (quiet_walk.next()) |slot| {
+            if (!slot.bash.execution.quiet(now)) continue;
+            made_progress = serviceBashGathering(run, slot, workspace, &checks) or made_progress;
         }
     }
-    made_progress = quiet.serviceReady(run, workspace) or made_progress;
-    return answerBashGroupChecks(run) or made_progress;
+    return checks.answer() or made_progress;
+}
+
+/// Starts the group check thread. A Host that cannot start it scans on the loop, as before.
+fn startBashGroupScan(run: *Run, wake: *std.Io.Event) ?std.Thread {
+    const scanner = run.shared.allocator.create(bash_group_scan.Scanner) catch return null;
+    scanner.* = .{ .io = run.shared.io, .wake = wake };
+    const thread = signal_stack.spawn(.{}, bash_group_scan.Scanner.run, .{scanner}) catch {
+        run.shared.allocator.destroy(scanner);
+        return null;
+    };
+    run.bash_groups = scanner;
+    return thread;
+}
+
+/// Applies the scanner's finished answers. An answer whose slot no longer awaits that same
+/// check is dropped: its command was answered another way.
+fn takeBashGroupAnswers(run: *Run) bool {
+    const scanner = run.bash_groups orelse return false;
+    var into: [bash_group_scan.capacity]bash_group_scan.Answer = undefined;
+    var made_progress = false;
+    for (scanner.take(&into)) |answer| {
+        const slot = run.slots.at(answer.token);
+        if (slot.* != .bash) continue;
+        const awaited = slot.bash.execution.awaitedGroupCheck() orelse continue;
+        if (!std.meta.eql(awaited, answer.check)) continue;
+        made_progress = slot.bash.execution.answerGroupCheck(answer.alone) or made_progress;
+    }
+    return made_progress;
+}
+
+/// Services `slot` and hands the group check its service left owed to the scanner thread, or to
+/// the pass's shared scan when there is no scanner or it is full.
+fn serviceBashGathering(run: *Run, slot: *ExecutionSlot, workspace: *Workspace, checks: *BashGroupChecks) bool {
+    var made_progress = serviceBash(run, slot, workspace);
+    if (slot.* != .bash) return made_progress;
+    const check = slot.bash.execution.owedGroupCheck() orelse return made_progress;
+    if (run.bash_groups) |scanner| if (scanner.ask(@intCast(slotToken(slot).?.index), check)) {
+        slot.bash.execution.askedGroupCheck();
+        return made_progress;
+    };
+    if (checks.len == checks.checks.len) made_progress = checks.answer() or made_progress;
+    checks.add(slot, check);
+    return made_progress;
 }
 
 /// Leader checks owed by this pass's observations, answered by one shared /proc scan per batch.
@@ -1996,56 +2083,6 @@ const BashGroupChecks = struct {
         var made_progress = false;
         for (self.owners[0..self.len], alone[0..self.len]) |owner, is_alone| {
             made_progress = owner.bash.execution.answerGroupCheck(is_alone) or made_progress;
-        }
-        return made_progress;
-    }
-};
-
-/// Gathers every Bash slot owing a group check, answering them in batches of `bash.group_check_batch`.
-fn answerBashGroupChecks(run: *Run) bool {
-    var gathered: BashGroupChecks = .{};
-    var made_progress = false;
-    var walk = run.slots.each(.bash);
-    while (walk.next()) |slot| {
-        const check = slot.bash.execution.owedGroupCheck() orelse continue;
-        if (gathered.len == gathered.checks.len) made_progress = gathered.answer() or made_progress;
-        gathered.add(slot, check);
-    }
-    return gathered.answer() or made_progress;
-}
-
-/// Quiet Bash slots gathered for one poll; each slot's descriptors sit next to each other.
-const QuietBash = struct {
-    descriptors: [64]std.posix.pollfd = undefined,
-    owners: [64]*ExecutionSlot = undefined,
-    len: usize = 0,
-
-    fn fits(self: *const QuietBash, watched: [3]?std.posix.fd_t) bool {
-        var needed: usize = 0;
-        for (watched) |descriptor| needed += @intFromBool(descriptor != null);
-        return self.len + needed <= self.descriptors.len;
-    }
-
-    fn add(self: *QuietBash, slot: *ExecutionSlot, watched: [3]?std.posix.fd_t) void {
-        for (watched) |descriptor| if (descriptor) |fd| {
-            self.descriptors[self.len] = std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-            self.owners[self.len] = slot;
-            self.len += 1;
-        };
-    }
-
-    /// A failed poll services every gathered slot: each then probes on its own, as before.
-    fn serviceReady(self: *QuietBash, run: *Run, workspace: *Workspace) bool {
-        defer self.len = 0;
-        if (self.len == 0) return false;
-        const polled = std.posix.poll(self.descriptors[0..self.len], 0) catch null;
-        var made_progress = false;
-        var last: ?*ExecutionSlot = null;
-        for (self.descriptors[0..self.len], self.owners[0..self.len]) |descriptor, owner| {
-            if (polled != null and descriptor.revents == 0) continue;
-            if (last == owner) continue;
-            last = owner;
-            made_progress = serviceBash(run, owner, workspace) or made_progress;
         }
         return made_progress;
     }
@@ -2427,7 +2464,16 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
     const slot = run.slots.first(.bash_preparing) orelse return false;
     const preparation = &workspace.bash_preparation;
     if (!run.shared.lifecycle.launchAllowed()) {
-        discardBashResources(run, slot, preparation.cancel());
+        discardBashResources(run, slot, takeBashPreparing(slot, workspace));
+        return true;
+    }
+    const ticket = slot.bash_preparing.awaiting_sync;
+    if (ticket != 0) {
+        switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+            .wait => return false,
+            .launch => startDurableBash(run, slot, &workspace.bash_prepared, ticket),
+            .discard => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
+        }
         return true;
     }
     var progress = preparation.advance(&workspace.bash_prepared);
@@ -2479,7 +2525,6 @@ fn discardBashResources(
 }
 
 fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared) void {
-    const token = slot.bash_preparing.attempt.token;
     const action_binding = slot.bash_preparing.attempt.binding;
     if (comptime test_pause.enabled) reachAction(run, .action_before_handoff, action_binding);
     run.shared.probes.holdAt(.{ .action_launch = action_binding });
@@ -2492,9 +2537,62 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
+    const ticket = launchTicket(run, "Bash dispatch handoff") orelse {
+        discardBashResources(run, slot, prepared.takeCleanup());
+        return;
+    };
+    switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+        .wait => slot.bash_preparing.awaiting_sync = ticket,
+        .launch => startDurableBash(run, slot, prepared, ticket),
+        .discard => discardBashResources(run, slot, prepared.takeCleanup()),
+    }
+}
+
+/// Asks for the commits a launch depends on to become durable; null once dispatch is fenced.
+fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
+    return run.shared.store.durableTicket() catch |err| {
+        run.shared.lifecycle.fenceDispatch(phase, err);
+        return null;
+    };
+}
+
+const ParkedStep = enum { launch, wait, discard };
+
+/// What a launch waiting on `ticket` does now. A ticket that will never land fences dispatch.
+fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8) ParkedStep {
+    const allowed = run.shared.lifecycle.launchAllowed();
+    const state = run.shared.store.ticketState(ticket);
+    if (allowed and state == .lost) run.shared.lifecycle.fenceDispatch(phase, error.StoreFenced);
+    return parkedStep(allowed, state);
+}
+
+fn parkedStep(allowed: bool, state: store_module.TicketState) ParkedStep {
+    if (!allowed) return .discard;
+    return switch (state) {
+        .durable => .launch,
+        .pending => .wait,
+        .lost => .discard,
+    };
+}
+
+test "a parked launch starts only while launching is allowed and its ticket is durable" {
+    const cases = .{
+        .{ true, .durable, .launch },
+        .{ true, .pending, .wait },
+        .{ true, .lost, .discard },
+        .{ false, .durable, .discard },
+        .{ false, .pending, .discard },
+        .{ false, .lost, .discard },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(@as(ParkedStep, case[2]), parkedStep(case[0], case[1]));
+}
+
+fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
+    const token = slot.bash_preparing.attempt.token;
+    const action_binding = slot.bash_preparing.attempt.binding;
     const work = &run.bash_work[token.index];
     var refused: bash.ArgumentSizes = .{};
-    switch (slot.bash_preparing.attempt.launch(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), .{
+    switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, .{
         .shared = run.shared,
         .bash_facts = run.settings.bash_facts,
         .prepared = prepared,
@@ -2527,6 +2625,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         .attempt = attempt,
         .execution = &work.execution,
     });
+    if (run.bash_ready) |set| set.watch(slot.bash.execution, @intCast(token.index));
     run.shared.probes.traceAction("bash_handoff_committed", action_binding);
     const deadline_ns = slot.bash.execution.deadlineNs();
     run.shared.probes.traceActionDeadline("bash_deadline_established", deadline_ns, false, action_binding);
@@ -2536,7 +2635,7 @@ fn startBash(context: anytype) !void {
     context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
 }
 
-fn stopSupersededBash(run: *Run, preparation: *bash.Preparation) void {
+fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
     inline for (.{ .bash_preparing, .bash }) |kind| {
         var walk = run.slots.each(kind);
         while (walk.next()) |slot| switch (slot.*) {
@@ -2547,7 +2646,7 @@ fn stopSupersededBash(run: *Run, preparation: *bash.Preparation) void {
                     .stopped => |control| control,
                 };
                 run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
-                var cleanup = preparation.cancel();
+                var cleanup = takeBashPreparing(slot, workspace);
                 settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
                 cleanup.cleanup(bashScratch(run)) catch |cleanup_err| {
                     retainBashPreparedCleanup(run, slot, cleanup, cleanup_err);
@@ -3073,8 +3172,48 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
+    const ticket = launchTicket(run, "dispatch handoff") orelse {
+        active.transfer.deinit();
+        finishCustodyNow(run, slot);
+        return;
+    };
+    switch (parkedLaunch(run, ticket, "dispatch handoff")) {
+        .wait => active.awaiting_sync = ticket,
+        .launch => handOffRequest(run, reactor, slot, ticket),
+        .discard => {
+            active.transfer.deinit();
+            finishCustodyNow(run, slot);
+        },
+    }
+}
+
+/// Launches each request whose commits are now durable; the rest keep waiting while the loop serves others.
+fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
+    var moved = false;
+    var walk = run.slots.each(.provider);
+    while (walk.next()) |slot| {
+        const ticket = slot.provider.awaiting_sync;
+        if (ticket == 0) continue;
+        const next = parkedLaunch(run, ticket, "dispatch handoff");
+        if (next == .wait) continue;
+        slot.provider.awaiting_sync = 0;
+        moved = true;
+        if (next == .launch) {
+            handOffRequest(run, reactor.?, slot, ticket);
+        } else {
+            slot.provider.transfer.deinit();
+            finishCustodyNow(run, slot);
+        }
+    }
+    return moved;
+}
+
+fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) void {
+    const active = &slot.provider;
+    const binding = active.owner.binding;
     run.shared.store.withDispatchHandoff(
         binding,
+        ticket,
         .{ .shared = run.shared, .reactor = reactor, .transfer = &active.transfer },
         struct {
             fn handoff(context: anytype) !void {
@@ -3502,7 +3641,7 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
                 active.deinit();
                 finishCustodyNow(run, slot);
             },
-            .bash_preparing => discardBashResources(run, slot, workspace.bash_preparation.cancel()),
+            .bash_preparing => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
             .bash => |*active| active.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
             .bash_prepared_cleanup, .named_scratch => {},
             .provider => |*active| {
@@ -3514,10 +3653,13 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
     if (comptime test_pause.enabled) run.shared.probes.reach(.host_shutdown_signalled, .{});
     var retained_cleanup_at = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     while (run.slots.occupied != 0) {
+        run.shared.lifecycle.resetDispatchWake();
         var made_progress = advanceBash(run, workspace);
         const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
         made_progress = advanceRetainedCleanup(run, now, &retained_cleanup_at) or made_progress;
-        if (!made_progress) _ = run.shared.io.sleep(.fromMilliseconds(100), .awake) catch {};
+        // A child exit or a group scan answer sets the dispatch wake, so a stopping Bash is not held
+        // for the whole wait.
+        if (!made_progress) awaitDispatchWake(run, 100);
     }
 }
 
@@ -6219,13 +6361,13 @@ const ReloadScript = struct {
     const Script = @import("mcp/test_server.zig");
     script: Script,
     servers: [1]server_mcp_settings.Server,
-    fn start(self: *ReloadScript, startup: []const u8, later: []const []const u8) !void {
+    fn start(self: *ReloadScript, mcp_client: *@import("mcp/Transport.zig"), startup: []const u8, later: []const []const u8) !void {
         self.script = .{ .reply = startup, .more = later };
         try self.script.start();
         errdefer self.script.stop();
         var url: [128]u8 = undefined;
         const endpoint = try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{self.script.port});
-        self.servers[0] = try .testingHttp("docs", endpoint, "secret", server_mcp_settings.default_timeout_ms);
+        self.servers[0] = try .testingHttp(mcp_client, "docs", endpoint, "secret", server_mcp_settings.default_timeout_ms);
     }
 };
 
@@ -6268,7 +6410,10 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fixture: ReloadScript = undefined;
-    try fixture.start(listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta" })});
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta" })});
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6337,7 +6482,10 @@ test "a reload while a list is in flight folds into the next list, one extra lis
     defer tmp.cleanup();
     const same = listOf(&.{"alpha"});
     var fixture: ReloadScript = undefined;
-    try fixture.start(same, &.{ same, same });
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, same, &.{ same, same });
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6384,7 +6532,10 @@ test "a reload does not hold back a later core Action in another Session" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fixture: ReloadScript = undefined;
-    try fixture.start(listOf(&.{"alpha"}), &.{});
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6469,7 +6620,10 @@ test "a find_tools reload with words reports the asks, then the loaded tools, an
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fixture: ReloadScript = undefined;
-    try fixture.start(listOf(&.{"alpha"}), &.{});
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6519,7 +6673,10 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var fixture: ReloadScript = undefined;
-    try fixture.start(listOf(&.{"alpha"}), &.{});
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6560,7 +6717,10 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     defer tmp.cleanup();
     const same = listOf(&.{"alpha"});
     var fixture: ReloadScript = undefined;
-    try fixture.start(same, &.{ same, same, same });
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
+    try fixture.start(&mcp_client, same, &.{ same, same, same });
     defer fixture.script.stop();
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -6960,6 +7120,9 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
 }
 
 test "EXR-92 a Host started before its MCP server serves holds the server's new tool after a pushed list change" {
+    var mcp_client: @import("mcp/Transport.zig") = undefined;
+    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
+    defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
     const poll = @import("test_poll");
     const testing = store_module.testing;
@@ -6979,6 +7142,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     @memcpy(server.transport.http.token.bytes[0..6], "secret");
     server.transport.http.token.len = 6;
     try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    try server.attach(&mcp_client);
     var servers = [_]server_mcp_settings.Server{server};
     var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();

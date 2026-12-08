@@ -582,7 +582,7 @@ test "core call writes roll back on injected faults and save every bound skill" 
 test "child ending Message includes bounded provider report done answer and quiet parent stop" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const Ending = enum { failed, provider_refused, out_of_quota, done, stopped, quiet };
+            const Ending = enum { failed, provider_refused, out_of_quota, done, deleted, stopped, quiet };
             inline for (std.enums.values(Ending)) |ending| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -602,8 +602,17 @@ test "child ending Message includes bounded provider report done answer and quie
                 }
                 var joined_report: [protocol.max_report_bytes]u8 = undefined;
                 const report_text = report.joined(&joined_report);
-                if (ending == .done) {
+                if (ending == .done or ending == .deleted) {
                     try settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"saved answer\"}]}"}, "saved answer");
+                    if (ending == .deleted) {
+                        // A database team deleted the child's answer (#2371): the parent still hears the Turn ended.
+                        const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
+                        if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{answer});
+                        try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{answer});
+                        const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?;
+                        try std.testing.expectEqual(model.turn_id, owed.ending.turn_id);
+                        try std.testing.expectEqual(null, owed.ending.answer);
+                    }
                 } else if (ending == .stopped) {
                     var stop = try completeSessionStop("report-child-stop", child.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
@@ -626,7 +635,10 @@ test "child ending Message includes bounded provider report done answer and quie
                 try std.testing.expectEqual(@as(u64, if (ending == .quiet) 0 else 1), count);
                 if (ending != .quiet) {
                     const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE session_ref=?1", .{parent.slice()});
-                    if (ending == .done) {
+                    if (ending == .deleted) {
+                        try expectContent(&storage, try testingContentReference(&storage, content_id), "[Rui: this agent's answer is unavailable.]");
+                        try std.testing.expect(!storage.isFenced());
+                    } else if (ending == .done) {
                         try expectContent(&storage, try testingContentReference(&storage, content_id), "saved answer");
                         try std.testing.expectEqual(content_id, try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id}));
                     } else {
@@ -1017,8 +1029,8 @@ test "received Activity rejects disagreement with their accepted Message source"
                         .missing_content => try store_testing.exec(&storage, "UPDATE core_command SET primary_content_id=NULL WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
                         .missing_command => try store_testing.withoutForeignKeys(&storage, "DELETE FROM core_command WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
                     }
-                    try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
-                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+                    try std.testing.expect(!storage.isFenced());
                 }
             }
         }
@@ -1378,15 +1390,16 @@ fn Damaged(comptime damage: CallDamage, comptime reader: CallReader) type {
                 .activity => {
                     var request: protocol.ActivityPage = .{ .kinds = .initMany(&.{.call}) };
                     try request.session.set(fixture.sender.slice());
-                    try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
+                    try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
                 },
-                .report => try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, fixture.sender.slice(), 256 * 1024, .current)),
-                .recovery => try std.testing.expectError(error.CorruptStore, store_testing.observeCommandForTesting(&storage, "line-recovery-message")),
+                .report => try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, fixture.sender.slice(), 256 * 1024, .current)),
+                .recovery => try std.testing.expectError(error.SessionDamaged, store_testing.observeCommandForTesting(&storage, "line-recovery-message")),
             }
+            try std.testing.expect(!storage.isFenced());
         }
     };
 }
 
-test "TPR-4 every reader refuses a call whose subject is no Session ID or whose tool name is too long, and fences" {
+test "TPR-4 every reader refuses a call whose subject is no Session ID or whose tool name is too long, as a damaged Session that does not fence" {
     inline for (comptime std.meta.tags(CallDamage)) |damage| inline for (comptime std.meta.tags(CallReader)) |reader| try store_testing.forEachEngine(Damaged(damage, reader).run);
 }

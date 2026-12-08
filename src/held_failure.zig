@@ -5,6 +5,13 @@ const std = @import("std");
 const submission = @import("submission_state.zig");
 const session_notice = @import("session_notice.zig");
 
+pub const Failure = union(enum) {
+    /// The Host refused the submission; the words say why.
+    refused: []const u8,
+    /// The environment was too large to send; the page, when composed, names its largest variables.
+    too_large: ?[]const u8,
+};
+
 /// A submission's failure, which the bar keeps only while that submission is still in the state it
 /// failed in.
 pub fn Hold(comptime capacity: usize) type {
@@ -22,8 +29,16 @@ pub fn Hold(comptime capacity: usize) type {
             return .fixed(&self.text);
         }
 
-        pub fn hold(self: *Self, kept: Kept) void {
-            self.kept = kept;
+        /// Keeps `failure` for the `submitted` submission while it stays in `state`. A refusal is
+        /// cleared with /discard; a too-large environment points at details naming its largest variables.
+        pub fn hold(self: *Self, submitted: [36]u8, state: submission.State, failure: Failure) void {
+            self.kept = .{ .key = submitted, .state = state, .bar = switch (failure) {
+                .refused => |words| .{ .say = .attention(words), .key = .discard },
+                .too_large => session_notice.Failure{ .say = session_notice.too_large, .key = .status },
+            }, .page = switch (failure) {
+                .refused => null,
+                .too_large => |page| page,
+            } };
         }
 
         pub fn release(self: *Self) void {
@@ -45,13 +60,28 @@ test "a held failure shows only while its submission stays in the state it faile
     try std.testing.expect(failures.current(failed, .rejected) == null);
     var writer = failures.compose();
     try writer.writeAll("Input rejected");
-    failures.hold(.{ .key = failed, .state = .rejected, .bar = .{ .say = .attention(writer.buffered()), .key = .discard } });
+    failures.hold(failed, .rejected, .{ .refused = writer.buffered() });
     try std.testing.expectEqualStrings("Input rejected", failures.current(failed, .rejected).?.bar.say.words);
     try std.testing.expect(failures.current(other, .rejected) == null);
     try std.testing.expect(failures.current(failed, .not_started) == null);
     failures.release();
     try std.testing.expect(failures.current(failed, .rejected) == null);
-    failures.hold(.{ .key = failed, .state = .rejected, .bar = .{ .say = .attention("static"), .key = .discard } });
+    failures.hold(failed, .rejected, .{ .refused = "static" });
     _ = failures.compose();
     try std.testing.expect(failures.current(failed, .rejected) == null);
+}
+
+test "a refusal is cleared with /discard, and a too-large environment points at its details" {
+    var failures: Hold(32) = .{};
+    const failed: [36]u8 = @splat('a');
+    failures.hold(failed, .rejected, .{ .refused = "Input rejected: busy" });
+    const refused = failures.current(failed, .rejected).?;
+    try std.testing.expectEqual(session_notice.Key.discard, refused.bar.key);
+    try std.testing.expectEqualStrings("Input rejected: busy", refused.bar.say.words);
+    try std.testing.expectEqual(@as(?[]const u8, null), refused.page);
+    failures.hold(failed, .not_started, .{ .too_large = "PATH 9 KiB" });
+    const large = failures.current(failed, .not_started).?;
+    try std.testing.expectEqual(session_notice.Key.status, large.bar.key);
+    try std.testing.expectEqualStrings(session_notice.too_large.words, large.bar.say.words);
+    try std.testing.expectEqualStrings("PATH 9 KiB", large.page.?);
 }

@@ -405,6 +405,8 @@ const ParentClick = struct {
 pub const Event = union(enum) {
     input: InputDelivery,
     list_settled: struct { wide: bool, focused: bool, click_clock_ms: ?u64 = null },
+    /// The keyboard moved into the list.
+    list_entered,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
     viewport: Viewport,
@@ -719,6 +721,8 @@ const Cursor = struct {
         conversation: struct { was_at: ?usize },
         /// A page of the held Archived window no longer holds this Session.
         window_trimmed: Reference,
+        /// The keyboard moved into the list. With nothing selected it lands where Down would, so it has a row to act on.
+        entered,
     };
 
     fn apply(self: *Cursor, event: Transition, shown: Shown) void {
@@ -757,6 +761,7 @@ const Cursor = struct {
             .window_trimmed => |reference| if (self.selected == .session and std.mem.eql(u8, &self.selected.session, &reference)) {
                 self.selected = .none;
             },
+            .entered => if (self.selected == .none) self.move(.next, shown),
         }
         if (self.browse) |target| {
             if (self.selected != .session or !std.mem.eql(u8, &self.selected.session, &target)) self.browse = null;
@@ -1134,7 +1139,7 @@ pub const ConversationInput = union(enum) {
     pin: bool,
     configure: union(enum) {
         reserve: configure_outcome.Intent,
-        completed: struct { outcome: configure_outcome.Outcome, default_effort: configure_outcome.EffortEdit = .keep, connection: ?@import("connection.zig").Name = null },
+        completed: configure_outcome.Completion,
         observed: configure_outcome.Resolved,
     },
     /// The chat's scan that carried host_link's ticket ended: `read` when it landed.
@@ -1380,8 +1385,6 @@ pub const Request = struct {
     sent: submission.Recovery = .none,
     configure_intent: Bounded(max_configure_intent_bytes) = .{},
     configure_store: Bounded(@import("store_path.zig").max_bytes) = .{},
-    configure_connection: ?@import("connection.zig").Name = null,
-    configure_superseded: bool = false,
     configure_remember: ?configure_outcome.Remember = null,
     configure_default_effort: configure_outcome.EffortEdit = .keep,
 };
@@ -2258,7 +2261,7 @@ pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
 
 fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     switch (event) {
-        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_presence => {},
+        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_entered, .list_presence => {},
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
@@ -2299,6 +2302,11 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 state.presentation_revision +%= 1;
                 try activateList(state, .browse, &effects);
             }
+        },
+        .list_entered => {
+            const before = state.cursor.selected;
+            selectCursor(state, .entered);
+            if (!std.meta.eql(before, state.cursor.selected)) state.presentation_revision +%= 1;
         },
         .tick => |now_ms| try tick(state, now_ms, &effects),
         .list => |reply| {
@@ -2379,15 +2387,12 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                                     if (accepted) |receipt| if (state.requests[at].configure_remember) |remember| {
                                         effects.remember_chat = remember.confirmed(receipt, completion.default_effort);
                                     };
-                                    if (completion.connection != null) supersedeOlderConfigure(state, input.reference, at);
-                                    settleConfigureModels(state, &effects, completion.connection);
                                     state.answer(at, .done, "");
                                 },
                                 .rejected, .not_sent => state.answer(at, .done, ""),
                                 .unconfirmed => |original| {
                                     state.requests[at].configure_default_effort = completion.default_effort;
                                     state.requests[at].configure_store = original.store;
-                                    state.requests[at].configure_connection = completion.connection;
                                     state.answer(at, .unknown, &original.key);
                                 },
                             }
@@ -2402,10 +2407,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                             if (resolved.accepted) if (resolved.choice) |choice| if (request.configure_remember) |remember| {
                                 effects.remember_chat = remember.confirmed(.{ .store = original.store, .choice = choice }, request.configure_default_effort);
                             };
-                            if (resolved.accepted and request.configure_connection != null and !request.configure_superseded) {
-                                supersedeOlderConfigure(state, input.reference, at);
-                                settleConfigureModels(state, &effects, request.configure_connection);
-                            }
                             state.answer(at, .done, "");
                             break;
                         }
@@ -2689,17 +2690,6 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
         state.facts_due_ms = now_ms + list_interval_ms;
         effects.add(.{ .read_host = null });
     }
-}
-
-fn supersedeOlderConfigure(state: *State, reference: Reference, before: usize) void {
-    for (state.requests[0..before]) |*request| {
-        if (request.kind == .configure and request.status == .unknown and request.session != null and
-            std.mem.eql(u8, &request.session.?, &reference) and request.configure_connection != null) request.configure_superseded = true;
-    }
-}
-
-fn settleConfigureModels(state: *State, _: *Effects, destination: ?@import("connection.zig").Name) void {
-    if (!state.left) if (destination) |name| state.models.refresh.move(name);
 }
 
 /// Settings' Check access asks the same refresh the model picker uses, so one admission serves both and the connection's
@@ -3845,7 +3835,7 @@ pub const Band = session_class.Band;
 
 /// The provider trouble the band shows; none while search takes the list's place, so the search box sits directly above its results.
 pub fn band(state: *const State) ?Band {
-    if (searchOpen(state)) return null;
+    if (state.search) |search| if (search.presentation() != null) return null;
     const Reader = struct {
         fn at(context: *const anyopaque, index: usize) session_class.Facts {
             const owner: *const State = @ptrCast(@alignCast(context));
@@ -7473,6 +7463,30 @@ fn segmentText(arena: Allocator, segments: []const Segment) ![]const u8 {
     var texts = try arena.alloc([]const u8, segments.len);
     for (segments, 0..) |segment, n| texts[n] = segment.text;
     return std.mem.concat(arena, u8, texts);
+}
+
+test "the keyboard entering the list lands where Down would only when nothing is selected" {
+    const rows = [_]Listed{
+        session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" }),
+        session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" }),
+    };
+    const Case = struct { rows: []const Listed, before: Selection, after: Selection };
+    for ([_]Case{
+        .{ .rows = &rows, .before = .none, .after = .{ .session = rows[0].reference } },
+        .{ .rows = &.{}, .before = .none, .after = .settings },
+        .{ .rows = &rows, .before = .{ .session = rows[1].reference }, .after = .{ .session = rows[1].reference } },
+        .{ .rows = &rows, .before = .new_session, .after = .new_session },
+        .{ .rows = &rows, .before = .sessions, .after = .sessions },
+        .{ .rows = &rows, .before = .settings, .after = .settings },
+    }) |case| {
+        var state = try opened(case.rows);
+        defer state.deinit();
+        state.cursor.selected = case.before;
+        const revision = state.presentation_revision;
+        try expectEffects(&.{}, try step(&state, .list_entered));
+        try std.testing.expectEqual(case.after, state.cursor.selected);
+        try std.testing.expectEqual(!std.meta.eql(case.before, case.after), state.presentation_revision != revision);
+    }
 }
 
 test "SUI-132 overview removal clears activation and arrows re-enter current rows" {
@@ -12296,72 +12310,9 @@ test "request status is the newest request of the kind made for the Session" {
     }
 }
 
-test "an accepted account move waits for a scheduler opportunity" {
-    var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
-    defer state.deinit();
-    _ = try step(&state, .{ .open = "models".* });
-    _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-    _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "edit" } } } } });
-    try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = connection.Name.parse("work").? } } } } }));
-    try std.testing.expect(state.modelRefreshOpportunity(0, true) == null);
-    const work = state.modelRefreshOpportunity(1, false).?;
-    try std.testing.expect(work.begin.attempt.name.eql(connection.Name.parse("work").?));
-    try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);
-}
-
-test "Configure settlement refreshes only the current accepted account move once" {
-    const Name = @import("connection.zig").Name;
-    const original: configure_outcome.Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
-    for ([_]bool{ false, true }) |accepted| for ([_]bool{ false, true }) |superseded| {
-        var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
-        defer state.deinit();
-        _ = try step(&state, .{ .open = "models".* });
-        _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original }, .connection = Name.parse("work").? } } } } });
-        if (superseded) {
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "newer account" } } } } });
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = Name.parse("work").? } } } } });
-            _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "current\n" } } }}) } });
-        }
-        const observed: Event = .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = original, .accepted = accepted } } } } };
-        try expectEffects(&.{}, try step(&state, observed));
-        try std.testing.expectEqual(accepted or superseded, state.modelRefreshOpportunity(0, false) != null);
-        try expectEffects(&.{}, try step(&state, observed));
-    };
-}
-
-test "recovered account moves supersede only older accepted moves of the same Session" {
-    const Name = @import("connection.zig").Name;
-    const Original = configure_outcome.Original;
-    const a: Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
-    const b: Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ac".*, .store = try .from("/store") };
-    for ([_]bool{ false, true }) |reverse| for ([_]bool{ false, true }) |second_accepted| for ([_]bool{ false, true }) |other_session| {
-        var state = try opened(&.{ session("models", .{ .finished = ago(1) }, .{}), session("second", .{ .finished = ago(1) }, .{}) });
-        defer state.deinit();
-        _ = try step(&state, .{ .open = "models".* });
-        _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-        const second: Reference = if (other_session) "second".* else "models".*;
-        for ([_]struct { reference: Reference, original: Original, name: []const u8 }{ .{ .reference = "models".*, .original = a, .name = "alpha" }, .{ .reference = second, .original = b, .name = "beta" } }) |item| {
-            _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
-            _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = item.original }, .connection = Name.parse(item.name).? } } } } });
-        }
-        const first_event: Event = .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = a, .accepted = true } } } } };
-        const second_event: Event = .{ .conversed = .{ .reference = second, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = b, .accepted = second_accepted } } } } };
-        _ = try step(&state, if (reverse) second_event else first_event);
-        _ = try step(&state, if (reverse) first_event else second_event);
-        const expected = if (second_accepted and (!other_session or !reverse)) "beta" else "alpha";
-        const issued = state.modelRefreshOpportunity(0, false).?;
-        try std.testing.expect(issued.begin.attempt.name.eql(Name.parse(expected).?));
-        _ = try step(&state, first_event);
-        _ = try step(&state, second_event);
-        try std.testing.expect(state.modelRefreshOpportunity(0, false) == null);
-    };
-}
-
 const Refresh = @import("model_refresh_state.zig");
 
-test "refresh completion retains the last menu for stale host, move, and timeout" {
+test "refresh completion retains the last menu for stale host, a newer check, and timeout" {
     const host: @import("protocol.zig").InstanceId = @splat(1);
     for ([_]enum { host, move, timeout }{ .host, .move, .timeout }) |scenario| {
         var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
@@ -12369,12 +12320,10 @@ test "refresh completion retains the last menu for stale host, move, and timeout
         state.read_instance = host;
         _ = try step(&state, .{ .open = "models".* });
         _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
-        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "edit" } } } } });
-        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = connection.Name.parse("work").? } } } } });
+        checkConnection(&state, connection.Name.parse("work").?);
         const work = state.modelRefreshOpportunity(0, false).?;
         if (scenario == .move) {
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "new edit" } } } } });
-            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null }, .connection = connection.Name.parse("other").? } } } } });
+            checkConnection(&state, connection.Name.parse("other").?);
         }
         _ = try step(&state, .{ .model_refresh = .{ .work = work, .at_ns = if (scenario == .timeout) 20 * 1_000_000_000 else 1, .reply = .{ .ticket = .{ .instance = if (scenario == .host) @splat(2) else host, .generation = 1 }, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "stale\n" } } }}) } } });
         try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);

@@ -12,9 +12,9 @@ Archive with `/archive`, **Archive** in Chat info, or by dragging a chat to **Ar
 
 ## Driving it with verify-rui
 
-Run `$V frames FULLSHA --only archived-row-none,archive-state,archived-row,archived-row-chosen,archived-view,archived-view-click,archived-view-esc,transient-chat,drag-to-archive,drag-dropped`.
+Run `$V frames FULLSHA --only archived-row-none,archive-state,archive-then-left,archived-row,archived-row-chosen,archived-view,archived-view-click,archived-view-esc,transient-chat,drag-to-archive,drag-dropped`.
 
-Frame states: `archived-row-none`, `archive-state`, `archived-row`, `archived-row-chosen`, `archived-view`, `archived-view-click`, `archived-view-esc`, `transient-chat`, `drag-to-archive`, `drag-dropped`
+Frame states: `archived-row-none`, `archive-state`, `archive-then-left`, `archived-row`, `archived-row-chosen`, `archived-view`, `archived-view-click`, `archived-view-esc`, `transient-chat`, `drag-to-archive`, `drag-dropped`
 
 Frame expectations live in frames.json.
 

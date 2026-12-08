@@ -668,6 +668,7 @@ pub const tables = blk: {
                 .{ .name = "action_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "wait_ms", .type = .int, .range = .{ .min = tool_defs.min_app_wait_ms, .max = tool_defs.max_app_wait_ms } },
                 .{ .name = "wait_until", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+                .{ .name = "restarts_left", .type = .int, .nullable = true, .range = .{ .min = 0, .max = tool_defs.max_app_restart_limit } },
             },
             .primary_key = &.{"action_id"},
             .foreign_keys = &.{references("action_id", "action_operation", &.{"action_id"})},

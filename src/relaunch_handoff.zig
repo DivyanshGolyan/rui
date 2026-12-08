@@ -322,19 +322,24 @@ test "handoff exact versioned bytes and owned round trip" {
 test "handoff carries up to the most images a draft holds by digest, in order, needs their store, and refuses one more" {
     const gpa = std.testing.allocator;
     const one = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-    const most: [Input.max_images][]const u8 = @splat(one);
-    var payload: Payload = .{ .v = 2, .store = "/store", .overview = .{ .bytes = "", .cursor = 0 }, .drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &most }}, .line = "", .image_store = .{ .owner = "0123456789abcdef", .fd = 7 } };
+    // Held on the heap: a draft's full image list is too large for the stack.
+    const most = try gpa.alloc([]const u8, Input.max_images);
+    defer gpa.free(most);
+    @memset(most, one);
+    var payload: Payload = .{ .v = 2, .store = "/store", .overview = .{ .bytes = "", .cursor = 0 }, .drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = most }}, .line = "", .image_store = .{ .owner = "0123456789abcdef", .fd = 7 } };
     const encoded = try encode(gpa, payload);
     defer gpa.free(encoded);
     const parsed = try decode(gpa, encoded, "/store");
     defer parsed.deinit();
     try std.testing.expectEqualDeep(payload, parsed.value);
-    const too_many = most ++ [_][]const u8{one};
-    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &too_many }};
+    const too_many = try gpa.alloc([]const u8, Input.max_images + 1);
+    defer gpa.free(too_many);
+    @memset(too_many, one);
+    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = too_many }};
     try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
     payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &.{"00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF"} }};
     try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
-    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = &most }};
+    payload.drafts = &.{.{ .id = "aaaaaa", .snapshot = .{ .bytes = "", .cursor = 0 }, .images = most }};
     payload.image_store = null;
     try std.testing.expectError(error.InvalidHandoffDraft, encode(gpa, payload));
 }
