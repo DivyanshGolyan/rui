@@ -491,7 +491,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
     self.bind();
     if (!self.pasting and !self.model_choice.isActive() and input == .key_press) {
-        if (keypress.named(input.key_press)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
+        if (keypress.named(input.key_press)) |name| if (@import("tui_keys.zig").focus.get(name)) |direction| {
             if (!info_rows.pending(self.rows))
                 return self.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
         };

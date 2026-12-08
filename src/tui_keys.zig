@@ -2,6 +2,7 @@ const std = @import("std");
 const keymap = @import("keymap.zig");
 const overview_view = @import("overview_view.zig");
 const overview_search = @import("overview_search.zig");
+const app_input = @import("app_input.zig");
 
 /// The TUI's key tables. Pure cores decide from actions; this file alone says which key means what on each screen.
 pub const overview: keymap.Keymap(overview_view.Action) = .init(.{
@@ -38,9 +39,72 @@ pub const search: keymap.Keymap(overview_search.Action) = blk: {
     break :blk map;
 };
 
-/// Temporary aliases: the session and focus tables still live beside their screens.
+/// Focus moves: only tab and shift+tab move focus. app_input decides what a move does.
+pub const focus: keymap.Keymap(app_input.Intent) = .init(.{
+    .escape = null,
+    .ctrl_c = null,
+    .ctrl_d = null,
+    .ctrl_n = null,
+    .ctrl_o = null,
+    .ctrl_r = null,
+    .ctrl_s = null,
+    .ctrl_x = null,
+    .alt_up = null,
+    .alt_down = null,
+    .up = null,
+    .down = null,
+    .left = null,
+    .right = null,
+    .tab = .next,
+    .shift_tab = .previous,
+    .shift_up = null,
+    .shift_down = null,
+    .alt_left = null,
+    .alt_right = null,
+    .page_up = null,
+    .page_down = null,
+    .home = null,
+    .end = null,
+    .ctrl_end = null,
+});
+
+/// App keys that work on every screen: quit, escape, and the overview chords.
+pub const root: keymap.Keymap(app_input.Intent) = .init(.{
+    .escape = .escape,
+    .ctrl_c = .exit,
+    .ctrl_d = .exit,
+    .ctrl_n = null,
+    .ctrl_o = null,
+    .ctrl_r = null,
+    .ctrl_s = .overview,
+    .ctrl_x = null,
+    .alt_up = .overview,
+    .alt_down = .overview,
+    .up = null,
+    .down = null,
+    .left = null,
+    .right = null,
+    .tab = null,
+    .shift_tab = null,
+    .shift_up = null,
+    .shift_down = null,
+    .alt_left = null,
+    .alt_right = null,
+    .page_up = null,
+    .page_down = null,
+    .home = null,
+    .end = null,
+    .ctrl_end = null,
+});
+
+/// Temporary alias: the session table still lives beside its screen.
 pub const session = @import("session_keys.zig").keys;
-pub const focus = @import("app_input.zig").keys;
+
+/// What a pressed key means to the app's rules; null when no rule gives it a meaning.
+pub fn intentOf(name: ?keymap.Key) ?app_input.Intent {
+    const key = name orelse return null;
+    return focus.get(key) orelse root.get(key);
+}
 
 /// The Keys page heading for a screen's rows.
 pub fn screenTitle(screen: keymap.Screen) []const u8 {
@@ -96,7 +160,21 @@ const bindable: keymap.Keymap(keymap.Key) = blk: {
 };
 
 test "keys list covers both screens without unbound or duplicate keys" {
-    try std.testing.expectEqual(@as(?ListError, null), listError(.{ overview, session, focus }));
+    try std.testing.expectEqual(@as(?ListError, null), listError(.{ overview, session, focus, root }));
+}
+
+test "app intents map focus and quit keys to their intents" {
+    try std.testing.expectEqual(@as(?app_input.Intent, .next), intentOf(.tab));
+    try std.testing.expectEqual(@as(?app_input.Intent, .previous), intentOf(.shift_tab));
+    try std.testing.expectEqual(@as(?app_input.Intent, .exit), intentOf(.ctrl_c));
+    try std.testing.expectEqual(@as(?app_input.Intent, .exit), intentOf(.ctrl_d));
+    try std.testing.expectEqual(@as(?app_input.Intent, .escape), intentOf(.escape));
+    try std.testing.expectEqual(@as(?app_input.Intent, .overview), intentOf(.alt_up));
+    try std.testing.expectEqual(@as(?app_input.Intent, .overview), intentOf(.alt_down));
+    try std.testing.expectEqual(@as(?app_input.Intent, .overview), intentOf(.ctrl_s));
+    try std.testing.expectEqual(@as(?app_input.Intent, null), intentOf(.up));
+    try std.testing.expectEqual(@as(?app_input.Intent, null), intentOf(.ctrl_x));
+    try std.testing.expectEqual(@as(?app_input.Intent, null), intentOf(null));
 }
 
 test "keys reference rejects unbound rows and covers every screen key" {

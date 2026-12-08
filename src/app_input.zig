@@ -1,5 +1,4 @@
 const std = @import("std");
-const keymap = @import("keymap.zig");
 
 pub const Layer = union(enum) {
     main,
@@ -71,35 +70,8 @@ pub const Frame = struct {
     }
 };
 
-pub const Move = enum { next, previous };
-
-pub const keys: keymap.Keymap(Move) = .init(.{
-    .escape = null,
-    .ctrl_c = null,
-    .ctrl_d = null,
-    .ctrl_n = null,
-    .ctrl_o = null,
-    .ctrl_r = null,
-    .ctrl_s = null,
-    .ctrl_x = null,
-    .alt_up = null,
-    .alt_down = null,
-    .up = null,
-    .down = null,
-    .left = null,
-    .right = null,
-    .tab = .next,
-    .shift_tab = .previous,
-    .shift_up = null,
-    .shift_down = null,
-    .alt_left = null,
-    .alt_right = null,
-    .page_up = null,
-    .page_down = null,
-    .home = null,
-    .end = null,
-    .ctrl_end = null,
-});
+/// What a key means to the focus and app rules. tui_keys maps keys to intents; this file never sees a key.
+pub const Intent = enum { exit, escape, overview, next, previous };
 
 pub fn tabNext(order: []const Target, current: Target, reverse: bool) ?Target {
     return tabNextValue(Target, order, current, reverse);
@@ -251,7 +223,7 @@ pub const Input = union(enum) {
     signed_in,
 
     pub const Key = struct {
-        named: ?keymap.Key,
+        intent: ?Intent = null,
         enter: bool = false,
         printable: bool = false,
     };
@@ -448,8 +420,8 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         const page = facts.settings;
         const key = input.key;
         if (state.pasting) return if (page.takes_paste) .{} else .{ .route = .swallow };
-        if (key.named == .ctrl_c or key.named == .ctrl_d) return .{ .route = app_keys, .redraw = true };
-        const closes = key.named == .escape;
+        if (key.intent == .exit) return .{ .route = app_keys, .redraw = true };
+        const closes = key.intent == .escape;
         if (closes and page.reference_open) return .{ .page = .close_reference, .route = .swallow, .redraw = true };
         if (closes and page.choice_open) return .{ .page = .cancel_choice, .route = .swallow, .redraw = true };
         if (closes and !page.upgrade_takes_escape) {
@@ -467,10 +439,13 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         if (!page.takes_key) return .{ .route = app_keys, .redraw = true };
         return .{};
     }
-    if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and (input.key.named == .alt_up or input.key.named == .alt_down or input.key.named == .ctrl_s))
+    if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and input.key.intent == .overview)
         return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .wide = facts.wide, .list_origin = state.listFocused() or !facts.session_open } } };
     if (input == .key and !state.pasting and !facts.frame.modal) {
-        const move = if (facts.accepts_tab and state.area == .main and state.field == .input and input.key.named == .tab) null else if (input.key.named) |name| keys.get(name) else null;
+        const move: ?Intent = if (facts.accepts_tab and state.area == .main and state.field == .input and input.key.intent == .next) null else if (input.key.intent) |intent| switch (intent) {
+            .next, .previous => intent,
+            .exit, .escape, .overview => null,
+        } else null;
         if (move) |direction| if (tabNext(facts.frame.slice(), currentFocus(state.*), direction == .previous)) |target| {
             const focus = focusFor(target, .{ .route = .swallow, .redraw = true });
             state.area = focus.area;
@@ -479,7 +454,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         switch (state.area) {
             .settings_row, .button => {
                 if (input.key.enter) return .{ .activate = currentFocus(state.*), .route = .swallow, .redraw = true };
-                if (input.key.named == .escape) {
+                if (input.key.intent == .escape) {
                     state.area = .main;
                     return .{ .field = .input, .focus = .main, .route = .swallow, .redraw = true };
                 }
@@ -665,10 +640,10 @@ pub fn sui4RootRouting() !void {
         }
         fn input(event: Event) Input {
             return switch (event) {
-                .printable, .pasted_printable => .{ .key = .{ .named = null, .printable = true } },
-                .enter, .pasted_enter => .{ .key = .{ .named = null } },
-                .escape => .{ .key = .{ .named = .escape } },
-                .ctrl_c => .{ .key = .{ .named = .ctrl_c } },
+                .printable, .pasted_printable => .{ .key = .{ .intent = null, .printable = true } },
+                .enter, .pasted_enter => .{ .key = .{ .intent = null } },
+                .escape => .{ .key = .{ .intent = .escape } },
+                .ctrl_c => .{ .key = .{ .intent = .exit } },
                 .paste_start => .paste_start,
                 .paste_end => .paste_end,
                 .click, .pasted_click => .{ .mouse = .click },
@@ -712,7 +687,7 @@ pub fn sui4RootRouting() !void {
     for (used) |hit| try std.testing.expect(hit);
 
     const Step = struct { input: Input, effects: Effects, layer: LayerCase, pasting: bool };
-    const key: Input = .{ .key = .{ .named = null } };
+    const key: Input = .{ .key = .{ .intent = null } };
     const straddles = [_]Step{
         .{ .input = .paste_start, .effects = .{}, .layer = .settings, .pasting = true },
         .{ .input = .open_sign_in, .effects = .{ .focus = .sign_in, .redraw = true }, .layer = .sign_in_over_settings, .pasting = true },
@@ -734,10 +709,10 @@ pub fn sui4RootRouting() !void {
 
 test "Settings gives exit keys to the app even while a form takes input" {
     const input_to_paste = [_]bool{ false, true };
-    for ([_]keymap.Key{ .ctrl_c, .ctrl_d }) |exit_key| {
+    for ([_]Intent{.exit}) |exit| {
         for (input_to_paste) |takes_paste| {
             const facts: Facts = .{ .settings = .{ .takes_key = true, .takes_paste = takes_paste, .upgrade_takes_escape = true } };
-            const input: Input = .{ .key = .{ .named = exit_key } };
+            const input: Input = .{ .key = .{ .intent = exit } };
             var state: State = .{ .layer = .settings, .pasting = true };
             try std.testing.expectEqual(@as(Effects.Route, if (takes_paste) .pass else .swallow), step(&state, facts, input).route);
             _ = step(&state, facts, .paste_end);
@@ -794,10 +769,10 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
     const inputOf = struct {
         fn f(event: Event) Input {
             return switch (event) {
-                .printable => .{ .key = .{ .named = null, .printable = true } },
-                .enter => .{ .key = .{ .named = null, .enter = true } },
-                .escape => .{ .key = .{ .named = .escape } },
-                .tab => .{ .key = .{ .named = .tab } },
+                .printable => .{ .key = .{ .intent = null, .printable = true } },
+                .enter => .{ .key = .{ .intent = null, .enter = true } },
+                .escape => .{ .key = .{ .intent = .escape } },
+                .tab => .{ .key = .{ .intent = .next } },
                 .footer_tab => .{ .footer_tab = .{ .has_effort = true, .reverse = false } },
                 .footer_text => .{ .footer = .{ .has_effort = true, .input = .text } },
                 .paste_start => .paste_start,
@@ -898,7 +873,7 @@ test "App input list activation routes unchanged to its semantic owner" {
     for ([_]bool{ false, true }) |wide| {
         var state: State = .{ .area = .list };
         for ([_]bool{ false, true }) |enter| {
-            const result = step(&state, .{ .session_open = wide, .wide = wide }, .{ .key = .{ .named = null, .enter = enter } });
+            const result = step(&state, .{ .session_open = wide, .wide = wide }, .{ .key = .{ .intent = null, .enter = enter } });
             try std.testing.expectEqual(Effects.Route{ .overview = .{ .under = .main, .pasted = false, .wide = wide } }, result.route);
             try std.testing.expect(state.listFocused());
         }
@@ -955,7 +930,7 @@ test "App input admits the sidebar divider only in a wide chat without a cover, 
 test "App input list focus routes every list event to its semantic owner and mouse returns focus" {
     for ([_]bool{ false, true }) |pasting| {
         var state: State = .{ .area = .list, .pasting = pasting };
-        for ([_]Input{ .{ .key = .{ .named = null } }, .paste_start, .paste_end }) |input| {
+        for ([_]Input{ .{ .key = .{ .intent = null } }, .paste_start, .paste_end }) |input| {
             const result = step(&state, .{ .session_open = true, .wide = true }, input);
             try std.testing.expect(result.route == .overview);
         }
@@ -991,7 +966,7 @@ test "App input Tab order follows each drawn frame at wide and narrow widths and
             state.area = focus.area;
             state.field = focus.effects.field orelse .input;
             const facts: Facts = .{ .wide = wide, .session_open = session_open, .frame = frame, .settings = .{ .takes_key = true, .reference_open = shown == .keys } };
-            const result = step(&state, facts, .{ .key = .{ .named = if (reverse) .shift_tab else .tab } });
+            const result = step(&state, facts, .{ .key = .{ .intent = if (reverse) .previous else .next } });
             if (shown == .settings or shown == .keys) {
                 try std.testing.expectEqual(Effects.Route.pass, result.route);
                 try std.testing.expect(result.focus == null and result.activate == null);
@@ -1012,12 +987,12 @@ test "App input Tab never activates or edits and paste cannot traverse" {
     for ([_]Target{ .list, .settings_row, .input, .model, .effort, .info }) |target| frame.append(target);
     var state: State = .{ .area = .list };
     const facts: Facts = .{ .session_open = true, .wide = true, .frame = frame };
-    _ = step(&state, facts, .{ .key = .{ .named = .tab } });
+    _ = step(&state, facts, .{ .key = .{ .intent = .next } });
     try std.testing.expectEqual(Target.settings_row, currentFocus(state));
-    const activate = step(&state, facts, .{ .key = .{ .named = null, .enter = true } });
+    const activate = step(&state, facts, .{ .key = .{ .intent = null, .enter = true } });
     try std.testing.expectEqual(@as(?Target, .settings_row), activate.activate);
     state.pasting = true;
-    const pasted = step(&state, facts, .{ .key = .{ .named = .tab } });
+    const pasted = step(&state, facts, .{ .key = .{ .intent = .next } });
     try std.testing.expect(pasted.activate == null and pasted.focus == null);
     try std.testing.expectEqual(Target.settings_row, currentFocus(state));
 }
@@ -1047,7 +1022,7 @@ pub fn sui4PasteOwnership() !void {
         try std.testing.expectEqual(!overview, start.route == .session);
         try std.testing.expect(state.pasting);
         for (paste) |_| {
-            const text = step(&state, facts, .{ .key = .{ .named = null } });
+            const text = step(&state, facts, .{ .key = .{ .intent = null } });
             try std.testing.expectEqual(start.route, text.route);
         }
         const end = step(&state, facts, .paste_end);
@@ -1059,9 +1034,9 @@ pub fn sui4PasteOwnership() !void {
 }
 
 test "Option session navigation routes main chords without taking paste or modal custody" {
-    for ([_]keymap.Key{ .alt_up, .alt_down }) |key| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |focused| for ([_]bool{ false, true }) |pasted| for ([_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } } }) |layer| {
+    for ([_]Intent{.overview}) |intent| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |focused| for ([_]bool{ false, true }) |pasted| for ([_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } } }) |layer| {
         var state: State = .{ .layer = layer, .area = if (focused) .list else .main, .pasting = pasted };
-        const effects = step(&state, .{ .wide = wide, .session_open = open }, .{ .key = .{ .named = key } });
+        const effects = step(&state, .{ .wide = wide, .session_open = open }, .{ .key = .{ .intent = intent } });
         if (layer == .sign_in) {
             try std.testing.expect(effects.route == .sign_in);
         } else if (layer == .settings) {
@@ -1088,7 +1063,7 @@ test "drawn slash acceptance owns Tab but not reverse focus traversal" {
     frame.append(.model);
     for ([_]bool{ false, true }) |accepts| {
         var state: State = .{};
-        const effect = step(&state, .{ .session_open = true, .frame = frame, .accepts_tab = accepts }, .{ .key = .{ .named = .tab } });
+        const effect = step(&state, .{ .session_open = true, .frame = frame, .accepts_tab = accepts }, .{ .key = .{ .intent = .next } });
         if (accepts) {
             try std.testing.expect(effect.route == .session);
             try std.testing.expectEqual(@as(?Field, null), effect.field);
@@ -1098,7 +1073,7 @@ test "drawn slash acceptance owns Tab but not reverse focus traversal" {
         }
     }
     var state: State = .{};
-    const reverse = step(&state, .{ .session_open = true, .frame = frame, .accepts_tab = true }, .{ .key = .{ .named = .shift_tab } });
+    const reverse = step(&state, .{ .session_open = true, .frame = frame, .accepts_tab = true }, .{ .key = .{ .intent = .previous } });
     try std.testing.expect(reverse.route == .swallow);
     try std.testing.expectEqual(@as(?Field, .model), reverse.field);
 }
@@ -1120,13 +1095,13 @@ test "drawn slash Tab exemption does not trap sidebar or footer focus" {
     frame.append(.model);
     frame.append(.effort);
     var sidebar: State = .{ .area = .list };
-    const into_input = step(&sidebar, .{ .session_open = true, .frame = frame, .accepts_tab = true }, .{ .key = .{ .named = .tab } });
+    const into_input = step(&sidebar, .{ .session_open = true, .frame = frame, .accepts_tab = true }, .{ .key = .{ .intent = .next } });
     try std.testing.expect(into_input.route == .swallow);
     try std.testing.expectEqual(@as(?Field, .input), into_input.field);
     try std.testing.expect(sidebar.area == .main);
 
     var footer: State = .{ .field = .model };
-    const into_effort = step(&footer, .{ .session_open = true, .frame = frame, .accepts_tab = true }, .{ .key = .{ .named = .tab } });
+    const into_effort = step(&footer, .{ .session_open = true, .frame = frame, .accepts_tab = true }, .{ .key = .{ .intent = .next } });
     try std.testing.expect(into_effort.route == .swallow);
     try std.testing.expectEqual(@as(?Field, .effort), into_effort.field);
 }

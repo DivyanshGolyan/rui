@@ -334,14 +334,17 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         return .panel;
     }
     if (input.key == .named and input.key.named == .tab and !input.pasted and facts.shown_row and !facts.draft_empty and state.focus.field == .input and state.consent == null) return .take_row;
-    if (!input.pasted and input.key == .named) {
-        const focus = @import("app_input.zig");
-        if (focus.keys.get(input.key.named)) |move| {
-            _ = focus.step(state.focus, .{}, .{ .footer_tab = .{ .has_effort = facts.has_effort, .reverse = move == .previous } });
-            _ = state.footer.update(.drop);
-            return .taken;
-        }
-    }
+    // Unit 3 removes this local tab lookup along with the keymap import.
+    const tab_reverse: ?bool = if (input.key == .named) switch (input.key.named) {
+        .tab => false,
+        .shift_tab => true,
+        else => null,
+    } else null;
+    if (!input.pasted) if (tab_reverse) |reverse| {
+        _ = @import("app_input.zig").step(state.focus, .{}, .{ .footer_tab = .{ .has_effort = facts.has_effort, .reverse = reverse } });
+        _ = state.footer.update(.drop);
+        return .taken;
+    };
     switch (footer(state.footer, state.focus, .{ .has_effort = facts.has_effort, .opens = !facts.info_open and !facts.saving }, footerKey(input))) {
         .open_choice => return .open_choice,
         .taken => return .taken,
