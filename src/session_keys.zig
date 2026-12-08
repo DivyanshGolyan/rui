@@ -190,7 +190,7 @@ pub const Facts = struct {
     first_pending: bool = false,
     /// What Backspace would erase: the draft has an image, the caret is at its start, and the draft takes input.
     image_attached: bool = false,
-    caret_at_start: bool = false,
+    caret_at_start: bool = true,
     insertable: bool = false,
     send: Send = .{},
     /// The draft's image tiles as the frame presents them; see image_tiles.zig.
@@ -370,7 +370,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
     };
     if (!input.pasted and input.key == .paste_image and state.focus.field == .input) return .paste_image;
     const draft_key: @import("app_input.zig").DraftKey = if (input.key == .named and input.key.named == .left and state.focus.field == .input) .left else .other;
-    if (!input.pasted and @import("app_input.zig").draftKey(facts.draft_empty, draft_key) == .list) return .back_to_list;
+    if (!input.pasted and @import("app_input.zig").draftKey(facts.caret_at_start, draft_key) == .list) return .back_to_list;
     if (input.key == .enter and !input.pasted and facts.shown_row) return .take_row;
     if (input.key == .backspace and !input.pasted and facts.image_attached and facts.caret_at_start and facts.insertable) return .drop_image;
     return .{ .edit = .{ .send = facts.send.allowed() } };
@@ -654,6 +654,7 @@ test "every key Root hands the Session means one thing in each Session state" {
                 },
                 .has_effort = true,
                 .draft_empty = setup != .shown_row,
+                .caret_at_start = setup != .shown_row,
                 .host_startable = setup == .host_held,
                 .shown_row = setup == .shown_row,
                 .send = .{
@@ -726,6 +727,18 @@ test "Backspace at the start of a draft with an image removes the image only whe
         var focus: session_chrome.Footer = .{};
         const take = step(.{ .footer = &focus, .focus = &owner }, .{ .draft_empty = false, .image_attached = image_attached, .caret_at_start = caret_at_start, .insertable = insertable }, .{ .key = .backspace, .pasted = pasted });
         const want: Take = if (!pasted and image_attached and caret_at_start and insertable) .drop_image else .{ .edit = .{ .send = true } };
+        try std.testing.expectEqualDeep(want, take);
+    };
+}
+
+test "Left at the start of a typed draft goes back to the list and keeps the draft; elsewhere it moves the caret" {
+    for ([_]bool{ false, true }) |draft_empty| for ([_]bool{ false, true }) |caret_at_start| for ([_]bool{ false, true }) |pasted| {
+        if (draft_empty and !caret_at_start) continue;
+        errdefer std.debug.print("empty={} start={} pasted={}\n", .{ draft_empty, caret_at_start, pasted });
+        var owner: @import("app_input.zig").State = .{};
+        var focus: session_chrome.Footer = .{};
+        const take = step(.{ .footer = &focus, .focus = &owner }, .{ .draft_empty = draft_empty, .caret_at_start = caret_at_start }, .{ .key = .{ .named = .left }, .pasted = pasted });
+        const want: Take = if (caret_at_start and !pasted) .back_to_list else .{ .edit = .{ .send = true } };
         try std.testing.expectEqualDeep(want, take);
     };
 }

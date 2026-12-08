@@ -32,11 +32,6 @@ pub const Menu = struct {
         content: union(enum) { pick: Pick, waiting: u64 },
     };
 
-    /// The menu is on screen, as a pick list or a pending search, so Up and Down move it.
-    pub fn onScreen(self: *const Menu) bool {
-        return self.painted != null;
-    }
-
     /// The commands the menu lists for the draft, if it is open.
     pub fn listed(self: *const Menu) ?commands.Shown {
         return self.shown;

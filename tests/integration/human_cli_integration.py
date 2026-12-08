@@ -723,7 +723,7 @@ def clipboard_paste_case(*, protocol_only=False):
             handle = re.search(rb"type=read:id=([0-9]+)", request).group(1)
             prefix = b":id=" + handle
             os.write(master, frame(b"OK" + prefix) + b"\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n" + prefix + b";" + encoded[:12])
-            overview_frame(master, lambda screen: "Clipboard fixture" in screen, b"\x1b[27u")
+            overview_frame(master, lambda screen: "Clipboard fixture" in screen, b"\x1b[D" * (len("safe") + 1))
             reopened = reopen_fixture(master)
             assert "safe" in draft_area(reopened), "returning to the Session lost the draft"
             os.write(master, b"unframedtext\x01\x05\x1b[200~blockedpaste\x1b[121;1;121u\x1b[201~\x1b[120;1;120u")
