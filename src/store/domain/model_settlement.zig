@@ -1320,7 +1320,8 @@ pub const SettleSuccess = struct {
         output: *const ValidatedOutput,
         faults: Faults,
         batch: *Batch,
-        /// Set when the Operation is an imported assistant item's: the item is counted as it settles.
+        /// Set when the Operation is an imported assistant item's: an item without calls is counted
+        /// as it settles; one with calls, by its last call's result.
         imported: ?*const ImportedItem = null,
     };
     pub const Result = void;
@@ -1423,7 +1424,7 @@ pub const SettleSuccess = struct {
             const answer = s.answer_id orelse return error.CorruptOutputMetadata;
             try turn_domain.queueCloseOr(r, s.positions, binding.turn_id, .{ .completed = @intCast(answer) }, &failure_report.Report.empty, error.StaleAttemptBinding);
         } else turn_domain.queueContinuation(r, binding.turn_id, row.session);
-        if (t.input.imported) |item| item.step.queueAdvance(r, row.session, item.dropped_reasoning);
+        if (t.input.imported) |item| item.step.queueAdvance(r, row.session, .{ .operation = binding.operation_id, .dropped_reasoning = item.dropped_reasoning });
         if (s.faults.output_commit) return error.InjectedOutputCommitFailure;
         return .commit;
     }

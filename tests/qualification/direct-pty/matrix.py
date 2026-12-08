@@ -86,27 +86,26 @@ def inventory():
                        ("malformed-utf8", b"bad\xc3(\r")):
         rows.append({"name": name, "scenario": "rejection", "chunks": [chunk(data)]})
     rows.append({"name": "recovery-raw", "scenario": "recovery", "chunks": [chunk(b"\x12")]})
+    for name, enter in (("key-up-csi", b"\x1b[A"), ("key-up-ss3", b"\x1bOA")):
+        # Arrow Up recalls the sent message, so it does not scroll; ↓ past the newest message empties the box.
+        rows.append({"name": name, "scenario": "navigation", "chunks": [chunk(enter)],
+                     "return_chunks": [chunk(b"\x1b[B")], "chat_info": False, "recall": "seed history"})
     for name, enter, leave, pages, lines in (
-        ("key-pgup", b"\x1b[5~", b"\x07", 1, 0),
+        ("key-pgup", b"\x1b[5~", b"\x1b", 1, 0),
         ("key-pgdn", b"\x1b[5~" * 2, b"\x1b[6~", 2, 0),
-        ("key-shift-pgup", b"\x1b[5;2~", b"\x07", 1, 0),
-        ("key-shift-up", b"\x1b[1;2A", b"\x07", 1, 0),
-        ("key-up-csi", b"\x1b[A", b"\x07", 0, 1),
-        ("key-up-ss3", b"\x1bOA", b"\x07", 0, 1),
+        ("key-shift-pgup", b"\x1b[5;2~", b"\x1b", 1, 0),
+        ("key-shift-up", b"\x1b[1;2A", b"\x1b", 1, 0),
         ("key-end-csi-f", b"\x1b[5~", b"\x1b[F", 1, 0),
         ("key-end-ss3-f", b"\x1b[5~", b"\x1bOF", 1, 0),
         ("key-end-csi-4", b"\x1b[5~", b"\x1b[4~", 1, 0),
         ("key-esc", b"\x1b[5~", b"\x1b", 1, 0),
-        ("wheel-alt-scroll", b"\x1b[A" * 3, b"\x1b[B", 0, 3),
-        ("chat-info", b"\x1bi", b"\x1b", 0, 0),
+        ("chat-info", b"", b"\x1b", 0, 0),  # opened by a click on the footer, sent by the scenario
     ):
         vector = {"name": name, "scenario": "navigation", "chunks": [chunk(enter)],
                   "return_chunks": [chunk(leave)], "chat_info": name == "chat-info",
                   "back": {"pages": pages, "lines": lines}}
         if name == "key-pgdn":
             vector["middle"] = [{"chunks": [chunk(b"\x1b[6~")], "back": {"pages": 1, "lines": 0}}]
-        elif name == "wheel-alt-scroll":
-            vector["middle"] = [{"chunks": [chunk(b"\x1b[B")], "back": {"pages": 0, "lines": lines}} for lines in (2, 1)]
         rows.append(vector)
     return rows
 

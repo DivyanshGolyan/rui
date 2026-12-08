@@ -9,6 +9,10 @@ pub const At = struct { position: u64, ordinal: u64 };
 pub const Display = struct {
     length: u64,
     reads: client.SessionReads,
+    /// The labels the length and the streamed bytes were both counted with.
+    labels: part_text.Labels,
+    /// True when the message has images the reader draws as tiles above its text, outside the text.
+    tiled: bool,
     body: union(enum) {
         text: struct { at: At, reference: content_value.Reference },
         parts: protocol_reply.PartList,
@@ -16,26 +20,30 @@ pub const Display = struct {
 
     pub const Opened = union(enum) { display: Display, failure: protocol_reply.ReadFailure };
 
-    pub fn open(requests: client.Requests, store: []const u8, session: []const u8, at: At, value: content_value.Value, scratch: std.Io.File) !Opened {
-        return openUsing(client.SessionReads.selected(requests, store, session), at, value, scratch);
+    pub fn open(requests: client.Requests, store: []const u8, session: []const u8, at: At, value: content_value.Value, tiles: bool, scratch: std.Io.File) !Opened {
+        return openUsing(client.SessionReads.selected(requests, store, session), at, value, tiles, scratch);
     }
 
-    pub fn openActivity(reads: client.SessionReads, position: u64, ordinal: u64, value: content_value.Value, scratch: std.Io.File) !Opened {
-        return openUsing(reads, .{ .position = position, .ordinal = ordinal }, value, scratch);
+    pub fn openActivity(reads: client.SessionReads, position: u64, ordinal: u64, value: content_value.Value, tiles: bool, scratch: std.Io.File) !Opened {
+        return openUsing(reads, .{ .position = position, .ordinal = ordinal }, value, tiles, scratch);
     }
 
-    fn openUsing(reads: client.SessionReads, at: At, value: content_value.Value, scratch: std.Io.File) !Opened {
+    fn openUsing(reads: client.SessionReads, at: At, value: content_value.Value, tiles: bool, scratch: std.Io.File) !Opened {
         const parts = switch (value) {
-            .text => |reference| return .{ .display = .{ .length = reference.length, .reads = reads, .body = .{ .text = .{ .at = at, .reference = reference } } } },
+            .text => |reference| return .{ .display = .{ .length = reference.length, .reads = reads, .labels = .detailed, .tiled = false, .body = .{ .text = .{ .at = at, .reference = reference } } } },
             .parts => |parts| parts,
         };
         const list = switch (try readList(reads, parts, scratch)) {
             .list => |list| list,
             .failure => |failure| return .{ .failure = failure },
         };
+        const chosen = labels(parts.owner, tiles);
         var iterator: protocol_reply.PartIterator = undefined;
         try list.iterator(&iterator);
-        return .{ .display = .{ .length = try part_text.displayLength(&iterator, labels(parts.owner)), .reads = reads, .body = .{ .parts = list } } };
+        const length = try part_text.displayLength(&iterator, chosen);
+        try list.iterator(&iterator);
+        const tiled = chosen == .hidden and try part_text.hasImage(&iterator);
+        return .{ .display = .{ .length = length, .reads = reads, .labels = chosen, .tiled = tiled, .body = .{ .parts = list } } };
     }
 
     pub fn stream(self: *const Display, requests: client.Requests, sink: anytype) !?protocol_reply.ReadFailure {
@@ -55,7 +63,7 @@ pub const Display = struct {
             .parts => |*list| {
                 var source: PartSource = .{ .reads = reads, .list = list, .pass = if (list.value.owner == .message) .images else .stored };
                 try list.iterator(&source.iterator);
-                return part_text.streamDisplay(&source, labels(list.value.owner), null, sink);
+                return part_text.streamDisplay(&source, self.labels, null, sink);
             },
         }
     }
@@ -81,7 +89,7 @@ pub fn firstLineWith(reads: client.SessionReads, position: u64, value: content_v
         .text => return reads.readPublicPartPrefix(parts.owner, first, buffer),
         .image => |image| {
             var out: [part_text.max_placeholder_bytes]u8 = undefined;
-            const text = part_text.displayPlaceholder(labels(parts.owner), 1, image, first.reference.length, &out);
+            const text = part_text.displayPlaceholder(labels(parts.owner, false), 1, image, first.reference.length, &out);
             const count = @min(text.len, buffer.len);
             @memcpy(buffer[0..count], text[0..count]);
             return .{ .line = buffer[0..count] };
@@ -89,8 +97,10 @@ pub fn firstLineWith(reads: client.SessionReads, position: u64, value: content_v
     }
 }
 
-fn labels(owner: content_value.Owner) part_text.Labels {
-    return if (owner == .message) .compact else .detailed;
+/// Sent messages drawn as tiles leave their images out of the text: the reader draws them outside it.
+fn labels(owner: content_value.Owner, tiles: bool) part_text.Labels {
+    if (owner != .message) return .detailed;
+    return if (tiles) .hidden else .compact;
 }
 
 /// The part list of a value with parts, read into `scratch`: the caller iterates it before `scratch` is read again.
@@ -240,7 +250,7 @@ test "SUI-60 parts values draw as text and image placeholders" {
             const at: At = .{ .position = 4, .ordinal = 0 };
 
             {
-                const display = (try Display.open(requests, root, "k7m2qx", .{ .position = 4, .ordinal = 1 }, PartsHost.plainValue(), scratch)).display;
+                const display = (try Display.open(requests, root, "k7m2qx", .{ .position = 4, .ordinal = 1 }, PartsHost.plainValue(), false, scratch)).display;
                 var out: Collect = .{};
                 try std.testing.expectEqual(@as(?protocol_reply.ReadFailure, null), try display.stream(requests, &out));
                 try std.testing.expectEqualStrings(PartsHost.plain, out.slice());
@@ -248,7 +258,7 @@ test "SUI-60 parts values draw as text and image placeholders" {
             }
             try std.testing.expectEqual(@as(usize, 0), host.lists);
 
-            const display = (try Display.open(requests, root, "k7m2qx", at, PartsHost.value, scratch)).display;
+            const display = (try Display.open(requests, root, "k7m2qx", at, PartsHost.value, false, scratch)).display;
             const expected = "Describe this screenshot.\n[image 1: PNG 1024x768, 245 KB]\nline one\nline two";
             try std.testing.expectEqual(@as(u64, expected.len), display.length);
             try std.testing.expectEqual(@as(usize, 0), host.part_reads);
@@ -303,11 +313,27 @@ test "SUI-60 parts values draw as text and image placeholders" {
             try std.testing.expectError(error.ContentBindingMismatch, firstLine(requests, root, "k7m2qx", 4, PartsHost.value, lines, &line));
             host.served = null;
 
+            {
+                // A sent message drawn as tiles leaves its images out of the text; the length and the streamed bytes agree.
+                const message_owner: content_value.Owner = .{ .message = 9 };
+                host.served_owner = message_owner;
+                const message: content_value.Value = .{ .parts = .{ .identity = PartsHost.manifest, .owner = message_owner } };
+                const tiled = (try Display.open(requests, root, "k7m2qx", at, message, true, scratch)).display;
+                var tiled_out: Collect = .{};
+                try std.testing.expectEqual(@as(?protocol_reply.ReadFailure, null), try tiled.stream(requests, &tiled_out));
+                try std.testing.expectEqualStrings("Describe this screenshot.\nline one\nline two", tiled_out.slice());
+                try std.testing.expectEqual(@as(u64, tiled_out.slice().len), tiled.length);
+                try std.testing.expect(tiled.tiled);
+                const labelled = (try Display.open(requests, root, "k7m2qx", at, message, false, scratch)).display;
+                try std.testing.expect(!labelled.tiled);
+                try std.testing.expect(labelled.length > tiled.length);
+                host.served_owner = PartsHost.owner;
+            }
             host.identity = .{ .length = 216, .digest = PartsHost.manifest.digest };
-            try std.testing.expectError(error.InvalidPartList, Display.open(requests, root, "k7m2qx", at, PartsHost.value, scratch));
+            try std.testing.expectError(error.InvalidPartList, Display.open(requests, root, "k7m2qx", at, PartsHost.value, false, scratch));
             host.identity = PartsHost.manifest;
             host.refuse_list = true;
-            const refused = (try Display.open(requests, root, "k7m2qx", at, PartsHost.value, scratch)).failure;
+            const refused = (try Display.open(requests, root, "k7m2qx", at, PartsHost.value, false, scratch)).failure;
             try std.testing.expectEqualStrings("ContentIsText", refused.diagnostic.code.slice());
             try std.testing.expectEqualStrings("ContentIsText", (try firstLine(requests, root, "k7m2qx", 4, PartsHost.value, lines, &line)).failure.diagnostic.code.slice());
             host.refuse_list = false;
@@ -322,8 +348,8 @@ test "SUI-60 parts values draw as text and image placeholders" {
                     const io_ = std.testing.io;
                     const original_requests: client.Requests = .{ .io = io_ };
                     const reads = client.SessionReads.bound(original_requests, self.paths, "k7m2qx");
-                    const text_display = (try Display.openActivity(reads, 4, 0, PartsHost.plainValue(), self.scratch)).display;
-                    const parts_display = (try Display.openActivity(reads, 4, 0, PartsHost.value, self.scratch)).display;
+                    const text_display = (try Display.openActivity(reads, 4, 0, PartsHost.plainValue(), false, self.scratch)).display;
+                    const parts_display = (try Display.openActivity(reads, 4, 0, PartsHost.value, false, self.scratch)).display;
                     try self.dir.deleteFile(io_, "route-alias");
                     try self.dir.symLink(io_, other_root, "route-alias", .{ .is_directory = true });
                     var stopped: client.Cancellation = .{};
@@ -340,7 +366,7 @@ test "SUI-60 parts values draw as text and image placeholders" {
                     try std.testing.expectEqualStrings("Describe this screenshot.\n[image 1: PNG 1024x768, 245 KB]\nline one\nline two", parts_out.slice());
                     try std.testing.expectEqual(client.FailureOrigin.local, other_origin);
                     try std.testing.expectEqual(@as(usize, 0), other.text_reads + other.lists + other.part_reads);
-                    const selected = (try Display.open(original_requests, self.alias, "k7m2qx", .{ .position = 4, .ordinal = 0 }, PartsHost.plainValue(), self.scratch)).display;
+                    const selected = (try Display.open(original_requests, self.alias, "k7m2qx", .{ .position = 4, .ordinal = 0 }, PartsHost.plainValue(), false, self.scratch)).display;
                     var stopped_out: Collect = .{};
                     try std.testing.expectError(error.Cancelled, selected.stream(replacement, &stopped_out));
                     var other_out: Collect = .{};

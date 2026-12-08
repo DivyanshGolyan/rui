@@ -597,7 +597,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (input) {
         .init => {
-            self.caps.width = self.attention.widthMethod();
+            self.attention.readCaps(&self.caps);
             try self.attention.queryGround(false);
             try self.paintCursor();
             try ctx.requestFocus(self.widget());
@@ -1098,10 +1098,22 @@ fn keepProspect(raw: *anyopaque, creation: *const SessionFrontend.FirstCreation,
     self.prospect = .{ .creation = creation.*, .input = retained };
 }
 
-fn showThumbnails(raw: *anyopaque, held: []const @import("SessionInput.zig").Image) @import("composer_thumbnails.zig").Shown {
+fn showThumbnails(raw: *anyopaque, held: []const @import("composer_thumbnails.zig").Held) @import("composer_thumbnails.zig").Shown {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.sweepDroppedImages();
     return self.thumbnails.reconcile(self.init.gpa, held, self.attention, StoredImages{ .overview = self });
+}
+
+/// Lets the next reconcile read again the held images whose bytes could not be read.
+fn retryThumbnails(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.thumbnails.clearUnread();
+}
+
+/// A history image's thumbnail by its digest, as the last reconcile left it.
+fn historyThumbnail(raw: *anyopaque, digest: [32]u8) ?@import("vaxis").Image {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return self.thumbnails.lookup(digest);
 }
 
 /// Reads a held image's bytes from its file in the draft image store.
@@ -1169,7 +1181,7 @@ fn sweepImages(self: *Self) void {
         for (self.openHeldImages()) |images| for (images) |image| live.append(gpa, image.digest()) catch break :collect;
         if (self.app_session) |left| if (left.frontend) |frontend| {
             var history = frontend.heldHistoryImages();
-            while (history.next()) |digest| live.append(gpa, digest) catch break :collect;
+            while (history.next()) |image| live.append(gpa, image.digest) catch break :collect;
         };
         var drafts = self.session_drafts.iterator();
         while (drafts.next()) |entry| for (entry.images) |image| live.append(gpa, image.digest()) catch break :collect;
@@ -1210,7 +1222,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
         self.follow.return_to = null;
@@ -1676,7 +1688,7 @@ fn appListDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
 fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     if (part == .whole) _ = try view.step(&self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = size.width >= Root.split_at } });
-    self.caps.width = self.attention.widthMethod();
+    self.attention.readCaps(&self.caps);
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
     if (self.signInIsFirstRun() or (part == .whole and self.state.hidesOverview())) {
@@ -8326,7 +8338,7 @@ test "a sweep keeps the images of held history rows and deletes the rest" {
     frontend.input.init();
     defer frontend.input.deinit();
     var pictured: feed_window.Entry = .{ .key = .{ .position = 20 }, .text = .{ .bytes = "a" } };
-    pictured.images.add(held);
+    pictured.images.add(.{ .digest = held, .media = .{ .format = .png, .width = 4, .height = 3 } });
     try rig.screen.feed.append(&.{pictured});
     overview.app_session = .{ .session = @splat(0), .frontend = &frontend, .files = null, .ended = .detached };
     defer overview.app_session = null;
@@ -8533,10 +8545,10 @@ test "chat info Archive receives its worker answer after the ordinary ledger ent
         frontend.reading.opening.on(.{ .landed = .opening });
         const backend = frontend.app_info.backend;
         _ = try backend.archive(backend.context);
-        try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, backend.state(backend.context));
+        try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, frontend.infoProps(0).save);
         try std.testing.expect(try rig.settle() == null);
         const accepted = outcome == .completed or outcome == .pending;
-        try std.testing.expectEqual(if (accepted) @import("chat_info.zig").SaveState.saved else .failed, backend.state(backend.context));
+        try std.testing.expectEqual(if (accepted) @import("chat_info.zig").SaveState.saved else .failed, frontend.infoProps(0).save);
         try std.testing.expectEqual(@as(usize, @intFromBool(outcome == .unknown)), overview.state.request_count);
     }
 }
@@ -8590,17 +8602,17 @@ test "chat info Archive backend forwards exact core ledger admission through the
         const backend = frontend.app_info.backend;
         if (full or held != .none or archive != .active) {
             try std.testing.expectEqual(view.IntentAdmission.refused, try backend.archive(backend.context));
-            try std.testing.expectEqual(@import("chat_info.zig").SaveState.idle, backend.state(backend.context));
+            try std.testing.expectEqual(@import("chat_info.zig").SaveState.idle, frontend.infoProps(0).save);
             try std.testing.expectEqual(before, overview.state.request_count);
             try std.testing.expectEqualDeep(retained[0..before], overview.state.requests[0..before]);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
             try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
         } else {
             try std.testing.expectEqual(view.IntentAdmission.admitted, try backend.archive(backend.context));
-            try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, backend.state(backend.context));
+            try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, frontend.infoProps(0).save);
             try std.testing.expect(try rig.settle() == null);
             try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
-            try std.testing.expectEqual(@import("chat_info.zig").SaveState.saved, backend.state(backend.context));
+            try std.testing.expectEqual(@import("chat_info.zig").SaveState.saved, frontend.infoProps(0).save);
         }
     };
 }

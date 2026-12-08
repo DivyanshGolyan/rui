@@ -51,6 +51,11 @@ pub const Recall = struct {
         emptied,
     };
 
+    /// Whether the keys browse: a sent message is shown, a step is owed, or a read is in flight.
+    pub fn browsing(self: *const Recall) bool {
+        return self.shown != null or self.pending != 0 or self.reader == .current;
+    }
+
     pub fn update(self: *Recall, event: Event) Effect {
         switch (event) {
             .edited, .paste_started => {
@@ -149,4 +154,14 @@ test "an edit forgets the shown message, a paste keeps it, and both drop owed st
     var recall: Recall = .{};
     try std.testing.expectEqual(Recall.Effect.none, recall.update(.{ .shows = at }));
     try std.testing.expectEqual(@as(?Recalled, at), recall.shown);
+}
+
+test "browsing is a shown message, an owed step, or a read in flight, and nothing else" {
+    const at: Recalled = .{ .position = 3, .end = 9 };
+    const Reader = @FieldType(Recall, "reader");
+    for ([_]?Recalled{ null, at }) |shown| for ([_]i32{ -1, 0, 1 }) |pending| for (std.enums.values(Reader)) |reader| {
+        errdefer std.debug.print("shown={} pending={} reader={s}\n", .{ shown != null, pending, @tagName(reader) });
+        const recall: Recall = .{ .shown = shown, .pending = pending, .reader = reader };
+        try std.testing.expectEqual(shown != null or pending != 0 or reader == .current, recall.browsing());
+    };
 }

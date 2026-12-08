@@ -6,6 +6,7 @@ const unicode = @import("terminal_unicode");
 const viewport = @import("ConversationViewport.zig");
 const View = @import("session_view.zig");
 const keymap = @import("keymap.zig");
+const input_media = @import("input_media.zig");
 const Say = @import("marks.zig").Say;
 
 pub const Key = struct {
@@ -47,19 +48,28 @@ pub const Entry = struct {
 
 /// Most image parts a row holds for the draft image store; a row's further images are counted by the read, not kept.
 pub const max_row_images = 8;
-/// The digests of a row's shown images: the feed holds them so the draft image store keeps their bytes.
+/// One image a row shows: its digest names the bytes in the draft image store, and its media sizes the tile.
+pub const Image = @import("tile_layout.zig").Held;
+/// A row's shown images in part order, and how many image parts the row has in all (more than shown gets a "+N" mark).
+/// The feed holds them so the draft image store keeps their bytes.
 pub const Images = struct {
-    digests: [max_row_images][32]u8 = undefined,
+    shown: [max_row_images]Image = undefined,
     count: u8 = 0,
+    total: u32 = 0,
 
-    pub fn add(self: *Images, digest: [32]u8) void {
+    /// Adds a row image by the content it names and its media.
+    pub fn addPart(self: *Images, reference: @import("input_parts.zig").ContentReference, media: @import("input_media.zig").Metadata) void {
+        self.add(.{ .digest = reference.digest, .media = media });
+    }
+
+    pub fn add(self: *Images, image: Image) void {
         std.debug.assert(self.count < max_row_images);
-        self.digests[self.count] = digest;
+        self.shown[self.count] = image;
         self.count += 1;
     }
 
-    pub fn slice(self: *const Images) []const [32]u8 {
-        return self.digests[0..self.count];
+    pub fn slice(self: *const Images) []const Image {
+        return self.shown[0..self.count];
     }
 };
 
@@ -198,12 +208,12 @@ pub const Window = struct {
         row: usize = 0,
         image: usize = 0,
 
-        pub fn next(self: *HeldImages) ?[32]u8 {
+        pub fn next(self: *HeldImages) ?Image {
             while (self.row < self.entries.len) {
                 const images = self.entries[self.row].images;
                 if (self.image < images.count) {
                     defer self.image += 1;
-                    return images.digests[self.image];
+                    return images.shown[self.image];
                 }
                 self.row += 1;
                 self.image = 0;
@@ -211,6 +221,14 @@ pub const Window = struct {
             return null;
         }
     };
+
+    /// The images of the held row whose text starts at document `offset`, or null when no held row starts there.
+    pub fn imagesAt(self: *const Window, offset: usize) ?Images {
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.offset == offset) return entry.images;
+        }
+        return null;
+    }
 
     pub fn heldImages(self: *const Window) HeldImages {
         return .{ .entries = self.entries[0..self.count] };
@@ -1100,19 +1118,34 @@ test "feed_window replace clamps through Feed and suffix replacement can remove 
 test "feed_window keeps each held row's image digests through append and replace" {
     var window: Window = .{};
     var pictured = testEntry(20, "a\nb");
-    pictured.images.add(@splat(1));
-    pictured.images.add(@splat(2));
+    pictured.images.add(.{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    pictured.images.add(.{ .digest = @splat(2), .media = .{ .format = .jpeg, .width = 8, .height = 2 } });
     try window.append(&.{ testEntry(10, "text"), pictured });
     var held = window.heldImages();
     try testing.expectEqual(@as(usize, 0), held.row);
-    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(1)), &held.next().?);
-    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(2)), &held.next().?);
-    try testing.expectEqual(@as(?[32]u8, null), held.next());
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(1)), &held.next().?.digest);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(2)), &held.next().?.digest);
+    try testing.expectEqual(@as(?Image, null), held.next());
     try window.replace(.{ .position = 20 }, .{ .bytes = "x" });
     var replaced = window.heldImages();
-    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(1)), &replaced.next().?);
-    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(2)), &replaced.next().?);
-    try testing.expectEqual(@as(?[32]u8, null), replaced.next());
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(1)), &replaced.next().?.digest);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(2)), &replaced.next().?.digest);
+    try testing.expectEqual(@as(?Image, null), replaced.next());
+}
+
+test "feed_window keeps each shown image's media and the row's total image count" {
+    var window: Window = .{};
+    var pictured = testEntry(20, "a\nb");
+    pictured.images.total = 3;
+    pictured.images.add(.{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    pictured.images.add(.{ .digest = @splat(2), .media = .{ .format = .jpeg, .width = 8, .height = 2 } });
+    try window.append(&.{pictured});
+    const kept = window.entries[0].images;
+    try testing.expectEqual(@as(u32, 3), kept.total);
+    try testing.expectEqual(@as(usize, 2), kept.slice().len);
+    try testing.expectEqual(input_media.Format.jpeg, kept.slice()[1].media.format);
+    try testing.expectEqual(@as(u32, 8), kept.slice()[1].media.width);
+    try testing.expectEqual(@as(u32, 2), kept.slice()[1].media.height);
 }
 
 test "feed_window caps oversized rows at their head and counts omitted lines" {

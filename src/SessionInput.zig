@@ -3,6 +3,7 @@ const Editor = @import("DraftEditor.zig");
 const keymap = @import("keymap.zig");
 const slash_commands = @import("slash_commands.zig").conversation;
 const draft_recall = @import("draft_recall.zig");
+const draft_loan = @import("draft_loan.zig");
 const Self = @This();
 const media = @import("input_media.zig");
 const parts = @import("input_parts.zig");
@@ -75,14 +76,18 @@ pub const Landing = union(enum) {
     show: Found,
 };
 
+/// The typed draft held while the keys browse: Down past the newest message brings it back. The bytes
+/// are copied at the first Up, because the box keeps the typed text until a sent message replaces it;
+/// the images stay in the box until that replacement too, then move here.
+const Stash = struct { bytes: [capacity]u8, length: usize, cursor: usize, images: Images };
+
 banks: [2][capacity]u8 = undefined,
 editors: [2]Editor = undefined,
 attachments: [2]Images = @splat(.{}),
-active: u1 = 0,
-submitted: ?struct { bank: u1, literal: bool, length: usize, cursor: usize } = null,
-serial: u64 = 0,
+drafts: draft_loan.State = .{},
 recall: draft_recall.Recall = .{},
 revision: u64 = 0,
+stash: ?Stash = null,
 
 pub fn init(self: *Self) void {
     self.* = .{};
@@ -104,9 +109,9 @@ pub fn replace(self: *Self, change: Editor.Replacement) Editor.KeyOutcome {
 pub const Insertion = struct { owner: *const Self, revision: u64, bank: u1, caret: usize };
 
 pub fn insertionTarget(self: *const Self) ?Insertion {
-    const current = &self.editors[self.active];
+    const current = &self.editors[self.drafts.bank()];
     if (!current.takesInsertion()) return null;
-    return .{ .owner = self, .revision = self.revision, .bank = self.active, .caret = current.cursor() };
+    return .{ .owner = self, .revision = self.revision, .bank = self.drafts.bank(), .caret = current.cursor() };
 }
 
 pub fn insertQuote(self: *Self, gpa: std.mem.Allocator, target: Insertion, body: []const u8) !Editor.KeyOutcome {
@@ -137,7 +142,7 @@ pub fn insertQuote(self: *Self, gpa: std.mem.Allocator, target: Insertion, body:
 }
 
 fn tracked(self: *Self, comptime Outcome: type, comptime method: anytype, args: anytype) Outcome {
-    const current = &self.editors[self.active];
+    const current = &self.editors[self.drafts.bank()];
     const edits = current.edits;
     const outcome = @call(.auto, method, .{current} ++ args);
     if (current.edits != edits) self.changed();
@@ -146,20 +151,20 @@ fn tracked(self: *Self, comptime Outcome: type, comptime method: anytype, args: 
 
 /// The editor the draft is typed into now; the other bank holds a sent message until it is released.
 pub fn editor(self: *Self) *Editor {
-    return &self.editors[self.active];
+    return &self.editors[self.drafts.bank()];
 }
 
 pub fn composition(self: *const Self) View {
-    const current = &self.editors[self.active];
+    const current = &self.editors[self.drafts.bank()];
     return .{ .bytes = current.text(), .cursor = current.cursor() };
 }
 
 pub fn isPasting(self: *const Self) bool {
-    return self.editors[self.active].pasting();
+    return self.editors[self.drafts.bank()].pasting();
 }
 
 pub fn snapshot(self: *const Self) Snapshot {
-    const current = &self.editors[self.active];
+    const current = &self.editors[self.drafts.bank()];
     return .{
         .bytes = current.text(),
         .cursor = current.cursor(),
@@ -172,18 +177,24 @@ pub fn restore(self: *Self, draft: Snapshot) void {
     self.restoreWithImages(draft, .{});
 }
 
-/// Takes ownership of `attachments`.
+/// Takes ownership of `attachments`. A held stash goes back into the box first, so nothing it holds is
+/// released unseen; the snapshot then replaces the box. Snapshot() does not carry the stash, so a typed
+/// draft held mid-browse is not kept across a restore: it is returned to the box, then replaced.
 pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void {
     std.debug.assert(draft.bytes.len <= capacity and draft.cursor <= draft.bytes.len);
+    self.restoreStash();
     self.clear();
-    self.attachments[self.active] = attachments;
-    const current = &self.editors[self.active];
+    self.attachments[self.drafts.bank()] = attachments;
+    const current = &self.editors[self.drafts.bank()];
     current.restore(draft.bytes, draft.cursor, draft.rejected);
     _ = self.recall.update(.{ .shows = draft.anchor });
 }
 
 pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, admits: Admits) Event(@TypeOf(keys).Action) {
-    if (event == .paste_start) _ = self.recall.update(.paste_started);
+    if (event == .paste_start) {
+        _ = self.recall.update(.paste_started);
+        self.settle();
+    }
     const outcome = self.tracked(keymap.Outcome(@TypeOf(keys).Action), Editor.appEvent, .{ keys, event, pasting });
     if (outcome == .action and self.images().len != 0 and event == .key_press and @import("keypress.zig").named(event.key_press) == .ctrl_d)
         return .{ .editor = .none };
@@ -207,11 +218,11 @@ test "Ctrl-J inserts at the caret without submitting, in every encoding" {
         errdefer std.debug.print("bytes={any}\n", .{bytes});
         self.init();
         _ = self.append("leftRIGHT");
-        self.editors[self.active].setCursor(4);
+        self.editors[self.drafts.bank()].setCursor(4);
         try std.testing.expect(self.typed(bytes) == .editor);
         try std.testing.expectEqualStrings("left\nRIGHT", self.composition().bytes);
         try std.testing.expectEqual(@as(usize, 5), self.composition().cursor);
-        try std.testing.expectEqual(null, self.submitted);
+        try std.testing.expect(!self.lent());
         try std.testing.expect(self.typed("\r") == .message);
     }
 }
@@ -225,33 +236,39 @@ fn accept(self: *Self, comptime Action: type, outcome: keymap.Outcome(Action), a
         .command => return if (admits.command) .command else .busy,
         .message, .word => {},
     };
-    if (!admits.message or self.submitted != null) return .busy;
+    if (!admits.message or self.drafts.lent()) return .busy;
     return .{ .message = self.seal(false, bytes.len) };
 }
 
 pub fn submitText(self: *Self, text: []const u8) Ticket {
-    std.debug.assert(self.submitted == null and text.len <= capacity);
-    @memcpy(self.banks[self.active][0..text.len], text);
+    std.debug.assert(!self.drafts.lent() and text.len <= capacity);
+    @memcpy(self.banks[self.drafts.bank()][0..text.len], text);
     return self.seal(true, text.len);
 }
 
 fn seal(self: *Self, literal: bool, length: usize) Ticket {
-    self.serial += 1;
-    self.submitted = .{ .bank = self.active, .literal = literal, .length = length, .cursor = if (literal) length else self.composition().cursor };
-    self.editors[self.active] = self.empty(self.active);
-    self.active ^= 1;
+    self.dropStash();
+    const typing = self.drafts.bank();
+    const serial = self.drafts.lend(literal, length, if (literal) length else self.composition().cursor);
+    self.editors[typing] = self.empty(typing);
     self.clear();
-    return .{ .owner = self, .serial = self.serial };
+    return .{ .owner = self, .serial = serial };
 }
 
 pub fn clear(self: *Self) void {
-    self.editors[self.active] = self.empty(self.active);
+    self.editors[self.drafts.bank()] = self.empty(self.drafts.bank());
     self.dropImages();
+}
+
+/// Clears the box and the typed draft held while browsing: Escape twice in a row asks for this.
+pub fn discardDraft(self: *Self) void {
+    self.dropStash();
+    self.clear();
 }
 
 /// Adds `attachment` after the held images, unless the draft already holds `max_images`.
 pub fn addImage(self: *Self, attachment: Image) (error{TooManyImages} || std.mem.Allocator.Error)!void {
-    const held = &self.attachments[self.active];
+    const held = &self.attachments[self.drafts.bank()];
     if (held.items.items.len == max_images) return error.TooManyImages;
     try held.items.append(images_gpa, attachment);
     self.changed();
@@ -259,19 +276,19 @@ pub fn addImage(self: *Self, attachment: Image) (error{TooManyImages} || std.mem
 
 /// Removes the image at `index` in paste order, if the draft holds one there; later images move up.
 pub fn dropImage(self: *Self, index: usize) void {
-    const held = &self.attachments[self.active];
+    const held = &self.attachments[self.drafts.bank()];
     if (index >= held.items.items.len) return;
     _ = held.items.orderedRemove(index);
     self.changed();
 }
 
 fn dropImages(self: *Self) void {
-    self.attachments[self.active].deinit();
+    self.attachments[self.drafts.bank()].deinit();
     self.changed();
 }
 
 pub fn images(self: *const Self) []const Image {
-    return self.attachments[self.active].slice();
+    return self.attachments[self.drafts.bank()].slice();
 }
 
 pub fn draftEmpty(self: *const Self) bool {
@@ -331,17 +348,24 @@ test "a draft holds max_images images, refuses one more, and keeps every one in 
 }
 
 pub fn deinit(self: *Self) void {
+    self.dropStash();
     for (&self.attachments) |*held| held.deinit();
 }
 
+/// An edit makes the draft the person's own: a shown message is forgotten, owed steps drop, and the
+/// stash goes with them, because the box now holds the edited text.
 fn changed(self: *Self) void {
+    self.dropStash();
     self.revision +%= 1;
     _ = self.recall.update(.edited);
 }
 
 /// Up (older) or Down was pressed on a draft that browses sent messages: the caller has decided
-/// it is empty or a recalled Message and no paste is running (see session_keys.recallAt).
+/// it does (see session_keys.editorAction). The first Up holds the typed draft in the stash.
+/// Up (older) or Down was pressed on a draft that browses sent messages: the caller has decided
+/// it does (see session_keys.editorAction). The first press on a typed draft holds it in the stash.
 pub fn press(self: *Self, older: bool) void {
+    if (!self.recalled() and self.stash == null) self.holdDraft();
     std.debug.assert(self.recall.update(.{ .pressed = older }) == .queued);
 }
 
@@ -350,8 +374,52 @@ pub fn recalled(self: *const Self) bool {
     return self.recall.shown != null;
 }
 
+/// The keys browse: a sent message is shown or a recall is pending. Exactly then the stash is held.
+pub fn browsing(self: *const Self) bool {
+    return self.recall.browsing();
+}
+
+/// The typed draft is held while the keys browse.
+pub fn stashed(self: *const Self) bool {
+    return self.stash != null;
+}
+
+/// Copies the typed draft into the stash. The box keeps its text and images until a sent message replaces it.
+fn holdDraft(self: *Self) void {
+    const draft = self.composition();
+    var held: Stash = .{ .bytes = undefined, .length = draft.bytes.len, .cursor = draft.cursor, .images = .{} };
+    @memcpy(held.bytes[0..draft.bytes.len], draft.bytes);
+    self.stash = held;
+}
+
+/// Puts the held draft back in the box, with its caret and its images, and drops the stash. A typed box
+/// still holds its own images; a box showing a sent message has had them moved into the stash.
+fn restoreStash(self: *Self) void {
+    var held = self.stash orelse return;
+    self.stash = null;
+    if (self.recalled()) {
+        self.attachments[self.drafts.bank()].deinit();
+        self.attachments[self.drafts.bank()] = held.images;
+    } else held.images.deinit();
+    self.editors[self.drafts.bank()].restore(held.bytes[0..held.length], held.cursor, null);
+    self.changed();
+}
+
+fn dropStash(self: *Self) void {
+    if (self.stash) |*held| held.images.deinit();
+    self.stash = null;
+}
+
+/// Ends the stash once the keys no longer browse. The box then keeps what it shows, which is the typed
+/// draft: a sent message in the box keeps the browse going.
+fn settle(self: *Self) void {
+    if (!self.browsing()) self.dropStash();
+}
+
 pub fn nextStep(self: *Self) ?Step {
-    return switch (self.recall.update(.poll)) {
+    const effect = self.recall.update(.poll);
+    self.settle();
+    return switch (effect) {
         .read => |read| .{ .from = read.from, .older = read.older, .revision = self.revision },
         .none => null,
         else => unreachable,
@@ -360,29 +428,46 @@ pub fn nextStep(self: *Self) ?Step {
 
 pub fn abandonStep(self: *Self) void {
     _ = self.recall.update(.abandoned);
+    self.settle();
 }
 
 pub fn land(self: *Self, step: Step, found: ?Found) Landing {
-    return switch (self.recall.update(.{ .landed = .{ .older = step.older, .same_draft = step.revision == self.revision, .found = found != null } })) {
+    const effect = self.recall.update(.{ .landed = .{ .older = step.older, .same_draft = step.revision == self.revision, .found = found != null } });
+    // A show keeps the browse going (its fill shows the message), so only the other answers settle here.
+    const landing: Landing = switch (effect) {
+        .show => return .{ .show = found.? },
         .stale => .stale,
-        .show => .{ .show = found.? },
         .oldest => .oldest,
         .emptied => {
-            self.clear();
+            if (self.stashed()) self.restoreStash() else self.clear();
             return .emptied;
         },
         else => unreachable,
     };
+    self.settle();
+    return landing;
 }
 
+/// Shows the sent message `found` in the box. The read lands in a scratch buffer, so a failed read leaves
+/// the box, and a held typed draft, as they were. A typed box moves its images into the stash first.
 pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
-    const current = &self.editors[self.active];
-    current.* = self.empty(self.active);
-    const bank = &self.banks[self.active];
+    errdefer self.settle();
+    var scratch: [capacity]u8 = undefined;
     const start = @intFromBool(found.slash);
-    if (found.slash) bank[0] = '/';
-    if (try file.readPositionalAll(io, bank[start..][0..found.length], 0) != found.length) return error.TruncatedDisplayScratch;
+    if (found.slash) scratch[0] = '/';
+    if (try file.readPositionalAll(io, scratch[start..][0..found.length], 0) != found.length) return error.TruncatedDisplayScratch;
     const length = start + found.length;
+    const bank = &self.banks[self.drafts.bank()];
+    @memcpy(bank[0..length], scratch[0..length]);
+    if (self.stash) |*held| {
+        if (!self.recalled()) {
+            held.images.deinit();
+            held.images = self.attachments[self.drafts.bank()];
+            self.attachments[self.drafts.bank()] = .{};
+        }
+    } else self.attachments[self.drafts.bank()].deinit();
+    const current = &self.editors[self.drafts.bank()];
+    current.* = self.empty(self.drafts.bank());
     std.debug.assert(current.set(bank[0..length], length) == null);
     self.revision +%= 1;
     _ = self.recall.update(.{ .shows = found.at });
@@ -399,25 +484,33 @@ pub fn messageImages(self: *const Self, ticket: Ticket) ![]const Image {
 }
 
 pub fn release(self: *Self, ticket: Ticket) !void {
-    const submitted = try self.checked(ticket);
+    try self.owns(ticket);
+    const submitted = try self.drafts.release(ticket.serial);
     self.editors[submitted.bank] = self.empty(submitted.bank);
     self.attachments[submitted.bank].deinit();
-    self.submitted = null;
 }
 
 /// Reclaim a submitted draft when its composer has held editing during admission.
 pub fn restoreSubmitted(self: *Self, ticket: Ticket) !void {
-    const submitted = try self.checked(ticket);
+    _ = try self.checked(ticket);
     std.debug.assert(self.draftEmpty());
-    self.active = submitted.bank;
-    self.editors[self.active].restore(self.banks[self.active][0..submitted.length], submitted.cursor, null);
-    self.submitted = null;
+    const submitted = try self.drafts.reclaim(ticket.serial);
+    self.editors[submitted.bank].restore(self.banks[submitted.bank][0..submitted.length], submitted.cursor, null);
     self.changed();
 }
 
-fn checked(self: *const Self, ticket: Ticket) !@TypeOf(self.submitted.?) {
-    if (ticket.owner != self or ticket.serial != self.serial) return error.SubmissionChanged;
-    return self.submitted orelse error.NoSubmission;
+fn checked(self: *const Self, ticket: Ticket) !draft_loan.Loan {
+    try self.owns(ticket);
+    return self.drafts.held(ticket.serial);
+}
+
+fn owns(self: *const Self, ticket: Ticket) error{SubmissionChanged}!void {
+    if (ticket.owner != self) return error.SubmissionChanged;
+}
+
+/// A submitted message is out and the chat has not taken or returned it.
+pub fn lent(self: *const Self) bool {
+    return self.drafts.lent();
 }
 
 test "SessionInput snapshot restore keeps recall anchor and submitted loan independent" {
@@ -529,6 +622,113 @@ test "a recalled Message is the draft until an edit, never a caret move" {
     try std.testing.expectEqual(.command, std.meta.activeTag(input.typed("\r")));
     input.clear();
     try std.testing.expect(input.recall.shown == null);
+}
+
+test "a typed draft is stashed when browsing starts, and Down past the newest message brings it back with its caret" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "newest", 0);
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    var input: Self = undefined;
+    input.init();
+
+    _ = input.typed("abc\x1b[D");
+    input.press(true);
+    try std.testing.expect(input.stashed());
+    try std.testing.expectEqualStrings("abc", input.composition().bytes);
+    var step = input.nextStep().?;
+    try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+    try input.fill(io, file, newest);
+    try std.testing.expectEqualStrings("newest", input.composition().bytes);
+
+    input.press(false);
+    step = input.nextStep().?;
+    try std.testing.expectEqual(Landing.emptied, input.land(step, null));
+    try std.testing.expect(!input.stashed());
+    try std.testing.expect(!input.recalled());
+    try std.testing.expectEqualStrings("abc", input.composition().bytes);
+    try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
+}
+
+test "browsing keeps typed text: Down past the newest message brings the draft back, and an edit or a typed key ends the browse" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "newest", 0);
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    const Sequence = enum { typed_returns, edited_then_browses, typed_before_landing, empty_returns };
+    for (std.enums.values(Sequence)) |sequence| {
+        errdefer std.debug.print("sequence={s}\n", .{@tagName(sequence)});
+        var input: Self = undefined;
+        input.init();
+        defer input.deinit();
+        switch (sequence) {
+            .typed_returns => {
+                _ = input.typed("abc\x1b[D");
+                input.press(true);
+                try std.testing.expectEqualStrings("abc", input.composition().bytes);
+                var step = input.nextStep().?;
+                try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+                try input.fill(io, file, newest);
+                try std.testing.expect(input.recalled() and input.browsing());
+                input.press(false);
+                step = input.nextStep().?;
+                try std.testing.expectEqual(Landing.emptied, input.land(step, null));
+                try std.testing.expectEqualStrings("abc", input.composition().bytes);
+                try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
+                try std.testing.expect(!input.stashed() and !input.browsing());
+            },
+            .edited_then_browses => {
+                _ = input.typed("abc");
+                input.press(true);
+                var step = input.nextStep().?;
+                try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+                try input.fill(io, file, newest);
+                _ = input.typed("\x7f\x7f\x7f\x7f\x7f\x7f" ++ "xyz");
+                try std.testing.expectEqualStrings("xyz", input.composition().bytes);
+                try std.testing.expect(!input.recalled() and !input.stashed() and !input.browsing());
+                _ = input.typed("\x1b[B");
+                try std.testing.expectEqualStrings("xyz", input.composition().bytes);
+                try std.testing.expect(input.nextStep() == null);
+                input.press(true);
+                step = input.nextStep().?;
+                try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+                try input.fill(io, file, newest);
+                input.press(false);
+                step = input.nextStep().?;
+                try std.testing.expectEqual(Landing.emptied, input.land(step, null));
+                try std.testing.expectEqualStrings("xyz", input.composition().bytes);
+                try std.testing.expect(!input.stashed() and !input.browsing());
+            },
+            .typed_before_landing => {
+                _ = input.typed("abc");
+                input.press(true);
+                try std.testing.expectEqualStrings("abc", input.composition().bytes);
+                const step = input.nextStep().?;
+                _ = input.typed("d");
+                try std.testing.expectEqual(Landing.stale, input.land(step, newest));
+                try std.testing.expectEqualStrings("abcd", input.composition().bytes);
+                try std.testing.expect(!input.stashed() and !input.recalled() and !input.browsing());
+                try std.testing.expect(input.nextStep() == null);
+            },
+            .empty_returns => {
+                input.press(true);
+                var step = input.nextStep().?;
+                try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+                try input.fill(io, file, newest);
+                input.press(false);
+                step = input.nextStep().?;
+                try std.testing.expectEqual(Landing.emptied, input.land(step, null));
+                try std.testing.expectEqualStrings("", input.composition().bytes);
+                try std.testing.expect(!input.stashed() and !input.recalled() and !input.browsing());
+            },
+        }
+    }
 }
 
 test "a recall step lands only on the draft it began from, one at a time" {
@@ -650,7 +850,7 @@ test "quote insertion preserves draft banks revision and caret ownership" {
     self.init();
     const ticket = self.submitText("loaned original");
     _ = self.append("leftRIGHT");
-    self.editors[self.active].setCursor(4);
+    self.editors[self.drafts.bank()].setCursor(4);
     const target = self.insertionTarget().?;
     const revision = self.revision;
     try std.testing.expectEqual(Editor.KeyOutcome.redraw, try self.insertQuote(gpa, target, "雪e\u{301}\n\n  indented"));
@@ -662,7 +862,7 @@ test "quote insertion preserves draft banks revision and caret ownership" {
     try std.testing.expectEqual(Editor.KeyOutcome.none, try self.insertQuote(gpa, target, "stale"));
     try std.testing.expectEqualStrings(after.bytes, self.composition().bytes);
     const moved = self.insertionTarget().?;
-    self.editors[self.active].setCursor(0);
+    self.editors[self.drafts.bank()].setCursor(0);
     try std.testing.expectEqual(Editor.KeyOutcome.none, try self.insertQuote(gpa, moved, "stale caret"));
     try std.testing.expectEqual(@as(usize, 0), self.composition().cursor);
 }
@@ -674,14 +874,14 @@ test "quote insertion overflow leaves the draft usable and untouched" {
     self.init();
     var text: [capacity - 1]u8 = @splat('a');
     _ = self.append(&text);
-    self.editors[self.active].setCursor(3);
+    self.editors[self.drafts.bank()].setCursor(3);
     const target = self.insertionTarget().?;
     const revision = self.revision;
     try std.testing.expectEqual(Editor.KeyOutcome{ .refused = .overflow }, try self.insertQuote(gpa, target, "a"));
     try std.testing.expectEqualStrings(&text, self.composition().bytes);
     try std.testing.expectEqual(@as(usize, 3), self.composition().cursor);
     try std.testing.expectEqual(revision, self.revision);
-    try std.testing.expectEqual(null, self.editors[self.active].rejected);
+    try std.testing.expectEqual(null, self.editors[self.drafts.bank()].rejected);
     try std.testing.expect(self.typed("\r") == .message);
 }
 
@@ -691,7 +891,7 @@ test "quote insertion never moves an existing regional indicator suffix into the
     defer gpa.destroy(self);
     self.init();
     _ = self.append("🇧 original suffix");
-    self.editors[self.active].setCursor(0);
+    self.editors[self.drafts.bank()].setCursor(0);
     try std.testing.expectEqual(Editor.KeyOutcome.redraw, try self.insertQuote(gpa, self.insertionTarget().?, "🇦"));
     try std.testing.expectEqualStrings("> 🇦\n🇧 original suffix", self.composition().bytes);
     try std.testing.expectEqual(@as(usize, "> 🇦\n".len), self.composition().cursor);

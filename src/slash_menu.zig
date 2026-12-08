@@ -37,6 +37,11 @@ pub const Menu = struct {
         return self.painted != null;
     }
 
+    /// The commands the menu lists for the draft, if it is open.
+    pub fn listed(self: *const Menu) ?commands.Shown {
+        return self.shown;
+    }
+
     pub fn drawnPick(self: *const Menu) ?Pick {
         const painted = self.painted orelse return null;
         return switch (painted.content) {

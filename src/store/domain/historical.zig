@@ -195,6 +195,9 @@ pub const HistoricalToolResult = struct {
     input: ?HistoricalInput = null,
 };
 
+/// Entries a request page holds at once, and the most its entry reads return.
+const entry_batch = 16;
+
 pub const RequestPage = struct {
     binding: AttemptBinding,
     read: ?*Read = null,
@@ -238,8 +241,6 @@ pub const RequestPage = struct {
     output_parts: ?OutputPartCursor = null,
     compound_inputs: bool = false,
     message_cursor: ?Mapped(content_parts.Cursor) = null,
-
-    const entry_batch = 16;
 
     pub const ToolsAhead = enum { none, declared, all };
 
@@ -1450,7 +1451,7 @@ const historical_entries = rsql.Read(.{
         "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision " ++
         "WHERE current.operation_id=?1 AND earlier.admission_position>?2 AND earlier.admission_position<current.admission_position " ++
         "AND (earlier.admission_position>?3 OR earlier.operation_id=?5) " ++
-        std.fmt.comptimePrint("ORDER BY 1 LIMIT {d}", .{RequestPage.entry_batch}),
+        std.fmt.comptimePrint("ORDER BY 1 LIMIT {d}", .{entry_batch}),
     .Args = struct { operation: u64, after: u64, floor: u64, first_message: u64, base: u64, anchor: u64 },
     .Row = struct {
         session_position: rsql.Positive,
@@ -1552,7 +1553,7 @@ fn needsBatch(view: *RequestPage, after_position: u64) bool {
 }
 
 fn batchLast(view: *const RequestPage) u64 {
-    return if (view.entries_end == RequestPage.entry_batch) view.entries[view.entries_end - 1].position else std.math.maxInt(u64);
+    return if (view.entries_end == entry_batch) view.entries[view.entries_end - 1].position else std.math.maxInt(u64);
 }
 
 const BatchRead = struct {
@@ -1587,9 +1588,9 @@ const BatchRead = struct {
             .first_message = keys.first_message,
             .base = keys.base,
             .anchor = declarationAnchor(keys),
-        }, RequestPage.entry_batch, &read.entries);
+        }, entry_batch, &read.entries);
         read.items = .{ .view = view, .decoded = page.decoded(page_items.Row) };
-        a.readEach(page_items, .{ .operation = operation, .after = after_position, .floor = keys.floor, .base = keys.base }, RequestPage.entry_batch, &read.items);
+        a.readEach(page_items, .{ .operation = operation, .after = after_position, .floor = keys.floor, .base = keys.base }, entry_batch, &read.items);
         page.queueParts(a, view, keys, &read.parts, after_position + 1, 0);
         read.ahead = if (walk) |wanted| !page.toolsReach(wanted, 0) else false;
         if (read.ahead) page.queueTools(a, view, keys, &read.tools, walk.?, 0);
@@ -1605,7 +1606,7 @@ const BatchRead = struct {
         const page = view.page.?;
         if (!read.sources.consistent) return error.CorruptStore;
         if (read.entries.failure) |err| return err;
-        if (view.entries_end < RequestPage.entry_batch)
+        if (view.entries_end < entry_batch)
             view.entries_done_after = if (view.entries_end == 0) after_position else view.entries[view.entries_end - 1].position;
         page.parts_complete = read.parts.past or page.parts_end < Page.part_batch;
         if (read.ahead) page.tools_complete = page.tools_end < tool_batch;
@@ -1655,7 +1656,7 @@ const page_items = rsql.Read(.{
         content_domain.Field.join("bag", "item.extras_content_id") ++ content_domain.Field.join("message", "item.message_content_id") ++ content_domain.Field.join("name", "tool_call.name_content_id") ++
         content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
         "WHERE current.operation_id=?1 AND item.session_position>?2 AND item.session_position<current.admission_position AND " ++
-        servedItemSql("?3", "?4") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{RequestPage.entry_batch}),
+        servedItemSql("?3", "?4") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{entry_batch}),
     .Args = struct { operation: u64, after: u64, floor: u64, base: u64 },
     .Row = struct {
         session_position: rsql.Positive,
@@ -1704,7 +1705,7 @@ const page_parts = rsql.Read(.{
         "FROM model_operation current JOIN model_output_item item ON item.session_ref=current.session_ref " ++
         "LEFT JOIN model_operation owner ON owner.operation_id=item.operation_id " ++
         "WHERE current.operation_id=?1 AND item.session_position>=?2 AND item.session_position<current.admission_position AND " ++
-        servedItemSql("?4", "?5") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{RequestPage.entry_batch}) ++ ") " ++
+        servedItemSql("?4", "?5") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{entry_batch}) ++ ") " ++
         "SELECT batch.session_position,part.part_ordinal,part.part_array,part.part_kind,part.text_length," ++
         content_domain.Field.columns("own", "part.text_content_id") ++ "," ++ pageBytesSql("own", "own_bytes") ++ "," ++ content_domain.Field.columns("bag", "part.extras_content_id") ++ "," ++ pageBytesSql("bag", "bag_bytes") ++ " " ++
         "FROM batch JOIN model_output_part part ON part.operation_id=batch.operation_id AND part.item_ordinal=batch.item_ordinal " ++
@@ -1736,7 +1737,7 @@ const page_parts = rsql.Read(.{
 
 const Page = struct {
     row: [row_bytes]u8 align(row_align),
-    items: [RequestPage.entry_batch]Item,
+    items: [entry_batch]Item,
     items_end: usize,
     parts: [part_batch]Part,
     parts_next: usize,
@@ -1754,7 +1755,7 @@ const Page = struct {
     results_end: usize,
     results_next: usize,
     results_complete: bool,
-    batch: Shelf(RequestPage.entry_batch * 6 + part_batch * 2 + 1),
+    batch: Shelf(entry_batch * 6 + part_batch * 2 + 1),
     held: Shelf(tool_batch * 2),
     bytes: [arena_bytes]u8,
 

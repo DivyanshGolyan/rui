@@ -8,6 +8,7 @@ const TerminalText = @import("TerminalText.zig");
 const session_id = @import("session_id.zig");
 const tool_fold = @import("tool_fold.zig");
 const display_text = @import("display_text.zig");
+const tile_layout = @import("tile_layout.zig");
 pub const Document = Sized(capacity, true);
 pub const Method = gwidth.Method;
 
@@ -97,6 +98,8 @@ const user_end_bit: RetainedStyle = 1 << 12;
 const full_width_bit: RetainedStyle = 1 << 13;
 const leader_bit: RetainedStyle = 1 << 9;
 const quoted_bit: RetainedStyle = 1 << 15;
+/// On the first byte of a sent message whose images draw as tiles: its line reserves the tile band.
+const tiles_bit: RetainedStyle = 1 << 14;
 
 const foreground_mask: RetainedStyle = 0b111 << 3;
 const code_index: u8 = 5;
@@ -175,6 +178,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         styles: [if (styled) limit else 0]RetainedStyle = undefined,
         style: RetainedStyle = 0,
         user_start_pending: bool = false,
+        tiles_pending: bool = false,
         control: [8]u8 = undefined,
         control_length: usize = 0,
         link: Link = .none,
@@ -241,6 +245,9 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                             if (self.length != 0 and !self.user_start_pending and self.styles[self.length - 1] & user_message_bit != 0) self.styles[self.length - 1] |= user_end_bit;
                             self.style &= ~user_message_bit;
                             self.user_start_pending = false;
+                            self.tiles_pending = false;
+                        } else if (std.mem.eql(u8, code, TerminalText.tiles_on)) {
+                            self.tiles_pending = true;
                         } else if (std.mem.eql(u8, code, TerminalText.leader_on)) {
                             self.style |= leader_bit;
                         } else if (std.mem.eql(u8, code, TerminalText.quoted_leader_on)) {
@@ -290,6 +297,10 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                     if (self.user_start_pending) {
                         self.styles[self.length] |= user_start_bit;
                         self.user_start_pending = false;
+                    }
+                    if (self.tiles_pending) {
+                        self.styles[self.length] |= tiles_bit;
+                        self.tiles_pending = false;
                     }
                 }
                 if (self.link == .address) self.address_length += count;
@@ -385,6 +396,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.top = null;
             self.style = 0;
             self.user_start_pending = false;
+            self.tiles_pending = false;
             self.dropPartialControl();
         }
 
@@ -613,7 +625,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
 
         /// The widest shown line from the message head at `head` through its user_end_bit line, or through the last sent line.
         fn widestFrom(self: *const Self, head: usize) u16 {
-            var widest: usize = 0;
+            // A message with tiles takes the full bubble text width, so its band spans the same columns as its text.
+            var widest: usize = if (self.lineHas(head, tiles_bit)) bubble_text_width else 0;
             var line: ?usize = head;
             while (line) |start| {
                 widest = @max(widest, self.shownCells(start, self.lineEnd(start)));
@@ -635,31 +648,38 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const kind = self.lineKind(offset, self.lineMarker(offset));
             var top = false;
             var lower_cap = false;
+            var tile_rows: u16 = 0;
             if (styled and kind == .user_message) {
                 top = self.lineHas(offset, user_start_bit);
                 lower_cap = self.lineHas(offset, user_end_bit) or (after == self.length and self.style & user_message_bit != 0);
+                if (self.lineHas(offset, tiles_bit)) tile_rows = tile_layout.band_rows;
             }
-            const body_row = row + @as(i17, @intFromBool(top));
+            const band_row = row + @as(i17, @intFromBool(top));
+            const body_row = band_row + @as(i17, tile_rows);
             const can_colour = colour and !colours.no_depth;
             // Geometry depends on the line kind and its text cells alone, so measuring, drawing and selection agree at every colour depth.
             const geometry = self.lineBox(window.width, offset, kind);
             const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry, suffix);
             if (commit and kind == .user_message) {
-                if (top) paintCap(window, row, geometry.band, can_colour, base, colours);
-                if (lower_cap) paintCap(window, body_row + @as(i17, @intCast(used)), geometry.band, can_colour, base, colours);
+                if (top) paintCap(window, row, 1, geometry.band, can_colour, base, colours);
+                if (tile_rows != 0) paintCap(window, band_row, tile_rows, geometry.band, can_colour, base, colours);
+                if (lower_cap) paintCap(window, body_row + @as(i17, @intCast(used)), 1, geometry.band, can_colour, base, colours);
             }
-            return used + @as(u16, @intFromBool(top)) + @as(u16, @intFromBool(lower_cap));
+            return used + @as(u16, @intFromBool(top)) + tile_rows + @as(u16, @intFromBool(lower_cap));
         }
 
         fn lineBox(self: *const Self, width: u16, offset: usize, kind: Line) Box {
             return box(width, if (kind == .user_message) self.messageCells(offset) else null);
         }
 
-        fn paintCap(window: vaxis.Window, row: i17, band: Span, colour: bool, base: vaxis.Style, colours: Colours) void {
-            if (row < 0 or row >= window.height) return;
+        /// Paints `rows` rows of a sent message's bubble ground from `row`, clipped to the window.
+        fn paintCap(window: vaxis.Window, row: i17, rows: u16, band: Span, colour: bool, base: vaxis.Style, colours: Colours) void {
+            const from_row: i32 = @max(row, 0);
+            const to_row: i32 = @min(@as(i32, row) + rows, window.height);
+            if (to_row <= from_row) return;
             var style = base;
             if (colour) style.bg = colours.user_band else style.reverse = true;
-            window.child(.{ .x_off = band.x, .y_off = row, .width = band.width, .height = 1 }).fill(.{ .style = style });
+            window.child(.{ .x_off = band.x, .y_off = @intCast(from_row), .width = band.width, .height = @intCast(to_row - from_row) }).fill(.{ .style = style });
         }
 
         fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8) u16 {
@@ -764,7 +784,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 var stop = end;
                 if (styled) {
                     stop = start + 1;
-                    const presentation = ~(body_bit | user_start_bit | user_end_bit | leader_bit | quoted_bit);
+                    const presentation = ~(body_bit | user_start_bit | user_end_bit | leader_bit | quoted_bit | tiles_bit);
                     while (stop < end and (self.styles[stop] & presentation) == (self.styles[start] & presentation)) stop += 1;
                 }
                 const shown = !styled or (isSidenote(self.styles[start]) == notes and foregroundIndex(self.styles[start]) != address_index);
@@ -832,6 +852,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var stop = start;
             while (stop < end and isSidenote(self.styles[stop])) stop += 1;
             return if (stop > start) self.bytes[start..stop] else null;
+        }
+
+        /// Whether the line at `offset` is a sent message whose images are drawn as tiles above its text.
+        pub fn tiled(self: *const Self, offset: usize) bool {
+            return self.lineHas(offset, tiles_bit);
         }
 
         pub fn lineRows(self: *const Self, layout: Layout, offset: usize) u16 {
@@ -2651,6 +2676,38 @@ test "SUI-245 a sent message is a right bubble that hugs its text in a view as w
         try testing.expectEqualStrings("a", screen.readCell(0, user_rows).?.char.grapheme);
         try testing.expectEqualStrings("r", screen.readCell(5, user_rows).?.char.grapheme);
     };
+}
+
+test "a sent message with tiles reserves a tile band above its text at the full bubble width" {
+    const testing = std.testing;
+    const band: vaxis.Color = .{ .index = 8 };
+    const ground: vaxis.Style = .{ .bg = .{ .index = 1 } };
+    const layout: Layout = .{ .width = 20, .method = .unicode };
+    const plain_message = TerminalText.user_message_on ++ "\x1b[8m14:20\x1b[0mok" ++ TerminalText.user_message_off ++ "\n";
+    // The tiles mark comes straight after the message's start mark, so its bit lands on the message's first byte.
+    const tiled_message = TerminalText.user_message_on ++ TerminalText.tiles_on ++ "\x1b[8m14:20\x1b[0mok" ++ TerminalText.user_message_off ++ "\n";
+    var plain: Sized(1024, true) = .{};
+    try plain.append(plain_message);
+    try plain.prepare();
+    var tiled: Sized(1024, true) = .{};
+    try tiled.append(tiled_message);
+    try tiled.prepare();
+    const plain_rows = plain.lineRows(layout, 0);
+    try testing.expectEqual(plain_rows + tile_layout.band_rows, tiled.lineRows(layout, 0));
+
+    var cells: [20 * 12]vaxis.Cell = @splat(.{});
+    var screen: vaxis.Screen = .{ .width = 20, .height = 12, .width_method = .unicode, .buf = cells[0..] };
+    const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 20, .height = 12, .screen = &screen };
+    window.fill(.{ .style = ground });
+    const colours: Colours = .{ .user_band = band, .no_depth = false };
+    const drawn = tiled.draw(window, .{}, true, true, ground, colours);
+    try testing.expectEqual(@as(usize, plain_rows + tile_layout.band_rows), drawn.rows);
+    // The top cap is row 0, the band follows it, and the text sits under the band at its left edge with its padding.
+    for (1..1 + tile_layout.band_rows) |row| for (0..20) |column| {
+        try testing.expectEqual(band, screen.readCell(@intCast(column), @intCast(row)).?.style.bg);
+    };
+    try testing.expectEqualStrings("o", screen.readCell(2, 1 + tile_layout.band_rows).?.char.grapheme);
+    try testing.expectEqualStrings(" ", screen.readCell(2, 1).?.char.grapheme);
 }
 
 test "SUI-245 a sent bubble hugs its message's widest resident line after every change to the text" {
