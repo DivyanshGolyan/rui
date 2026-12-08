@@ -352,7 +352,7 @@ fn instructionItemsLandAsRevisions(case: *store_testing.Case) !void {
     try std.testing.expect(try holdsInstructions(&storage, s, "be bold"));
     try std.testing.expectEqual(@as(u64, 3), try landedCount(&storage, s));
     // Each item is an ordinary instructions change, so the chat says where the prompt changed.
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='instructions'", .{s}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='instructions'", .{s}));
 
     // The next assistant item opens over both revisions, so the model reads each of them where
     // the source's model read it.
