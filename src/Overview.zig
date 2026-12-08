@@ -1072,15 +1072,9 @@ fn defaultsRevision(raw: *anyopaque) !u64 {
 fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void {
     const failure: view.RememberChatFailure = settled: {
         const revision = confirmed.revision orelse break :settled .read;
-        const choice = confirmed.accepted.choice;
-        const remembered = preferences.rememberChat(self.options.home, revision, .{
-            .store = confirmed.accepted.store,
-            .connection = choice.connection,
-            .model = choice.model,
-            .effort = choice.effort,
-        }, confirmed.default_effort) catch break :settled .publish;
+        const remembered = preferences.rememberChat(self.options.home, revision, confirmed.lastChat(), confirmed.default_effort) catch break :settled .publish;
         if (remembered) {
-            const next = try self.event(.{ .defaults_saved = .{ .provider = choice.connection, .model = choice.model } });
+            const next = try self.event(.{ .defaults_saved = .confirmed(confirmed) });
             std.debug.assert(next == null);
         }
         return;
@@ -1479,16 +1473,19 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     }
     const draft_open = if (left) |held| held.session[0] == 0 else false;
     const open: ?view.Reference = if (left) |held| if (draft_open) null else held.session else null;
-    const prospect: ?handoff.Prospect = if (self.prospect) |*retained| .{
-        .active = draft_open,
-        .connection = retained.creation.route.connection.slice(),
-        .model = retained.creation.route.model.slice(),
-        .effort = retained.creation.route.effort,
-        .workspace = retained.creation.workspace.slice(),
-        .preferred_effort = retained.creation.preferences.reasoning_effort,
-        .permission = retained.creation.preferences.permission_mode,
-        .snapshot = retained.input.snapshot,
-        .images = try imageNames(temporary, retained.input.images.slice()),
+    const prospect: ?handoff.Prospect = if (self.prospect) |*retained| prospect: {
+        const creation = retained.creation.save();
+        break :prospect .{
+            .active = draft_open,
+            .connection = creation.connection,
+            .model = creation.model,
+            .effort = creation.effort,
+            .workspace = creation.workspace,
+            .preferred_effort = creation.preferred_effort,
+            .permission = creation.permission,
+            .snapshot = retained.input.snapshot,
+            .images = try imageNames(temporary, retained.input.images.slice()),
+        };
     } else null;
     // The relaunched TUI inherits the store still locked; without one, no draft holds an image.
     const image_store: ?handoff.ImageStore = if (self.image_store) |store| .{ .owner = &store.owner, .fd = store.descriptor() } else null;
@@ -1526,14 +1523,16 @@ fn restoreRelaunch(self: *Self) !void {
     if (value.prospect) |saved| {
         var images = try self.restoreImages(saved.images);
         defer images.deinit();
-        const creation: SessionFrontend.FirstCreation = .{
-            .route = .{
-                .connection = view.Provider.parse(saved.connection) orelse return error.InvalidHandoffDraft,
-                .model = try .from(saved.model),
-                .effort = saved.effort,
-            },
-            .workspace = try .from(saved.workspace),
-            .preferences = .{ .reasoning_effort = saved.preferred_effort, .permission_mode = saved.permission },
+        const creation = SessionFrontend.FirstCreation.restore(.{
+            .connection = saved.connection,
+            .model = saved.model,
+            .effort = saved.effort,
+            .workspace = saved.workspace,
+            .preferred_effort = saved.preferred_effort,
+            .permission = saved.permission,
+        }) catch |err| return switch (err) {
+            error.InvalidConnection => error.InvalidHandoffDraft,
+            else => |other| other,
         };
         try keepProspect(self, &creation, saved.snapshot, images.slice());
         self.prospect.?.restore_open = saved.active;
