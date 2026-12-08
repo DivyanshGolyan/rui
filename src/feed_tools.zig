@@ -53,29 +53,76 @@ pub fn State(comptime Key: type) type {
 const TestKey = struct { position: u64, ordinal: u64 = 0 };
 const Tools = State(TestKey);
 
-test "feed tools open, close and fold rows, and refuse an opening past the cap" {
-    const cases = [_]struct { name: []const u8, open_first: usize, key: TestKey, toggle: error{OpenToolsFull}!bool }{
-        .{ .name = "closed row opens", .open_first = 0, .key = .{ .position = 5 }, .toggle = true },
-        .{ .name = "open row closes", .open_first = 6, .key = .{ .position = 5 }, .toggle = false },
-        .{ .name = "closed row past the cap is refused", .open_first = Tools.Opened.capacity, .key = .{ .position = 999 }, .toggle = error.OpenToolsFull },
-        .{ .name = "open row at the cap still closes", .open_first = Tools.Opened.capacity, .key = .{ .position = 3 }, .toggle = false },
+test "feed tools open and fold rows independently, and refuse either past its cap" {
+    const Set = enum { opened, folds };
+    const Answer = enum { opens, closes, refused };
+    const key: TestKey = .{ .position = 20 };
+    const cap = Tools.Opened.capacity;
+    const cases = [_]struct { name: []const u8, set: Set, before: usize, has: bool, other_has: bool, answer: Answer }{
+        .{ .name = "closed tool row opens", .set = .opened, .before = 0, .has = false, .other_has = false, .answer = .opens },
+        .{ .name = "open tool row closes", .set = .opened, .before = 5, .has = true, .other_has = false, .answer = .closes },
+        .{ .name = "tool row past the cap is refused", .set = .opened, .before = cap, .has = false, .other_has = false, .answer = .refused },
+        .{ .name = "open tool row at the cap closes", .set = .opened, .before = cap, .has = true, .other_has = false, .answer = .closes },
+        .{ .name = "tool row opens without unfolding its run", .set = .opened, .before = 5, .has = false, .other_has = true, .answer = .opens },
+        .{ .name = "folded run unfolds", .set = .folds, .before = 0, .has = false, .other_has = false, .answer = .opens },
+        .{ .name = "unfolded run folds", .set = .folds, .before = 5, .has = true, .other_has = false, .answer = .closes },
+        .{ .name = "run past the cap is refused", .set = .folds, .before = cap, .has = false, .other_has = false, .answer = .refused },
+        .{ .name = "unfolded run at the cap folds", .set = .folds, .before = cap, .has = true, .other_has = false, .answer = .closes },
+        .{ .name = "run unfolds without opening its tool row", .set = .folds, .before = 5, .has = false, .other_has = true, .answer = .opens },
     };
     for (cases) |case| {
         var state: Tools = .{};
-        for (0..case.open_first) |position| state.setOpen(.{ .position = position }, true);
-        try std.testing.expectEqual(case.toggle, state.toolToggle(case.key));
-        const wanted = case.toggle catch continue;
-        state.setOpen(case.key, wanted);
-        try std.testing.expectEqual(wanted, state.isOpen(case.key));
-        state.setOpen(case.key, wanted);
-        try std.testing.expectEqual(wanted, state.isOpen(case.key));
+        const filler = case.before - @intFromBool(case.has);
+        for (0..filler) |i| {
+            const other: TestKey = .{ .position = 100 + i };
+            switch (case.set) {
+                .opened => state.setOpen(other, true),
+                .folds => try state.toggleGroup(other),
+            }
+        }
+        if (case.has) switch (case.set) {
+            .opened => state.setOpen(key, true),
+            .folds => try state.toggleGroup(key),
+        };
+        if (case.other_has) switch (case.set) {
+            .opened => try state.toggleGroup(key),
+            .folds => state.setOpen(key, true),
+        };
+        const other_before = switch (case.set) {
+            .opened => state.groupOpen(key),
+            .folds => state.isOpen(key),
+        };
+        switch (case.set) {
+            .opened => {
+                const asked = state.toolToggle(key);
+                if (case.answer == .refused) {
+                    try std.testing.expectError(error.OpenToolsFull, asked);
+                } else {
+                    const open = try asked;
+                    try std.testing.expectEqual(case.answer == .opens, open);
+                    state.setOpen(key, open);
+                    try std.testing.expectEqual(open, state.isOpen(key));
+                    state.setOpen(key, open);
+                    try std.testing.expectEqual(open, state.isOpen(key));
+                }
+                try std.testing.expectEqual(case.before == cap and case.answer != .closes, state.openFull());
+            },
+            .folds => {
+                const toggled = state.toggleGroup(key);
+                if (case.answer == .refused) {
+                    try std.testing.expectError(error.Full, toggled);
+                    try std.testing.expect(!state.groupOpen(key));
+                } else {
+                    try toggled;
+                    try std.testing.expectEqual(case.answer == .opens, state.groupOpen(key));
+                }
+            },
+        }
+        const other_after = switch (case.set) {
+            .opened => state.groupOpen(key),
+            .folds => state.isOpen(key),
+        };
+        try std.testing.expectEqual(other_before, other_after);
+        if (case.set == .opened and case.answer == .opens) try std.testing.expect(state.openRows().has(key));
     }
-
-    var state: Tools = .{};
-    const run: TestKey = .{ .position = 7, .ordinal = 1 };
-    try std.testing.expect(!state.groupOpen(run));
-    try state.toggleGroup(run);
-    try std.testing.expect(state.groupOpen(run) and !state.isOpen(run));
-    try state.toggleGroup(run);
-    try std.testing.expect(!state.groupOpen(run));
 }
