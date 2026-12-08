@@ -75,6 +75,8 @@ pub const Props = struct {
     /// The panel is as wide as its widest row rather than the room it is given, so a box drawn around it ends where the
     /// rows end. An open custom choice takes the whole room, since its widget sizes to what it is given.
     natural_width: bool = false,
+    /// A naturally tall panel keeps a blank row under its last row. A dialog turns it off, since its box already leaves one.
+    bottom_gap: bool = true,
     unicode: bool = true,
     action_gap: u16 = 0,
     stacked_actions: bool = false,
@@ -301,7 +303,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.hover.targets = &.{};
     const title_row: u16 = @intFromBool(self.props.top_rule);
     const base_header: u16 = title_row + @as(u16, @intFromBool(self.props.show_title));
-    const bottom_padding: u16 = @intFromBool(self.props.natural_height and available.height > 3);
+    const bottom_padding: u16 = @intFromBool(self.props.natural_height and self.props.bottom_gap and available.height > 3);
     var subtitle_surface: ?vxfw.Surface = null;
     if (self.props.subtitle) |text| if (available.width > 3 and available.height > base_header + 2 + bottom_padding) {
         const subtitle = try ctx.arena.create(vxfw.Text);
@@ -1694,5 +1696,9 @@ test "a naturally sized panel is as wide as its widest row and as tall as its ro
         const surface = try panel.widget().draw(ctx);
         try std.testing.expectEqual(@min(room, case.want), surface.size.width);
         try std.testing.expect(surface.size.height < 30);
+        // Without the bottom gap the panel ends on its last row: the heading row, a gap row, then the rows themselves.
+        panel.props.bottom_gap = false;
+        const tight = try panel.widget().draw(ctx);
+        try std.testing.expectEqual(surface.size.height - 1, tight.size.height);
     };
 }

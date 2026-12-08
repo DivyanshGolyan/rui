@@ -1179,6 +1179,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             .stacked_actions = button_width > room,
             .natural_height = true,
             .natural_width = true,
+            .bottom_gap = false,
             .top_rule = !Dialog.framed(size),
             .centered_heading = true,
             .style = .{

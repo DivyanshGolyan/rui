@@ -357,6 +357,7 @@ fn bind(self: *Self) void {
         .top_rule = false,
         .natural_height = true,
         .natural_width = true,
+        .bottom_gap = false,
         .unicode = caps.unicode,
         .fields = &self.fields,
         .custom_choice = custom_choice,
