@@ -1165,7 +1165,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .browsing = self.input.browsing(),
         .settled = self.settledView(),
         .clear_armed = clear_armed,
-        .menu_open = self.menu.listed() != null,
+        .menu_open = self.menu.drawnPick() != null,
         .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
@@ -6150,6 +6150,7 @@ test "Up, Down and Enter take a row only from a list the latest frame drew" {
     defer held.destroy();
     try held.settle();
     try stepKeys(held, "/\x1b[B");
+    try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
     try std.testing.expectEqual(@as(usize, 0), held.self.menu.shown.?.highlight);
     try stepKeys(held, "\x15/un\r");
     try std.testing.expect(held.self.submission.core.intent.? == .message);
@@ -13004,7 +13005,7 @@ test "App Session copy button feedback follows only its own clipboard completion
     try std.testing.expect(!self.infoProps(self.nowMs()).copied);
 }
 
-test "App Session Left on an empty draft alone focuses the list while Esc leaves at every width" {
+test "App Session Left at the draft's start focuses the list when wide and leaves when narrow, while Esc leaves only an empty draft" {
     const Key = enum { left, escape };
     for ([_]u16{ 46, 140 }) |width| for ([_]struct { bytes: []const u8, cursor: usize }{
         .{ .bytes = "", .cursor = 0 },
@@ -13024,7 +13025,8 @@ test "App Session Left on an empty draft alone focuses the list while Esc leaves
             .escape => "\x1b",
         });
         const empty = draft.bytes.len == 0;
-        const to_list = key == .left and empty and width >= Root.split_at;
+        const at_start = key == .left and draft.cursor == 0;
+        const to_list = at_start and width >= Root.split_at;
         try std.testing.expectEqual(to_list, held.root.input.listFocused());
         if (to_list) {
             try std.testing.expectEqual(@as(?Outcome, null), held.left);
@@ -13036,7 +13038,8 @@ test "App Session Left on an empty draft alone focuses the list while Esc leaves
         } else {
             try std.testing.expectEqual(@as(?Outcome, null), held.left);
             try std.testing.expectEqualStrings(draft.bytes, held.self.input.composition().bytes);
-            try std.testing.expectEqual(if (key == .left) draft.cursor -| 1 else draft.cursor, held.self.input.composition().cursor);
+            // This fixture has no draft store, so a typed draft cannot leave with the chat and Left at its start stays.
+            try std.testing.expectEqual(if (key == .left and !at_start) draft.cursor - 1 else draft.cursor, held.self.input.composition().cursor);
         }
     };
 }
@@ -13342,7 +13345,8 @@ test "App Session paste completion preserves retained draft caret after empty ne
         try std.testing.expectEqual(cursor + accepted.len, after_paste);
         var ctx = held.context();
         try held.root.showMain(&ctx);
-        try held.keys("\x1b[DX");
+        // Left at the draft's start would go back to the list, so the caret moves left only when it can.
+        try held.keys(if (after_paste == 0) "X" else "\x1b[DX");
         const insert = after_paste -| 1;
         var edited: [32]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&edited, "{s}X{s}", .{ expected[0..insert], expected[insert..] }), held.self.input.composition().bytes);
