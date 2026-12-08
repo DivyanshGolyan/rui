@@ -77,7 +77,7 @@ pub fn signIn(file_path: []const u8, scratch: *Scratch, fresh: *Record) !Publica
 const io = std.Io.Threaded.global_single_threaded.io();
 
 fn testRecord(access_token: []const u8) !Record {
-    return auth_record.testing(access_token, "refresh-one", 0);
+    return auth_record.testing(access_token, "refresh-one", 0, "https://auth.example.test/token");
 }
 
 fn testDirectory(tmp: *std.testing.TmpDir, buffer: []u8) ![]const u8 {

@@ -65,6 +65,8 @@ const agents_md = @import("agents_md.zig");
 const bash_paths = @import("bash_paths.zig");
 const bash_group_scan = @import("bash_group_scan.zig");
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
+const auth_refresh = @import("mcp/auth_refresh.zig");
+const auth_machine = @import("mcp/auth_machine.zig");
 const AuthWorker = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
@@ -73,6 +75,46 @@ const AuthWorker = struct {
     credential: providers.Lease = undefined,
     work: providers.Work = undefined,
     stopping: bool = false,
+    /// MCP sign-in refreshes, in their own lane on this one thread (the Host adds
+    /// no threads): a provider's credential job requested while a refresh runs
+    /// waits for it, at most the refresh's 60 s timeout; a pending provider job
+    /// goes first.
+    mcp: McpLane = .idle,
+    /// Present when some MCP server signs in.
+    mcp_room: ?*auth_refresh.Room = null,
+
+    const McpLane = union(enum) {
+        idle,
+        requested: server_mcp_settings.Connections.Refresh,
+        running,
+        ended: McpEnded,
+
+        const Event = union(enum) { request: server_mcp_settings.Connections.Refresh, start, end: McpEnded, taken };
+
+        /// The lane's one decision table: the loop requests and takes, the worker
+        /// starts and ends.
+        fn next(self: McpLane, event: Event) McpLane {
+            return switch (event) {
+                .request => |refresh| request: {
+                    std.debug.assert(self == .idle);
+                    break :request .{ .requested = refresh };
+                },
+                .start => start: {
+                    std.debug.assert(self == .requested);
+                    break :start .running;
+                },
+                .end => |ended| end: {
+                    std.debug.assert(self == .running);
+                    break :end .{ .ended = ended };
+                },
+                .taken => taken: {
+                    std.debug.assert(self == .ended);
+                    break :taken .idle;
+                },
+            };
+        }
+    };
+    const McpEnded = struct { server: usize, ended: auth_machine.Ended };
 
     const Job = union(enum) { acquire: providers.Authentication, refresh: providers.Credential.Refresh };
     const State = union(enum) { idle, requested: Job, ready, in_use, refreshed: bool, failed: anyerror };
@@ -98,6 +140,28 @@ const AuthWorker = struct {
         std.debug.assert(self.state == .idle);
         self.state = .{ .requested = job };
         self.condition.broadcast(self.io);
+    }
+
+    /// Hands `refresh` to the worker; its MCP lane must be idle.
+    pub fn requestMcp(self: *AuthWorker, refresh: server_mcp_settings.Connections.Refresh) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.mcp = self.mcp.next(.{ .request = refresh });
+        self.condition.broadcast(self.io);
+    }
+
+    pub fn mcpIdle(self: *AuthWorker) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.mcp == .idle;
+    }
+
+    pub fn takeMcp(self: *AuthWorker) ?McpEnded {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const ended = if (self.mcp == .ended) self.mcp.ended else return null;
+        self.mcp = self.mcp.next(.taken);
+        return ended;
     }
 
     pub fn take(self: *AuthWorker) ?Result {
@@ -134,11 +198,23 @@ const AuthWorker = struct {
     pub fn run(self: *AuthWorker) void {
         while (true) {
             self.mutex.lockUncancelable(self.io);
-            while (!self.stopping and self.state != .requested)
+            while (!self.stopping and self.state != .requested and self.mcp != .requested)
                 self.condition.waitUncancelable(self.io, &self.mutex);
             if (self.stopping) {
                 self.mutex.unlock(self.io);
                 return;
+            }
+            if (self.state != .requested) {
+                const refresh = self.mcp.requested;
+                self.mcp = self.mcp.next(.start);
+                self.mutex.unlock(self.io);
+                const now_seconds: i64 = @intCast(@divTrunc(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
+                const ended = auth_refresh.refresh(self.io, refresh.path, refresh.generation, self.mcp_room.?, refresh.trust, refresh.proxy, .{}, now_seconds);
+                self.mutex.lockUncancelable(self.io);
+                self.mcp = self.mcp.next(.{ .end = .{ .server = refresh.server, .ended = ended } });
+                self.condition.broadcast(self.io);
+                self.mutex.unlock(self.io);
+                continue;
             }
             const job = self.state.requested;
             self.mutex.unlock(self.io);
@@ -165,6 +241,8 @@ const Run = struct {
     execution: *execution_owner.Execution,
     custody: *execution.CustodyPool,
     auth_worker: ?*AuthWorker = null,
+    /// The same worker when MCP servers sign in; provider work never sees it.
+    sign_in_worker: ?*AuthWorker = null,
     scratch_budget: ?provider.ScratchBudget = null,
     credentials: provider.Credentials = undefined,
     turn_states: turn_states_module.PerConnection = undefined,
@@ -779,6 +857,7 @@ const Workspace = struct {
     model_admission: store_module.ModelAdmissionPreparation,
     bash_window: [bash.copy_window_bytes]u8,
     auth_worker: AuthWorker,
+    mcp_refresh_room: auth_refresh.Room,
     bash_input: store_module.ActionExecutionInput,
     bash_preparation: bash.Preparation,
     bash_prepared: bash.Prepared,
@@ -864,8 +943,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     const workspace = mapped_workspace.value;
     workspace.model_admission.init();
     defer workspace.model_admission.deinit();
-    const auth_worker: ?*AuthWorker = if (run.settings.providers.anySignIn()) worker: {
-        workspace.auth_worker = .{ .io = run.shared.io };
+    const mcp_sign_ins = run.settings.mcp_servers.scratch != null;
+    const provider_sign_ins = run.settings.providers.anySignIn();
+    const auth_worker: ?*AuthWorker = if (provider_sign_ins or mcp_sign_ins) worker: {
+        workspace.auth_worker = .{ .io = run.shared.io, .mcp_room = if (mcp_sign_ins) &workspace.mcp_refresh_room else null };
         break :worker &workspace.auth_worker;
     } else null;
     const auth_thread: ?std.Thread = if (auth_worker) |worker|
@@ -875,9 +956,11 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         }
     else
         null;
-    run.auth_worker = auth_worker;
+    run.auth_worker = if (provider_sign_ins) auth_worker else null;
+    run.sign_in_worker = if (mcp_sign_ins) auth_worker else null;
     defer if (auth_thread) |thread| {
         run.auth_worker = null;
+        run.sign_in_worker = null;
         auth_worker.?.stop(thread);
     };
     const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
@@ -1238,12 +1321,13 @@ const NativeTurn = struct {
                 break;
             }
         }
+        const sign_in_progress = serviceSignIns(self.run);
         const relist_progress = serviceRelist(self.run);
         const mcp_progress = self.mcp.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers);
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
-        return advanceBash(self.run, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress or timer_progress;
+        return advanceBash(self.run, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress or timer_progress or sign_in_progress;
     }
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
@@ -1822,8 +1906,86 @@ fn awaitDispatchWake(run: *Run, timeout_ms: u32) void {
     run.shared.lifecycle.awaitDispatchWake(timeout_ms);
 }
 
+/// Hands MCP sign-in refreshes to the auth worker one at a time and brings
+/// their answers back to the sign-ins.
+fn serviceSignIns(run: *Run) bool {
+    const worker = run.sign_in_worker orelse return false;
+    var progress = false;
+    if (worker.takeMcp()) |done| {
+        run.settings.mcp_servers.refreshEnded(done.server, done.ended);
+        progress = true;
+    }
+    if (worker.mcpIdle()) if (run.settings.mcp_servers.nextRefresh()) |refresh| {
+        worker.requestMcp(refresh);
+        progress = true;
+    };
+    return progress;
+}
+
 fn transportWaitMs(slots: *const SlotTable) u32 {
     return if (runsBash(slots)) 25 else 100;
+}
+
+test "a refused MCP sign-in is refreshed on the auth worker and the next request carries the new token" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const auth_file = @import("mcp/auth_file.zig");
+    const auth_record = @import("mcp/auth_record.zig");
+    const Script = @import("mcp/test_server.zig");
+    const poll = @import("test_poll");
+    // http.exchange first tries HTTP/2 prior knowledge, which the HTTP/1.1 answer turns down.
+    const answer = Script.jsonReply("{\"access_token\":\"access.two\",\"token_type\":\"Bearer\",\"expires_in\":600}");
+    const again = [_][]const u8{answer};
+    var token_server: Script = .{ .reply = answer, .more = &again };
+    try token_server.start();
+    defer token_server.stop();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(io, "mcp", .{ .permissions = .fromMode(0o700) });
+    private.close(io);
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root);
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    var transport: @import("mcp/Transport.zig") = undefined;
+    try transport.init(gpa, io, .{});
+    defer transport.deinit();
+    var servers = [_]server_mcp_settings.Server{try .testingHttp(&transport, "docs", "https://mcp.example.test/mcp", "", 1_000)};
+    const scratch = try gpa.create(auth_file.Scratch);
+    defer gpa.destroy(scratch);
+    var signed: server_mcp_settings.Server.SignedIn = .{ .state = undefined, .scratch = scratch, .io = io };
+    try signed.state.init(try std.fmt.bufPrint(&directory, "{s}/mcp", .{root[0..root_len]}), "https://mcp.example.test/mcp");
+    defer signed.state.deinit();
+    servers[0].transport.http.sign_in = &signed;
+
+    var endpoint: [64]u8 = undefined;
+    var record = try auth_record.testing("access.one", "refresh-one", 0, try std.fmt.bufPrint(&endpoint, "http://127.0.0.1:{d}/token", .{token_server.port}));
+    _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
+    const first = servers[0].httpTarget().?.ready;
+    // The server refuses a token from a sign-in, not a refresh: one refresh is due.
+    signed.refused(first.generation.?, .unauthorized);
+    try std.testing.expectEqual(server_mcp_settings.Server.HttpTarget.hold, servers[0].httpTarget().?);
+
+    const room = try gpa.create(@import("mcp/auth_refresh.zig").Room);
+    defer gpa.destroy(room);
+    var worker: AuthWorker = .{ .io = io, .mcp_room = room };
+    const thread = try std.Thread.spawn(.{}, AuthWorker.run, .{&worker});
+    defer worker.stop(thread);
+    var run: Run = undefined;
+    run.sign_in_worker = &worker;
+    run.settings.mcp_servers = .{ .servers = &servers, .scratch = scratch };
+    const Drive = struct {
+        run: *Run,
+        fn step(self: *@This()) !bool {
+            _ = serviceSignIns(self.run);
+            const target = self.run.settings.mcp_servers.servers[0].httpTarget().?;
+            return target == .ready and std.mem.eql(u8, target.ready.server.bearer_token, "access.two");
+        }
+    };
+    var drive: Drive = .{ .run = &run };
+    try poll.waitUntil(io, poll.after(io, .fromSeconds(10)), &drive, Drive.step);
+    try std.testing.expect(std.mem.indexOf(u8, token_server.seen[0..token_server.seen_len], "refresh_token=refresh-one") != null);
 }
 
 test "transport waits at the idle cadence unless Bash runs" {
@@ -5766,7 +5928,7 @@ test "Host fences dispose admitted preparation without touching canonical state"
     }
 }
 
-test "an encode failure settles unanswered and releases request scratch" {
+test "an encode failure or a damaged Session history settles unanswered and releases request scratch" {
     const CountedEndpoint = struct {
         peer: *http.testing.Peer,
         reactor: provider.Reactor,
@@ -5857,7 +6019,10 @@ test "an encode failure settles unanswered and releases request scratch" {
             try std.testing.expect(retained == null);
         }
     };
-    for ([_]bool{ false, true }) |ordered_limit| {
+    for ([_]enum { codec_declined, ordered_limit, damaged }{ .codec_declined, .ordered_limit, .damaged }) |case| {
+        const ordered_limit = case == .ordered_limit;
+        // Damaged history fails this Turn as session_damaged and leaves the Store open (#3221).
+        const damaged = case == .damaged;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -5933,6 +6098,11 @@ test "an encode failure settles unanswered and releases request scratch" {
             }
         } else try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
         var admitted = (try storage.admitNextModelAttempt(.{})).?;
+        if (damaged) try store_module.testing.exec(
+            &storage,
+            "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)",
+            .{configured.accepted.session.slice()},
+        );
 
         var paths: platform.Paths = .{};
         try paths.scratch.set(root);
@@ -5981,7 +6151,7 @@ test "an encode failure settles unanswered and releases request scratch" {
             .{ .used = &host.scratch_used, .limit = if (ordered_limit) 2 * 1024 * 1024 else 1024 * 1024 },
             protocol.servedBuiltIns(.endpoint),
             null,
-            if (ordered_limit) .{} else .{ .codec_declines = .request_end },
+            if (case == .codec_declined) .{ .codec_declines = .request_end } else .{},
             &retained,
         );
         defer if (preparation.state.active) preparation.cancel();
@@ -5997,7 +6167,7 @@ test "an encode failure settles unanswered and releases request scratch" {
             try std.testing.expect(advanceModelPreparation(&run, if (ordered_limit) &counted.reactor else null, &preparation, &listings, 64, 4));
             scratch_written = scratch_written or host.scratch_used.load(.acquire) != 0;
         }
-        try std.testing.expect(advances > 1 and scratch_written);
+        if (!damaged) try std.testing.expect(advances > 1 and scratch_written);
         try std.testing.expect(retained == null);
         try std.testing.expect(!preparation.state.active and !preparation.page.active);
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
@@ -6027,7 +6197,7 @@ test "an encode failure settles unanswered and releases request scratch" {
         }
         try storage.observeCommand("encode-failure-key", null, &observed);
         const failed = observed.full.observation.kind.message.?.queue.?.state.failed;
-        try std.testing.expectEqualStrings("provider_codec_failed", failed.code.slice());
+        try std.testing.expectEqualStrings(if (damaged) "session_damaged" else "provider_codec_failed", failed.code.slice());
         try std.testing.expectEqual(binding.attempt_ordinal, failed.binding.attempt_ordinal);
     }
 }

@@ -252,8 +252,16 @@ pub const Connections = struct {
     servers: []Server = &.{},
     /// The Host's MCP client, present when any server is reached over HTTP.
     http_client: ?*Transport = null,
-    /// Where sign-in record files are read, shared by every sign-in.
+    /// Where sign-in record files are read, shared by every sign-in; present
+    /// only when some server signs in.
     scratch: ?*auth_file.Scratch = null,
+    /// How the Host reaches servers, and so their sign-ins' token endpoints.
+    trust: http.Trust = .system,
+    proxy: ?http.Proxy = null,
+
+    /// A sign-in refresh for the auth worker: the record file, the generation to
+    /// refresh, and the `server` whose `refreshEnded` takes the answer.
+    pub const Refresh = struct { server: usize, path: []const u8, generation: u64, trust: http.Trust, proxy: ?http.Proxy };
 
     /// `sign_ins` is the directory of sign-in record files; null when the Host
     /// has none, and then a server without a token is reached without one.
@@ -262,6 +270,8 @@ pub const Connections = struct {
         var made: usize = 0;
         var http_client: ?*Transport = null;
         var scratch: ?*auth_file.Scratch = null;
+        const trust: http.Trust = if (settings.network.ca_file) |*path| .{ .ca_file = path.slice() } else .system;
+        const proxy = http.proxyFromEnvironment();
         errdefer {
             for (servers[0..made]) |*server| freeServer(gpa, server);
             gpa.free(servers);
@@ -276,7 +286,7 @@ pub const Connections = struct {
             } else {
                 dest.transport.http.url.set(source.url.slice()) catch unreachable;
                 dest.transport.http.token = source.bearer_token.bytes;
-                if (http_client == null) http_client = try createClient(gpa, io, settings);
+                if (http_client == null) http_client = try createClient(gpa, io, trust, proxy);
                 try dest.attach(http_client.?);
                 if (source.bearer_token.value().len == 0) if (sign_ins) |directory| {
                     if (scratch == null) scratch = try createScratch(gpa);
@@ -289,7 +299,30 @@ pub const Connections = struct {
             }
             made += 1;
         }
-        return .{ .servers = servers, .http_client = http_client, .scratch = scratch };
+        return .{ .servers = servers, .http_client = http_client, .scratch = scratch, .trust = trust, .proxy = proxy };
+    }
+
+    /// The next sign-in that wants a refresh, handed over once.
+    pub fn nextRefresh(self: Connections) ?Refresh {
+        for (self.servers, 0..) |*server, index| {
+            const signed = signedIn(server) orelse continue;
+            const generation = signed.state.takeRefresh() orelse continue;
+            return .{ .server = index, .path = signed.state.path.slice(), .generation = generation, .trust = self.trust, .proxy = self.proxy };
+        }
+        return null;
+    }
+
+    /// The auth worker's answer to `nextRefresh`'s hand-off for `server`.
+    pub fn refreshEnded(self: Connections, server: usize, ended: @import("mcp/auth_machine.zig").Ended) void {
+        const signed = signedIn(&self.servers[server]) orelse return;
+        signed.state.refreshEnded(signed.scratch, ended, signed.nowSeconds());
+    }
+
+    fn signedIn(server: *const Server) ?*Server.SignedIn {
+        return switch (server.transport) {
+            .http => |*connection| connection.sign_in,
+            .stdio => null,
+        };
     }
 
     fn createScratch(gpa: std.mem.Allocator) !*auth_file.Scratch {
@@ -301,13 +334,10 @@ pub const Connections = struct {
         gpa.destroy(owned);
     }
 
-    fn createClient(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings) !*Transport {
+    fn createClient(gpa: std.mem.Allocator, io: std.Io, trust: http.Trust, proxy: ?http.Proxy) !*Transport {
         const made = try gpa.create(Transport);
         errdefer gpa.destroy(made);
-        try made.init(gpa, io, .{
-            .trust = if (settings.network.ca_file) |*path| .{ .ca_file = path.slice() } else .system,
-            .proxy = http.proxyFromEnvironment(),
-        });
+        try made.init(gpa, io, .{ .trust = trust, .proxy = proxy });
         return made;
     }
 

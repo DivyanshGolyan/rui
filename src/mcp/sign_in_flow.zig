@@ -111,15 +111,19 @@ pub const BeginError = discovery.MetadataError || error{
     /// must register a client and configure its id.
     NoRegistration,
     RegistrationRefused,
+    /// The configured client has a secret, but the token endpoint takes it in
+    /// no way Rui sends one.
+    ClientAuthUnsupported,
     InvalidUrl,
     TooLong,
 };
 
 /// Finds where `configured` (the server URL in settings) signs in and gets a
-/// client, so `pending` holds the link. `scope` is what the server's 401 asked
+/// client (`client` when the person registered one, else Rui registers), so
+/// `pending` holds the link. `scope` is what the server's 401 asked
 /// for, if it said; `random` makes the state and PKCE verifier; `port` is the
 /// loopback port the browser will return to.
-pub fn begin(io: std.Io, configured: []const u8, scope: ?[]const u8, port: u16, random: *const [2 * authorize.secret_bytes]u8, net: Net, room: *Room, pending: *Pending) BeginError!void {
+pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?[]const u8, port: u16, random: *const [2 * authorize.secret_bytes]u8, net: Net, room: *Room, pending: *Pending) BeginError!void {
     defer room.wipe();
     pending.* = .{
         .port = port,
@@ -160,8 +164,14 @@ pub fn begin(io: std.Io, configured: []const u8, scope: ?[]const u8, port: u16, 
     var registration_endpoint: Url = .{};
     if (server.registration_endpoint) |at| try fill(&registration_endpoint, at);
 
-    switch (registration.choose(false, .{ .client_id_metadata = server.client_id_metadata, .registration_endpoint = server.registration_endpoint != null }) orelse return error.NoRegistration) {
-        .configured => unreachable,
+    switch (registration.choose(client != null, .{ .client_id_metadata = server.client_id_metadata, .registration_endpoint = server.registration_endpoint != null }) orelse return error.NoRegistration) {
+        .configured => {
+            try fill(&pending.client_id, client.?.id);
+            if (client.?.secret) |secret| {
+                try fill(&pending.client_secret, secret);
+                pending.auth_method = secret_method orelse return error.ClientAuthUnsupported;
+            }
+        },
         .metadata_document => try fill(&pending.client_id, registration.document_client_id),
         .dynamic => {
             var request: std.Io.Writer = .fixed(&room.form);
@@ -277,7 +287,7 @@ fn narrow(err: anyerror) RunError {
 /// Signs in to the server at `configured` and stores the sign-in at `path`:
 /// shows the link, then waits for the browser to return to the listener or
 /// for the person to paste the address it ended on.
-pub fn run(io: std.Io, configured: []const u8, path: []const u8, net: Net, wait: Wait, rooms: *Rooms, display: anytype) RunError!void {
+pub fn run(io: std.Io, configured: []const u8, client: ?grant.Client, path: []const u8, net: Net, wait: Wait, rooms: *Rooms, display: anytype) RunError!void {
     defer std.crypto.secureZero(u8, std.mem.asBytes(rooms));
     var listener = loopback.listen(io, &registration.redirect_ports);
     defer if (listener) |*server| server.deinit(io);
@@ -286,7 +296,7 @@ pub fn run(io: std.Io, configured: []const u8, path: []const u8, net: Net, wait:
     var random: [2 * authorize.secret_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &random);
     std.Io.randomSecure(io, &random) catch return error.Unavailable;
-    try begin(io, configured, null, port, &random, net, &rooms.flow, &rooms.pending);
+    try begin(io, configured, client, null, port, &random, net, &rooms.flow, &rooms.pending);
     const link = try rooms.pending.link(&rooms.link);
     display(Shown{ .link = link }) catch |err| return narrow(err);
     if (wait.opener) |opener| opener.open(io, link) catch {};
@@ -503,7 +513,7 @@ test "a sign-in finds the authorization server, registers, links the browser and
     const pending = try gpa.create(Pending);
     defer gpa.destroy(pending);
     const random: [2 * authorize.secret_bytes]u8 = @splat(7);
-    try begin(io, try fixture.url(), null, 33418, &random, .{}, room, pending);
+    try begin(io, try fixture.url(), null, null, 33418, &random, .{}, room, pending);
     try std.testing.expect(std.mem.indexOf(u8, script.request(), "POST /register") != null);
 
     var link_buffer: [max_link_bytes]u8 = undefined;
@@ -593,11 +603,11 @@ test "a whole sign-in takes the pasted callback, signing in again revokes the ol
     TestPerson.at = 0;
 
     const wait: Wait = .{ .paste = .{ .read = TestPerson.read }, .cancelled = TestPerson.never, .wait_ns = std.time.ns_per_min };
-    try run(io, try fixture.url(), path, .{}, wait, rooms, TestPerson.display);
+    try run(io, try fixture.url(), null, path, .{}, wait, rooms, TestPerson.display);
     try std.testing.expect(std.mem.indexOf(u8, fixture.sent(), "grant_type=authorization_code&code=code-1") != null);
     try std.testing.expectEqualStrings("access.one", (try auth_file.read(path, &rooms.flow.file)).?.access_token.slice());
 
-    try run(io, try fixture.url(), path, .{}, wait, rooms, TestPerson.display);
+    try run(io, try fixture.url(), null, path, .{}, wait, rooms, TestPerson.display);
     try std.testing.expect(std.mem.startsWith(u8, fixture.sent(), "POST /revoke"));
     try std.testing.expect(std.mem.indexOf(u8, fixture.sent(), "token=refresh-one&") != null);
     try std.testing.expectEqualStrings("access.two", (try auth_file.read(path, &rooms.flow.file)).?.access_token.slice());
@@ -610,4 +620,32 @@ test "a whole sign-in takes the pasted callback, signing in again revokes the ol
     try std.testing.expectEqual(@as(usize, 0), ended.refresh_token.len);
     try std.testing.expectEqualStrings("client-7", ended.client_id.slice());
     try std.testing.expectEqual(SignedOut.absent, try signOut(io, path, .{}, &rooms.flow));
+}
+
+test "a configured client signs in without registering, and its secret goes to the token endpoint" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const fixture = try gpa.create(Fixture);
+    defer gpa.destroy(fixture);
+    try fixture.start(&.{ .resource, .server, .tokens });
+    defer fixture.stop();
+    const room = try gpa.create(Room);
+    defer gpa.destroy(room);
+    const pending = try gpa.create(Pending);
+    defer gpa.destroy(pending);
+    const random: [2 * authorize.secret_bytes]u8 = @splat(3);
+    try begin(io, try fixture.url(), .{ .id = "own-app", .secret = "own-secret" }, null, 33418, &random, .{}, room, pending);
+    var link_buffer: [max_link_bytes]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, try pending.link(&link_buffer), "&client_id=own-app&") != null);
+
+    const path = try fixture.recordPath();
+    var callback: [512]u8 = undefined;
+    try finish(io, pending, try std.fmt.bufPrint(&callback, "/auth/callback?code=code-1&state={s}&iss=http%3A%2F%2F127.0.0.1%3A{d}", .{ &pending.state, fixture.script.port }), path, .{}, room, 1_000);
+    const sent = fixture.sent();
+    try std.testing.expect(std.mem.startsWith(u8, sent, "POST /token"));
+    // client_secret_basic: base64("own-app:own-secret").
+    try std.testing.expect(std.mem.indexOf(u8, sent, "Basic b3duLWFwcDpvd24tc2VjcmV0") != null or std.mem.indexOf(u8, sent, "basic b3duLWFwcDpvd24tc2VjcmV0") != null);
+    const stored = (try auth_file.read(path, &room.file)).?;
+    try std.testing.expectEqualStrings("own-app", stored.client().id);
+    try std.testing.expectEqualStrings("own-secret", stored.client().secret.?);
 }
