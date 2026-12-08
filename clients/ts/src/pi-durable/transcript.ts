@@ -58,16 +58,13 @@ export interface PiSkipped {
 	contextEdits: number;
 	/** Host: a `pi.reset` or `pi.compaction` context head (`head_unsupported`). */
 	head: number;
-	/** Host: an image part of a user item or of a call's result, which it lands and this reader
-	 * does not send yet. */
-	imagePart: number;
 }
 
 /** A fresh count, every reason at zero. */
 export function noneSkipped(): PiSkipped {
 	return {
 		customKind: 0, displayOnly: 0, emptyItem: 0, unmatchedResult: 0, reasoning: 0, call: 0,
-		foreignImage: 0, contextEdits: 0, head: 0, imagePart: 0,
+		foreignImage: 0, contextEdits: 0, head: 0,
 	};
 }
 

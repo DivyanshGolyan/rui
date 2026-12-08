@@ -191,7 +191,7 @@ const CASES: readonly ConformanceCase[] = [
 	{ id: "CFM-2", title: "a reset note and a compaction note are counted, and cost the rest of the history nothing", script: NOTES },
 	{
 		id: "CFM-3",
-		title: "an image in a user turn and in a tool result is counted, and its text still lands",
+		title: "an image in a user turn and in a tool result lands beside its text, and the model is shown it",
 		script: [
 			{ kind: "ask", text: "what is on this screen?", image: true },
 			{ kind: "answer", text: "Opening it.", calls: [{ id: "i1", name: "screenshot", result: { text: "a login form", image: true } }] },
@@ -285,7 +285,7 @@ function checkCounts(script: Script, history: SourceHistory, imported: SpokeImpo
 		assert.ok(count > 0, `${reason} is reported with a count of ${count}: a run reports the reasons that fired`);
 	}
 	assert.equal(total(imported.dropped), droppedOf(script), `records left behind, by reason: ${JSON.stringify(imported.dropped)}`);
-	assert.equal(total(imported.trimmed), imagesOf(script), `parts left behind, by reason: ${JSON.stringify(imported.trimmed)}`);
+	assert.equal(total(imported.trimmed), 0, `parts left behind, by reason: ${JSON.stringify(imported.trimmed)}`);
 	// One record the hub can say is one item, so both sides of the census are in records.
 	assert.equal(history.records, imported.landed + history.merged + total(imported.dropped),
 		`${history.records} records read, ${imported.landed} landed, ${history.merged} merged into another record's item, ${total(imported.dropped)} left behind`);
@@ -306,16 +306,6 @@ function droppedOf(script: Script): number {
 	return script.filter((event) => event.kind === "note" || event.kind === "custom").length;
 }
 
-/** Image parts in the script, every one of which the Host has no door for, so a run counts it. */
-function imagesOf(script: Script): number {
-	let images = 0;
-	for (const event of script) {
-		if (event.kind === "ask" && event.image === true) images += 1;
-		if (event.kind === "answer") for (const call of event.calls ?? []) if (call.result?.image === true) images += 1;
-	}
-	return images;
-}
-
 /** Reasoning another provider wrote, which the Host drops from what it lands. */
 function foreignOf(script: Script): number {
 	return script.filter((event) => event.kind === "answer" && event.reasoning === "foreign").length;
@@ -328,6 +318,8 @@ function feedOf(script: Script): Row[] {
 	const rows: Row[] = [];
 	for (const event of script) {
 		if (event.kind === "ask") rows.push(["user", event.text]);
+		// An image lands as the Message's own part, after its text.
+		if (event.kind === "ask" && event.image === true) rows.push(["image", "image/png"]);
 		if (event.kind !== "answer") continue;
 		if (event.text !== undefined) rows.push(["assistant", event.text]);
 		for (const call of event.calls ?? []) rows.push(["call", call.name]);
@@ -350,14 +342,17 @@ function contextOf(script: Script): Row[] {
 }
 
 function contextRowsOf(event: SourceEvent): Row[] {
-	if (event.kind === "ask") return [["user", event.text]];
+	if (event.kind === "ask") return event.image === true ? [["user", event.text], ["image", ""]] : [["user", event.text]];
 	if (event.kind !== "answer") return [];
 	const rows: Row[] = [];
 	// The Host replays the Session's own dialect and model, and drops every other provider's.
 	if (event.reasoning === "own") rows.push(["reasoning", ""]);
 	if (event.text !== undefined) rows.push(["assistant", event.text]);
 	for (const call of event.calls ?? []) rows.push(["call", call.id]);
-	for (const call of event.calls ?? []) rows.push(["result", resultOf(call)]);
+	for (const call of event.calls ?? []) {
+		rows.push(["result", resultOf(call)]);
+		if (call.result?.image === true) rows.push(["image", ""]);
+	}
 	return rows;
 }
 
@@ -418,15 +413,25 @@ function rowsOfContext(request: ScriptedRequest, lost: ReadonlySet<string>): Row
 		const text = (item.content ?? []).map((part) => part.text ?? "").join("");
 		if (item.type === "reasoning") rows.push(["reasoning", ""]);
 		else if (item.type === "function_call") rows.push(["call", item.call_id ?? ""]);
-		else if (item.type === "function_call_output") rows.push(["result", `${item.call_id ?? ""}: ${outputOf(item, lost)}`]);
-		else if (item.role === "user") rows.push(["user", text]);
+		else if (item.type === "function_call_output") {
+			rows.push(["result", `${item.call_id ?? ""}: ${outputOf(item, lost)}`]);
+			if (typeof item.output !== "string") rows.push(...imagesIn(item.output ?? []));
+		} else if (item.role === "user") rows.push(["user", text], ...imagesIn(item.content ?? []));
 		else if (item.role === "assistant") rows.push(["assistant", text]);
 	}
 	return rows;
 }
 
+/** One row per image the model was shown among `parts`. */
+function imagesIn(parts: readonly ContextPart[]): Row[] {
+	return parts.filter((part) => part.type?.includes("image") === true).map((): Row => ["image", ""]);
+}
+
 function outputOf(item: ContextItem, lost: ReadonlySet<string>): string {
-	const output = item.output ?? "";
+	// A result with an image reaches the model as a part list; its text is what the model reads.
+	const output = typeof item.output === "string" || item.output === undefined
+		? item.output ?? ""
+		: item.output.map((part) => part.text ?? "").join("");
 	if (!lost.has(item.call_id ?? "")) return output;
 	return output.length === 0 ? "<no text at all>" : LOST_TEXT;
 }
@@ -436,8 +441,14 @@ interface ContextItem {
 	readonly type?: string;
 	readonly role?: string;
 	readonly call_id?: string;
-	readonly output?: string;
-	readonly content?: readonly { readonly text?: string }[];
+	readonly output?: string | readonly ContextPart[];
+	readonly content?: readonly ContextPart[];
+}
+
+/** One part of a context item's content or of a result's output. */
+interface ContextPart {
+	readonly type?: string;
+	readonly text?: string;
 }
 
 /** The rows the Session reads back: what a reader of the imported Session sees, in order. */
@@ -445,7 +456,10 @@ async function rowsOfFeed(host: ConformanceHost, session: string, t: TestContext
 	const opened = host.rui.getSession(session);
 	const rows: Row[] = [];
 	for await (const entry of opened.listActivity({ kinds: ["user", "assistant", "call", "tool_result"], signal: t.signal })) {
-		if (entry.kind === "user" || entry.kind === "assistant") rows.push([entry.kind, entry.text ?? await opened.readContent(entry)]);
+		if (entry.kind === "user" && entry.parts !== undefined) {
+			rows.push(["user", entry.parts.map((part) => part.type === "text" ? part.text ?? "" : "").join("")]);
+			for (const part of entry.parts) if (part.type === "image") rows.push(["image", part.mime]);
+		} else if (entry.kind === "user" || entry.kind === "assistant") rows.push([entry.kind, entry.text ?? await opened.readContent(entry)]);
 		else if (entry.kind === "call") rows.push(["call", entry.tool ?? ""]);
 		else if (entry.kind === "tool_result") rows.push(["tool_result", entry.presentation.code]);
 	}
