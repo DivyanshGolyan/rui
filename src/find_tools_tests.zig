@@ -36,7 +36,7 @@ fn configure(storage: *Store, key: []const u8, names: []const []const u8, initia
 }
 
 fn count(storage: *Store, session: []const u8, comptime table: []const u8) !u64 {
-    return testing.queryU64(storage, "SELECT count(*) FROM " ++ table ++ " WHERE session_ref=?1", .{session});
+    return testing.queryU64(storage, (if (comptime std.mem.eql(u8, table, "session_change")) testing.session_changes else "") ++ "SELECT count(*) FROM " ++ table ++ " WHERE session_ref=?1", .{session});
 }
 
 fn loaded(storage: *Store, session: []const u8, name: []const u8) !bool {
@@ -92,7 +92,7 @@ test "find_tools loads saved name and description matches once in one revision a
             try std.testing.expect(!try loaded(&storage, session.slice(), "message_agent"));
             try std.testing.expectEqual(revisions + 1, try count(&storage, session.slice(), "session_revision"));
             try std.testing.expectEqual(changes + 1, try count(&storage, session.slice(), "session_change"));
-            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND revision=2 AND field='loaded_tools'", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND revision=2 AND field='loaded_tools'", .{session.slice()}));
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(DISTINCT loaded_tool_set_id) FROM session WHERE session_ref=?1 OR session_ref=?2", .{ session.slice(), donor.slice() }));
             const names = try result(&storage, session, alloc);
             try std.testing.expect(std.mem.indexOf(u8, names, "bash") != null and std.mem.indexOf(u8, names, "read_transcript") != null);

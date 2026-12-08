@@ -168,7 +168,7 @@ test "an exhausted Attempt still retains its effort refusal for the next Operati
     const observed = try storage.inspectSessionForTesting(session.slice());
     try std.testing.expectEqual(revision, observed.revision);
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), observed.reasoning_effort);
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change c JOIN session_change_report g ON g.session_ref=c.session_ref AND g.position=c.position AND g.ordinal=c.ordinal WHERE c.session_ref=?1 AND c.revision=?2 AND c.field='reasoning_effort_refused' AND c.provider_text='' AND g.report_code='unsupported_value' AND g.report_message='high' AND g.report_message_cut=0", .{ session.slice(), revision }));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision c JOIN session_change_report g ON g.session_ref=c.session_ref AND g.position=c.refused_position AND g.ordinal=0 WHERE c.session_ref=?1 AND c.revision=?2 AND c.refused_operation_id IS NOT NULL AND g.report_code='unsupported_value' AND g.report_message='high' AND g.report_message_cut=0", .{ session.slice(), revision }));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND resolution_code='retry_exhausted' AND latency_ms=37 AND first_event_ms=7", .{binding.operation_id}));
     try submitTestMessage(&storage, &tmp, "exhausted-effort-next-input", "exhausted-effort-next", session.slice(), "next Operation");
     const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

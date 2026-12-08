@@ -142,7 +142,7 @@ test "a Session refuses Messages while its import runs and takes them once it is
 /// Marks `session` as importing the way an unfinished Append leaves it: Begin refuses a
 /// Session that already holds input, so the test writes the record itself.
 fn markImporting(storage: *Store, import_id: u64, session: []const u8) !void {
-    try store_testing.exec(storage, "INSERT INTO history_import(import_id,session_ref,source_system,source_version,source_id,transcript_version,next_ordinal,lost_calls,dropped_reasoning,begun_at) VALUES(?1,?2,'pi-durable','1.6.0',?2,1,0,0,0,1)", .{ import_id, session });
+    try store_testing.exec(storage, "UPDATE session SET import_id=?1,import_source_system='pi-durable',import_source_version='1.6.0',import_source_id=?2,import_transcript_version=1,import_next_ordinal=0,import_lost_calls=0,import_dropped_reasoning=0,import_begun_at=1 WHERE session_ref=?2", .{ import_id, session });
 }
 
 fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
@@ -163,7 +163,7 @@ fn noModelCallStartsWhileImporting(case: *store_testing.Case) !void {
     // A Turn whose calls all ended waits too, though it would otherwise continue.
     const calls = [_]fixtures.TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
     try fixtures.settleCallsForTesting(&storage, &tmp, first, "import-continuation-output", &calls);
-    try store_testing.exec(&storage, "UPDATE history_import SET sealed_at=NULL WHERE import_id=1", .{});
+    try store_testing.exec(&storage, "UPDATE session SET import_sealed_at=NULL WHERE import_id=1", .{});
     try std.testing.expectEqual(null, try storage.admitModelAttempt(.tool_continuation, .{}));
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
     try std.testing.expectEqual(first.turn_id, (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding.turn_id);
@@ -322,7 +322,7 @@ test "an imported assistant item opens one Operation over the queued input, only
 fn settleImportedForTesting(storage: *Store, opened: store_core.AttemptBinding, resolution: []const u8, continues: bool, import_id: u64, landed: u64) !void {
     try store_testing.exec(storage, "UPDATE model_operation SET resolution_code=?2,retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1 WHERE operation_id=?1", .{ opened.operation_id, resolution });
     try store_testing.exec(storage, "UPDATE turn SET continuation_operation_id=CASE WHEN ?2=1 THEN operation_id ELSE NULL END WHERE turn_id=?1", .{ opened.turn_id, @as(u64, @intFromBool(continues)) });
-    try store_testing.exec(storage, "UPDATE history_import SET next_ordinal=?2 WHERE import_id=?1", .{ import_id, landed });
+    try store_testing.exec(storage, "UPDATE session SET import_next_ordinal=?2 WHERE import_id=?1", .{ import_id, landed });
 }
 
 fn latestAdmission(storage: *Store, session: []const u8) !u64 {
@@ -402,7 +402,7 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     const tools = try importedSet(&storage);
     var key: [history_import.Step.max_key_bytes]u8 = undefined;
 
-    // An answer completes its Turn, which names the import, and counts the item.
+    // An answer completes its Turn, marked imported, and counts the item.
     const answered = try configure(&storage, "import-settle-answer");
     const quiet = try begun(try storage.beginHistoryImport(answered.slice(), .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/answer" }, 1, .{}));
     const asked: history_import.Step = .{ .import_id = quiet.import_id, .ordinal = 0 };
@@ -412,12 +412,12 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     const answer = (try storage.openImportedOperation(answered.slice(), .{ .import_id = quiet.import_id, .ordinal = 1 }, tools, .{})).opened;
     try store_testing.settleImportedAnswerForTesting(&storage, &tmp, answer, "import-settle-answer", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(answered.slice(), quiet.import_id, 1, 2));
     try std.testing.expect(try store_testing.turnEndedForTesting(&storage, answer.turn_id, "completed"));
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{quiet.import_id}));
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT dropped_reasoning FROM history_import WHERE import_id=?1", .{quiet.import_id}));
-    try std.testing.expectEqual(quiet.import_id, try store_testing.queryU64(&storage, "SELECT import_id FROM history_import_turn WHERE turn_id=?1", .{answer.turn_id}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{quiet.import_id}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_dropped_reasoning FROM session WHERE import_id=?1", .{quiet.import_id}));
+    try std.testing.expectEqual(quiet.import_id, try store_testing.queryU64(&storage, "SELECT s.import_id FROM turn t JOIN session s ON s.session_ref=t.session_ref WHERE t.turn_id=?1 AND t.imported=1", .{answer.turn_id}));
     // Settled once: the same item again finds no Operation in flight.
     try std.testing.expectError(error.StaleAttemptBinding, store_testing.settleImportedAnswerForTesting(&storage, &tmp, answer, "import-settle-again", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(answered.slice(), quiet.import_id, 1, 0)));
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{quiet.import_id}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{quiet.import_id}));
 
     // Calls to imported tools are recorded as authorized Actions that nothing runs or asks about.
     const session = try configure(&storage, "import-settle-calls");

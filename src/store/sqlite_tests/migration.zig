@@ -315,9 +315,7 @@ test "schema 66 migration freezes actual effort emission and prior admitted fall
             const source: u64 = if (choice == .retained) 2 else 3;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=101 AND previous_reasoning_effort='high' AND effort_source_revision=?1 AND effort_update=?2 AND resolution_code IS NULL", .{ source, @intFromBool(emitted) }));
             if (choice == .legacy_new_choice) {
-                if (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE field='reasoning_effort_refused'", .{}) == 0) {
-                    try store_testing.exec(&storage, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES('d8mv7p',30,0,2,'reasoning_effort_refused',1793781802,'refused',99)", .{});
-                }
+                try store_testing.exec(&storage, "UPDATE session_revision SET refused_operation_id=99,refused_position=30,refused_at=1793781802 WHERE session_ref='d8mv7p' AND revision=2 AND refused_operation_id IS NULL", .{});
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session s WHERE session_ref='d8mv7p' AND " ++ configuration_domain.reasoningEffortOverrideSql("s") ++ "='xhigh'", .{}));
                 try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT effort_source_revision FROM session_revision WHERE session_ref='d8mv7p' AND revision=3", .{}));
             }
@@ -326,7 +324,7 @@ test "schema 66 migration freezes actual effort emission and prior admitted fall
     };
 }
 
-test "the previous Store format preserves change rows and keeps bounding the retained effort refusal line after migration" {
+test "the previous Store format keeps its change rows as its revision's changed fields and reads a later effort refusal beside them" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -366,12 +364,9 @@ test "the previous Store format preserves change rows and keeps bounding the ret
         defer _ = c.sqlite3_close(raw);
         try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM sqlite_schema WHERE name='store_meta'", .{}));
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p' AND position=6 AND ordinal=0 AND revision=2 AND field='reasoning_effort' AND changed_at=1793781800 AND provider_text IS NULL", .{}));
-        const insert = try sqlite.prepare(raw, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES('d8mv7p',8,0,2,'reasoning_effort_refused',1793781801,?1,99)");
-        defer _ = c.sqlite3_finalize(insert);
-        try sqlite.bindText(insert, 1, "unsupported_value: high is not supported");
-        try sqlite.expectDone(insert);
-        try std.testing.expectEqual(@as(u64, 2), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p'", .{}));
+        const effort_bit = @as(u64, 1) << @backingInt(@import("../../session_settings.zig").SessionField.reasoning_effort);
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_revision WHERE session_ref='d8mv7p' AND revision=2 AND changed_fields=?1 AND change_position=6 AND changed_at=1793781800 AND refused_operation_id IS NULL", .{effort_bit}));
+        try sqlite.exec(raw, "UPDATE session_revision SET refused_operation_id=99,refused_position=8,refused_at=1793781801 WHERE session_ref='d8mv7p' AND revision=2");
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
     }
     try opening.open(&storage, std.testing.io, path, root);

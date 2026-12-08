@@ -1,7 +1,7 @@
 const replay_wire = @import("replay_wire.zig");
 
 pub fn refusedSql(comptime operation: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session_change refusal WHERE refusal.session_ref=" ++ operation ++ ".session_ref AND refusal.revision=" ++ operation ++ ".effort_source_revision AND refusal.field='reasoning_effort_refused' AND refusal.refused_operation_id=" ++ operation ++ ".operation_id)";
+    return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ operation ++ ".session_ref AND refusal.revision=" ++ operation ++ ".effort_source_revision AND refusal.refused_operation_id=" ++ operation ++ ".operation_id)";
 }
 
 pub fn effectiveSql(comptime operation: []const u8) []const u8 {
@@ -13,7 +13,7 @@ pub fn emittedSql(comptime operation: []const u8) []const u8 {
 }
 
 pub fn refusalEligibleSql(comptime operation: []const u8) []const u8 {
-    return "(" ++ emittedSql(operation) ++ ") AND " ++ operation ++ ".effort_source_revision>1 AND NOT @same(" ++ operation ++ ".reasoning_effort," ++ operation ++ ".previous_reasoning_effort) AND NOT EXISTS(SELECT 1 FROM session_change source_refusal WHERE source_refusal.session_ref=" ++ operation ++ ".session_ref AND source_refusal.revision=" ++ operation ++ ".effort_source_revision AND source_refusal.field='reasoning_effort_refused')";
+    return "(" ++ emittedSql(operation) ++ ") AND " ++ operation ++ ".effort_source_revision>1 AND NOT @same(" ++ operation ++ ".reasoning_effort," ++ operation ++ ".previous_reasoning_effort) AND NOT EXISTS(SELECT 1 FROM session_revision source_refusal WHERE source_refusal.session_ref=" ++ operation ++ ".session_ref AND source_refusal.revision=" ++ operation ++ ".effort_source_revision AND source_refusal.refused_operation_id IS NOT NULL)";
 }
 
 fn priorSql(comptime projection: []const u8, comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
@@ -25,7 +25,7 @@ pub fn previousSql(comptime session: []const u8, comptime boundary: []const u8, 
 }
 
 pub fn sourceOverrideSql(comptime session: []const u8, comptime source: []const u8) []const u8 {
-    return "(SELECT CASE WHEN refusal.refused_operation_id IS NOT NULL THEN refused.previous_effort_override ELSE choice.reasoning_effort END FROM session_revision choice LEFT JOIN session_change refusal ON refusal.session_ref=choice.session_ref AND refusal.revision=choice.revision AND refusal.field='reasoning_effort_refused' LEFT JOIN model_operation refused ON refused.operation_id=refusal.refused_operation_id AND refused.session_ref=choice.session_ref WHERE choice.session_ref=" ++ session ++ " AND choice.revision=" ++ source ++ ")";
+    return "(SELECT CASE WHEN choice.refused_operation_id IS NOT NULL THEN refused.previous_effort_override ELSE choice.reasoning_effort END FROM session_revision choice LEFT JOIN model_operation refused ON refused.operation_id=choice.refused_operation_id AND refused.session_ref=choice.session_ref WHERE choice.session_ref=" ++ session ++ " AND choice.revision=" ++ source ++ ")";
 }
 
 pub fn previousOverrideSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {

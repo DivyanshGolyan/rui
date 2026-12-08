@@ -1,8 +1,8 @@
 //! History import (#2081): a Session filled from a conversation Rui did not run.
 //! The Session is made the ordinary way (configure); `Begin` binds it, while it has had no
-//! input, to one foreign conversation, and `Seal` ends the import. The record is keyed by
-//! its source, so a crashed or repeated import finds the same Session and goes on from
-//! `next_ordinal`, the count of `transcript/1` items already landed.
+//! input, to one foreign conversation, and `Seal` ends the import. The Session's import columns
+//! are keyed by the source, so a crashed or repeated import finds the same Session and goes on
+//! from `import_next_ordinal`, the count of `transcript/1` items already landed.
 
 const std = @import("std");
 const rsql = @import("../rsql.zig");
@@ -14,7 +14,7 @@ const limits = @import("../../history_import_limits.zig");
 /// sealed. Such a Session takes no new input, and no model call starts in it: the import is
 /// still writing its history.
 pub fn importingSql(comptime session_ref: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM history_import i WHERE i.session_ref=" ++ session_ref ++ " AND i.sealed_at IS NULL)";
+    return "EXISTS(SELECT 1 FROM session i WHERE i.session_ref=" ++ session_ref ++ " AND i.import_id IS NOT NULL AND i.import_sealed_at IS NULL)";
 }
 
 /// One `transcript/1` item landing as ordinary input of the import's Session. Its command key
@@ -51,28 +51,28 @@ pub const Step = struct {
         a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + 1, .dropped_reasoning = dropped_reasoning });
     }
 
-    /// Name this import as the writer of `turn_id`, a Turn its item opened.
-    pub fn queueTurn(step: Step, a: anytype, turn_id: u64) void {
-        a.write(insert_turn, .{ .turn_id = turn_id, .import_id = step.import_id });
+    /// Mark `turn_id`, a Turn this import's item opened in `session`, as imported.
+    pub fn queueTurn(_: Step, a: anytype, session: rsql.SessionHead, turn_id: u64) void {
+        a.write(mark_turn, .{ .turn_id = turn_id, .session = session });
     }
 };
 
 const next_item = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM history_import WHERE session_ref=?1 AND import_id=?2 AND next_ordinal=?3 AND sealed_at IS NULL) AS fits",
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND import_id=?2 AND import_next_ordinal=?3 AND import_sealed_at IS NULL) AS fits",
     .Args = struct { session: []const u8, import_id: u64, ordinal: u64 },
     .Row = struct { fits: bool },
     .cardinality = .one,
 });
 
 const advance = rsql.Write(.{
-    .sql = "UPDATE history_import SET next_ordinal=?4,dropped_reasoning=dropped_reasoning+?5 WHERE import_id=?1 AND session_ref=@session(?2) AND next_ordinal=?3 AND sealed_at IS NULL",
+    .sql = "UPDATE session SET import_next_ordinal=?4,import_dropped_reasoning=import_dropped_reasoning+?5 WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
     .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, next: u64, dropped_reasoning: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-const insert_turn = rsql.Write(.{
-    .sql = "INSERT INTO history_import_turn(turn_id,import_id) VALUES(?1,?2)",
-    .Args = struct { turn_id: u64, import_id: u64 },
+const mark_turn = rsql.Write(.{
+    .sql = "UPDATE turn SET imported=1 WHERE turn_id=?1 AND session_ref=@session(?2) AND imported IS NULL",
+    .Args = struct { turn_id: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -132,7 +132,7 @@ pub const BeginAnswer = union(enum) {
 const session_facts = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position," ++
         "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)) AS has_input," ++
-        "(SELECT COALESCE(MAX(import_id),0)+1 FROM history_import) AS next_import_id " ++
+        "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
         "FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, has_input: bool, next_import_id: rsql.Positive },
@@ -140,15 +140,15 @@ const session_facts = rsql.Read(.{
 });
 
 const by_source = rsql.Read(.{
-    .sql = "SELECT import_id,session_ref=?3 AS same_session,source_version=?4 AND transcript_version=?5 AS same_format,next_ordinal,sealed_at IS NOT NULL AS sealed " ++
-        "FROM history_import WHERE source_system=?1 AND source_id=?2",
+    .sql = "SELECT import_id,session_ref=?3 AS same_session,import_source_version=?4 AND import_transcript_version=?5 AS same_format,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
+        "FROM session WHERE import_source_system=?1 AND import_source_id=?2",
     .Args = struct { system: []const u8, id: []const u8, session: []const u8, version: []const u8, transcript_version: u32 },
     .Row = Bound,
     .cardinality = .optional,
 });
 
 const by_session = rsql.Read(.{
-    .sql = "SELECT import_id,1 AS same_session,1 AS same_format,next_ordinal,sealed_at IS NOT NULL AS sealed FROM history_import WHERE session_ref=?1",
+    .sql = "SELECT import_id,1 AS same_session,1 AS same_format,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed FROM session WHERE session_ref=?1 AND import_id IS NOT NULL",
     .Args = struct { session: []const u8 },
     .Row = Bound,
     .cardinality = .optional,
@@ -167,8 +167,8 @@ const Bound = struct {
 };
 
 const insert = rsql.Write(.{
-    .sql = "INSERT INTO history_import(import_id,session_ref,source_system,source_version,source_id,transcript_version,next_ordinal,lost_calls,dropped_reasoning,begun_at,sealed_at) " ++
-        "VALUES(?1,@session(?2),?3,?4,?5,?6,0,0,0,@now,NULL)",
+    .sql = "UPDATE session SET import_id=?1,import_source_system=?3,import_source_version=?4,import_source_id=?5,import_transcript_version=?6," ++
+        "import_next_ordinal=0,import_lost_calls=0,import_dropped_reasoning=0,import_begun_at=@now WHERE session_ref=@session(?2) AND import_id IS NULL",
     .Args = struct { import_id: u64, session: rsql.SessionHead, system: []const u8, version: []const u8, id: []const u8, transcript_version: u32 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -225,15 +225,15 @@ pub const SealAnswer = union(enum) {
 };
 
 const seal_facts = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,i.next_ordinal,i.sealed_at IS NOT NULL AS sealed " ++
-        "FROM history_import i JOIN session s ON s.session_ref=i.session_ref WHERE i.import_id=?1",
+    .sql = "SELECT session_ref,workspace_key,next_position,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
+        "FROM session WHERE import_id=?1",
     .Args = struct { import_id: u64 },
     .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool },
     .cardinality = .optional,
 });
 
 const seal = rsql.Write(.{
-    .sql = "UPDATE history_import SET sealed_at=@now WHERE import_id=?1 AND session_ref=@session(?2) AND sealed_at IS NULL",
+    .sql = "UPDATE session SET import_sealed_at=@now WHERE import_id=?1 AND session_ref=@session(?2) AND import_sealed_at IS NULL",
     .Args = struct { import_id: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

@@ -219,6 +219,14 @@ fn activityDeliveredEntries(comptime range: fn (comptime []const u8, comptime []
         "WHERE e.session_ref=?1 AND e.entry_kind=5 AND " ++ kindOn(kinds, 18) ++ " AND " ++ range("e.session_position", "0") ++ order;
 }
 
+/// Settings changes and effort refusals, apart from `changes` because SQLite caps a compound SELECT at four terms.
+fn activitySettingChanges(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
+    const on = kindOn(kinds, 13);
+    return "SELECT r.change_position AS position," ++ change_ordinal ++ " AS ordinal,13 AS kind,r.revision AS id FROM session_revision r @index(session_revision_change) " ++
+        "JOIN revision_fields f ON (r.changed_fields/f.weight)%2=1 WHERE r.session_ref=?1 AND r.change_position IS NOT NULL AND " ++ on ++ " AND " ++ range("r.change_position", change_ordinal) ++
+        " UNION ALL SELECT refused_position,0,13,revision FROM session_revision @index(session_revision_refusal) WHERE session_ref=?1 AND refused_position IS NOT NULL AND " ++ on ++ " AND " ++ range("refused_position", "0") ++ order;
+}
+
 fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) [4][]const u8 {
     const on = struct {
         fn of(comptime kind: u5) []const u8 {
@@ -245,7 +253,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             "JOIN model_output_item summary ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
             "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWrittenSql("o") ++
             " AND " ++ on(14) ++ " AND " ++ range("summary.session_position", "0") ++ order,
-        "SELECT position,ordinal,13 AS kind,revision AS id FROM session_change WHERE session_ref=?1 AND " ++ on(13) ++ " AND " ++ range("position", "ordinal") ++
+        "SELECT position,ordinal,kind,id FROM setting_changes" ++
             " UNION ALL SELECT session_position,0,14,operation_id FROM model_output_item @index(model_output_compaction_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT position,0,CASE kind WHEN 1 THEN 12 ELSE 6 END,source_id FROM session_forward @index(session_forward_feed) " ++
@@ -254,6 +262,9 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             "WHERE session_ref=?1 AND resolution_code IS NOT NULL AND " ++ on(15) ++ " AND " ++ range("admission_position", "0") ++ order,
     };
 }
+
+/// A changed setting's ordinal at its change: how many lower tags the revision changed too.
+const change_ordinal = "(SELECT count(*) FROM revision_fields lower WHERE lower.bit<f.bit AND (r.changed_fields/lower.weight)%2=1)";
 
 const all_activity_kinds = std.fmt.comptimePrint("{d}", .{(@as(u64, 1) << 20) - 2});
 
@@ -294,10 +305,10 @@ fn anyActivityPosition(comptime position: []const u8, comptime ordinal: []const 
 const activity_item = blk: {
     const sources = activitySources(anyActivityPosition, all_activity_kinds, "");
     break :blk rsql.Read(.{
-        .sql = std.fmt.comptimePrint("WITH tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}), " ++
+        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}), " ++
             "activity AS (SELECT position,ordinal,kind,id FROM entries UNION ALL SELECT position,ordinal,kind,id FROM completions UNION ALL SELECT position,ordinal,kind,id FROM others " ++
             "UNION ALL SELECT position,ordinal,kind,id FROM changes) " ++
-            "SELECT kind,id FROM activity WHERE position=?3 AND ordinal=?4 AND position<=?2", .{ activityToolSources(anyActivityPosition, all_activity_kinds, ""), activityVisibleInputs(anyActivityPosition, all_activity_kinds, false, input_kinds), activityValueInputs(anyActivityPosition, all_activity_kinds, ""), activityVisibleInputs(anyActivityPosition, all_activity_kinds, true, input_kinds), activityDeliveredEntries(anyActivityPosition, all_activity_kinds, ""), sources[0], sources[1], sources[2], sources[3] }),
+            "SELECT kind,id FROM activity WHERE position=?3 AND ordinal=?4 AND position<=?2", .{ session_settings.revision_fields_cte, activitySettingChanges(anyActivityPosition, all_activity_kinds, ""), activityToolSources(anyActivityPosition, all_activity_kinds, ""), activityVisibleInputs(anyActivityPosition, all_activity_kinds, false, input_kinds), activityValueInputs(anyActivityPosition, all_activity_kinds, ""), activityVisibleInputs(anyActivityPosition, all_activity_kinds, true, input_kinds), activityDeliveredEntries(anyActivityPosition, all_activity_kinds, ""), sources[0], sources[1], sources[2], sources[3] }),
         .Args = struct { session: []const u8, end: u64, position: u64, ordinal: u64 },
         .Row = struct { kind: u8, id: ?rsql.Positive },
         .cardinality = .optional,
@@ -317,8 +328,8 @@ fn ActivityPage(comptime forward: bool) type {
     const order = if (forward) " ORDER BY 1,2 LIMIT 17" else " ORDER BY 1 DESC,2 DESC LIMIT 17";
     const sources = activitySources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order);
     return rsql.Read(.{
-        .sql = std.fmt.comptimePrint("WITH tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}) SELECT position,ordinal FROM entries " ++
-            "UNION ALL SELECT position,ordinal FROM completions UNION ALL SELECT position,ordinal FROM others UNION ALL SELECT position,ordinal FROM changes{s}", .{ activityToolSources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", false, input_kinds), activityValueInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", true, input_kinds), activityDeliveredEntries(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), sources[0], sources[1], sources[2], sources[3], order }),
+        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}) SELECT position,ordinal FROM entries " ++
+            "UNION ALL SELECT position,ordinal FROM completions UNION ALL SELECT position,ordinal FROM others UNION ALL SELECT position,ordinal FROM changes{s}", .{ session_settings.revision_fields_cte, activitySettingChanges(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityToolSources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", false, input_kinds), activityValueInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", true, input_kinds), activityDeliveredEntries(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), sources[0], sources[1], sources[2], sources[3], order }),
         .Args = if (forward) struct { session: []const u8, end: u64, position: u64, ordinal: u64, kinds: u64 } else struct { session: []const u8, position: u64, ordinal: u64, kinds: u64 },
         .Row = ActivityPageRow,
         .cardinality = .each,
@@ -1347,12 +1358,35 @@ const approval_request = rsql.Read(.{
     .cardinality = .optional,
 });
 
+/// The revision whose settings change or effort refusal sits at a position: a refusal reads with no changed fields.
 const session_change = rsql.Read(.{
-    .sql = "SELECT c.revision,c.field,c.changed_at,g.report_code,g.report_message,coalesce(g.report_code_cut,0) AS report_code_cut,coalesce(g.report_message_cut,0) AS report_message_cut,CASE WHEN c.field='provider' THEN r.provider END AS provider FROM session_change c JOIN session_revision r ON r.session_ref=c.session_ref AND r.revision=c.revision LEFT JOIN session_change_report g ON g.session_ref=c.session_ref AND g.position=c.position AND g.ordinal=c.ordinal WHERE c.session_ref=?1 AND c.position=?2 AND c.ordinal=?3",
+    .sql = "SELECT r.revision,CASE WHEN r.change_position=?2 THEN r.changed_fields END AS changed_fields,CASE WHEN r.change_position=?2 THEN r.changed_at ELSE r.refused_at END AS changed_at," ++
+        "g.report_code,g.report_message,coalesce(g.report_code_cut,0) AS report_code_cut,coalesce(g.report_message_cut,0) AS report_message_cut,r.provider " ++
+        "FROM session_revision r LEFT JOIN session_change_report g ON g.session_ref=r.session_ref AND g.position=?2 AND g.ordinal=?3 " ++
+        "WHERE r.session_ref=?1 AND (r.change_position=?2 OR r.refused_position=?2 AND ?3=0)",
     .Args = struct { session: []const u8, position: u64, ordinal: u64 },
-    .Row = struct { revision: rsql.Positive, field: session_settings.SessionField, changed_at: rsql.Positive, report_code: ?Bounded(failure_report.max_part_bytes), report_message: ?Bounded(failure_report.max_stored_bytes), report_code_cut: bool, report_message_cut: bool, provider: *?connection.Name },
+    .Row = struct { revision: rsql.Positive, changed_fields: ?u64, changed_at: rsql.Positive, report_code: ?Bounded(failure_report.max_part_bytes), report_message: ?Bounded(failure_report.max_stored_bytes), report_code_cut: bool, report_message_cut: bool, provider: *?connection.Name },
     .cardinality = .optional,
 });
+
+/// The setting a change row names: the `ordinal`th set bit of its revision's changed fields, or the effort refusal.
+fn changedField(changed_fields: ?u64, ordinal: u64) error{CorruptStore}!session_settings.SessionField {
+    var fields = changed_fields orelse return .reasoning_effort_refused;
+    var rank: u64 = 0;
+    while (fields != 0) : (fields &= fields - 1) {
+        if (rank == ordinal) return std.enums.fromInt(session_settings.SessionField, @ctz(fields)) orelse error.CorruptStore;
+        rank += 1;
+    }
+    return error.CorruptStore;
+}
+
+test "a changed-fields mask names its settings lowest tag first, and no mask names the effort refusal" {
+    const mask = @as(u64, 1) << @backingInt(session_settings.SessionField.model) | @as(u64, 1) << @backingInt(session_settings.SessionField.label);
+    try std.testing.expectEqual(session_settings.SessionField.model, try changedField(mask, 0));
+    try std.testing.expectEqual(session_settings.SessionField.label, try changedField(mask, 1));
+    try std.testing.expectError(error.CorruptStore, changedField(mask, 2));
+    try std.testing.expectEqual(session_settings.SessionField.reasoning_effort_refused, try changedField(null, 0));
+}
 
 const compaction_row = rsql.Read(.{
     .sql = "SELECT coalesce(o.history_dropped,0) AS dropped,o.resolved_at," ++
@@ -1905,14 +1939,16 @@ pub const ItemRead = struct {
                 if (!change.found.get()) return error.CorruptStore;
                 const row = &change.row;
                 if (row.revision.get() != item.value.session_changed.revision) return error.CorruptStore;
-                item.value.session_changed.field = row.field;
+                const field = try changedField(row.changed_fields, read.ordinal);
+                item.value.session_changed.field = field;
+                if (field != .provider) item.value.session_changed.provider = null;
                 item.value.session_changed.report = failure_report.Report.restore(
                     if (row.report_code) |*part| part.slice() else null,
                     row.report_code_cut,
                     if (row.report_message) |*part| part.slice() else null,
                     row.report_message_cut,
                 ) catch return error.CorruptStore;
-                if (row.field != .reasoning_effort_refused and !item.value.session_changed.report.isEmpty()) return error.CorruptStore;
+                if (field != .reasoning_effort_refused and !item.value.session_changed.report.isEmpty()) return error.CorruptStore;
                 item.at = row.changed_at.get();
             },
             14 => {

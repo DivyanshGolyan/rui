@@ -2,9 +2,9 @@
 //! instructions, else the provider. A Host summary is a plain message, so it replays on any binding.
 const replay_wire = @import("replay_wire.zig");
 
-/// The compaction instructions content in effect at `revision`: the latest change at or before it, NULL when none or cleared.
+/// The compaction instructions content in effect at `revision`, NULL when none or cleared.
 pub fn instructionsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
-    return "(SELECT ci.content_id FROM session_compaction_instructions ci WHERE ci.session_ref=" ++ session ++ " AND ci.revision<=" ++ revision ++ " ORDER BY ci.revision DESC LIMIT 1)";
+    return "(SELECT ci.compaction_instructions_content_id FROM session_revision ci WHERE ci.session_ref=" ++ session ++ " AND ci.revision=" ++ revision ++ ")";
 }
 
 /// Whether the compaction Operation `base` was written by the Host: its settings revision had compaction instructions.

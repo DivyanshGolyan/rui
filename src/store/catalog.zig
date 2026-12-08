@@ -339,12 +339,30 @@ pub const tables = blk: {
                 .{ .name = "archive_seq", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 } },
                 .{ .name = "app_tool_set_id", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 } },
                 .{ .name = "app_lane", .type = .{ .text = null }, .nullable = true, .sqlite_added = true, .check = r.of("app_lane IS NULL OR @octets(app_lane)=6", .{}) },
+                // The pin command that set the Session's Overview rank, or NULL once unpinned or never pinned.
+                .{ .name = "pin_command_key", .type = .{ .text = null }, .nullable = true },
+                // Whether the compaction trigger was derived from the default rather than chosen; NULL for a Session
+                // configured before formats recorded it.
+                .{ .name = "compaction_default_derived", .type = .flag, .nullable = true },
+                // The foreign conversation this Session imports (#2081): all NULL for a Session no import bound.
+                .{ .name = "import_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "import_source_system", .type = .{ .text = .{ .min = 1, .max = history_import.max_system_bytes } }, .nullable = true },
+                .{ .name = "import_source_version", .type = .{ .text = .{ .min = 1, .max = history_import.max_version_bytes } }, .nullable = true },
+                .{ .name = "import_source_id", .type = .{ .text = .{ .min = 1, .max = history_import.max_source_id_bytes } }, .nullable = true },
+                .{ .name = "import_transcript_version", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "import_next_ordinal", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+                .{ .name = "import_lost_calls", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+                .{ .name = "import_dropped_reasoning", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+                .{ .name = "import_begun_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "import_sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
             },
             .primary_key = &.{"session_ref"},
-            .uniques = &.{&.{"created_seq"}},
+            .uniques = &.{ &.{"created_seq"}, &.{"import_id"}, &.{ "import_source_system", "import_source_id" } },
             .checks = &.{
                 r.of("workspace_key>0 AND workspace_key<=created_seq", .{}),
                 r.of("parent_ref IS NULL OR parent_ref<>session_ref", .{}),
+                r.of("(import_id IS NULL AND import_source_system IS NULL AND import_source_version IS NULL AND import_source_id IS NULL AND import_transcript_version IS NULL AND import_next_ordinal IS NULL AND import_lost_calls IS NULL AND import_dropped_reasoning IS NULL AND import_begun_at IS NULL AND import_sealed_at IS NULL) OR " ++
+                    "(import_id IS NOT NULL AND import_source_system IS NOT NULL AND import_source_version IS NOT NULL AND import_source_id IS NOT NULL AND import_transcript_version IS NOT NULL AND import_next_ordinal IS NOT NULL AND import_lost_calls IS NOT NULL AND import_dropped_reasoning IS NOT NULL AND import_begun_at IS NOT NULL)", .{}),
             },
             .foreign_keys = &.{
                 references("instructions_content_id", "content", content_reference),
@@ -356,6 +374,7 @@ pub const tables = blk: {
                 references("archive_seq", "command", &.{"command_seq"}),
                 references("app_tool_set_id", "tool_set", &.{"tool_set_id"}),
                 references("app_lane", "session", session_reference),
+                references("pin_command_key", "command", command_reference),
             },
         },
         .{
@@ -429,9 +448,25 @@ pub const tables = blk: {
                 label_column,
                 .{ .name = "effort_source_revision", .type = .int, .default = "1", .check = r.of("effort_source_revision>0 AND effort_source_revision<=revision", .{}) },
                 .{ .name = "app_tool_set_id", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 } },
+                // Host-written compaction instructions (#1650) and the app's metadata (#1654) as of this revision.
+                .{ .name = "compaction_instructions_content_id", .type = .int, .nullable = true },
+                .{ .name = "metadata_content_id", .type = .int, .nullable = true },
+                // The settings this revision changed, one bit per revision tag's ordinal, with the Activity position
+                // and time of the change; NULL for a revision that changed nothing a reader sees (#2369).
+                .{ .name = "changed_fields", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "change_position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "changed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                // The Operation whose provider refused this revision's effort, with that refusal's position and time.
+                .{ .name = "refused_operation_id", .type = .int, .nullable = true },
+                .{ .name = "refused_position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "refused_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
             },
             .primary_key = &.{ "session_ref", "revision" },
             .uniques = &.{&.{"command_key"}},
+            .checks = &.{
+                r.of("(changed_fields IS NULL)=(change_position IS NULL) AND (changed_fields IS NULL)=(changed_at IS NULL) AND (changed_fields IS NULL OR revision>1)", .{}),
+                r.of("(refused_operation_id IS NULL)=(refused_position IS NULL) AND (refused_operation_id IS NULL)=(refused_at IS NULL)", .{}),
+            },
             .foreign_keys = &.{
                 references("session_ref", "session", session_reference),
                 references("command_key", "command", command_reference),
@@ -441,31 +476,9 @@ pub const tables = blk: {
                 references("app_tool_set_id", "tool_set", &.{"tool_set_id"}),
                 .{ .columns = &.{ "session_ref", "effort_source_revision" }, .references = "session_revision", .referenced = &.{ "session_ref", "revision" } },
                 references("output_schema_content_id", "content", content_reference),
-            },
-            .without_rowid = true,
-        },
-        .{
-            .name = "session_change",
-            .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = null } },
-                .{ .name = "position", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "ordinal", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "revision", .type = .int, .check = r.of("revision>1", .{}) },
-                .{ .name = "field", .type = .{ .tag = session_settings.revision_fields } },
-                .{ .name = "changed_at", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "provider_text", .type = .{ .text = .{ .min = 0, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true },
-                .{ .name = "refused_operation_id", .type = .int, .nullable = true },
-            },
-            .primary_key = &.{ "session_ref", "position", "ordinal" },
-            .uniques = &.{&.{ "session_ref", "revision", "field" }},
-            .foreign_keys = &.{
-                references("session_ref", "session", session_reference),
-                .{ .columns = &.{ "session_ref", "revision" }, .references = "session_revision", .referenced = &.{ "session_ref", "revision" } },
+                references("compaction_instructions_content_id", "content", content_reference),
+                references("metadata_content_id", "content", content_reference),
                 .{ .columns = &.{ "refused_operation_id", "session_ref", "revision" }, .references = "model_operation", .referenced = &.{ "operation_id", "session_ref", "effort_source_revision" } },
-            },
-            .checks = &.{
-                r.of("(field='reasoning_effort_refused')=(provider_text IS NOT NULL)", .{}),
-                r.of("(field='reasoning_effort_refused')=(refused_operation_id IS NOT NULL)", .{}),
             },
             .without_rowid = true,
         },
@@ -552,6 +565,8 @@ pub const tables = blk: {
                 .{ .name = "outcome_report_message", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true, .sqlite_added = true },
                 .{ .name = "outcome_report_code_cut", .type = .flag, .default = "0", .sqlite_added = true },
                 .{ .name = "outcome_report_message_cut", .type = .flag, .default = "0", .sqlite_added = true },
+                // Set on a Turn a history import's item opened (#2081); NULL on every other Turn.
+                .{ .name = "imported", .type = .flag, .nullable = true },
             },
             .primary_key = &.{"turn_id"},
             .foreign_keys = &.{
@@ -578,54 +593,6 @@ pub const tables = blk: {
             .without_rowid = true,
         },
         .{
-            .name = "history_import",
-            .columns = &.{
-                .{ .name = "import_id", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "session_ref", .type = .{ .text = null } },
-                .{ .name = "source_system", .type = .{ .text = .{ .min = 1, .max = history_import.max_system_bytes } } },
-                .{ .name = "source_version", .type = .{ .text = .{ .min = 1, .max = history_import.max_version_bytes } } },
-                .{ .name = "source_id", .type = .{ .text = .{ .min = 1, .max = history_import.max_source_id_bytes } } },
-                .{ .name = "transcript_version", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "next_ordinal", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "lost_calls", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "dropped_reasoning", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "begun_at", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
-            },
-            .primary_key = &.{"import_id"},
-            .uniques = &.{ &.{"session_ref"}, &.{ "source_system", "source_id" } },
-            .foreign_keys = &.{references("session_ref", "session", session_reference)},
-        },
-        // Each Turn an import wrote names its import; every other Turn has no row.
-        .{
-            .name = "history_import_turn",
-            .columns = &.{
-                .{ .name = "turn_id", .type = .int },
-                .{ .name = "import_id", .type = .int },
-            },
-            .primary_key = &.{"turn_id"},
-            .foreign_keys = &.{
-                references("turn_id", "turn", &.{"turn_id"}),
-                references("import_id", "history_import", &.{"import_id"}),
-            },
-            .without_rowid = true,
-        },
-        .{
-            // Host-written compaction instructions (#1650): one row per revision that set or cleared them (NULL).
-            .name = "session_compaction_instructions",
-            .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = null } },
-                .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "content_id", .type = .int, .nullable = true },
-            },
-            .primary_key = &.{ "session_ref", "revision" },
-            .foreign_keys = &.{
-                references("session_ref", "session", session_reference),
-                references("content_id", "content", content_reference),
-            },
-            .without_rowid = true,
-        },
-        .{
             .name = "app_call",
             .columns = &.{
                 .{ .name = "action_id", .type = .int, .range = .{ .min = 1 } },
@@ -635,45 +602,6 @@ pub const tables = blk: {
             },
             .primary_key = &.{"action_id"},
             .foreign_keys = &.{references("action_id", "action_operation", &.{"action_id"})},
-            .without_rowid = true,
-        },
-        .{
-            // The app's Session metadata (#1654): one row per revision that set or cleared it (NULL).
-            .name = "session_metadata",
-            .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = null } },
-                .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "content_id", .type = .int, .nullable = true },
-            },
-            .primary_key = &.{ "session_ref", "revision" },
-            .foreign_keys = &.{
-                references("session_ref", "session", session_reference),
-                references("content_id", "content", content_reference),
-            },
-            .without_rowid = true,
-        },
-        .{
-            .name = "session_compaction_choice",
-            .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = null } },
-                .{ .name = "default_derived", .type = .flag },
-            },
-            .primary_key = &.{"session_ref"},
-            .foreign_keys = &.{references("session_ref", "session", session_reference)},
-            .without_rowid = true,
-        },
-        .{
-            .name = "session_pin",
-            .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = null } },
-                .{ .name = "command_key", .type = .{ .text = null }, .nullable = true },
-            },
-            .primary_key = &.{"session_ref"},
-            .uniques = &.{&.{"command_key"}},
-            .foreign_keys = &.{
-                references("session_ref", "session", session_reference),
-                references("command_key", "command", command_reference),
-            },
             .without_rowid = true,
         },
         .{
@@ -1097,7 +1025,9 @@ pub const indexes = [_]Index{
     .{ .name = "action_operation_background_ready", .table = "action_operation", .columns = &.{ "parent_operation_id", "action_id" }, .where = "background_position IS NOT NULL AND authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0" },
     .{ .name = "action_operation_awaiting", .table = "action_operation", .columns = &.{ "session_ref", "action_id" }, .where = "authorized=0 AND resolution_code IS NULL" },
     .{ .name = "model_operation_turn_history", .table = "model_operation", .columns = &.{ "turn_id", "operation_id" } },
-    .{ .name = "session_change_refused_operation", .table = "session_change", .columns = &.{ "refused_operation_id", "session_ref", "revision" } },
+    .{ .name = "session_revision_refused_operation", .table = "session_revision", .columns = &.{ "refused_operation_id", "session_ref", "revision" } },
+    .{ .name = "session_revision_change", .table = "session_revision", .columns = &.{ "session_ref", "change_position" } },
+    .{ .name = "session_revision_refusal", .table = "session_revision", .columns = &.{ "session_ref", "refused_position" } },
     .{ .name = "model_operation_effort_source", .table = "model_operation", .columns = &.{ "operation_id", "session_ref", "effort_source_revision" }, .unique = true },
     .{ .name = "model_operation_admission", .table = "model_operation", .columns = &.{ "session_ref", "admission_position" } },
     .{ .name = "model_operation_context_history", .table = "model_operation", .columns = &.{ "session_ref", "admission_position" }, .where = oneOf("resolution_code", &accepted_resolutions) },

@@ -223,8 +223,10 @@ pub fn effortChoiceRevisionSql(comptime revision: []const u8) []const u8 {
     return "(SELECT intent.effort_source_revision FROM session_revision intent WHERE intent.session_ref=" ++ revision ++ ".session_ref AND intent.revision=" ++ revision ++ ".revision)";
 }
 
+/// Seeks the Session's refusals by `session_revision_refusal`: the unary plus keeps the planner off the primary key, whose
+/// revision range would walk every earlier revision.
 fn hasEffortRefusalSql(comptime revision: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session_change refusal WHERE refusal.session_ref=" ++ revision ++ ".session_ref AND refusal.field='reasoning_effort_refused' AND refusal.revision<=" ++ revision ++ ".revision)";
+    return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ revision ++ ".session_ref AND refusal.refused_position IS NOT NULL AND +refusal.revision<=" ++ revision ++ ".revision)";
 }
 
 pub fn reasoningEffortOverrideSql(comptime revision: []const u8) []const u8 {
@@ -324,6 +326,16 @@ pub const Applied = struct {
     output_schema_id: ?u64,
     instructions_updated: bool,
     changes: std.EnumSet(session_settings.SessionField) = .empty,
+    /// The configuration whose settings kept only on revisions this revision takes; null carries the prior revision's.
+    beside: ?*const CurrentConfiguration = null,
+
+    /// The changed settings as `session_revision.changed_fields`: one bit per revision tag's ordinal.
+    fn changedFields(applied: *const Applied) ?u64 {
+        var fields: u64 = 0;
+        var changed = applied.changes.iterator();
+        while (changed.next()) |field| fields |= @as(u64, 1) << @backingInt(field);
+        return if (fields == 0) null else fields;
+    }
 };
 
 const Settings = struct {
@@ -398,7 +410,7 @@ pub const creation_hint = rsql.Read(.{
 
 const parent_settings = rsql.Read(.{
     .sql = "SELECT workspace,provider,coalesce(" ++ tool_set.namesSql("session.tool_set_id") ++ ",'') AS tools,permission_mode,session.app_lane," ++
-        "(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=session.session_ref AND m.revision<=session.revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id," ++
+        "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++
         history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1 " ++
         "AND session.archive_seq IS NULL",
     .Args = struct { session: []const u8 },
@@ -548,7 +560,7 @@ pub fn compacts(current: *const CurrentConfiguration) bool {
 const saved_session = rsql.Read(.{
     .sql = "SELECT workspace,provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=session.session_ref AND r.revision=session.revision) AS codec,model,instructions_content_id AS instructions_id,tool_set_id,loaded_tool_set_id,permission_mode," ++
         "output_schema_content_id AS output_schema_id,revision,next_position,compaction_trigger,output_reservation," ++
-        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id,(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=session.session_ref AND m.revision<=session.revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
+        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id,(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = CurrentConfiguration,
     .cardinality = .optional,
@@ -622,54 +634,21 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
 }
 
 const compaction_choice = rsql.Read(.{
-    .sql = "SELECT default_derived FROM session_compaction_choice WHERE session_ref=?1",
+    .sql = "SELECT compaction_default_derived AS default_derived FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { default_derived: bool },
+    .Row = struct { default_derived: ?bool },
     .cardinality = .optional,
 });
 
-const insert_compaction_choice = rsql.Write(.{
-    .sql = "INSERT INTO session_compaction_choice(session_ref,default_derived) VALUES(@session(?1),?2)",
-    .Args = struct { session: rsql.SessionHead, default_derived: bool },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
 const update_compaction_choice = rsql.Write(.{
-    .sql = "UPDATE session_compaction_choice SET default_derived=?2 WHERE session_ref=@session(?1)",
+    .sql = "UPDATE session SET compaction_default_derived=?2 WHERE session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, default_derived: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 fn writeCompactionChoice(a: anytype, head: rsql.SessionHead, before: ?bool, after: ?bool) void {
     if (after == before) return;
-    const choice = after orelse unreachable;
-    if (before == null) {
-        a.write(insert_compaction_choice, .{ .session = head, .default_derived = choice });
-    } else {
-        a.write(update_compaction_choice, .{ .session = head, .default_derived = choice });
-    }
-}
-
-// A row records each change at the revision the head now names (NULL clears); the head value is the latest row at or
-// before the head's revision, so revisions other writers make (a find_tools load) need no copy.
-const insert_compaction_instructions = rsql.Write(.{
-    .sql = "INSERT INTO session_compaction_instructions(session_ref,revision,content_id) SELECT session_ref,revision,?2 FROM session WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, content_id: ?u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-fn writeCompactionInstructions(a: anytype, head: rsql.SessionHead, next: *const CurrentConfiguration) void {
-    a.write(insert_compaction_instructions, .{ .session = head, .content_id = if (next.compaction_instructions_id) |id| @intCast(id) else null });
-}
-
-const insert_metadata = rsql.Write(.{
-    .sql = "INSERT INTO session_metadata(session_ref,revision,content_id) SELECT session_ref,revision,?2 FROM session WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, content_id: ?u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-fn writeMetadata(a: anytype, head: rsql.SessionHead, next: *const CurrentConfiguration) void {
-    a.write(insert_metadata, .{ .session = head, .content_id = if (next.metadata_id) |id| @intCast(id) else null });
+    a.write(update_compaction_choice, .{ .session = head, .default_derived = after orelse unreachable });
 }
 
 const update_session = rsql.Write(.{
@@ -698,12 +677,27 @@ pub const update_session_sql = update_session.sql;
 
 const insert_revision = rsql.Write(.{
     .sql = "INSERT INTO session_revision(session_ref,revision,command_key,workspace,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,app_tool_set_id," ++
-        "permission_mode,output_schema_content_id,provider,codec,codec_options,compaction_trigger,output_reservation,reasoning_effort,label,effort_source_revision) " ++
+        "permission_mode,output_schema_content_id,provider,codec,codec_options,compaction_trigger,output_reservation,reasoning_effort,label,effort_source_revision," ++
+        "compaction_instructions_content_id,metadata_content_id,changed_fields,change_position,changed_at) " ++
         "SELECT session_ref,revision,?2,workspace,model,instructions_content_id,?3,tool_set_id,loaded_tool_set_id,app_tool_set_id,permission_mode,output_schema_content_id,provider," ++
         "CASE WHEN ?5 IS NULL THEN (SELECT prior.codec FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) ELSE ?5 END," ++
         "CASE WHEN ?5 IS NULL THEN (SELECT prior.codec_options FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) END," ++
-        "compaction_trigger,output_reservation,reasoning_effort,label,CASE WHEN revision=1 OR ?4 THEN revision ELSE (SELECT prior.effort_source_revision FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) END FROM session WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, command_key: []const u8, instructions_updated: bool, effort_choice: bool, codec: ?[]const u8 },
+        "compaction_trigger,output_reservation,reasoning_effort,label,CASE WHEN revision=1 OR ?4 THEN revision ELSE (SELECT prior.effort_source_revision FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) END," ++
+        "CASE WHEN ?6 THEN ?7 ELSE (SELECT prior.compaction_instructions_content_id FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) END," ++
+        "CASE WHEN ?6 THEN ?8 ELSE (SELECT prior.metadata_content_id FROM session_revision prior WHERE prior.session_ref=session.session_ref AND prior.revision=session.revision-1) END," ++
+        "?9,?10,CASE WHEN ?9 IS NULL THEN NULL ELSE @now END FROM session WHERE session_ref=@session(?1)",
+    .Args = struct {
+        session: rsql.SessionHead,
+        command_key: []const u8,
+        instructions_updated: bool,
+        effort_choice: bool,
+        codec: ?[]const u8,
+        carries_beside: bool,
+        compaction_instructions_id: ?u64,
+        metadata_id: ?u64,
+        changed_fields: ?u64,
+        change_position: ?u64,
+    },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -1457,8 +1451,6 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .label = if (next.label) |*label| label.slice() else null,
         .app_tool_set_id = next.app_tool_set_id,
     });
-    if (content_actions.compaction_instructions != .preserve) writeCompactionInstructions(a, head, next);
-    if (content_actions.metadata != .preserve) writeMetadata(a, head, next);
     writeCompactionChoice(a, head, reads.compaction_choice_before, reads.compaction_choice_after);
     try accept(reads, head, session);
     return .{ .accepted = applied };
@@ -1480,8 +1472,6 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
     insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.attach_parent) creator else null, creator, lane);
-    if (reads.next.compaction_instructions_id != null) writeCompactionInstructions(a, head, &reads.next);
-    if (reads.next.metadata_id != null) writeMetadata(a, head, &reads.next);
     writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
@@ -1502,6 +1492,7 @@ fn accept(reads: *ConfigurationReads, head: rsql.SessionHead, target: []const u8
     applied.codec = if (created) reads.next.codec else null;
     applied.instructions_updated = created or reads.configuration.instructions.state == .value;
     applied.changes = if (reads.validated.before) |*saved| saved.changed(&reads.next) else .empty;
+    applied.beside = &reads.next;
 }
 
 pub fn servesProviderOf(served: anytype, configuration: ?*const content_custody.Configuration, saved: ?connection.Name) bool {
@@ -1523,25 +1514,21 @@ pub noinline fn queueConfiguredCommand(
     answer: *const StoredAnswer,
 ) !void {
     try command_domain.queueCommand(a, key, kind, applied.session.slice(), digest, primary_content_id, secondary_content_id, answer, .{});
-    a.write(insert_revision, .{ .session = applied.head, .command_key = key, .instructions_updated = applied.instructions_updated, .effort_choice = applied.changes.contains(.model) or applied.changes.contains(.reasoning_effort), .codec = if (applied.codec) |codec| @tagName(codec) else null });
-    if (applied.changes.count() == 0) return;
-    const position = try (try a.positions(applied.head)).take(1);
-    var fields = applied.changes.iterator();
-    var ordinal: u64 = 0;
-    while (fields.next()) |field| : (ordinal += 1) a.write(insert_change, .{
+    const changed_fields = applied.changedFields();
+    const change_position = if (changed_fields != null) try (try a.positions(applied.head)).take(1) else null;
+    a.write(insert_revision, .{
         .session = applied.head,
-        .position = position,
-        .ordinal = ordinal,
-        .revision = applied.revision,
-        .field = @tagName(field),
+        .command_key = key,
+        .instructions_updated = applied.instructions_updated,
+        .effort_choice = applied.changes.contains(.model) or applied.changes.contains(.reasoning_effort),
+        .codec = if (applied.codec) |codec| @tagName(codec) else null,
+        .carries_beside = applied.beside != null,
+        .compaction_instructions_id = if (applied.beside) |next| if (next.compaction_instructions_id) |id| @as(u64, @intCast(id)) else null else null,
+        .metadata_id = if (applied.beside) |next| if (next.metadata_id) |id| @as(u64, @intCast(id)) else null else null,
+        .changed_fields = changed_fields,
+        .change_position = change_position,
     });
 }
-
-const insert_change = rsql.Write(.{
-    .sql = "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at) VALUES(@session(?1),?2,?3,?4,?5,@now)",
-    .Args = struct { session: rsql.SessionHead, position: u64, ordinal: u64, revision: u64, field: []const u8 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
 
 noinline fn sameWorkspace(io: std.Io, supplied: []const u8, existing: []const u8) !bool {
     var canonical: Bounded(workspace_path.max_bytes) = .{ .len = 0 };
@@ -1575,16 +1562,15 @@ test "Session settings cover every hand-written Store SQL and schema projection"
     var missing: std.Io.Writer = .fixed(&buffer);
     inline for (session_settings.entries) |entry| {
         if (comptime entry.beside) {
-            const table_name = "session_" ++ entry.field;
             var found = false;
             for (schema.tables) |table| {
-                if (!std.mem.eql(u8, table.name, table_name)) continue;
+                if (!std.mem.eql(u8, table.name, "session_revision")) continue;
                 for (table.columns) |column| {
                     if (std.mem.eql(u8, column.name, entry.column)) found = true;
                 }
             }
-            if (!found) try missing.print("{s}: schema.{s}.{s}\n", .{ entry.field, table_name, entry.column });
-            if (columnMentions(saved_session.sql, table_name) == 0) try missing.print("{s}: saved_session.{s}\n", .{ entry.field, table_name });
+            if (!found) try missing.print("{s}: schema.session_revision.{s}\n", .{ entry.field, entry.column });
+            if (columnMentions(insert_revision.sql, entry.column) == 0) try missing.print("{s}: insert_revision.{s}\n", .{ entry.field, entry.column });
             if (comptime !@hasField(CurrentConfiguration, settingsField(entry)))
                 try missing.print("{s}: CurrentConfiguration.{s}\n", .{ entry.field, settingsField(entry) });
             continue;

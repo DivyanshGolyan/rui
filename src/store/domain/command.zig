@@ -1946,26 +1946,20 @@ pub const ArchiveSession = struct {
 };
 
 const pin_record = rsql.Read(.{
-    .sql = "SELECT command.command_seq FROM session_pin LEFT JOIN command ON command.command_key=session_pin.command_key WHERE session_pin.session_ref=?1",
+    .sql = "SELECT command.command_seq FROM session JOIN command ON command.command_key=session.pin_command_key WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { command_seq: ?rsql.Positive },
     .cardinality = .optional,
 });
 
-const insert_pin = rsql.Write(.{
-    .sql = "INSERT INTO session_pin(session_ref,command_key) VALUES(@session(?1),?2)",
-    .Args = struct { session: rsql.SessionHead, key: []const u8 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
 const update_pin = rsql.Write(.{
-    .sql = "UPDATE session_pin SET command_key=?2 WHERE session_ref=@session(?1)",
+    .sql = "UPDATE session SET pin_command_key=?2 WHERE session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, key: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 const clear_pin = rsql.Write(.{
-    .sql = "UPDATE session_pin SET command_key=NULL WHERE session_ref=@session(?1) AND command_key IS NOT NULL",
+    .sql = "UPDATE session SET pin_command_key=NULL WHERE session_ref=@session(?1) AND pin_command_key IS NOT NULL",
     .Args = struct { session: rsql.SessionHead },
     .expect = .{ .at_most = 1 },
 });
@@ -2081,7 +2075,7 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
                 .session_pin => {
                     switch (change) {
                         .keep => {},
-                        .pin => if (t.pin != null) r.write(update_pin, .{ .session = session, .key = key }) else r.write(insert_pin, .{ .session = session, .key = key }),
+                        .pin => r.write(update_pin, .{ .session = session, .key = key }),
                         .unpin => r.write(clear_pin, .{ .session = session }),
                     }
                 },
