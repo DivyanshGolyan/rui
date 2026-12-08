@@ -66,18 +66,7 @@ pub fn begin(self: *Self, intent: Intent, before: ?queue_lifecycle.Queue) !void 
     try self.stepCore(.launched);
 }
 
-/// What the chat screen may ask of a send between its begin and its join.
-pub const Request = union(enum) {
-    recover: ?[]const u8,
-    observe: queue_lifecycle.Event,
-    settle: @FieldType(Core.Event, "settle"),
-    dispose,
-    discard,
-    /// Disarms a retry and asks the worker to stop, before an upgrade.
-    quiesce,
-    /// Asks the worker to stop; the send ends at the next join.
-    cancel,
-};
+pub const Request = submission_core.Request;
 
 pub fn send(self: *Self, request: Request) !Core.Effect {
     switch (request) {
