@@ -79,12 +79,13 @@ pub const ConnectionBackend = struct {
 
 pub const DraftCheckOutcome = @import("HostLifecycle.zig").DraftCheckOutcome;
 
-pub const RestartView = union(enum) { idle, running, done: @import("host_activation.zig").Category };
+pub const RestartView = connections_cache.RestartView;
 pub const Restart = struct { view: RestartView = .idle, words: []const u8 = "" };
 
-pub const ConnectionsSnapshot = struct { facts: protocol.Connections, now: u64 };
+pub const ConnectionsSnapshot = connections_cache.Snapshot;
 
 const settings_page = @import("settings_page.zig");
+const connections_cache = @import("connections_cache.zig");
 const ConnectionCheck = @import("model_refresh_state.zig").Check;
 const Note = connections_panel.Note;
 const connection_order = @import("connection_order.zig");
@@ -96,11 +97,11 @@ backend: ?Backend = null,
 /// Which reference the person has open over the rows.
 shown: settings_page.State = .{},
 connection_rows: connections_panel.Rows = .{},
-connection_facts: ?ConnectionsSnapshot = null,
-saved_connections: ?host_settings.SavedConnections = null,
+/// What the Host last answered about connections.
+fetched: connections_cache.Fetched = .{},
+/// What the last draw of the Connections reference showed.
+drawn: connections_cache.Drawn = .{},
 connection_notice: ?[]const u8 = null,
-connection_list_unreadable: bool = false,
-connection_dirty: bool = false,
 connection_editor: ?*ConnectionEditor = null,
 connection_editor_cancelled: bool = false,
 connection_edit_pending: bool = false,
@@ -110,10 +111,6 @@ connection_detail_ticket: u64 = 0,
 connection_detail_pending: ?u64 = null,
 connection_toolbar: Panel = .{},
 drawn_connection_actions: []const EditorAction = &.{},
-drawn_saved: [connection_projection.max_rows]?host_settings.SavedConnection = @splat(null),
-/// What the last draw showed beside each connection, so a tick redraws only when a check moves.
-shown_notes: [connection.max_served]Note = @splat(.{}),
-shown_restart: RestartView = .idle,
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
 values: preferences.Values = .{},
@@ -365,7 +362,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const row: Row = @fromBackingInt(@intCast(index));
     if (row == .memory) return;
     if (row == .keys or row == .connections) {
-        self.connection_facts = null;
+        self.fetched.facts = null;
         if (row == .connections) {
             self.drawn_connection_actions = &.{};
             self.readConnections();
@@ -490,7 +487,7 @@ fn readNotes(self: *const Self, facts: []const protocol.ConnectionFact, into: *[
 fn askCheck(self: *Self) void {
     const backend = self.backend orelse return;
     const check = backend.check_connection orelse return;
-    const snapshot = self.connection_facts orelse return;
+    const snapshot = self.fetched.facts orelse return;
     const facts = snapshot.facts.slice();
     if (self.reference_list.selected >= facts.len) return;
     const name = connection.Name.parse(facts[self.reference_list.selected].name.slice()) orelse return;
@@ -525,7 +522,7 @@ fn hostLine(self: *const Self) connections_panel.Host {
 fn askMove(self: *Self, direction: connection_order.Direction) void {
     const backend = self.backend orelse return;
     const move = backend.move_connection orelse return;
-    const snapshot = self.connection_facts orelse return;
+    const snapshot = self.fetched.facts orelse return;
     const facts = snapshot.facts.slice();
     if (self.reference_list.selected >= facts.len) return;
     const name = connection.Name.parse(facts[self.reference_list.selected].name.slice()) orelse return;
@@ -535,7 +532,7 @@ fn askMove(self: *Self, direction: connection_order.Direction) void {
 fn readConnections(self: *Self) void {
     const backend = self.backend orelse return;
     const read = backend.connections orelse return;
-    self.connection_facts = read(backend.context);
+    self.fetched.facts = read(backend.context);
 }
 
 fn refreshStep(self: *Self, step_event: connections_refresh.Event) void {
@@ -595,16 +592,16 @@ pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
             break :changed true;
         },
     };
-    self.connection_dirty = self.connection_dirty or changed;
+    self.fetched.changed = self.fetched.changed or changed;
 }
 
 fn showSavedConnections(self: *Self, saved: ?host_settings.SavedConnections) bool {
-    const loaded = if (self.connection_facts) |*snapshot| snapshot.facts.slice() else &.{};
-    const changed = if (saved) |*next| if (self.saved_connections) |*prior| !sameSavedConnections(next, prior, loaded) else true else self.saved_connections != null;
+    const loaded = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
+    const changed = if (saved) |*next| if (self.fetched.saved) |*prior| !sameSavedConnections(next, prior, loaded) else true else self.fetched.saved != null;
     const unreadable = saved == null;
-    const availability_changed = self.connection_list_unreadable != unreadable;
-    self.saved_connections = saved;
-    self.connection_list_unreadable = unreadable;
+    const availability_changed = self.fetched.saved_unreadable != unreadable;
+    self.fetched.saved = saved;
+    self.fetched.saved_unreadable = unreadable;
     return changed or availability_changed;
 }
 
@@ -754,8 +751,8 @@ fn editorAction(self: *Self, action: EditorAction) void {
     const edit = backend.edit_connections orelse return;
     if (self.connection_edit_pending or self.connection_detail_pending != null) return;
     if (action == .add) return self.openConnectionEditor(.add);
-    if (self.reference_list.selected >= self.drawn_saved.len) return;
-    const saved = self.drawn_saved[self.reference_list.selected] orelse return;
+    if (self.reference_list.selected >= self.drawn.saved.len) return;
+    const saved = self.drawn.saved[self.reference_list.selected] orelse return;
     if (saved.credential == .sign_in) return;
     const target: ConnectionEditor.Target = .{ .name = saved.name, .label = saved.label, .revision = saved.revision };
     if (action == .remove) return self.openConnectionEditor(.{ .remove = target });
@@ -781,8 +778,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     if (input == .tick) {
-        if (self.connection_dirty) {
-            self.connection_dirty = false;
+        if (self.fetched.changed) {
+            self.fetched.changed = false;
             if (self.shown.connectionsOpen()) ctx.redraw = true;
         }
         const was_saving = self.saving_row != null;
@@ -790,14 +787,14 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         if (was_saving) ctx.redraw = true;
         if (self.shown.connectionsOpen()) {
             self.refreshStep(.{ .tick = self.clock() });
-            const drawn = if (self.connection_facts) |facts| facts.now else null;
+            const drawn = if (self.fetched.facts) |facts| facts.now else null;
             self.readConnections();
-            if (connections_refresh.redraw(drawn, if (self.connection_facts) |facts| facts.now else null)) ctx.redraw = true;
-            if (!std.meta.eql(self.restartView(), self.shown_restart)) ctx.redraw = true;
-            if (self.connection_facts) |snapshot| {
+            if (connections_refresh.redraw(drawn, if (self.fetched.facts) |facts| facts.now else null)) ctx.redraw = true;
+            if (!std.meta.eql(self.restartView(), self.drawn.restart)) ctx.redraw = true;
+            if (self.fetched.facts) |snapshot| {
                 var now_notes: [connection.max_served]Note = @splat(.{});
                 const read = self.readNotes(snapshot.facts.slice(), &now_notes);
-                for (read, self.shown_notes[0..read.len]) |had, shown| {
+                for (read, self.drawn.notes[0..read.len]) |had, shown| {
                     if (!std.meta.eql(had, shown)) ctx.redraw = true;
                 }
             }
@@ -867,19 +864,19 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         surface.widget = self.widget();
         return surface;
     }
-    const loaded = if (self.connection_facts) |*snapshot| snapshot.facts.slice() else &.{};
-    const saved = if (self.saved_connections) |*snapshot| snapshot else null;
+    const loaded = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
+    const saved = if (self.fetched.saved) |*snapshot| snapshot else null;
     var entries: [connection_projection.max_rows]connection_projection.Row = undefined;
     const list = connection_projection.join(&entries, saved, loaded);
-    self.drawn_saved = @splat(null);
+    self.drawn.saved = @splat(null);
     for (list, 0..) |row, index| if (row.saved) |item| {
-        self.drawn_saved[index] = item.*;
+        self.drawn.saved[index] = item.*;
     };
-    const fields = if (list.len != 0 or self.connection_facts != null or self.saved_connections != null)
-        self.connection_rows.build(list, self.readNotes(loaded, &self.shown_notes), if (self.connection_facts) |snapshot| snapshot.now else self.clock(), caps.unicode)
+    const fields = if (list.len != 0 or self.fetched.facts != null or self.fetched.saved != null)
+        self.connection_rows.build(list, self.readNotes(loaded, &self.drawn.notes), if (self.fetched.facts) |snapshot| snapshot.now else self.clock(), caps.unicode)
     else
         self.connection_rows.placeholder(&unavailable_rows);
-    self.shown_restart = self.restartView();
+    self.drawn.restart = self.restartView();
     self.reference_list.present(.{
         .fields = self.connection_rows.withHost(fields, self.hostLine(), caps.unicode),
         .blocks = self.connection_rows.blocks(),
@@ -893,7 +890,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         return surface;
     }
     const size = ctx.max.size();
-    const notice = if (self.connection_detail_pending != null) "Reading saved connection..." else if (self.connection_edit_pending) "Saving to Host settings..." else self.connection_notice orelse if (self.connection_list_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
+    const notice = if (self.connection_detail_pending != null) "Reading saved connection..." else if (self.connection_edit_pending) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
     const toolbar_height: u16 = @min(size.height, 1 + @as(u16, @intFromBool(notice != null)));
     const content = try self.reference_list.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - toolbar_height }));
     self.drawn_connection_actions = if (self.connection_detail_pending != null or self.connection_edit_pending)
@@ -1856,10 +1853,10 @@ test "SUI-193 an open Connections reference asks its owner for a newer reading o
     ctx.redraw = false;
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(ctx.redraw);
-    try std.testing.expectEqual(@as(f64, 90), page.connection_facts.?.facts.items[0].usage.?.primary.?.used_percent);
+    try std.testing.expectEqual(@as(f64, 90), page.fetched.facts.?.facts.items[0].usage.?.primary.?.used_percent);
     fixture.snapshot = null;
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(page.connection_facts == null);
+    try std.testing.expect(page.fetched.facts == null);
 }
 
 test "SUI-251 c checks the selected connection of the open Connections reference, shows what it found under that connection alone, and acts nowhere else" {
@@ -1996,7 +1993,7 @@ test "SUI-255 r restarts the Host from the open Connections reference, shows the
     // The Host line shows whether or not the Host's facts could be read, so a restart that left no readable Host still says why.
     for ([_]bool{ true, false }) |readable| for (shown) |case| {
         fixture.snapshot = if (readable) snapshot else null;
-        page.connection_facts = fixture.snapshot;
+        page.fetched.facts = fixture.snapshot;
         fixture.restart_shown = .{ .view = case.view, .words = case.words };
         // A tick sees the change and redraws; the next draws it and a second tick sees nothing new.
         ctx.redraw = false;

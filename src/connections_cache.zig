@@ -1,0 +1,29 @@
+//! What the Settings dialog last read about connections from the Host, and what its last draw of
+//! the Connections reference showed. Both are kept by the terminal widget beside its model: the
+//! first is fetched data, the second the widget's own memory of its frame. Nothing here is a choice
+//! the person made.
+const connection = @import("connection.zig");
+const connection_projection = @import("connection_settings_rows.zig");
+const host_settings = @import("host_start.zig");
+const protocol = @import("protocol.zig");
+const Note = @import("connections_panel.zig").Note;
+
+pub const Snapshot = struct { facts: protocol.Connections, now: u64 };
+pub const RestartView = union(enum) { idle, running, done: @import("host_activation.zig").Category };
+
+/// The Host's answers: the connections it serves, the saved list, and whether either changed
+/// since the reference was last drawn.
+pub const Fetched = struct {
+    facts: ?Snapshot = null,
+    saved: ?host_settings.SavedConnections = null,
+    saved_unreadable: bool = false,
+    changed: bool = false,
+};
+
+/// What the last draw showed: the saved entry behind each row, each connection's note and the
+/// Host's restart line, so a tick redraws only when one of them moves.
+pub const Drawn = struct {
+    saved: [connection_projection.max_rows]?host_settings.SavedConnection = @splat(null),
+    notes: [connection.max_served]Note = @splat(.{}),
+    restart: RestartView = .idle,
+};

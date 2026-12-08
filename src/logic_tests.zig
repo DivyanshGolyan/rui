@@ -23,6 +23,7 @@ const per_client = .{
     .{ "chat_info_read.zig", @import("chat_info_read.zig") },
     .{ "ClientTask.zig", @import("ClientTask.zig") },
     .{ "Composer.zig", @import("Composer.zig") },
+    .{ "connections_cache.zig", @import("connections_cache.zig") },
     .{ "connections_panel.zig", @import("connections_panel.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
     .{ "DocumentView.zig", @import("DocumentView.zig") },
