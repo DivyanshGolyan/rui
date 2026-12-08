@@ -153,14 +153,15 @@ def prove_case(root, name):
         else:
             wait(lambda: fixture.completed_observation(store, "message", deadline=deadline), "model continuation after tool outcome")
             assert fixture.read_result(store, "message", deadline=deadline) == b"continued"
-        if expected != "succeeded":
-            report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
-            actions = report["full"]["actions"]
-            assert len(actions) == 1, report
-            action = actions[0]["action"] if action is None else action
-            final = wait(lambda: (value if (value := read(action))["state"] == "resolved" else None), "saved explicit Resolution")
-            assert final["final"]["code"] == expected, final
-            assert int(final["final"]["content"]["bytes"]) > 0, final
+        # A background read runs after its Message already completed with the receipt, so only its own
+        # Resolution says the read happened.
+        report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
+        actions = report["full"]["actions"]
+        assert len(actions) == 1, report
+        action = actions[0]["action"] if action is None else action
+        final = wait(lambda: (value if (value := read(action))["state"] == "resolved" else None), "saved explicit Resolution")
+        assert final["final"]["code"] == expected, final
+        assert int(final["final"]["content"]["bytes"]) > 0, final
         if expected in ("denied", "cancelled"):
             assert_no_file_access()
         elif tracer:
