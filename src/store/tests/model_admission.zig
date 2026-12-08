@@ -473,7 +473,7 @@ test "production turn preserves skipped continuation preference through actual S
                 const key = try std.fmt.bufPrint(&key_buffer, "fresh-loop-{d}", .{fresh_number});
                 fresh_number += 1;
                 try submitTestMessage(&sustained, &sustained_tmp, key, key, allocated_session_3.slice(), "more input");
-                try store_testing.exec(&sustained, "UPDATE model_operation SET retry_due_at_ms=1 WHERE retry_due_at_ms>0 AND resolution_code IS NULL", .{});
+                try store_testing.exec(&sustained, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms>0 AND resolution_code IS NULL", .{});
                 sustained_context.model = null;
                 sustained_context.action = null;
                 sustained_state.last_retry_poll = null;
@@ -532,7 +532,7 @@ test "runnable discovery fences structurally incomplete current tool calls" {
                 }};
                 try settleCallsForTesting(&storage, &tmp, source, metadata[index], &calls);
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{});
-                if (corruption == .call) try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call", .{});
+                if (corruption == .call) try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal IS NOT NULL", .{});
                 try std.testing.expectError(error.CorruptStore, storage.admitNextModelAttempt(.{}));
                 try std.testing.expect(storage.isFenced());
             }
@@ -728,7 +728,9 @@ test "an admission that selects nothing fences a Store whose blocked Operation's
             try submitTestMessage(&storage, &tmp, "outcome", "outcome", session.slice(), "start");
             const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, first, "outcome-admission");
-            try store_testing.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE item_kind=3", .{});
+            // A call now sits on the kind-3 item that proposes it, so an item of another kind cannot hold one (#2369).
+            // The nearest damage is a kind-3 item whose call was never written, which no Settlement leaves behind.
+            try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE item_kind=3", .{});
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.message, .{}));
             try std.testing.expect(storage.isFenced());
@@ -982,7 +984,7 @@ test "model admission work excludes failed historical Operation population, in r
                 const session = try configureTestSession(&storage, "config");
                 try submitTestMessage(&storage, &tmp, "input", "input", session.slice(), "retain");
                 const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try store_testing.exec(&storage, "UPDATE model_operation SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
+                try store_testing.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
                 try store_testing.exec(&storage, failed_purpose_operations_sql, .{ population, current.operation_id });
                 try storage.settleModelAttemptFailure(current, .{ .uncorrelated = if (overflow) "overflow" else "provider_http_422" }, if (overflow) .context_overflow else .ordinary, .{});
                 try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "pending input");
@@ -1048,7 +1050,7 @@ test "model admission work excludes accepted compaction base history, in rounds"
             var branch: Store = undefined;
             try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &branch, &tmp);
             defer branch.close() catch unreachable;
-            try std.testing.expectEqual(3 * rounds, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_operation", .{}));
+            try std.testing.expectEqual(3 * rounds, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_call", .{}));
             return Measure.measure(&branch, &tmp, seed.history.?, suffix);
         }
 
@@ -1166,7 +1168,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
             try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &branch, &tmp);
             defer branch.close() catch unreachable;
             const operations: u64 = if (kind == .action) 2 * count else count;
-            try std.testing.expectEqual(operations, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_operation", .{}));
+            try std.testing.expectEqual(operations, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_call", .{}));
             return Measure.measure(&branch, &tmp, seed.session.?, count, kind, compact);
         }
 

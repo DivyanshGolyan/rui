@@ -33,7 +33,7 @@ const attempted_sql = std.fmt.comptimePrint("action.attempt_ordinal={d}", .{atte
 const hand_facts = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++
         rules.render(action.actionStopped("action", "operation")) ++ " AS stopped " ++
-        "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+        "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND " ++ attempted_sql ++ " AND action.resolution_code IS NULL " ++
         "AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id)",
@@ -106,7 +106,7 @@ pub const Open = struct {
 const open_tasks = rsql.Read(.{
     .sql = "SELECT task.action_id,action.parent_operation_id,operation.turn_id,task.server,task.task_id,task.ttl_ms,task.poll_interval_ms,task.handed_at " ++
         "FROM action_task task JOIN action_operation action ON action.action_id=task.action_id " ++
-        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE task.action_id>?1 AND action.resolution_code IS NULL AND " ++ attempted_sql ++ " ORDER BY task.action_id",
     .Args = struct { after: u64 },
     .Row = struct {

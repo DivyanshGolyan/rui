@@ -85,12 +85,12 @@ test "MCP settlement saves one decoded presentation line or the tool name" {
                     .decoded_arguments = line.arguments,
                 }});
                 errdefer std.debug.print("MCP arguments: {s}\n", .{line.arguments});
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE label=?1 AND subject IS NULL", .{line.expected}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_label=?1 AND call_subject IS NULL", .{line.expected}));
                 const page = try store_core.activityPageForTesting(&storage, .{ .session = session });
                 if (page.aggregates.?.call_activity.count == 1) {
                     try std.testing.expectEqualStrings(line.expected, page.aggregates.?.call_activity.entries[0].presentation.line.?.words.slice());
                 } else {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE rejection_code='invalid_arguments'", .{}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE rejection_code='invalid_arguments'", .{}));
                 }
                 if (line.expected.len == 200) {
                     try std.testing.expectEqual(@as(usize, 1), page.aggregates.?.call_activity.count);
@@ -456,7 +456,7 @@ test "TPR-4 a call reads its line from its tool, whether a tool served it and th
             try std.testing.expectEqual(@as(usize, 1), lane_page.count);
             // An app call shows its tool's name, as an MCP call with no description does.
             try std.testing.expectEqualStrings("ask", lane_page.items[0].value.call.description.?.slice());
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE session_ref=?1 AND label='ask' AND subject IS NULL AND rejection_code IS NULL", .{lane_session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE session_ref=?1 AND call_label='ask' AND call_subject IS NULL AND rejection_code IS NULL", .{lane_session.slice()}));
         }
     }.run);
 }

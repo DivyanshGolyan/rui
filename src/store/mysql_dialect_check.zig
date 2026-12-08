@@ -1078,7 +1078,7 @@ test "skills schema 56 wire 9 MySQL migration preserves ordinary rows and reache
     try std.testing.expectEqualStrings(before.written(), after.written());
     var provenance: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer provenance.deinit();
-    try writeResult("SELECT count(*) FROM conversation_entry WHERE source_catalog_position IS NULL AND turn_id IS NOT NULL", &provenance.writer);
+    try writeResult("SELECT count(*) FROM conversation_entry WHERE catalog_content_id IS NULL AND turn_id IS NOT NULL", &provenance.writer);
     try std.testing.expectEqualStrings("\n 1:3", provenance.written());
     try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
@@ -1150,7 +1150,7 @@ test "skills schema 58 wire 10 MySQL migration preserves archive refusal and ord
     try std.testing.expectEqualStrings(before_facts.written(), after_facts.written());
     var provenance: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer provenance.deinit();
-    try writeResult("SELECT count(*) FROM conversation_entry WHERE source_catalog_position IS NULL AND turn_id IS NOT NULL", &provenance.writer);
+    try writeResult("SELECT count(*) FROM conversation_entry WHERE catalog_content_id IS NULL AND turn_id IS NOT NULL", &provenance.writer);
     try std.testing.expectEqualStrings("\n 1:3", provenance.written());
     try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
@@ -1207,13 +1207,13 @@ test "frozen context window schema 69 MySQL migration pins legacy policy and pre
     try load(migrated_database_sql, "INSERT INTO store_meta(meta_key,meta_value) VALUES('format','68'),('wire_version','" ++ wire_version ++ "')", false);
     try load(migrated_database_sql, schema.mysqlMigrationFrom(68).?, false);
     try expectSameResults(&.{
-        "SELECT operation_id,context_window FROM model_operation ORDER BY operation_id",
-        "SELECT operation_id,tool_set_id FROM model_operation ORDER BY operation_id",
-        "SELECT reasoning_effort,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override FROM model_operation WHERE operation_id=4",
-        "SELECT operation_id,latency_ms,first_event_ms FROM model_operation ORDER BY operation_id",
-        "SELECT operation_id FROM model_operation WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at=1",
-        "SELECT operation_id FROM model_operation WHERE operation_id=4 AND resolution_code='context_overflow' AND history_floor=3 AND history_level=2 AND history_dropped=4 AND output_reservation=8",
-        "SELECT IS_NULLABLE,COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema='" ++ migrated_database_sql ++ "' AND table_name='model_operation' AND column_name='context_window'",
+        "SELECT operation_id,context_window FROM model_call ORDER BY operation_id",
+        "SELECT operation_id,tool_set_id FROM model_call ORDER BY operation_id",
+        "SELECT reasoning_effort,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override FROM model_call WHERE operation_id=4",
+        "SELECT operation_id,latency_ms,first_event_ms FROM model_call ORDER BY operation_id",
+        "SELECT operation_id FROM model_call WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at=1",
+        "SELECT operation_id FROM model_call WHERE operation_id=4 AND resolution_code='context_overflow' AND history_floor=3 AND history_level=2 AND history_dropped=4 AND output_reservation=8",
+        "SELECT IS_NULLABLE,COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema='" ++ migrated_database_sql ++ "' AND table_name='model_call' AND column_name='context_window'",
     }, &.{
         "SELECT 1,1050000 UNION ALL SELECT 2,128000 UNION ALL SELECT 3,1050000 UNION ALL SELECT 4,128000",
         "SELECT 1,4 UNION ALL SELECT 2,2 UNION ALL SELECT 3,2 UNION ALL SELECT 4,2",
@@ -1429,7 +1429,7 @@ test "schema 66 MySQL migration freezes actual effort emission and prior admitte
         }
         var rows: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer rows.deinit();
-        try writeResultNamed("SELECT operation_id,effort_source_revision,previous_reasoning_effort,effort_update FROM " ++ name ++ ".model_operation WHERE session_ref='d8mv7p' ORDER BY operation_id", &rows.writer);
+        try writeResultNamed("SELECT operation_id,effort_source_revision,previous_reasoning_effort,effort_update FROM " ++ name ++ ".model_call WHERE session_ref='d8mv7p' ORDER BY operation_id", &rows.writer);
         const source: u64 = if (choice == .retained) 2 else 3;
         const emitted = !legacy_codec and choice != .back_to_top;
         const expected = std.fmt.comptimePrint("\n 1:1 1:1 null 1:0\n 2:99 1:2 3:low 1:{d}\n 3:100 1:2 4:high 1:0\n 3:101 1:{d} 4:high 1:{d}", .{ @intFromBool(!legacy_codec), source, @intFromBool(emitted) });

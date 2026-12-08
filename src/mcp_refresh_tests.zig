@@ -19,7 +19,7 @@ fn revisions(storage: *store.Store, session: []const u8) !u64 {
     return testing.queryU64(storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session});
 }
 fn member(storage: *store.Store, session: []const u8, name: []const u8) !bool {
-    return 1 == try testing.queryU64(storage, "SELECT count(*) FROM model_operation o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE o.operation_id=(SELECT max(latest.operation_id) FROM model_operation latest WHERE latest.session_ref=?1) AND t.name=?2", .{ session, name });
+    return 1 == try testing.queryU64(storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE o.operation_id=(SELECT max(latest.operation_id) FROM model_call latest WHERE latest.session_ref=?1) AND t.name=?2", .{ session, name });
 }
 fn done(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store.AttemptBinding) !void {
     try testing.settleItemsForTesting(storage, tmp, binding, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
@@ -142,19 +142,19 @@ test "MCP offer projection covers identity changes removals additions and name n
                     .description, .schema, .server, .owner, .name, .removed, .mixed => true,
                     .unchanged, .added, .builtins, .narrowed, .unloaded, .key_namespace => false,
                 };
-                try std.testing.expectEqual(@as(u64, @intFromBool(!changed)), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1 AND o.tool_set_id=coalesce(s.loaded_tool_set_id,s.tool_set_id)", .{next.operation_id}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(!changed)), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1 AND o.tool_set_id=coalesce(s.loaded_tool_set_id,s.tool_set_id)", .{next.operation_id}));
                 try std.testing.expectEqual(scenario != .builtins and scenario != .removed and scenario != .name and scenario != .unloaded, try member(&storage, session.slice(), "fetch_a"));
                 try std.testing.expect(!try member(&storage, session.slice(), "fetch_new"));
                 if (scenario != .builtins and scenario != .removed and scenario != .name and scenario != .unloaded) {
-                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN store h ON h.slot=1 JOIN tool_set_member hm ON hm.tool_set_id=h.host_tool_set_id AND hm.tool_record_id=m.tool_record_id WHERE o.operation_id=?1 AND t.name='fetch_a'", .{next.operation_id}));
+                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN store h ON h.slot=1 JOIN tool_set_member hm ON hm.tool_set_id=h.host_tool_set_id AND hm.tool_record_id=m.tool_record_id WHERE o.operation_id=?1 AND t.name='fetch_a'", .{next.operation_id}));
                 }
-                try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND settings_revision=1", .{first.operation_id}));
+                try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND settings_revision=1", .{first.operation_id}));
                 if (scenario == .owner or scenario == .narrowed) continue;
                 if (scenario == .removed) {
                     try store.settleCallsForTesting(&storage, &tmp, next, "refresh-removed-call", &.{.{ .item_id = "removed", .name = "fetch_a", .encoded_call_id = "removed", .decoded_call_id = "removed", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
-                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{next.operation_id}));
+                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{next.operation_id}));
                     const removed_text = protocol.contentDigest(tools.removed_tool_result);
-                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call mc JOIN content c ON c.content_id=mc.rejection_content_id WHERE mc.operation_id=?1 AND c.digest=?2", .{ next.operation_id, testing.Blob{ .bytes = &removed_text } }));
+                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_output_item mc JOIN content c ON c.content_id=mc.rejection_content_id WHERE mc.operation_id=?1 AND c.digest=?2", .{ next.operation_id, testing.Blob{ .bytes = &removed_text } }));
                     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     try done(&storage, &tmp, continuation);
                 } else try done(&storage, &tmp, next);
@@ -242,7 +242,7 @@ test "MCP intent removal return crosses explicit equal and changed tools and loa
                 try std.testing.expectEqual(field != .tools, try intended(&storage, session.slice(), "fetch_a", false));
                 try std.testing.expectEqual(field == .omitted, try intended(&storage, session.slice(), "fetch_a", true));
                 try std.testing.expectEqual(@as(u64, 2), try revisions(&storage, session.slice()));
-                try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_a' AND c.digest=?2", .{ first.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("old a") } }));
+                try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_a' AND c.digest=?2", .{ first.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("old a") } }));
                 try done(&storage, &tmp, next);
                 try std.testing.expect(!storage.isFenced());
             };
@@ -341,7 +341,7 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                 try std.testing.expectEqual(!subset, try intended(&storage, child.slice(), "fetch_b", true));
                 try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2", .{ child.slice(), parent.slice() }));
                 const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2", .{ first.operation_id, child.slice() }));
+                try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2", .{ first.operation_id, child.slice() }));
                 try std.testing.expectEqual(!subset, try member(&storage, child.slice(), "fetch_b"));
                 try done(&storage, &tmp, first);
 
@@ -369,8 +369,8 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                     try std.testing.expectEqual(@as(u64, 1), try revisions(&storage, expected.session));
                     try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND tool_set_id=?2 AND coalesce(loaded_tool_set_id,0)=?3", .{ expected.session, saved.tools, saved.loaded }));
                 }
-                try std.testing.expectEqual(@as(u64, if (subset) 0 else 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ first.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("creation b") } }));
-                try std.testing.expectEqual(@as(u64, if (subset) 0 else 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ next.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("returned b") } }));
+                try std.testing.expectEqual(@as(u64, if (subset) 0 else 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ first.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("creation b") } }));
+                try std.testing.expectEqual(@as(u64, if (subset) 0 else 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ next.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("returned b") } }));
                 try std.testing.expect(!storage.isFenced());
             };
         }

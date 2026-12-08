@@ -236,8 +236,13 @@ test "after a clean survey, a survey validates the blocked tool calls of the Ses
         try settleTwoActionsForTesting(&storage, &tmp, binding, calls);
     }
     _ = try storage.dispatchWork(false, survey_capacity);
-    var buffer: [256]u8 = undefined;
-    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&buffer, "UPDATE model_output_item SET item_kind=1 WHERE item_kind=3 AND operation_id=(SELECT operation_id FROM turn WHERE session_ref='{s}')", .{sessions[0].slice()}, 0));
+    var buffer: [640]u8 = undefined;
+    // A call sits on the kind-3 item that proposes it (#2369), so the damage a survey must catch is a kind-3 item
+    // whose call was never written, not a call filed under another item kind, which the Store's CHECK refuses.
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
+    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&buffer, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++
+        " WHERE item_kind=3 AND operation_id=(SELECT operation_id FROM turn WHERE session_ref='{s}')", .{sessions[0].slice()}, 0));
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
     try submitTestMessage(&storage, &tmp, "sound-more", "sound-more", sessions[1].slice(), "more");
     _ = try storage.dispatchWork(false, survey_capacity);
     try submitTestMessage(&storage, &tmp, "broken-more", "broken-more", sessions[0].slice(), "more");
@@ -584,7 +589,7 @@ test "continued accepted output allows model revisions and keeps public text rea
     {
         const resolution = try sqlite.prepare(
             storage.sqliteDatabase(),
-            "SELECT resolution_code FROM model_operation WHERE operation_id=?1",
+            "SELECT resolution_code FROM model_call WHERE operation_id=?1",
         );
         defer _ = c.sqlite3_finalize(resolution);
         try sqlite.bindU64(resolution, 1, binding.operation_id);
@@ -605,7 +610,7 @@ test "continued accepted output allows model revisions and keeps public text rea
 
     const completion_binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try storage.settleModelSuccess(completion_binding, &output, .{});
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code='answer'", .{}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code='answer'", .{}));
     try expectModelRevisions(&storage, created_session_0.slice(), "after-output");
     const completed = (try store_testing.observeCommandForTesting(&storage, "continued-first")).kind.message.?.queue.?;
     const completion = switch (completed.state) {
@@ -666,7 +671,7 @@ test "runnable discovery measures eligible ineligible and history populations in
         };
 
         fn reset(database: *c.sqlite3, eligible: usize, ineligible: usize, history: usize) !void {
-            try sqlite.exec(database, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM model_operation; DELETE FROM turn; DELETE FROM session_revision; DELETE FROM session");
+            try sqlite.exec(database, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM model_call; DELETE FROM turn; DELETE FROM session_revision; DELETE FROM session");
             if (ineligible != 0) {
                 try sqlite.exec(
                     database,
@@ -806,13 +811,13 @@ test "model admission work excludes failed historical Operation population" {
             const session = try configureTestSession(&storage, "config");
             try submitTestMessage(&storage, &tmp, "input", "input", session.slice(), "retain");
             const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try store_testing.sqlite_only.exec(&storage, "UPDATE model_operation SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
+            try store_testing.sqlite_only.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
             const insert = try sqlite.prepare(storage.sqliteDatabase(), "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL " ++
                 "SELECT value+1 FROM sequence WHERE value<?1) " ++
-                "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose," ++
+                "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose," ++
                 "output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT 100+value,current.turn_id,current.session_ref,current.settings_revision,current.input_cutoff,100+value,value%2," ++
-                "0,1,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_operation current WHERE current.operation_id=?2");
+                "0,1,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_call current WHERE current.operation_id=?2");
             defer _ = c.sqlite3_finalize(insert);
             try sqlite.bindU64(insert, 1, population);
             try sqlite.bindU64(insert, 2, current.operation_id);
@@ -1102,7 +1107,7 @@ test "a model admission whose Session moves between its selection and its facts 
     try std.testing.expectEqual(@as(u64, 1), interleave.ran);
     try std.testing.expectError(error.SelectionChanged, admitted);
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_operation", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NOT NULL", .{}));
 }
 

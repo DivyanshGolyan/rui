@@ -19,30 +19,41 @@ pub const Initial = union(enum) {
     unavailable,
 };
 
-/// A catalog instruction entry names its snapshot, and each of the two content rows is public unless a database team
-/// deleted it (#2371): a deleted catalog reads as empty and a deleted instruction as unavailable, never as damage.
+/// A skills entry carries both the snapshot it announced and its instruction text, and each content row is public
+/// unless a database team deleted it (#2371): a deleted catalog reads as empty and a deleted instruction as
+/// unavailable, never as damage.
 pub fn instructionConsistentSql(comptime e: []const u8) []const u8 {
     return "(" ++ e ++ ".entry_kind=2 AND " ++ e ++ ".turn_id IS NULL AND " ++
         e ++ ".source_revision IS NULL AND " ++ e ++ ".source_admission_id IS NULL AND " ++
-        e ++ ".source_operation_id IS NULL AND " ++ e ++ ".source_catalog_position=" ++ e ++ ".session_position AND " ++
-        "EXISTS(SELECT 1 FROM session_skill_catalog catalog_source " ++ content.Field.join("catalog_metadata", "catalog_source.catalog_content_id") ++
-        content.Field.join("catalog_text", e ++ ".content_id") ++ "WHERE catalog_source.session_ref=" ++ e ++ ".session_ref " ++
-        "AND catalog_source.position=" ++ e ++ ".source_catalog_position AND coalesce(catalog_metadata.private,0)=0 AND coalesce(catalog_text.private,0)=0))";
+        e ++ ".source_operation_id IS NULL AND " ++ e ++ ".catalog_content_id IS NOT NULL AND " ++
+        content.Field.notPrivate(e ++ ".catalog_content_id") ++ " AND " ++ content.Field.notPrivate(e ++ ".content_id") ++ ")";
 }
 
+/// Whether every skills entry of `session` that `scope` keeps holds a consistent snapshot and instruction.
+/// Whether the entry that announced the catalog the Session offers now holds a consistent snapshot and instruction.
+/// The head is written only with that entry (#2369), so a head no entry announces is damage whatever the window.
+pub fn headAnnouncedSql(comptime session: []const u8) []const u8 {
+    return "NOT EXISTS(SELECT 1 FROM session catalog_head WHERE catalog_head.session_ref=" ++ session ++
+        " AND catalog_head.skill_catalog_content_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM conversation_entry head_entry " ++
+        "WHERE head_entry.session_ref=catalog_head.session_ref AND head_entry.catalog_content_id=catalog_head.skill_catalog_content_id " ++
+        "AND " ++ instructionConsistentSql("head_entry") ++ "))";
+}
+
+/// Whether every skills entry of `session` that `scope` keeps holds a consistent snapshot and instruction, and the
+/// catalog the Session offers now is still announced.
 pub fn sourcesConsistentSql(comptime session: []const u8, comptime scope: []const u8) []const u8 {
-    return "NOT EXISTS(SELECT 1 FROM session_skill_catalog catalog_required WHERE catalog_required.session_ref=" ++ session ++
-        " AND catalog_required.position>0 AND (" ++ scope ++ ") AND NOT EXISTS(SELECT 1 FROM conversation_entry catalog_entry " ++
-        "WHERE catalog_entry.session_ref=catalog_required.session_ref AND catalog_entry.source_catalog_position=catalog_required.position " ++
-        "AND " ++ instructionConsistentSql("catalog_entry") ++ "))";
+    return "(NOT EXISTS(SELECT 1 FROM conversation_entry catalog_entry WHERE catalog_entry.session_ref=" ++ session ++
+        " AND catalog_entry.catalog_content_id IS NOT NULL AND (" ++ scope ++ ") AND NOT " ++ instructionConsistentSql("catalog_entry") ++ ") " ++
+        "AND " ++ headAnnouncedSql(session) ++ ")";
 }
 
 pub const latest = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.workspace," ++ content.Field.columns("catalog", "c.catalog_content_id") ++ ",c.position AS catalog_position," ++
-        "CASE WHEN c.position=0 OR EXISTS(SELECT 1 FROM conversation_entry source_entry WHERE source_entry.session_ref=c.session_ref " ++
-        "AND source_entry.source_catalog_position=c.position AND " ++ instructionConsistentSql("source_entry") ++ ") THEN 1 ELSE 0 END AS source_consistent " ++
-        "FROM session s LEFT JOIN session_skill_catalog c ON c.session_ref=s.session_ref AND c.position=(SELECT max(last.position) FROM session_skill_catalog last WHERE last.session_ref=s.session_ref) " ++
-        content.Field.join("catalog", "c.catalog_content_id") ++ "WHERE s.session_ref=?1",
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.workspace," ++ content.Field.columns("catalog", "s.skill_catalog_content_id") ++ "," ++
+        // A catalog that offers a skill was announced, so an entry of this Session names the head and holds its
+        // instruction; a catalog that offers none was written without one and no entry names it (#2369).
+        "CASE WHEN EXISTS(SELECT 1 FROM conversation_entry source_entry WHERE source_entry.session_ref=s.session_ref " ++
+        "AND source_entry.catalog_content_id=s.skill_catalog_content_id AND " ++ instructionConsistentSql("source_entry") ++ ") THEN 1 ELSE 0 END AS source_consistent " ++
+        "FROM session s " ++ content.Field.join("catalog", "s.skill_catalog_content_id") ++ "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
         session: rsql.SessionHead,
@@ -52,7 +63,6 @@ pub const latest = rsql.Read(.{
         catalog_digest: ?[32]u8 = null,
         catalog_private: ?bool = null,
         catalog_form: ?u8 = null,
-        catalog_position: ?u64 = null,
         source_consistent: bool = false,
     },
     .cardinality = .optional,
@@ -65,16 +75,18 @@ const ordinal = rsql.Read(.{
     .cardinality = .one,
 });
 
-const insert_snapshot = rsql.Write(.{
-    .sql = "INSERT INTO session_skill_catalog(session_ref,position,catalog_content_id) VALUES(@session(?1),?2,?3)",
-    .Args = struct { session: rsql.SessionHead, position: u64, catalog_content_id: u64 },
+/// The catalog the Session offers now. Its snapshot stays on the entry that announced it, so the head is the copy a
+/// reload and a Session read take in one row (#2369).
+const write_head = rsql.Write(.{
+    .sql = "UPDATE session SET skill_catalog_content_id=?2 WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, catalog_content_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 const insert_instruction = rsql.Write(.{
-    .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_catalog_position,content_id,recorded_at) " ++
-        "VALUES(@session(?1),?2,?3,2,NULL,?3,?4,@now)",
-    .Args = struct { session: rsql.SessionHead, ordinal: u64, position: u64, content_id: u64 },
+    .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,catalog_content_id,content_id,recorded_at) " ++
+        "VALUES(@session(?1),?2,?3,2,NULL,?4,?5,@now)",
+    .Args = struct { session: rsql.SessionHead, ordinal: u64, position: u64, catalog_content_id: u64, content_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -109,11 +121,13 @@ pub const Appending = struct {
         content.foundPair(&appending.rows, &appending.metadata, &appending.text);
         if (faults.content_import) return error.InjectedContentImportFailure;
         const metadata_id = try content.importBytes(a, &appending.metadata, appending.encoded);
-        const position = if (appending.instruction != null) try (try a.positions(session)).take(1) else 0;
-        a.write(insert_snapshot, .{ .session = session, .position = position, .catalog_content_id = metadata_id });
+        // A catalog that offers nothing is announced by nothing and reads as empty from no head at all, so the head
+        // and its announcing entry are written together and a head always has one (#2369).
         if (appending.instruction) |bytes| {
+            const position = try (try a.positions(session)).take(1);
             const text_id = try content.importBytes(a, &appending.text, bytes);
-            a.write(insert_instruction, .{ .session = session, .ordinal = appending.last.ordinal + 1, .position = position, .content_id = text_id });
+            a.write(write_head, .{ .session = session, .catalog_content_id = metadata_id });
+            a.write(insert_instruction, .{ .session = session, .ordinal = appending.last.ordinal + 1, .position = position, .catalog_content_id = metadata_id, .content_id = text_id });
         }
     }
 };
@@ -155,7 +169,6 @@ pub const Reading = struct {
             const row = &reading.row;
             const field = try content.Field.maybe(row, "catalog") orelse return .{ .read = .{ .entries = &.{} } };
             if (!row.source_consistent) return error.CorruptStore;
-            if (row.catalog_position == null) return error.CorruptStore;
             // A catalog a database team deleted (#2371) reads as empty, so a reload offers every skill again.
             const text = switch (try content_parts.publicAvailable(field, null)) {
                 .value => |value| value.identity(),
@@ -182,7 +195,6 @@ pub const Reading = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.CorruptStore,
         };
-        if (row.catalog_position.? == 0 and decoded.entries.len != 0) return error.CorruptStore;
         return .{ .read = decoded };
     }
 

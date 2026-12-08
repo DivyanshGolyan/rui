@@ -96,10 +96,10 @@ test "Current selects active then queued work and bounds recent Message identiti
 
 test "contradictory work inputs damage their Session and leave the Store unfenced" {
     for ([_][:0]const u8{
-        "UPDATE model_operation SET resolution_code='provider_http_500',retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1",
+        "UPDATE model_call SET resolution_code='provider_http_500',retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1",
         "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,resolution_code) " ++
-            "SELECT 999,operation_id,0,session_ref,1,1,0,NULL FROM model_operation",
-        "UPDATE model_operation SET retry_due_at_ms=9223372036854775807,attempt_at=NULL,retry_scheduled_at=1,last_failure_code=NULL",
+            "SELECT 999,operation_id,0,session_ref,1,1,0,NULL FROM model_call",
+        "UPDATE model_call SET retry_due_at_ms=9223372036854775807,attempt_at=NULL,retry_scheduled_at=1,last_failure_code=NULL",
     }) |fault| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -155,18 +155,18 @@ test "canonical report and Action read failures damage their Session, and a disp
     try settleTwoActionsForTesting(&action_store, &action_tmp, binding, "action-corrupt-metadata");
     const action_id = try store_testing.sqlite_only.queryU64(&action_store, "SELECT min(action_id) FROM action_operation", .{});
     // A call id a database team deleted is not found (#2371); a private one is corrupt.
-    try store_testing.sqlite_only.withoutForeignKeys(&action_store, "DELETE FROM content WHERE content_id=(SELECT call_id_content_id FROM model_tool_call ORDER BY operation_id,call_ordinal LIMIT 1)", .{});
+    try store_testing.sqlite_only.withoutForeignKeys(&action_store, "DELETE FROM content WHERE content_id=(SELECT call_id_content_id FROM model_output_item ORDER BY operation_id,call_ordinal LIMIT 1)", .{});
     try std.testing.expectError(error.ContentNotFound, action_store.actionCallId(allocated_session_1.slice(), action_id));
     try std.testing.expect(!action_store.isFenced());
-    try store_testing.sqlite_only.exec(&action_store, "UPDATE content SET private=1 WHERE content_id=(SELECT arguments_content_id FROM model_tool_call ORDER BY operation_id,call_ordinal LIMIT 1)", .{});
+    try store_testing.sqlite_only.exec(&action_store, "UPDATE content SET private=1 WHERE content_id=(SELECT arguments_content_id FROM model_output_item ORDER BY operation_id,call_ordinal LIMIT 1)", .{});
     try std.testing.expectError(error.SessionDamaged, action_store.actionCallId(allocated_session_1.slice(), action_id));
     try std.testing.expect(!action_store.isFenced());
     try std.testing.expectError(error.SessionDamaged, action_store.actionArguments(allocated_session_1.slice(), action_id));
 
     for ([_][:0]const u8{
-        "UPDATE model_tool_call SET arguments_content_id=name_content_id",
-        "UPDATE model_tool_call SET name_content_id=call_id_content_id",
-        "UPDATE model_tool_call SET arguments_content_id=(SELECT arguments_content_id FROM model_tool_call WHERE call_ordinal=1) WHERE call_ordinal=0",
+        "UPDATE model_output_item SET arguments_content_id=name_content_id",
+        "UPDATE model_output_item SET name_content_id=call_id_content_id",
+        "UPDATE model_output_item SET arguments_content_id=(SELECT arguments_content_id FROM model_output_item WHERE call_ordinal=1) WHERE call_ordinal=0",
     }) |damage| {
         for ([_]enum { report, arguments, execution }{ .report, .arguments, .execution }) |route| {
             var tmp = std.testing.tmpDir(.{});
@@ -385,11 +385,13 @@ test "canonical observation failure damages its Session and leaves later admissi
 }
 
 test "a Current report's read faults keep the owning error and fence" {
+    // A call now sits on the item that proposes it, and other report reads reach that table through an index, so
+    // failing every read of it fails at prepare: each report read of a call is faulted on its own statement (#2369).
     inline for (.{
-        .{ TestingWorkShape.awaiting, "model_tool_call", error.CallReadFailed },
-        .{ TestingWorkShape.awaiting, "action_operation", error.CallReadFailed },
-        .{ TestingWorkShape.awaiting, "session_revision", error.StatementFailed },
-        .{ TestingWorkShape.idle, "session_revision", error.StatementFailed },
+        .{ TestingWorkShape.awaiting, null, namedStatementForTesting(report_domain.session_count_failures, null, "SELECT DISTINCT operation.operation_id,"), error.CallReadFailed },
+        .{ TestingWorkShape.awaiting, null, namedStatementForTesting(report_domain.session_count_failures, null, "SELECT count(*) AS rejected"), error.CallReadFailed },
+        .{ TestingWorkShape.awaiting, "session_revision", null, error.StatementFailed },
+        .{ TestingWorkShape.idle, "session_revision", null, error.StatementFailed },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -397,19 +399,15 @@ test "a Current report's read faults keep the owning error and fence" {
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         const session = try case[0].make(&storage, &tmp, "fault-names");
-        const indexed = comptime std.mem.eql(u8, case[1], "action_operation");
-        var fault: TestingStatementFault = .{ .sql = namedStatementForTesting(report_domain.session_count_failures, null, "SELECT DISTINCT operation.operation_id,") };
-        if (indexed) {
+        const statement = comptime @TypeOf(case[1]) == @TypeOf(null);
+        var fault: TestingStatementFault = .{ .sql = if (statement) case[2] else "" };
+        if (statement) {
             fault.arm(storage.sqliteDatabase());
         } else try store_testing.failReadsOf(&storage, case[1]);
-        defer if (indexed) fault.disarm(storage.sqliteDatabase());
-        if (comptime @TypeOf(case[2]) == @TypeOf(null)) {
-            std.testing.allocator.free(try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
-        } else {
-            try std.testing.expectError(case[2], testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
-            if (indexed) try std.testing.expect(fault.failed > 0);
-            try std.testing.expect(storage.isFenced());
-        }
+        defer if (statement) fault.disarm(storage.sqliteDatabase());
+        try std.testing.expectError(case[3], testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
+        if (statement) try std.testing.expect(fault.failed > 0);
+        try std.testing.expect(storage.isFenced());
     }
 }
 

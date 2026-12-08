@@ -4853,7 +4853,7 @@ test "read_transcript uses the frozen configured offer and returns one provider 
         "{\"type\":\"function_call\",\"id\":\"excluded-item\",\"call_id\":\"excluded-call\",\"name\":\"read_transcript\",\"arguments\":\"{}\"}",
     });
     try std.testing.expect(try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false }) == null);
-    try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{binding.operation_id}));
+    try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{binding.operation_id}));
 }
 
 test "core reader failures retain exact bytes in provider continuation" {
@@ -5606,11 +5606,11 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
     const Incompatibility = enum { none, model };
     for ([_]struct { fault: ?[:0]const u8 = null, incompatible: Incompatibility = .none, tied_owners: bool = false, failure: ?anyerror = error.SessionDamaged }{
         .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "UPDATE model_operation SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "UPDATE model_operation SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
+        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
+        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
         .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "UPDATE model_operation SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "UPDATE model_operation SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
+        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
+        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
         .{ .fault = "DELETE FROM model_output_item" },
         .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1" },
         .{ .fault = "UPDATE model_output_item SET item_ordinal=9 WHERE item_ordinal=1" },
@@ -5622,10 +5622,10 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
         .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1", .failure = error.CorruptStore },
         .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)", .failure = error.CorruptStore },
         .{ .incompatible = .model, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=0)", .failure = null },
-        .{ .fault = "UPDATE model_operation SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
-        .{ .fault = "UPDATE model_operation SET resolution_code='future' WHERE output_item_count IS NOT NULL" },
-        .{ .fault = "UPDATE model_operation SET resolution_code='tool_proposals' WHERE output_item_count IS NOT NULL" },
-        .{ .fault = "UPDATE turn SET session_ref='f0re1g' WHERE turn_id=(SELECT turn_id FROM model_operation WHERE output_item_count IS NOT NULL)" },
+        .{ .fault = "UPDATE model_call SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
+        .{ .fault = "UPDATE model_call SET resolution_code='future' WHERE output_item_count IS NOT NULL" },
+        .{ .fault = "UPDATE model_call SET resolution_code='tool_proposals' WHERE output_item_count IS NOT NULL" },
+        .{ .fault = "UPDATE turn SET session_ref='f0re1g' WHERE turn_id=(SELECT turn_id FROM model_call WHERE output_item_count IS NOT NULL)" },
         .{ .incompatible = .model, .failure = null },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
@@ -5687,8 +5687,8 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
             .model => try database.setHistoricalModelForTesting(source_binding, "different-model"),
         }
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-        if (case.tied_owners) try store.testing.sqlite_only.exec(&database, "UPDATE model_operation SET admission_position=" ++
-            "(SELECT min(admission_position) FROM model_operation WHERE output_item_count IS NOT NULL) WHERE output_item_count IS NOT NULL", .{});
+        if (case.tied_owners) try store.testing.sqlite_only.exec(&database, "UPDATE model_call SET admission_position=" ++
+            "(SELECT min(admission_position) FROM model_call WHERE output_item_count IS NOT NULL) WHERE output_item_count IS NOT NULL", .{});
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
         if (case.fault) |fault| try sqlite.exec(database.sqliteDatabase(), fault);
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
@@ -5730,10 +5730,10 @@ test "historical preparation rejects a served call that does not match its certi
     for ([_]struct { fault: [:0]const u8, failure: anyerror = error.SessionDamaged }{
         .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1" },
         .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)" },
-        .{ .fault = "UPDATE model_tool_call SET arguments_content_id=name_content_id" },
-        .{ .fault = "UPDATE model_operation SET resolution_code='answer' WHERE output_item_count IS NOT NULL" },
-        .{ .fault = "UPDATE model_operation SET resolution_code='compacted' WHERE output_item_count IS NOT NULL" },
-        .{ .fault = "UPDATE model_operation SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
+        .{ .fault = "UPDATE model_output_item SET arguments_content_id=name_content_id" },
+        .{ .fault = "UPDATE model_call SET resolution_code='answer' WHERE output_item_count IS NOT NULL" },
+        .{ .fault = "UPDATE model_call SET resolution_code='compacted' WHERE output_item_count IS NOT NULL" },
+        .{ .fault = "UPDATE model_call SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -6998,7 +6998,7 @@ test "image model policy checks retained Message and Action inputs" {
             for (0..2) |attempt| {
                 if (attempt != 0) {
                     try setup.storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
-                    try store.testing.exec(&setup.storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE operation_id=?1", .{binding.operation_id});
+                    try store.testing.exec(&setup.storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{binding.operation_id});
                     var retry = (try setup.storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
                     binding = try retry.permit.consume();
                 }
@@ -7269,5 +7269,5 @@ test "search_sessions delivers a continuation and an exact transcript address fr
     try std.testing.expectEqualStrings(opened, try Output.get(final_request, "open"));
     try settleItemsForTesting(&setup, last, "index-unloaded-call", &.{"{\"type\":\"function_call\",\"id\":\"unloaded-item\",\"call_id\":\"unloaded\",\"name\":\"search_sessions\",\"arguments\":\"{}\"}"});
     try std.testing.expect(try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false }) == null);
-    try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{last.operation_id}));
+    try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{last.operation_id}));
 }

@@ -145,7 +145,7 @@ test "INS-4 a foreign Turn's user row reads its page as a damaged Session" {
     try testingOrdinaryPublicCorruption(.page, true);
 }
 
-fn testingToolPublicCorruption(route: TestingPublicReadRoute, damage: enum { private, missing, sibling_ordinal, sibling_call_id, sibling_arguments }, target_sibling: bool) !void {
+fn testingToolPublicCorruption(route: TestingPublicReadRoute, damage: enum { private, missing, sibling_call_id, sibling_arguments }, target_sibling: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -159,7 +159,7 @@ fn testingToolPublicCorruption(route: TestingPublicReadRoute, damage: enum { pri
         .{ .item_id = "sibling", .name = "other", .encoded_call_id = "sibling-call", .decoded_call_id = "sibling-call", .encoded_arguments = "[]", .decoded_arguments = "[]" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "tool-output", &calls);
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(DISTINCT rejection_content_id) FROM model_tool_call", .{}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(DISTINCT rejection_content_id) FROM model_output_item", .{}));
     var request = store_testing.ConversationRows{};
     try request.session.set(session.slice());
     const valid = try store_testing.conversationRows(&storage, request);
@@ -175,12 +175,11 @@ fn testingToolPublicCorruption(route: TestingPublicReadRoute, damage: enum { pri
         try std.testing.expectEqualStrings(if (target_sibling) "Unknown tool: other." else "Unknown tool: unknown.", bytes[0..count]);
     }
     switch (damage) {
-        .sibling_ordinal => try store_testing.sqlite_only.exec(&storage, "UPDATE model_tool_call SET item_ordinal=item_ordinal+1000 WHERE call_ordinal=0", .{}),
-        .sibling_call_id => try store_testing.sqlite_only.exec(&storage, "UPDATE model_tool_call SET call_id_content_id=(SELECT name_content_id FROM model_tool_call WHERE call_ordinal=1) WHERE call_ordinal=0", .{}),
-        .sibling_arguments => try store_testing.sqlite_only.exec(&storage, "UPDATE model_tool_call SET arguments_content_id=(SELECT arguments_content_id FROM model_tool_call WHERE call_ordinal=1) WHERE call_ordinal=0", .{}),
-        .private => try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT rejection_content_id FROM model_tool_call WHERE call_ordinal=0)", .{}),
+        .sibling_call_id => try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET call_id_content_id=(SELECT name_content_id FROM model_output_item WHERE call_ordinal=1) WHERE call_ordinal=0", .{}),
+        .sibling_arguments => try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET arguments_content_id=(SELECT arguments_content_id FROM model_output_item WHERE call_ordinal=1) WHERE call_ordinal=0", .{}),
+        .private => try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT rejection_content_id FROM model_output_item WHERE call_ordinal=0)", .{}),
         .missing => {
-            try store_testing.sqlite_only.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT rejection_content_id FROM model_tool_call WHERE call_ordinal=0)", .{});
+            try store_testing.sqlite_only.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT rejection_content_id FROM model_output_item WHERE call_ordinal=0)", .{});
         },
     }
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
@@ -249,8 +248,9 @@ test "INS-4 a completed tool group whose rejection text a database team deleted 
 }
 
 test "INS-4 a completed tool group with corrupt sibling provenance reads as a damaged Session" {
+    // A call sits on the kind-3 item that proposes it, so a call can no longer name the wrong item and only the content
+    // a call names is left to go wrong (#2369).
     for ([_]TestingPublicReadRoute{ .page, .cursor, .content }) |route| {
-        try testingToolPublicCorruption(route, .sibling_ordinal, true);
         try testingToolPublicCorruption(route, .sibling_call_id, true);
         try testingToolPublicCorruption(route, .sibling_arguments, true);
         try testingToolPublicCorruption(route, .private, true);
@@ -258,10 +258,10 @@ test "INS-4 a completed tool group with corrupt sibling provenance reads as a da
 }
 
 test "INS-4 a completed Action sibling's corruption reads the first conversation read as a damaged Session" {
+    // A call sits on the kind-3 item that proposes it, so a call can no longer name the wrong item (#2369).
     const faults = [_][:0]const u8{
-        "UPDATE model_tool_call SET item_ordinal=item_ordinal+1000 WHERE call_ordinal=0",
-        "UPDATE model_tool_call SET call_id_content_id=(SELECT name_content_id FROM model_tool_call WHERE call_ordinal=1) WHERE call_ordinal=0",
-        "UPDATE model_tool_call SET arguments_content_id=(SELECT arguments_content_id FROM model_tool_call WHERE call_ordinal=1) WHERE call_ordinal=0",
+        "UPDATE model_output_item SET call_id_content_id=(SELECT name_content_id FROM model_output_item WHERE call_ordinal=1) WHERE call_ordinal=0",
+        "UPDATE model_output_item SET arguments_content_id=(SELECT arguments_content_id FROM model_output_item WHERE call_ordinal=1) WHERE call_ordinal=0",
         "UPDATE content SET private=1 WHERE content_id=(SELECT resolution_content_id FROM action_operation WHERE call_ordinal=0)",
         // A sibling's result a database team deleted reads as unavailable on its own row and leaves this read whole (#2371).
         "DELETE FROM content WHERE content_id=(SELECT resolution_content_id FROM action_operation WHERE call_ordinal=0)",

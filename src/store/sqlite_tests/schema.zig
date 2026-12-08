@@ -38,7 +38,7 @@ test "fresh Store uses current schema and rejects the prior version" {
         const stored_uncertainty = try sqlite.prepare(
             storage.sqliteDatabase(),
             "SELECT (SELECT count(*) FROM pragma_table_info('action_operation') WHERE name='uncertain')+" ++
-                "(SELECT count(*) FROM pragma_table_info('model_operation') WHERE name='uncertain')",
+                "(SELECT count(*) FROM pragma_table_info('model_call') WHERE name='uncertain')",
         );
         defer _ = c.sqlite3_finalize(stored_uncertainty);
         try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stored_uncertainty));

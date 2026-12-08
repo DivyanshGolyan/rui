@@ -409,7 +409,7 @@ fn cachedStatic(self: *Sqlite, sql: [:0]const u8) !*c.sqlite3_stmt {
 
 pub fn setHistoricalModelForTesting(self: *Sqlite, operation_id: u64, model: []const u8) !void {
     const statement = try fixtureStatement(self, "UPDATE session_revision SET model=?2 " ++
-        "WHERE (session_ref,revision)=(SELECT o.session_ref,o.settings_revision FROM model_operation o " ++
+        "WHERE (session_ref,revision)=(SELECT o.session_ref,o.settings_revision FROM model_call o " ++
         "JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1 AND o.settings_revision<s.revision)");
     defer sqlite.resetCached(statement);
     try sqlite.bindU64(statement, 1, operation_id);

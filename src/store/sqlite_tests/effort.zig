@@ -79,7 +79,7 @@ test "reasoning effort overrides are model-checked and frozen on each admitted O
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), observed.reasoning_effort_override);
 
     try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
-    try store_testing.sqlite_only.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+    try store_testing.sqlite_only.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
     const retry = (try admitRetryForTesting(&storage)).?.permit.binding;
     try std.testing.expectEqual(first.operation_id, retry.operation_id);
     {
@@ -161,15 +161,15 @@ test "an exhausted Attempt still retains its effort refusal for the next Operati
     const revision = (try storage.configure(&change, .{})).accepted.revision;
     try submitTestMessage(&storage, &tmp, "exhausted-effort-input", "exhausted-effort-message", session.slice(), "continue");
     var binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    try store_testing.exec(&storage, "UPDATE model_operation SET attempt_ordinal=?1 WHERE operation_id=?2", .{ retry_policy.maximum_attempts, binding.operation_id });
+    try store_testing.exec(&storage, "UPDATE model_call SET attempt_ordinal=?1 WHERE operation_id=?2", .{ retry_policy.maximum_attempts, binding.operation_id });
     binding.attempt_ordinal = retry_policy.maximum_attempts;
     try store_testing.settleModelFailureWithTimings(&storage, binding, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = effortReport("unsupported_value", "high") } }, .effort_change_refused, .{ .latency_ms = 37, .first_event_ms = 7 }, .{});
     try std.testing.expect(try storage.tryAdmitNextModelRetry(.empty(), .{}, null) == null);
     const observed = try storage.inspectSessionForTesting(session.slice());
     try std.testing.expectEqual(revision, observed.revision);
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), observed.reasoning_effort);
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision c JOIN session_change_report g ON g.session_ref=c.session_ref AND g.position=c.refused_position AND g.ordinal=0 WHERE c.session_ref=?1 AND c.revision=?2 AND c.refused_operation_id IS NOT NULL AND g.report_code='unsupported_value' AND g.report_message='high' AND g.report_message_cut=0", .{ session.slice(), revision }));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND resolution_code='retry_exhausted' AND latency_ms=37 AND first_event_ms=7", .{binding.operation_id}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision c JOIN model_call g ON g.operation_id=c.refused_operation_id AND g.session_ref=c.session_ref WHERE c.session_ref=?1 AND c.revision=?2 AND g.refusal_report_code='unsupported_value' AND g.refusal_report_message='high' AND g.refusal_report_message_cut=0", .{ session.slice(), revision }));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='retry_exhausted' AND latency_ms=37 AND first_event_ms=7", .{binding.operation_id}));
     try submitTestMessage(&storage, &tmp, "exhausted-effort-next-input", "exhausted-effort-next", session.slice(), "next Operation");
     const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     var view: TestingPage = undefined;

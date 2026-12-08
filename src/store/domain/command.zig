@@ -1544,7 +1544,7 @@ const stop_turn = rsql.Read(.{
     .sql = "SELECT t.turn_id,t.operation_id,o.resolution_code IS NULL AS running," ++
         "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal<>0) AS in_flight " ++
-        "FROM turn t JOIN model_operation o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND t.outcome_code IS NULL LIMIT 1",
+        "FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND t.outcome_code IS NULL LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, running: bool, cancellable: u64, in_flight: bool },
     .cardinality = .optional,
@@ -1631,7 +1631,7 @@ const stop_selection = rsql.Read(.{
 });
 
 const stop_interrupted = rsql.Read(.{
-    .sql = "SELECT operation_id FROM model_operation WHERE interrupted_by_command_key=?1",
+    .sql = "SELECT operation_id FROM model_call WHERE interrupted_by_command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct { operation_id: rsql.Positive },
     .cardinality = .optional,
@@ -1972,7 +1972,7 @@ const pin_request = rsql.Read(.{
 });
 
 pub fn latestTurnFromSql(comptime session: []const u8) []const u8 {
-    return "FROM turn t @index(turn_session_latest) JOIN model_operation o ON o.operation_id=t.operation_id " ++
+    return "FROM turn t @index(turn_session_latest) JOIN model_call o ON o.operation_id=t.operation_id " ++
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1";
 }
 
@@ -2162,7 +2162,7 @@ pub fn currentModelOperationSql(comptime operation: []const u8, comptime turn: [
 
 const interruption_operation = rsql.Read(.{
     .sql = "SELECT o.turn_id,o.session_ref," ++ unresolvedModelOperationSql("o") ++ " AS unresolved,EXISTS(SELECT 1 FROM turn t WHERE " ++
-        currentModelOperationSql("o", "t") ++ ") AS current FROM model_operation o WHERE o.operation_id=?1",
+        currentModelOperationSql("o", "t") ++ ") AS current FROM model_call o WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct { turn_id: rsql.Positive, session_ref: Bounded(session_id.max_reference_bytes), unresolved: bool, current: bool },
     .cardinality = .optional,
@@ -2305,7 +2305,7 @@ const decision_action = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_code IS NULL OR a.background_position IS NOT NULL) AS turn_open,t.turn_id," ++
         "EXISTS(SELECT 1 FROM session_forward f WHERE f.target_ref=?2 AND f.kind=1 AND f.source_id=a.action_id AND f.position IS NOT NULL) AS forwarded " ++
         "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref " ++
-        "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
+        "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
     .Args = struct { action_id: u64, target: []const u8 },
     .Row = struct { session: rsql.SessionHead, authorized: bool, background: bool, stopped: bool, unresolved: bool, turn_open: bool, turn_id: rsql.Positive, forwarded: bool },
     .cardinality = .optional,
@@ -2313,7 +2313,7 @@ const decision_action = rsql.Read(.{
 
 const external_decision_eligible = rsql.Read(.{
     .sql = "SELECT " ++ rules.render(action_domain.externalDecisionEligible("a", "t")) ++ " AS eligible FROM action_operation a " ++
-        "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
+        "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
     .Args = struct { action_id: u64 },
     .Row = struct { eligible: bool },
     .cardinality = .optional,
@@ -2660,7 +2660,7 @@ noinline fn queueStop(a: anytype, key: []const u8, kind: cli_value.CommandKind, 
 const recovery_range_sql =
     "a.session_ref=m.session_ref AND a.resolution_code='indeterminate' " ++
     "AND a.parent_operation_id BETWEEN (SELECT first_operation.operation_id " ++
-    "FROM model_operation first_operation @index(model_operation_turn_history) " ++
+    "FROM model_call first_operation @index(model_call_turn_history) " ++
     "WHERE first_operation.turn_id=m.turn_id ORDER BY first_operation.operation_id LIMIT 1) AND t.operation_id";
 
 const message_observation = rsql.Read(.{
@@ -2672,7 +2672,7 @@ const message_observation = rsql.Read(.{
         "s.created_at,m.admitted_at,EXISTS(SELECT 1 FROM action_operation a @index(action_operation_indeterminate) WHERE " ++ recovery_range_sql ++ ") AS has_recovery " ++
         "FROM admission m " ++ content_domain.Field.join("input", "m.content_id") ++ "JOIN session s ON s.session_ref=m.session_ref " ++
         "LEFT JOIN turn t ON t.turn_id=m.turn_id " ++
-        "LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
+        "LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
         content_domain.Field.join("answer", "t.outcome_content_id") ++
         "WHERE m.command_key=?1 AND m.source_kind IS NOT NULL",
     .Args = struct { key: []const u8 },
@@ -2856,7 +2856,7 @@ const recovery_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolved_at," ++ reads_domain.call_line_columns("c", "call_name", "call_subject", "call_") ++ " " ++
         "FROM admission m JOIN turn t ON t.turn_id=m.turn_id " ++
         "JOIN action_operation a @index(action_operation_indeterminate) ON a.session_ref=m.session_ref " ++
-        "JOIN model_tool_call c ON c.operation_id=a.parent_operation_id AND c.call_ordinal=a.call_ordinal " ++ reads_domain.call_line_joins("c", "call_name", "call_subject") ++ " " ++
+        "JOIN model_output_item c ON c.operation_id=a.parent_operation_id AND c.call_ordinal=a.call_ordinal " ++ reads_domain.call_line_joins("c", "call_name", "call_subject") ++ " " ++
         "WHERE m.command_key=?1 AND m.source_kind IS NOT NULL AND " ++ recovery_range_sql ++ " " ++
         "ORDER BY a.parent_operation_id DESC,a.call_ordinal DESC LIMIT 5",
     .Args = struct { key: []const u8 },

@@ -4583,7 +4583,7 @@ test "forced refresh captures retire before custody publication across Store cla
                 try stop.session.set(session.slice());
                 try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
             },
-            .unreadable_store => try store_module.testingFailReadsOf(&fixture.storage, "model_operation"),
+            .unreadable_store => try store_module.testingFailReadsOf(&fixture.storage, "model_call"),
             .declined => try std.testing.expect(try fixture.storage.claimModelAuthRefresh(binding)),
             .accepted => {},
         }
@@ -4613,12 +4613,12 @@ test "forced refresh captures retire before custody publication across Store cla
             try std.testing.expect(slot.* == .model_refreshing);
             try fixture.execution.custody.checkAttached(token, .{ .model = binding });
             try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
-            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
+            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
             finishCustodyNow(&fixture.run, slot);
         } else {
             try std.testing.expect(slot.* == .free);
-            if (kind == .declined) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code='provider_http_401'", .{binding.operation_id}));
-            if (kind == .superseded) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND auth_refresh_claimed=0 AND last_failure_code IS NULL AND interrupted_by_command_key='refresh-custody-stop'", .{binding.operation_id}));
+            if (kind == .declined) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code='provider_http_401'", .{binding.operation_id}));
+            if (kind == .superseded) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=0 AND last_failure_code IS NULL AND interrupted_by_command_key='refresh-custody-stop'", .{binding.operation_id}));
         }
         try fixture.execution.custody.checkFree(token);
         try std.testing.expectEqual(@as(usize, 0), fixture.execution.custody.occupied());
@@ -6188,7 +6188,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             try storage.observeCommand("encode-failure-key", null, &observed);
             try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(
                 &storage,
-                "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2 AND attempt_ordinal=?3 AND turn_id=?4 AND resolution_code=?5 AND resolved_at IS NOT NULL AND retry_due_at_ms IS NULL AND attempt_at IS NULL AND request_id IS NULL",
+                "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2 AND attempt_ordinal=?3 AND turn_id=?4 AND resolution_code=?5 AND resolved_at IS NOT NULL AND retry_due_at_ms IS NULL AND attempt_at IS NULL AND request_id IS NULL",
                 .{ binding.operation_id, configured.accepted.session.slice(), binding.attempt_ordinal, binding.turn_id, "local_ordered_input_limit" },
             ));
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
@@ -7117,7 +7117,7 @@ test "pending compound overflow advances round robin while another completion se
     completeTransfer(&fixture.run, work, fixture.run.slots.at(2), .{ .transfer = &fixture.run.slots.at(2).provider.transfer, .outcome = .{ .transport_finished = .{ .disposition = .success, .http_status = 200 } }, .queued_after = 0 });
     try std.testing.expect(fixture.run.slots.at(2).* == .free);
     phase = "normal completion committed its authoritative final output";
-    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{normal.binding.operation_id}));
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{normal.binding.operation_id}));
     try std.testing.expectEqual(@as(usize, 2), fixture.execution.custody.occupied());
     var steps: usize = 0;
     while (fixture.execution.custody.occupied() != 0) : (steps += 1) {
@@ -7127,7 +7127,7 @@ test "pending compound overflow advances round robin while another completion se
     try std.testing.expect(steps > 4);
     phase = "retained original failure committed";
     for ([_]AttemptOwner{ first, second }) |owner| {
-        try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_operation o JOIN content c ON c.content_id=o.resolution_content_id WHERE o.operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id='original-overflow-request' AND c.digest=?2", .{ owner.binding.operation_id, store_module.testing.Blob{ .bytes = &protocol.contentDigest("ddddddddddddddddddddddddddddddddddddd") } }));
+        try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call o JOIN content c ON c.content_id=o.resolution_content_id WHERE o.operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id='original-overflow-request' AND c.digest=?2", .{ owner.binding.operation_id, store_module.testing.Blob{ .bytes = &protocol.contentDigest("ddddddddddddddddddddddddddddddddddddd") } }));
     }
     try fixture.expectReleased();
     try std.testing.expect(fixture.host.lifecycle.launchAllowed());
@@ -7165,7 +7165,7 @@ test "pending compound overflow cancellation fence and shutdown release partial 
             .shutdown => shutdownExecution(&fixture.run, fixture.work.value),
         }
         try fixture.expectReleased();
-        try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND last_failure_code IS NULL", .{owner.binding.operation_id}));
+        try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND last_failure_code IS NULL", .{owner.binding.operation_id}));
     }
 }
 
@@ -7179,7 +7179,7 @@ test "pending compound overflow sent through immediate failure fences without a 
     const owner = try fixture.admit(0, "pending-immediate", true);
     saveImmediateFailure(&fixture.run, owner.binding, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow);
     try std.testing.expect(!fixture.host.lifecycle.launchAllowed());
-    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND resolution_code IS NULL AND last_failure_code IS NULL AND history_level IS NULL", .{owner.binding.operation_id}));
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND last_failure_code IS NULL AND history_level IS NULL", .{owner.binding.operation_id}));
     try std.testing.expectEqual(@as(u64, 0), fixture.host.scratch_used.load(.acquire));
     try std.testing.expect(!fixture.storage.isFenced());
 }
@@ -7280,9 +7280,9 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
         try std.testing.expect(steps > 1);
         try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) < 0);
         if (transport == .http) {
-            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id=?2 AND resolution_content_id IS NULL", .{ owner.binding.operation_id, correlation }));
+            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id=?2 AND resolution_content_id IS NULL", .{ owner.binding.operation_id, correlation }));
         } else {
-            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_operation o JOIN content c ON c.content_id=o.resolution_content_id WHERE o.operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id=?2 AND c.digest=?3", .{ owner.binding.operation_id, correlation, store_module.testing.Blob{ .bytes = &protocol.contentDigest(diagnostic.slice()) } }));
+            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call o JOIN content c ON c.content_id=o.resolution_content_id WHERE o.operation_id=?1 AND resolution_code='context_overflow' AND last_failure_code='provider_context_overflow' AND request_id=?2 AND c.digest=?3", .{ owner.binding.operation_id, correlation, store_module.testing.Blob{ .bytes = &protocol.contentDigest(diagnostic.slice()) } }));
         }
         try fixture.expectReleased();
         try std.testing.expect(fixture.host.lifecycle.launchAllowed());

@@ -69,8 +69,8 @@ test "a message_agent call runs as one core command: the Message is admitted fro
     try settleCallsForTesting(&storage, &tmp, model, "agent-metadata", &calls);
 
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE authorized=1 AND approval_position IS NULL", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE subject=?1 AND label IS NULL", .{receiver.slice()}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE subject='zzzzzz' AND label IS NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_subject=?1 AND call_label IS NULL", .{receiver.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_subject='zzzzzz' AND call_label IS NULL", .{}));
     var seen: [64]u8 = undefined;
     var request: protocol.ActivityPage = .{};
     try request.session.set(caller.slice());

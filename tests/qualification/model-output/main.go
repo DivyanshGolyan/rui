@@ -452,12 +452,12 @@ func readSpillFacts(deadline measurement.Deadline, store string) (spillFacts, er
 		"(SELECT count(*) FROM turn WHERE outcome_code IS NULL) AS partial_turns," +
 		"(SELECT count(*) FROM model_output_item) AS canonical_output_items," +
 		"(SELECT count(*) FROM conversation_entry WHERE entry_kind=3) AS assistant_projections," +
-		"(SELECT count(*) FROM model_operation) AS operation_count," +
-		"(SELECT attempt_ordinal FROM model_operation ORDER BY operation_id LIMIT 1) AS attempt_ordinal," +
-		"(SELECT resolution_code FROM model_operation ORDER BY operation_id LIMIT 1) AS resolution_code," +
-		"(SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0) FROM model_operation ORDER BY operation_id LIMIT 1) AS uncertain," +
-		"(SELECT retry_due_at_ms FROM model_operation ORDER BY operation_id LIMIT 1) AS retry_due_at_ms," +
-		"(SELECT last_failure_code FROM model_operation ORDER BY operation_id LIMIT 1) AS last_failure_code;"
+		"(SELECT count(*) FROM model_call) AS operation_count," +
+		"(SELECT attempt_ordinal FROM model_call ORDER BY operation_id LIMIT 1) AS attempt_ordinal," +
+		"(SELECT resolution_code FROM model_call ORDER BY operation_id LIMIT 1) AS resolution_code," +
+		"(SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0) FROM model_call ORDER BY operation_id LIMIT 1) AS uncertain," +
+		"(SELECT retry_due_at_ms FROM model_call ORDER BY operation_id LIMIT 1) AS retry_due_at_ms," +
+		"(SELECT last_failure_code FROM model_call ORDER BY operation_id LIMIT 1) AS last_failure_code;"
 	output, err := measurement.Run(deadline, "/usr/bin/sqlite3", "-json", filepath.Join(store, "rui.sqlite3"), query)
 	if err != nil {
 		return spillFacts{}, err
@@ -1041,7 +1041,7 @@ func auditCapacity(deadline measurement.Deadline, store string, keys, sessions [
 		"(SELECT count(*) FROM model_output_item oi JOIN content private_content ON private_content.content_id=oi.extras_content_id WHERE oi.operation_id=mo.operation_id AND private_content.private=1) AS private_output_items," +
 		"(SELECT count(*) FROM conversation_entry ce WHERE ce.source_operation_id=mo.operation_id AND ce.entry_kind=3) AS assistant_projections " +
 		"FROM message_admission ma JOIN session_admission a ON a.admission_id=ma.admission_id JOIN content c ON c.content_id=ma.content_id JOIN turn t ON t.turn_id=a.turn_id " +
-		"JOIN model_operation mo ON mo.operation_id=t.operation_id WHERE a.command_key GLOB '" + prefix + "*' ORDER BY ma.admission_id;"
+		"JOIN model_call mo ON mo.operation_id=t.operation_id WHERE a.command_key GLOB '" + prefix + "*' ORDER BY ma.admission_id;"
 	output, err := measurement.Run(deadline, "/usr/bin/sqlite3", "-json", filepath.Join(store, "rui.sqlite3"), query)
 	if err != nil {
 		return nil, false, err

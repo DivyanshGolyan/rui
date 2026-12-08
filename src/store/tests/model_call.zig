@@ -23,7 +23,7 @@ test "model_call derives frozen model and usage from the resolved Operation" {
             const session = try configureTestSession(&storage, "model-call-config");
             try submitTestMessage(&storage, &tmp, "model-call-input", "model-call-input", session.slice(), "input");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const admission = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_operation WHERE operation_id=?1", .{binding.operation_id});
+            const admission = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_call WHERE operation_id=?1", .{binding.operation_id});
             var request: protocol.ActivityPage = .{ .session = session, .kinds = .initOne(.model_call) };
             const unresolved = try store_core.activityPageForTesting(&storage, request);
             try std.testing.expectEqual(@as(usize, 0), unresolved.count);
@@ -86,7 +86,7 @@ test "model_call derives frozen model and usage from the resolved Operation" {
             try std.testing.expectEqualStrings("answer", call.status.slice());
             // The row names the offered tool set; reading the row's body yields that set's definitions.
             const tools = call.tools.?;
-            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT member_count FROM tool_set WHERE tool_set_id=(SELECT tool_set_id FROM model_operation WHERE operation_id=?1)", .{binding.operation_id}), tools.count);
+            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT member_count FROM tool_set WHERE tool_set_id=(SELECT tool_set_id FROM model_call WHERE operation_id=?1)", .{binding.operation_id}), tools.count);
             var content: protocol.ReadActivityContent = .{ .session = session, .position = item.position, .ordinal = item.ordinal };
             const body = try storage.openActivityBody(&content);
             try std.testing.expectEqualSlices(u8, &tools.digest, &body.tool_set.digest);
@@ -114,11 +114,11 @@ test "model_call retry emits one row with final timings and no-event resolution 
             const session = try configureTestSession(&storage, "model-call-retry-config");
             try submitTestMessage(&storage, &tmp, "model-call-retry-input", "model-call-retry-input", session.slice(), "retry");
             const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const admission = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_operation WHERE operation_id=?1", .{first.operation_id});
+            const admission = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_call WHERE operation_id=?1", .{first.operation_id});
             const request: protocol.ActivityPage = .{ .session = session, .kinds = .initOne(.model_call) };
             try store_testing.settleModelFailureWithTimings(&storage, first, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{ .latency_ms = 999, .first_event_ms = 111 }, .{});
             try std.testing.expectEqual(@as(usize, 0), (try store_core.activityPageForTesting(&storage, request)).count);
-            try store_testing.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE operation_id=?1", .{first.operation_id});
+            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{first.operation_id});
             const final = (try admitRetryForTesting(&storage)).?.permit.binding;
             try std.testing.expectEqual(first.operation_id, final.operation_id);
             try std.testing.expectEqual(@as(u64, 2), final.attempt_ordinal);

@@ -192,7 +192,7 @@ test "later idle stop does not reclassify a completed Message" {
             const session = try configureTestSession(&storage, "completed-stop-config");
             try submitTestMessage(&storage, &tmp, "completed-stop-file", "completed-stop-message", session.slice(), "answer");
             _ = (try storage.admitNextModelAttempt(.{})).?;
-            try store_testing.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=NULL,resolution_code='answer',attempt_at=NULL,resolved_at=1," ++
+            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=NULL,resolution_code='answer',attempt_at=NULL,resolved_at=1," ++
                 "resolution_content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='completed-stop-message')", .{});
             try store_testing.exec(&storage, "UPDATE turn SET outcome_code='completed',outcome_at=1,outcome_content_id=(SELECT m.content_id FROM admission m " ++
                 "WHERE m.command_key='completed-stop-message'),outcome_position=(SELECT next_position FROM session WHERE session_ref=?1) WHERE session_ref=?1", .{session.slice()});
@@ -320,9 +320,9 @@ test "exact model interruption continues only with applicable pending input" {
                 else => return error.ExpectedProcessingObservation,
             };
             try std.testing.expectEqual(successor.permit.binding, observed_successor);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code='interrupted' " ++
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code='interrupted' " ++
                 "AND interrupted_by_command_key='interrupt'", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code IS NULL", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code IS NULL", .{}));
             const replay = storage.interruptModel(&interrupt, .{});
             try std.testing.expect(replay == .accepted);
             try std.testing.expect(replay.accepted.replayed);
@@ -336,11 +336,11 @@ test "exact model interruption continues only with applicable pending input" {
             const stale_reply = storage.interruptModel(&stale, .{});
             try std.testing.expect(stale_reply == .rejected);
             try std.testing.expectEqual(protocol.ModelInterruptionRejection.operation_resolved, stale_reply.rejected.code);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code IS NULL", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code='interrupted'", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code IS NULL", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code='interrupted'", .{}));
             try storage.settleModelAttemptFailure(successor.permit.binding, .{ .uncorrelated = "successor_failure" }, .ordinary, .{});
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code='successor_failure'", .{}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code='late_old_failure'", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code='successor_failure'", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code='late_old_failure'", .{}));
         }
     }.run);
 }
@@ -409,7 +409,7 @@ test "controls remove scheduled retries and replay without cancelling newer work
                 try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{
                     .waits_ms = .{ 60_000, 60_000, 60_000 },
                 } }, .{});
-                try store_testing.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+                try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
 
                 if (control == .none) {
                     const retry = (try admitRetryForTesting(&storage)).?.permit.binding;

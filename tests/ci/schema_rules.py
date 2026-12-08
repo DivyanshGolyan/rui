@@ -6,7 +6,7 @@ from pathlib import Path
 from release_numbers import (ZIG_STRING, format_source, git, main_base, migration_steps, schema_version, zig_string_value)
 
 ROOT = Path(__file__).resolve().parents[2]
-SIDE_TABLE_ONLY = ("command", "model_operation", "tool_record", "admission")
+SIDE_TABLE_ONLY = ("command", "model_call", "tool_record", "admission")
 ALTER = re.compile(r"ALTER TABLE (\w+) ", re.IGNORECASE)
 RENAME = re.compile(r"ALTER TABLE \w+ RENAME TO ", re.IGNORECASE)
 MYSQL_RENAME = re.compile(r"RENAME TABLE (\w+) TO ", re.IGNORECASE)

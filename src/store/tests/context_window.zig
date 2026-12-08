@@ -32,11 +32,11 @@ fn saveFrozenContextWindow(storage: *Store, model: []const u8, window: ?u32) !vo
 }
 
 fn expectFrozenContextWindow(storage: *Store, binding: AttemptBinding, expected: u64) !void {
-    try std.testing.expectEqual(expected, try store_testing.queryU64(storage, "SELECT context_window FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
+    try std.testing.expectEqual(expected, try store_testing.queryU64(storage, "SELECT context_window FROM model_call WHERE operation_id=?1", .{binding.operation_id}));
 }
 
 fn expectFrozenOutputLimit(storage: *Store, binding: AttemptBinding, expected: u64) !void {
-    try std.testing.expectEqual(expected, try store_testing.queryU64(storage, "SELECT output_limit FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
+    try std.testing.expectEqual(expected, try store_testing.queryU64(storage, "SELECT output_limit FROM model_call WHERE operation_id=?1", .{binding.operation_id}));
 }
 
 test "frozen context window and output limit select the whole saved-or-shipped domain and survive retry reopen" {
@@ -148,9 +148,9 @@ fn frozenWindowHistory(storage: *Store, tmp: *std.testing.TmpDir, session: []con
 
 fn expectFrozenFloor(storage: *Store, binding: AttemptBinding, level: u64, oldest: []const u8, dropped: u64) !void {
     const position = try store_testing.queryU64(storage, "SELECT entry.session_position FROM conversation_entry entry JOIN admission msg ON msg.admission_id=entry.source_admission_id WHERE msg.command_key=?1 AND entry.entry_kind=1", .{oldest});
-    try std.testing.expectEqual(position - 1, try store_testing.queryU64(storage, "SELECT history_floor FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
-    try std.testing.expectEqual(level, try store_testing.queryU64(storage, "SELECT history_level FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
-    try std.testing.expectEqual(dropped, try store_testing.queryU64(storage, "SELECT history_dropped FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
+    try std.testing.expectEqual(position - 1, try store_testing.queryU64(storage, "SELECT history_floor FROM model_call WHERE operation_id=?1", .{binding.operation_id}));
+    try std.testing.expectEqual(level, try store_testing.queryU64(storage, "SELECT history_level FROM model_call WHERE operation_id=?1", .{binding.operation_id}));
+    try std.testing.expectEqual(dropped, try store_testing.queryU64(storage, "SELECT history_dropped FROM model_call WHERE operation_id=?1", .{binding.operation_id}));
     var view: TestingPage = undefined;
     try openCheckedView(storage, binding, &view);
     defer view.close();
@@ -249,7 +249,7 @@ test "frozen context window covers all levels reservation exhaustion and inherit
                         try openCheckedView(&storage, successor, &view);
                         defer view.close();
                         const coverage = try view.coverage();
-                        try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT history_floor FROM model_operation WHERE operation_id=?1", .{previous.operation_id}), coverage.floor.position);
+                        try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT history_floor FROM model_call WHERE operation_id=?1", .{previous.operation_id}), coverage.floor.position);
                         try std.testing.expect(!coverage.floor.own);
                     }
                     try storage.settleModelAttemptFailure(successor, .{ .uncorrelated = "context_overflow" }, .context_overflow, .{});
