@@ -1254,17 +1254,27 @@ def renderer_cases():
             generation = self.capture.generation
             payload = text.encode()
             failure = []
+            written = 0
             def write():
+                nonlocal written
                 try:
                     for offset in range(0, len(payload), 1024):
                         remaining = memoryview(payload)[offset:offset + 1024]
                         while remaining:
-                            remaining = remaining[os.write(self.master, remaining):]
+                            count = os.write(self.master, remaining)
+                            written += count
+                            remaining = remaining[count:]
                 except BaseException as error:
                     failure.append(error)
             writer = threading.Thread(target=write, daemon=True)
             writer.start()
-            result = self.wait(marker, predicate=predicate, after=generation)
+            try:
+                result = self.wait(marker, predicate=predicate, after=generation)
+            except AssertionError as error:
+                unread = struct.unpack("i", fcntl.ioctl(self.slave, termios.FIONREAD, b"\0" * 4))[0]
+                raise AssertionError(*error.args, f"input written {written} of {len(payload)} bytes, "
+                                     f"{unread} unread by the renderer; writer {'alive' if writer.is_alive() else repr(failure[0]) if failure else 'done'}",
+                                     os_semantics.thread_waits(self.caller.pid)) from error
             writer.join(timeout=5)
             assert not writer.is_alive(), "renderer input writer stalled"
             if failure:

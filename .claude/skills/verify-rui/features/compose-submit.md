@@ -11,7 +11,7 @@ The frame states and the journey below own each sub-feature.
 
 ## Driving it with verify-rui
 
-Frame states: `chat-draft-kept`, `chat-draft-recall`, `chat-draft-esc-clear`, `chat-draft-multiline`, `chat-draft-row-up`, `chat-draft-row-erase`, `chat-draft-images`, `chat-image-viewer`, `chat-image-tiles-keys`, `chat-history-images`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
+Frame states: `chat-draft-kept`, `chat-draft-recall`, `chat-draft-esc-clear`, `chat-draft-multiline`, `chat-draft-row-up`, `chat-draft-row-erase`, `chat-draft-images`, `chat-image-viewer`, `chat-image-tiles-keys`, `chat-history-images`, `chat-tool-image`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
 
 Run `$V frames FULLSHA --only chat-draft-kept,chat-draft-multiline` to check a draft and caret after leaving and reopening, and a wrapped multiline draft. `chat-draft-recall` presses Up in the empty box and shows the last sent message brought back into it. `chat-draft-esc-clear` presses Esc once with text in the box and shows the "esc again to clear" notice.
 
@@ -57,3 +57,5 @@ A case that passes on one surface and fails on the other is a parity bug: the se
 - In tmux, Rui first receives DECRPM replies. Exclude `ESC[?…$y` from "typed input" counts.
 - A second provider request or a second new key after one Enter is the duplicate-submission symptom. Keep both keys and their `request inspect` output.
 - A draft prefix you did not type (for example `.` or ` is`) is a stray-input symptom. Find its first byte in `input.jsonl` before blaming the editor.
+
+Run `$V frames FULLSHA --only chat-tool-image` to check an opened tool step whose result is an image. The state seeds `design/checkout.png` in the workspace (the cast's `image` key copies the one-pixel fixture PNG), sends the image consent check line in bypass mode so `read_image` runs without approval, then clicks the `Read an image` row. The step's output should show its tile, or the `[Image 1]` label in a terminal without kitty graphics, and no `[image N]` text. This state is not yet run live: its row label and the bypass auto-approval come from source reading, not a captured run.
