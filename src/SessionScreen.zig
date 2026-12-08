@@ -20,7 +20,6 @@ anchor: feed_window.Feed = .{},
 browsing: Document = .{},
 staging: Document = .{},
 view: ViewKind = .feed,
-preview_complete: bool = true,
 action_view: ?Source = null,
 consent: ?ConsentPolicy.Pending = null,
 drawn: struct { first: Position = .{}, rows: u16 = 0 } = .{},
@@ -193,7 +192,6 @@ fn open(self: *Self, source: Source, view: FileView) !void {
     const whole = try self.load(&self.browsing, io, file);
     self.browsing.quotes = action;
     self.browsing.top = .{};
-    self.preview_complete = whole;
     if (action) {
         self.action_view = .{ .io = io, .file = file };
         if (self.consent) |*pending| pending.presentation = if (whole) .complete else .preview;
@@ -205,11 +203,10 @@ pub fn refreshFile(self: *Self, io: std.Io, file: std.Io.File) !void {
     const document = &self.browsing;
     const first = document.first(self.textLayout(), self.height).offset;
     const line = std.mem.count(u8, document.bytes[0..@min(first, document.length)], "\n");
-    const whole = try self.load(document, io, file);
+    _ = try self.load(document, io, file);
     var offset: usize = 0;
     for (0..line) |_| offset = 1 + (std.mem.indexOfScalarPos(u8, document.bytes[0..document.length], offset, '\n') orelse break);
     document.top = .{ .offset = offset };
-    self.preview_complete = whole;
 }
 
 fn prepareAction(self: *Self, io: std.Io, file: std.Io.File) !void {
@@ -326,7 +323,6 @@ test "SUI-177 an Action is complete when its shown text fits, however many leade
         screen.releaseAction();
         try screen.adopt(std.testing.io, file, 3, true);
         try std.testing.expectEqual(case.presentation, screen.consent.?.presentation);
-        try std.testing.expectEqual(case.presentation == .complete, screen.preview_complete);
     }
 }
 
