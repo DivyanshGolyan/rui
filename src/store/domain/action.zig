@@ -672,7 +672,7 @@ fn containsNoActiveOperation(_: *const anyopaque, _: u64) bool {
 const action_call_position = rsql.Read(.{
     .sql = "SELECT tool_call.session_position AS position FROM action_operation action JOIN model_output_item tool_call " ++
         "ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
-                "WHERE action.action_id=?1 AND action.session_ref=?2",
+        "WHERE action.action_id=?1 AND action.session_ref=?2",
     .Args = struct { action_id: u64, session: []const u8 },
     .Row = struct { position: rsql.Positive },
     .cardinality = .optional,
@@ -741,7 +741,7 @@ fn localInput(comptime runner: tool_defs.Runner) type {
             "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN session_revision revision ON revision.session_ref=action.session_ref AND revision.revision=action.permission_revision " ++
             "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
-                        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
+            "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
             " AND action.authorized=1 AND action.resolution_code IS NULL",
         .Args = struct { action_id: u64, parent_operation_id: u64, turn_id: u64 },
         .Row = struct {
@@ -1365,7 +1365,7 @@ const mcp_input = rsql.Read(.{
         "JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++ mcp_name_sql ++ " " ++
         content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
-                "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
+        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
         " AND action.resolution_code IS NULL AND " ++ mcpCallSql("action", "operation"),
     .Args = struct { action_id: u64, parent_operation_id: u64, turn_id: u64 },
     .Row = struct { position: ?rsql.Positive, session: *Bounded(session_id.max_reference_bytes), sender_handle: *Bounded(32), name: *Bounded(tool_name.max_bytes), remote_name: *Bounded(tool_name.max_bytes), server: *Bounded(tool_defs.max_server_bytes), input_schema_ref: rsql.Positive, input_schema_length: ?u64, input_schema_digest: ?[32]u8, input_schema_private: ?bool, timeout_ms: rsql.Positive, bash_offered: bool, metadata_id: ?rsql.Positive },
