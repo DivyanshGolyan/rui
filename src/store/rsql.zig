@@ -3671,7 +3671,7 @@ test "a Message's write names its two Sessions, each on its own column" {
 test "a write to a table that carries no Sessions names no Session" {
     try std.testing.expectEqualStrings("rsql: content carries no Sessions; bind no SessionHead", comptime statementError(.write, "DELETE FROM content WHERE content_id=?1 AND ?2 IS NOT NULL", struct { id: u64, session: SessionHead }, void).?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO content(content_id) VALUES(?1)", struct { turn_id: u64 }, void));
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "DELETE FROM session_stop_owed WHERE child_ref=?1", struct { target: []const u8 }, void));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "DELETE FROM session_link WHERE child_ref=?1", struct { target: []const u8 }, void));
 }
 
 test "an INSERT of a row whose every Session column is null names no Session, and any other write to its table names one" {
@@ -3954,8 +3954,8 @@ const session_cases = [_]SessionCase{
     .{
         .name = "12 a column of a table without Sessions in the slot",
         .rule = "slot",
-        .legal = messagesSelectJoin("m.session_ref", "session_stop_owed i ON i.child_ref=m.session_ref"),
-        .refused = messagesSelectJoin("i.child_ref", "session_stop_owed i ON i.child_ref=m.session_ref"),
+        .legal = messagesSelectJoin("m.session_ref", "session_link i ON i.child_ref=m.session_ref"),
+        .refused = messagesSelectJoin("i.child_ref", "session_link i ON i.child_ref=m.session_ref"),
         .Args = MessagesCopy,
         .expect = counted_copy,
         .message = copied_message,

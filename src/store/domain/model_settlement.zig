@@ -514,7 +514,7 @@ pub const SettleFailure = struct {
                     const outcome: TurnOutcome = if (overflow) .resource_exceeded else .{ .failed = code };
                     const positions = try r.positions(session);
                     try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                    if (outcome.ending(false) == .context_full) turn_domain.queueOwedStops(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
+                    if (outcome.ending(false) == .context_full) try turn_domain.queueOwedStops(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
                 }
             },
             .refreshed => {
