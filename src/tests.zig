@@ -48,6 +48,7 @@ test {
     _ = @import("GroupedList.zig");
     _ = @import("GroupedList_press_tests.zig");
     _ = @import("OverviewLines.zig");
+    _ = @import("overview_frames.zig");
     _ = @import("overview_search_host.zig");
     _ = @import("Palette.zig");
     _ = @import("BackgroundTools.zig");
