@@ -34,7 +34,7 @@ const codex_auth = @import("codex_auth.zig");
 const provider_login = @import("provider_login.zig");
 const codex_credentials = @import("codex_credentials.zig");
 const chatgpt_plan_login = @import("chatgpt_plan_login.zig");
-const host_mcp_sign_in = @import("host_mcp_sign_in.zig");
+const mcp_commands = @import("mcp_commands.zig");
 const model_adapter = @import("model_adapter.zig");
 const providers = @import("providers.zig");
 const api_key = @import("api_key.zig");
@@ -322,8 +322,34 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
             try @import("store.zig").check_run.writeStatements(.mysql, &out.interface);
             try out.interface.flush();
         } else try checkStore(init, parsed.get("store")),
-        .host_start, .host_pause, .host_reload_tools, .host_status => try host(init, command, parsed),
-        .host_sign_in, .host_sign_out => try mcpSignIn(init, command, parsed),
+        .host_start, .host_pause, .host_status => try host(init, command, parsed),
+        .mcp_sign_in, .mcp_sign_out => try mcpSignIn(init, command, parsed),
+        .mcp_add, .mcp_remove => {
+            var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const selected = try selectedStore(init, parsed.get("store"), &fallback);
+            var failure: start_report.Failure = undefined;
+            mcp_commands.edit(init, if (command == .mcp_add) .add else .remove, selected, parsed.positional.?, parsed.positional_tail, parsed.all("arg"), &failure) catch |err| {
+                if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, .save, &failure, caller_exit.knownError(err));
+                return err;
+            };
+            switch (client.hostStatus(init.io, selected)) {
+                .ready => |ready| diagnoseRetainedHost(selected, savedRetention(ready.settings_digest != null)),
+                else => {},
+            }
+        },
+        .mcp_list => {
+            var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const selected = try selectedStore(init, parsed.get("store"), &fallback);
+            var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const directory = try mcpSignIns(init, "rui mcp list", &directory_buffer);
+            var output: JsonOutput = undefined;
+            try mcp_commands.list(init, selected, directory, output.init(init.io, .stdout));
+            try output.finish();
+        },
+        .mcp_reload => {
+            var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try reloadTools(init.io, init.gpa, try selectedStore(init, parsed.get("store"), &fallback), parsed.positional);
+        },
         .host_restart => try @import("host_coordinator.zig").restartAll(init),
         .host_serve => unreachable,
         .host_set, .host_unset, .host_settings => try hostSettings(init, command, parsed),
@@ -1102,7 +1128,6 @@ fn host(init: std.process.Init, command: cli_args.Command, parsed: *const cli_ar
         }
         return startHostForTerminal(init, selected, false, parsed.get("settings"), parsed.all("set"), null);
     }
-    if (command == .host_reload_tools) return reloadTools(init.io, init.gpa, selected, parsed.get("server"));
     if (command == .host_pause) {
         const drain: ?u32 = if (parsed.has("drain") or parsed.has("drain-seconds")) (try parsed.number(u32, "drain-seconds")) orelse host_drain.default_seconds else null;
         return pauseHost(init.io, selected, if (parsed.get("instance")) |instance| try protocol.parseInstanceId(instance) else null, drain);
@@ -1155,25 +1180,30 @@ fn writeHostStatus(io: std.Io, status: protocol_reply.HostStatus, diagnostics_di
     try output.finish();
 }
 
-fn mcpSignIn(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
-    var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const selected = try selectedStore(init, parsed.get("store"), &fallback);
-    const name = parsed.get("server").?;
-    const words = if (command == .host_sign_out) "rui host sign-out" else "rui host sign-in";
-    var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const directory = credential_location.mcpDirectory(init.environ_map, &directory_buffer) catch |err| {
+/// The private directory of MCP sign-in records, or a diagnostic under `words`.
+fn mcpSignIns(init: std.process.Init, words: []const u8, buffer: []u8) error{Reported}![]const u8 {
+    return credential_location.mcpDirectory(init.environ_map, buffer) catch |err| {
         if (err == error.HomeRequired)
             stderr.diagnostic("{s}: HOME is not set, and sign-ins are kept in HOME/.config/rui/mcp unless " ++ credential_location.mcp_variable ++ " names a directory. Nothing was changed.\n", .{words})
         else
             stderr.diagnostic("{s}: " ++ credential_location.mcp_variable ++ " must name an absolute directory. Nothing was changed.\n", .{words});
         return error.Reported;
     };
-    if (command == .host_sign_out) return host_mcp_sign_in.signOut(init, selected, name, directory);
+}
+
+fn mcpSignIn(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
+    var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const selected = try selectedStore(init, parsed.get("store"), &fallback);
+    const name = parsed.positional.?;
+    const words = if (command == .mcp_sign_out) "rui mcp sign-out" else "rui mcp sign-in";
+    var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = try mcpSignIns(init, words, &directory_buffer);
+    if (command == .mcp_sign_out) return mcp_commands.signOut(init, selected, name, directory);
     var interrupt = LoginInterrupt.init();
     defer interrupt.deinit();
-    host_mcp_sign_in.signIn(init, selected, name, directory, .{ .fd = std.Io.File.stdin().handle, .read = readStdin }, loginInterrupted) catch |err| {
+    mcp_commands.signIn(init, selected, name, directory, .{ .fd = std.Io.File.stdin().handle, .read = readStdin }, loginInterrupted) catch |err| {
         if (err != error.LoginInterrupted) return err;
-        stderr.diagnostic("\nrui host sign-in: Sign-in cancelled. Nothing was saved.\n", .{});
+        stderr.diagnostic("\nrui mcp sign-in: Sign-in cancelled. Nothing was saved.\n", .{});
         recordExit(.unclassified);
         return error.Reported;
     };
@@ -1186,7 +1216,7 @@ fn reloadTools(io: std.Io, gpa: std.mem.Allocator, selected: []const u8, name: ?
     try awaitToolLists(sender, gpa, selected, &asked, &outcomes);
     var output: JsonOutput = undefined;
     const writer = output.init(io, .stdout);
-    try writer.print("{{\"version\":\"{s}\",\"type\":\"host_reload_tools\",\"servers\":[", .{protocol.wire_version});
+    try writer.print("{{\"version\":\"{s}\",\"type\":\"mcp_reload\",\"servers\":[", .{protocol.wire_version});
     for (outcomes.slice(), 0..) |row, index| {
         if (index != 0) try writer.writeAll(",");
         try writer.writeAll("{\"server\":");
@@ -4901,6 +4931,12 @@ fn writeJsonFileAt(io: std.Io, file: std.Io.File, start: u64, length: u64, escap
 
 const compaction_help = cli_args.compaction_policy ++ " Inspect settings with /status or rui session inspect.";
 
+const resource_list = blk: {
+    var list: []const u8 = "";
+    for (std.meta.tags(cli_args.Resource), 0..) |resource, index| list = list ++ (if (index == 0) "" else ", ") ++ @tagName(resource);
+    break :blk list;
+};
+
 const usage_text =
     \\usage:
     \\  rui [--store PATH] [--connection chatgpt] [--model MODEL]
@@ -4908,7 +4944,8 @@ const usage_text =
     \\    without asking by default. Enter Message text in the terminal editor.
     \\    Open Settings > Keys for the key list.
     \\  rui RESOURCE --help
-    \\    Resources: session, request, action, host, defaults, auth, store.
+    \\
+++ "    Resources: " ++ resource_list ++ ".\n" ++
     \\  rui RESOURCE COMMAND --help
     \\    Installed operation help owns exact options. Help needs no Host or credentials.
     \\  rui upgrade [--check] [--store PATH]

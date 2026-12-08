@@ -139,9 +139,9 @@ const tools = {
 The Host passes each argument directly to the executable. Without `cwd`, it uses the Host directory for every call.
 The child receives a fixed system `PATH` and the configured environment entries. Set `stdio.env.PATH` to use another search path.
 Environment values use the existing secret sources and accept 1 to 1024 visible ASCII bytes. The TypeScript SDK can pass a literal as `{ value: "…" }` through its settings pipe.
-With the CLI, you can select a command with `--set tools.mcp.local.stdio.command=/opt/example/bin/mcp-server` and supply arguments as a JSON array at `.stdio.args` or in the settings document.
+From the CLI, `rui mcp add local /opt/example/bin/mcp-server --arg --stdio` saves a local server and `rui mcp add web https://mcp.example.com/mcp` saves an HTTP one; `rui mcp remove NAME` deletes it. Set `cwd`, `env`, `bearerToken` and the rest with `--set` or in the settings document.
 
-An HTTP server that signs in with OAuth needs no `bearerToken`: run `rui host sign-in --server web` once, open the link it prints, and the Host uses that sign-in, renewing it as it expires. `rui host sign-out --server web` ends it. The sign-in is kept beside the Host in `~/.config/rui/mcp` (or `RUI_MCP_SIGN_IN_DIR`), not in the Store.
+An HTTP server that signs in with OAuth needs no `bearerToken`: run `rui mcp sign-in web` once, open the link it prints, and the Host uses that sign-in, renewing it as it expires. `rui mcp sign-out web` ends it, and `rui mcp list` shows each saved server and whether it is signed in. The sign-in is kept beside the Host in `~/.config/rui/mcp` (or `RUI_MCP_SIGN_IN_DIR`), not in the Store.
 Rui registers itself with the server's sign-in service. If that service only accepts a client you registered yourself, set the server's `oauthClient.id`, and `oauthClient.secret` (an `env` or `file` source) if it gave you a secret.
 
 A stdio server must support `server/discover` for MCP `2026-07-28` over newline-delimited stdio. The Host shares one child per name across Sessions, starts a replacement when that child exits, and refreshes its tools after reconnecting. An interrupted call that might have reached the server can have an unknown outcome and is never replayed.

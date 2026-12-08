@@ -12,10 +12,18 @@ const shells = .{
 };
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
+/// A widget joins once it keeps only what its own host needs (hover, pressed, measured sizes, the
+/// props its parent passed down) and anything the person chose lives in a core. A running task,
+/// its stop handle and its result slot are runtime, not state.
 const per_client = .{
+    .{ "BackgroundTools.zig", @import("BackgroundTools.zig") },
+    .{ "cancellation.zig", @import("cancellation.zig") },
+    .{ "ClientTask.zig", @import("ClientTask.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
     .{ "DraftEditor.zig", @import("DraftEditor.zig") },
     .{ "InputCapture.zig", @import("InputCapture.zig") },
+    .{ "Palette.zig", @import("Palette.zig") },
+    .{ "PermissionCard.zig", @import("PermissionCard.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
 };
 
@@ -63,6 +71,7 @@ const cores = .{
     .{ "chat_core.zig", @import("chat_core.zig") },
     .{ "chat_creation.zig", @import("chat_creation.zig") },
     .{ "chat_info_focus.zig", @import("chat_info_focus.zig") },
+    .{ "chat_info_rows.zig", @import("chat_info_rows.zig") },
     .{ "chat_info_save.zig", @import("chat_info_save.zig") },
     .{ "chat_open.zig", @import("chat_open.zig") },
     .{ "chat_panel.zig", @import("chat_panel.zig") },

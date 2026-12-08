@@ -129,7 +129,7 @@ fn saved(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8, settin
 }
 
 /// Reads the secret of the OAuth client configured for MCP server `name`, if any.
-/// Only `rui host sign-in` needs it: the Host refreshes with the client its
+/// Only `rui mcp sign-in` needs it: the Host refreshes with the client its
 /// sign-in record keeps, so a Host start never reads it.
 pub fn resolveMcpClientSecret(init: std.process.Init, name: []const u8, server: *hs.McpServer, failure: *start_report.Failure) !void {
     const client = server.oauth_client orelse return;
@@ -150,7 +150,18 @@ pub fn readSaved(init: std.process.Init, dir: []const u8, settings: *hs.Settings
 }
 
 pub fn savedEdit(init: std.process.Init, dir: []const u8, path: []const u8, value: ?[]const u8, failure: *start_report.Failure) !void {
+    return savedEditExpecting(init, dir, path, value, .any, failure);
+}
+
+/// Whether `path` must already hold a saved value for an edit to go ahead,
+/// decided under the same lock that writes the edit.
+pub const Expect = enum { any, absent, present };
+
+/// `savedEdit`, refused with error.SavedPresence (nothing written) when
+/// `path`'s saved presence differs from `expect`.
+pub fn savedEditExpecting(init: std.process.Init, dir: []const u8, path: []const u8, value: ?[]const u8, expect: Expect, failure: *start_report.Failure) !void {
     if (std.mem.eql(u8, path, "connections")) {
+        std.debug.assert(expect == .any);
         const result = try publishConnectionChange(init, dir, .{ .replace = value }, failure, .{});
         if (result.done.uncertain) |cause| return cause;
         return;
@@ -168,13 +179,14 @@ pub fn savedEdit(init: std.process.Init, dir: []const u8, path: []const u8, valu
         gpa: std.mem.Allocator,
         path: []const u8,
         value: ?[]const u8,
+        expect: Expect,
         failure: *start_report.Failure,
         fn apply(ctx: @This(), current: ?[]const u8) !?[]const u8 {
             const init_ = ctx.init;
-            return editSaved(init_, ctx.gpa, ctx.path, ctx.value, ctx.failure, current);
+            return editSaved(init_, ctx.gpa, ctx.path, ctx.value, ctx.expect, ctx.failure, current);
         }
     };
-    switch (try credentials.editPrivate(target, buffer, Edit{ .init = init, .gpa = gpa, .path = path, .value = value, .failure = failure }, Edit.apply, null)) {
+    switch (try credentials.editPrivate(target, buffer, Edit{ .init = init, .gpa = gpa, .path = path, .value = value, .expect = expect, .failure = failure }, Edit.apply, null)) {
         .committed => {},
         .unconfirmed => |cause| return cause,
     }
@@ -249,7 +261,7 @@ fn moveSavedConnectionWithFault(init: std.process.Init, dir: []const u8, name: [
     return if (done.uncertain) |cause| .{ .uncertain = cause } else .{ .done = done.receipt.moved };
 }
 
-fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, value: ?[]const u8, failure: *start_report.Failure, current: ?[]const u8) !?[]const u8 {
+fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, value: ?[]const u8, expect: Expect, failure: *start_report.Failure, current: ?[]const u8) !?[]const u8 {
     const settings = try init.gpa.create(hs.Settings);
     defer init.gpa.destroy(settings);
     settings.* = .{};
@@ -258,6 +270,10 @@ fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, v
     if (current) |bytes| {
         try hs.apply(settings, init.gpa, bytes, .file, checks, failure);
         document = try parse(gpa, bytes, failure);
+    }
+    if (expect != .any) {
+        const present = lookup(try complete(gpa, settings, failure), path) != null;
+        if (present != (expect == .present)) return error.SavedPresence;
     }
     var automatic_buffer: AutomaticBuffer = undefined;
     const automatic_set: []const protocol.Provider = if (!document.object.contains("providers")) automaticProviders(init, &automatic_buffer) else &.{};

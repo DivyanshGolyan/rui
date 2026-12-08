@@ -59,12 +59,15 @@ pub const Command = enum {
     action_read_part,
     host_start,
     host_pause,
-    host_reload_tools,
-    host_sign_in,
-    host_sign_out,
     host_status,
     host_restart,
     host_serve,
+    mcp_list,
+    mcp_add,
+    mcp_remove,
+    mcp_sign_in,
+    mcp_sign_out,
+    mcp_reload,
     host_set,
     host_unset,
     host_settings,
@@ -133,12 +136,15 @@ pub const Command = enum {
             .host_unset => .{ .resource = .host, .name = "unset", .description = "Remove one saved Host setting, restoring its default.", .options = serve_grammar.host_destination, .positional = "PATH", .requires = &.{&.{""}} },
             .host_settings => .{ .resource = .host, .name = "settings", .description = "Show saved Host settings with defaults, list --paths, or --check the effective settings without starting.", .options = serve_grammar.settings_options ++ &[_]Option{ flag("paths"), flag("check"), cli_grammar.hiddenFlag(@import("host_settings_handoff.zig").check_option) }, .conflicts = &.{.{ .code = .host_settings_modes_conflict, .a = "paths", .b = "check" }} },
             .host_pause => .{ .resource = .host, .name = "pause", .description = std.fmt.comptimePrint("Shut down the Host, interrupting all work in this Store. Saved work resumes when a Host starts again, including on the next rui; to end a Session's work for good, use rui session stop. Waits up to {d} seconds for the Host to release the Store and reports retirement confirmed or unconfirmed. Retry lost acknowledgment with the original --instance only. --drain first holds new Turns and lets running work finish, up to --drain-seconds (default {d}, 1..{d}; implies --drain): work waiting on a person or a held Turn never holds it open, and what is still running at the limit is interrupted as pause does. The Host keeps draining if this command is interrupted; a repeat can only make the stop sooner.", .{ product_defaults.host_shutdown_seconds, host_drain.default_seconds, host_drain.max_seconds }), .options = destination ++ &[_]Option{ value("instance", "HEX"), flag("drain"), numeric("drain-seconds", "N", 1, host_drain.max_seconds, .count_malformed) } },
-            .host_reload_tools => .{ .resource = .host, .name = "reload-tools", .description = "Ask the running Host to list one MCP server, or every configured server with no --server, again, and wait until each list lands. Prints one JSON line with each server's outcome (listed or failed), its tool count and how many of its tools were left out. Gives up after 60 seconds.", .options = destination ++ &[_]Option{value("server", "NAME")} },
-            .host_sign_in => .{ .resource = .host, .name = "sign-in", .description = "Sign in to one saved HTTP MCP server (tools.mcp.NAME with a url and no bearerToken) in your browser: Rui finds where the server signs in, registers itself there, prints a link to open, and on a machine whose browser cannot reach back, you paste the address the browser ends on. The sign-in is kept in a private file beside the Host (RUI_MCP_SIGN_IN_DIR, default HOME/.config/rui/mcp), and a running Host uses it from its next request to that server.", .options = destination ++ &[_]Option{value("server", "NAME")}, .requires = &.{&.{"server"}} },
-            .host_sign_out => .{ .resource = .host, .name = "sign-out", .description = "End the sign-in to one saved HTTP MCP server: Rui asks its sign-in server to revoke the token, then deletes the tokens and keeps the app registration for the next rui host sign-in. Says so if the revocation was not confirmed.", .options = destination ++ &[_]Option{value("server", "NAME")}, .requires = &.{&.{"server"}} },
             .host_status => .{ .resource = .host, .name = "status", .description = "Read protected Host readiness and capabilities without starting it.", .options = destination },
             .host_restart => .{ .resource = .host, .name = "restart", .description = "Restart every eligible running Host of this user on the selected installed build, one at a time. Saved work resumes; unsupported Hosts are left running with a reason. Requires --all.", .options = &.{flag("all")}, .requires = &.{&.{"all"}} },
             .host_serve => serve_grammar.definition,
+            .mcp_list => .{ .resource = .mcp, .name = "list", .description = "List the saved MCP servers of this Store's Host settings as one JSON line: each server's name, its url or local command, and for an HTTP server how it authenticates: bearer_token, signed_in (with expires_at when the server said), renewing, signed_out, none (never signed in) or unreadable. Reads local files only; no Host is started.", .options = destination },
+            .mcp_add => .{ .resource = .mcp, .name = "add", .description = "Save a new MCP server NAME in this Store's Host settings: TARGET is its URL (https://, or plain http:// to a loopback host), or else the local command to run, with one --arg for each of its arguments in order. Refused when NAME is already saved. Set a bearerToken, oauthClient, stdio env or cwd afterwards with rui host set tools.mcp.NAME....", .options = serve_grammar.host_destination ++ &[_]Option{.{ .name = "arg", .argument = "ARG", .repeated = true }}, .positional = "NAME", .positional_tail = "TARGET", .requires = &.{ &.{""}, &.{"#2"} } },
+            .mcp_remove => .{ .resource = .mcp, .name = "remove", .description = "Remove the saved MCP server NAME from this Store's Host settings. A sign-in to it stays in its private file until rui mcp sign-out NAME, which needs the server still saved, so sign out first.", .options = serve_grammar.host_destination, .positional = "NAME", .requires = &.{&.{""}} },
+            .mcp_sign_in => .{ .resource = .mcp, .name = "sign-in", .description = "Sign in to the saved HTTP MCP server NAME (tools.mcp.NAME with a url and no bearerToken) in your browser: Rui finds where the server signs in, registers itself there unless tools.mcp.NAME.oauthClient names your own client, prints a link to open, and on a machine whose browser cannot reach back, you paste the address the browser ends on. The sign-in is kept in a private file beside the Host (RUI_MCP_SIGN_IN_DIR, default HOME/.config/rui/mcp), and a running Host uses it from its next request to that server.", .options = destination, .positional = "NAME", .requires = &.{&.{""}} },
+            .mcp_sign_out => .{ .resource = .mcp, .name = "sign-out", .description = "End the sign-in to the saved HTTP MCP server NAME: Rui asks its sign-in server to revoke the token, then deletes the tokens and keeps the app registration for the next rui mcp sign-in. Says so if the revocation was not confirmed.", .options = destination, .positional = "NAME", .requires = &.{&.{""}} },
+            .mcp_reload => .{ .resource = .mcp, .name = "reload", .description = "Ask the running Host to list the MCP server NAME, or every configured server with no NAME, again, and wait until each list lands. Prints one JSON line with each server's outcome (listed or failed), its tool count and how many of its tools were left out. Gives up after 60 seconds.", .options = destination, .positional = "NAME" },
             .defaults_inspect => .{ .resource = .defaults, .name = "inspect", .description = "Read future-Session defaults without writing preferences or changing Sessions." },
             .defaults_configure => .{ .resource = .defaults, .name = "configure", .description = "Save explicit future-Session defaults and the notification choice. Existing Sessions are unchanged. --store sets the global default Store for commands without --store (saved requests keep their recorded Store), and stderr names it. --clear-model removes only the saved model. --notifications on|off chooses whether an open overview or conversation sends a desktop notification, while its terminal is out of focus, when a Session finishes, fails or needs approval; on by default. --permission-mode ask|bypass saves how new Sessions approve Bash commands; an explicit Session flag wins. --reasoning-effort sets the effort new Sessions start at when their model offers it, as /effort LEVEL in a conversation does; default uses the client product choice.", .options = destination ++ binding ++ &[_]Option{ flag("clear-model"), notifications, settingOption("reasoning_effort"), settingOption("permission_mode") }, .conflicts = &.{.{ .code = .model_excludes_clear_model, .a = "model", .b = "clear-model" }}, .requires = &.{&.{ "store", "store-hex", session_settings.cliName("provider"), session_settings.cliName("model"), "clear-model", "notifications", session_settings.cliName("reasoning_effort"), session_settings.cliName("permission_mode") }} },
             .store_schema => .{ .resource = .store, .name = "schema", .description = "Print this build's MySQL DDL for a new Store, or with --from N print every forward migration from format N to this build. The current format prints nothing. The Host never changes MySQL tables.", .options = &.{ value("engine", "mysql"), numeric("from", "N", 0, std.math.maxInt(u64), .count_malformed) }, .requires = &.{&.{"engine"}} },
@@ -845,12 +851,14 @@ test "tool help lists every built-in including skill in name order" {
     }
 }
 
-test "host reload-tools takes an optional server name" {
+test "mcp reload takes an optional server name, and sign-in and sign-out require one" {
     var storage: [1024]u8 = undefined;
-    const named = try testParse(Command.host_reload_tools.definition(), &.{ "--server", "docs" }, &storage);
-    try std.testing.expectEqualStrings("docs", named.get("server").?);
-    const all = try testParse(Command.host_reload_tools.definition(), &.{}, &storage);
-    try std.testing.expect(all.get("server") == null);
+    const named = try testParse(Command.mcp_reload.definition(), &.{"docs"}, &storage);
+    try std.testing.expectEqualStrings("docs", named.positional.?);
+    const all = try testParse(Command.mcp_reload.definition(), &.{}, &storage);
+    try std.testing.expect(all.positional == null);
+    const sign_in = try testParse(Command.mcp_sign_in.definition(), &.{ "docs", "--store", "/s" }, &storage);
+    try std.testing.expectEqualStrings("docs", sign_in.positional.?);
 }
 
 test "Host restart requires all and refuses Store selection" {

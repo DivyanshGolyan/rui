@@ -54,13 +54,7 @@ pub fn Stepped(comptime E: type, comptime T: type) type {
     };
 }
 
-pub const Cancellation = struct {
-    stopped: std.atomic.Value(bool) = .init(false),
-
-    pub fn requestStop(self: *Cancellation) void {
-        self.stopped.store(true, .release);
-    }
-};
+pub const Cancellation = @import("cancellation.zig");
 
 pub const FailureOrigin = enum { local, host_transport };
 
