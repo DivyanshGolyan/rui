@@ -193,28 +193,7 @@ test "each transition that lets a Turn continue without input makes it selectabl
     }.run);
 }
 
-test "a Turn whose continuation was never recorded fences the Store" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const session = try configureTestSessionAsk(&storage, "unrecorded-config");
-            try submitTestMessage(&storage, &tmp, "unrecorded", "unrecorded", session.slice(), "start");
-            const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
-            try settleCallsForTesting(&storage, &tmp, first, "unrecorded-metadata", &calls);
-            try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=NULL", .{});
-            try std.testing.expect(!storage.isFenced());
-            try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.tool_continuation, .{}));
-            try std.testing.expect(storage.isFenced());
-        }
-    }.run);
-}
-
-test "a continuation recorded for a Turn waiting on its tool results fences the Store" {
+test "the dispatch work read fences a Store holding a continuation for a Turn waiting on its tool results" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -229,7 +208,7 @@ test "a continuation recorded for a Turn waiting on its tool results fences the 
             try submitTestMessage(&storage, &tmp, "premature-input", "premature-input", session.slice(), "more");
             try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=operation_id", .{});
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.tool_continuation, .{}));
+            try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
             try std.testing.expect(storage.isFenced());
         }
     }.run);
@@ -504,7 +483,7 @@ test "production turn preserves skipped continuation preference through actual S
     }.run);
 }
 
-test "runnable discovery fences structurally incomplete current tool calls" {
+test "the dispatch work read fences structurally incomplete current tool calls" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { action, call }{ .action, .call };
@@ -533,7 +512,7 @@ test "runnable discovery fences structurally incomplete current tool calls" {
                 try settleCallsForTesting(&storage, &tmp, source, metadata[index], &calls);
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{});
                 if (corruption == .call) try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call", .{});
-                try std.testing.expectError(error.CorruptStore, storage.admitNextModelAttempt(.{}));
+                try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
                 try std.testing.expect(storage.isFenced());
             }
         }
@@ -652,7 +631,7 @@ test "the dispatch work read answers as each admission owner does, in every stat
     }.run);
 }
 
-test "the dispatch work read fences a Store whose blocked Operations are malformed, as an empty admission does" {
+test "the dispatch work read fences a Store whose blocked Operations are malformed" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Malformed = enum { unrecorded, premature };
@@ -684,39 +663,7 @@ test "the dispatch work read fences a Store whose blocked Operations are malform
     }.run);
 }
 
-test "an admission that selects nothing fences a Store whose blocked Operations are malformed" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            const Malformed = enum { unrecorded, premature };
-            for (std.enums.values(Malformed)) |malformed| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                const session = try configureTestSessionAsk(&storage, "malformed-admission");
-                try submitTestMessage(&storage, &tmp, "malformed", "malformed", session.slice(), "start");
-                const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-                switch (malformed) {
-                    .unrecorded => {
-                        const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
-                        try settleCallsForTesting(&storage, &tmp, first, "malformed-metadata", &calls);
-                        try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=NULL", .{});
-                    },
-                    .premature => {
-                        try settleTwoActionsForTesting(&storage, &tmp, first, "malformed-admission");
-                        try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=operation_id", .{});
-                    },
-                }
-                try std.testing.expect(!storage.isFenced());
-                try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.message, .{}));
-                try std.testing.expect(storage.isFenced());
-            }
-        }
-    }.run);
-}
-
-test "an admission that selects nothing fences a Store whose blocked Operation's calls fail the tool outcome rule" {
+test "the dispatch work read fences a Store whose blocked Operation's calls fail the tool outcome rule" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -730,31 +677,8 @@ test "an admission that selects nothing fences a Store whose blocked Operation's
             try settleTwoActionsForTesting(&storage, &tmp, first, "outcome-admission");
             try store_testing.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE item_kind=3", .{});
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.message, .{}));
+            try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
             try std.testing.expect(storage.isFenced());
-        }
-    }.run);
-}
-
-test "an admission that selects nothing reads a blocked Operation's calls in a round of their own" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            var rounds = storage.testing_content_work.rounds;
-            try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
-            if (!case.rerun) try std.testing.expectEqual(rounds + 2, storage.testing_content_work.rounds);
-            const session = try configureTestSessionAsk(&storage, "blocked-admission");
-            try submitTestMessage(&storage, &tmp, "blocked", "blocked", session.slice(), "start");
-            const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try settleTwoActionsForTesting(&storage, &tmp, first, "blocked-admission");
-            rounds = storage.testing_content_work.rounds;
-            try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
-            if (!case.rerun) try std.testing.expectEqual(rounds + 3, storage.testing_content_work.rounds);
-            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

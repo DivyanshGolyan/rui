@@ -1344,41 +1344,6 @@ const IdleChecks = struct {
     }
 };
 
-pub const CheckIdle = struct {
-    pub const rounds = transition.rounds(.{
-        .idle = .{ .always, error.TurnReadFailed, .{.{ blocked_operation, error.CallReadFailed }} },
-        .blocked_calls = .{ .branch, error.CallReadFailed },
-    });
-    pub const round_budget = 1;
-    pub const commit: transition.Commit = .none;
-    pub const begin: ?rounds.At = null;
-    pub const Input = struct {};
-    pub const Result = void;
-    pub const Ordinary = store_core.Ordinary.none;
-
-    input: Input = .{},
-    checks: IdleChecks = .{},
-    outcomes: reads_domain.ToolOutcomeCheck = .{},
-
-    pub fn step(t: *CheckIdle, r: *transition.Round(CheckIdle), ran: ?rounds.At) !transition.Next(CheckIdle) {
-        const at = ran orelse {
-            t.checks.queue(r, .all);
-            return .{ .round = .idle };
-        };
-        switch (at) {
-            .idle => {
-                if (try t.checks.settled()) return .{ .done = {} };
-                queueBlockedToolCalls(r, &.all, &t.outcomes);
-                return .{ .round = .blocked_calls };
-            },
-            .blocked_calls => {
-                try t.outcomes.finish();
-                return .{ .done = {} };
-            },
-        }
-    }
-};
-
 pub const AdmitModel = struct {
     pub const rounds = transition.rounds(.{
         .select = .{ .always, error.RunnableSelectionFailed, .{
