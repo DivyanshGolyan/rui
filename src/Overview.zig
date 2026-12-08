@@ -294,7 +294,7 @@ const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests,
 
 const background_wait_ms = 200;
 
-const Line = struct { bytes: [view.max_line_read_bytes]u8 = undefined, result: enum { line, refused, unanswered } = .unanswered, len: usize = 0 };
+const Line = @import("first_line_answer.zig");
 
 const Signals = struct {
     var cancellation: client.Cancellation = .{};
@@ -367,7 +367,6 @@ scratch: ?std.Io.File = null,
 
 opened: view.Reference = @splat(0),
 opening_notice: ?@import("marks.zig").Say = null,
-lent_failed: bool = false,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
 
@@ -1240,27 +1239,21 @@ fn finishApp(self: *Self, ended: anyerror!void) !?Relaunch {
     defer if (left) |held| self.disposeSession(held);
     var departure: ?SessionFrontend.Departure = null;
     if (left) |*held| {
-        ended catch |err| {
-            held.ended = err;
-        };
-        if (answered) |_| {} else |err| {
-            held.ended = err;
-        }
-        saved catch |err| {
-            held.ended = err;
-        };
-        kept catch |err| {
-            held.ended = err;
-        };
-        sign_in_ended catch |err| {
-            held.ended = err;
-        };
         if (held.frontend) |frontend| {
-            departure = frontend.settleDeparture(held.ended, {});
+            departure = frontend.settleDeparture(if (overviewEnd(ended, answered, saved, kept, sign_in_ended)) |_| held.ended else |err| err, {});
             if (held.session[0] == 0 and !frontend.isDraft()) held.session = self.opened;
         }
     }
     return self.finishDeparture(ended, answered, saved, kept, sign_in_ended, left, departure);
+}
+
+/// The overview's own failure while leaving; when several failed, the last one stands.
+fn overviewEnd(ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void) anyerror!void {
+    var end: anyerror!void = {};
+    for ([_]anyerror!void{ ended, if (answered) |_| {} else |err| err, saved, kept, sign_in_ended }) |step| step catch |err| {
+        end = err;
+    };
+    return end;
 }
 
 noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void, left: ?Left, departure: ?SessionFrontend.Departure) !?Relaunch {
@@ -1287,7 +1280,7 @@ noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?
     _ = stderr.write(text);
     const reported = self.reportConnectionFailures();
     if (left) |held| {
-        try self.leaveFinished(held, departure);
+        try self.leaveFinished(held, departure, overviewEnd(ended, answered, saved, kept, sign_in_ended));
         return reported;
     }
     try reported;
@@ -1969,16 +1962,8 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .lines => |reads| {
             self.answer = .{ .lines = @splat(.{}) };
-            for (reads.slice(), self.answer.lines[0..reads.len]) |read, *line| switch (try self.ops.first_line(self, requests, &read.reference, read.position, read.content, &line.bytes)) {
-                .line => |text| {
-                    line.result = .line;
-                    line.len = text.len;
-                },
-                .failure => |failure| switch (failure.err()) {
-                    error.HostInvocationFailed => line.result = .refused,
-                    error.CanonicalStoreFailure => |err| return err,
-                },
-            };
+            for (reads.slice(), self.answer.lines[0..reads.len]) |read, *line|
+                try line.record(try self.ops.first_line(self, requests, &read.reference, read.position, read.content, &line.bytes));
         },
         .stop => |*reference| {
             self.answer = .{ .reply = .refused("stop_request_failed") };
@@ -2094,8 +2079,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             return self.event(.{ .archived = .{ .read = read, .page = page } });
         },
         .lines => |reads| for (reads.slice(), answer.lines[0..reads.len]) |read, *line| {
-            const result: view.FirstLine = .{ .reference = read.reference, .admission = read.admission, .line = if (line.result == .line) line.bytes[0..line.len] else null, .unanswered = line.result == .unanswered };
-            if (try self.event(.{ .first_line = result })) |next| return next;
+            if (try self.event(.{ .first_line = line.firstLine(read) })) |next| return next;
         },
         .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.stop() } }),
         .stop_action => |request| {
@@ -2232,7 +2216,6 @@ fn realMs(self: *const Self) u64 {
 
 fn conversed(raw: *anyopaque, kind: view.Kind, input: view.ConversationInput) !view.IntentAdmission {
     const self: *Self = @ptrCast(@alignCast(raw));
-    errdefer self.lent_failed = true;
     const result = try self.eventResult(.{ .conversed = .{ .reference = self.opened, .work = kind, .input = input } });
     std.debug.assert(result.next == null);
     try self.dispatch(.lent);
@@ -2241,14 +2224,12 @@ fn conversed(raw: *anyopaque, kind: view.Kind, input: view.ConversationInput) !v
 
 fn observed(raw: *anyopaque, read: session_list.Snapshot, opening: bool) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    errdefer self.lent_failed = true;
     const next = try self.event(.{ .observed = .{ .reference = self.opened, .read_version = read.read_version, .work = read.work, .opening = opening } });
     std.debug.assert(next == null);
 }
 
 fn service(raw: *anyopaque) !bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    errdefer self.lent_failed = true;
     if (self.state.upgradeBlocks()) return false;
     const now_ms = self.realMs();
     if (self.state.wakeAt()) |at| if (now_ms >= at) {
@@ -2344,29 +2325,19 @@ fn departureText(self: *const Self, out: *std.Io.Writer) void {
     view.writeDeparture(&self.state, null, out) catch unreachable;
 }
 
-fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !void {
+fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure, overview: anyerror!void) !void {
     const session: ?[]const u8 = if (left.session[0] != 0) &left.session else null;
-    const store = self.options.store;
-    const outcome: anyerror!void = run: {
-        const frontend = left.frontend orelse {
-            _ = left.ended catch |err| break :run err;
-            break :run {};
-        };
-        const departure = settled.?;
-        frontend.writeDeparture(departure);
-        const end = departure.end catch |err| {
-            if (departure.failure_notice) TerminalApp.detached(store, session, departure.action);
-            break :run err;
-        };
-        switch (end) {
-            .detached, .interrupted => TerminalApp.detached(store, session, departure.action),
-            .returned, .new_session => unreachable,
-        }
-    };
-    return outcome catch |err| {
-        if (self.lent_failed) return err;
-        return self.failed(err, if (session != null) left.session else null);
-    };
+    const departure: ?SessionFrontend.Departure = if (left.frontend) |frontend| written: {
+        frontend.writeDeparture(settled.?);
+        break :written settled.?;
+    } else null;
+    const leave = SessionFrontend.Close.of(if (left.ended) |_| {} else |err| err, overview, departure);
+    switch (leave.notice) {
+        .none => {},
+        .guide => TerminalApp.detached(self.options.store, session, departure.?.action),
+        .hint => return self.failed(leave.err.?, if (session != null) left.session else null),
+    }
+    if (leave.err) |err| return err;
 }
 
 /// Applies a Host read. Only a read host_link asked for (`asked`) answers it, so a read already

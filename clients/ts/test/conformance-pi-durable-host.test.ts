@@ -40,7 +40,7 @@ interface PiHistory extends SourceHistory, PiWritten {
 /** Reasons that name a whole entry pi-durable recorded. */
 const DROPPED = ["customKind", "displayOnly", "emptyItem", "unmatchedResult", "head"] as const;
 /** Reasons that name something inside an entry whose item still landed. */
-const TRIMMED = ["reasoning", "call", "foreignImage", "contextEdits", "imagePart"] as const;
+const TRIMMED = ["reasoning", "call", "foreignImage", "contextEdits"] as const;
 /** Every reason the spoke counts belongs to exactly one of the two, so a new reason stops this
  * build until this run says which grain it has. */
 const partitioned: [Exclude<keyof PiSkipped, (typeof DROPPED)[number] | (typeof TRIMMED)[number]>] extends [never] ? true : never = true;

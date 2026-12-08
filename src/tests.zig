@@ -30,6 +30,7 @@ test {
     _ = @import("panel_editor.zig");
     _ = @import("sign_in_form.zig");
     _ = @import("Dialog.zig");
+    _ = @import("first_line_answer.zig");
     _ = @import("SignIn.zig");
     _ = @import("choice_row.zig");
     _ = @import("sign_in_run.zig");

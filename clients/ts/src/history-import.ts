@@ -90,7 +90,7 @@ export interface ImportedHistory {
  * stopped inside lands what is still missing. An import that is already sealed returns at once.
  *
  * Every rule an item breaks is the Host's, and rejects with `RuiRequestError` carrying the name of
- * the rule that refused it, such as `head_unsupported`, `image_part_unsupported` or `not_next`.
+ * the rule that refused it, such as `head_unsupported`, `unsupported_image` or `not_next`.
  */
 export async function importHistory(link: Link, options: ImportHistoryOptions): Promise<ImportedHistory> {
 	const { session, source, items, signal } = options;
