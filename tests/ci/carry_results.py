@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Carry a PR's passing Linux targets across pushes.
+
+A green `linux pr` job records what it ran (`record`). The next push's plan
+finds that record (`carried`), rebuilds the candidate it tested, and selects
+again from that candidate to the new one. A target the earlier run passed and
+the new diff cannot reach is carried, not rerun. Promote's full suite on main
+stays fresh, so a wrong carry is caught there.
+"""
+import argparse
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import urllib.request
+import zipfile
+
+ARTIFACT = "pr-results"
+LOOKBACK = 10
+
+
+def record(path, head, main, targets):
+    Path(path).write_text(json.dumps({"head": head, "main": main, "targets": sorted(targets)}) + "\n")
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def previous(api, repo, branch, run_id):
+    runs = api(f"repos/{repo}/actions/workflows/check.yml/runs?event=pull_request&branch={branch}"
+               f"&status=completed&per_page={LOOKBACK}")["workflow_runs"]
+    for run in runs:
+        if run["id"] == run_id:
+            continue
+        found = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={ARTIFACT}")["artifacts"]
+        if found and not found[0]["expired"]:
+            return found[0]["archive_download_url"], run["id"]
+    return None, None
+
+
+def candidate(entry):
+    git("fetch", "--quiet", "--no-tags", "origin", entry["head"], entry["main"])
+    tree = git("merge-tree", "--write-tree", entry["main"], entry["head"])
+    return git("commit-tree", tree, "-p", entry["main"], "-p", entry["head"], "-m", "tested candidate")
+
+
+def carried(entry, fast_targets, select, tested=candidate):
+    """Targets in this push's fast tier that the earlier green run passed and the new diff cannot reach."""
+    since = set(select(tested(entry))["fast_targets"])
+    return sorted(set(fast_targets) & set(entry["targets"]) - since)
+
+
+def github(token):
+    def api(path):
+        request = urllib.request.Request("https://api.github.com/" + path,
+                                         headers={"Authorization": f"Bearer {token}",
+                                                  "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+
+    def download(url):
+        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=60) as response:
+            with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
+                return json.loads(archive.read(ARTIFACT + ".json"))
+    return api, download
+
+
+def select_from(reach):
+    def select(base):
+        output = subprocess.run([sys.executable, "-B", "tests/ci/select_tests.py", "--base", base,
+                                 "--phase", "review", "--reach", reach],
+                                check=True, capture_output=True, text=True).stdout
+        return json.loads(output)
+    return select
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    write = commands.add_parser("record")
+    write.add_argument("--out", required=True)
+    write.add_argument("--head", required=True)
+    write.add_argument("--main", required=True)
+    write.add_argument("targets", help="JSON array of the targets this green job ran")
+    write.add_argument("--carried", default="[]", help="JSON array this job carried from an earlier green run")
+    find = commands.add_parser("carried")
+    find.add_argument("--selection", required=True, help="selection.json from this push")
+    find.add_argument("--reach", required=True)
+    args = parser.parse_args()
+    if args.command == "record":
+        record(args.out, args.head, args.main, set(json.loads(args.targets)) | set(json.loads(args.carried)))
+        return
+    selection = json.loads(Path(args.selection).read_text())
+    api, download = github(os.environ["GH_TOKEN"])
+    url, run = previous(api, os.environ["GITHUB_REPOSITORY"], os.environ["HEAD_REF"], int(os.environ["GITHUB_RUN_ID"]))
+    result = {"carried": [], "from_run": None}
+    if url:
+        try:
+            result = {"carried": carried(download(url), selection["fast_targets"], select_from(args.reach)),
+                      "from_run": run}
+        except (subprocess.CalledProcessError, OSError, KeyError, ValueError) as error:
+            print(f"No carry-over: {error}", file=sys.stderr)
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

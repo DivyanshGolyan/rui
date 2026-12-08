@@ -5,6 +5,7 @@
 [Selected CI](../../.github/workflows/check.yml) cancels superseded PR checks per branch.
 The release publisher is serialized and never treats cancelled acceptance as a pass.
 Build caches hold compilation inputs and outputs, not acceptance.
+One exception, on PRs only: a ready PR's plan carries Linux targets that the PR's last green `linux pr` passed and the new push cannot reach, selecting from the candidate that run tested ([carry_results.py](../../tests/ci/carry_results.py)). Promote's suites always run fresh.
 All Zig unit Run steps bypass Zig acceptance caching, and Go tests use `-count=1`.
 Cache-policy changes run [the fixed-seed execution regression](../../tests/ci/cache_execution.py) in promotion when the batch changed cache policy, never on pull requests.
 Cache policy is the proof, the prune script and the cache publication policy module themselves, and changed non-comment lines that name a Zig build cache or `has_side_effects` in the build, the workflows and the setup action, whose caches are all build caches; any change to the `cache_execution` job counts too.
