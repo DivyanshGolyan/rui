@@ -128,6 +128,15 @@ fn saved(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8, settin
     return @import("host_settings_file.zig").read(init.io, init.gpa, gpa, host, settings, checks, failure, null);
 }
 
+/// Fills `settings` with the saved Host settings of the Store at `dir`, as
+/// `rui host settings` shows them, for a command that acts on one of them.
+pub fn readSaved(init: std.process.Init, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !void {
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    _ = try saved(init, memory.allocator(), dir, settings, failure);
+}
+
 pub fn savedEdit(init: std.process.Init, dir: []const u8, path: []const u8, value: ?[]const u8, failure: *start_report.Failure) !void {
     if (std.mem.eql(u8, path, "connections")) {
         const result = try publishConnectionChange(init, dir, .{ .replace = value }, failure, .{});
@@ -1368,6 +1377,11 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
 }
 
 pub const ConnectionResolution = union(enum) { admission, serving: struct { deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool) } };
+
+/// The directory of MCP sign-in records, or null without a home directory, where no sign-in can be kept.
+pub fn mcpSignIns(environ: *const std.process.Environ.Map, buffer: []u8) ?[]const u8 {
+    return credential_location.mcpDirectory(environ, buffer) catch null;
+}
 
 pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution) !void {
     connected.wipe();
