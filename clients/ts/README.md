@@ -235,6 +235,7 @@ It publishes nothing. `node scripts/publish.mjs <dir>` publishes them, dependenc
 
 The repository's `zig build ts-client` runs the tests against the Rui it builds.
 The real-Host feed and settings tests use local HTTPS providers and `openssl` for temporary certificates; no live provider credentials are needed.
+The importer conformance suite writes its pi-durable histories with the releases `npm ci` installs, the package itself and one npm alias per older release, so a change in pi-durable's own format fails the suite.
 The settings process test also runs on MySQL when `RUI_TEST_MYSQL_SOCKET`, `RUI_TEST_MYSQL_ROOT_PASSWORD` and `RUI_TEST_MYSQL_ADMIN` are supplied by the existing live-engine suite.
 
 ## Session settings
