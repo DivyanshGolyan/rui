@@ -22,12 +22,15 @@ OPERATIONS = 4
 IDLE_AFTER = 2
 IDLE_SECONDS = 5
 
+# Each commit spends one write round trip reading the obligation facts its writes changed, because the Host decides
+# `obligation_since` from them before it sends the UPDATE and COMMIT (#3493). That round trip replaced a recursive
+# UPDATE that MySQL took 10-18 ms to plan.
 BUDGET = {
     "first_commits": 4,
-    "first_write_round_trips": 7,
+    "first_write_round_trips": 11,
     "commits": 3,
-    "write_round_trips": 5,
-    "round_trips": 21,
+    "write_round_trips": 8,
+    "round_trips": 24,
     "idle_round_trips": 0,
 }
 EXACT = ("first_commits", "first_write_round_trips", "commits", "write_round_trips", "idle_round_trips")
