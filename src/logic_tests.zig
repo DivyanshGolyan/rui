@@ -30,6 +30,7 @@ const per_client = .{
     .{ "PermissionCard.zig", @import("PermissionCard.zig") },
     .{ "SessionChrome.zig", @import("SessionChrome.zig") },
     .{ "SessionInput.zig", @import("SessionInput.zig") },
+    .{ "session_read_job.zig", @import("session_read_job.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
 };
 
