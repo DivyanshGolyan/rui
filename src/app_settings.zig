@@ -94,7 +94,7 @@ const row_count = std.enums.values(Row).len;
 
 backend: ?Backend = null,
 /// Which reference the person has open over the rows.
-view: settings_page.State = .{},
+shown: settings_page.State = .{},
 connection_rows: connections_panel.Rows = .{},
 connection_facts: ?ConnectionsSnapshot = null,
 saved_connections: ?host_settings.SavedConnections = null,
@@ -144,12 +144,12 @@ fn startupModelOpen(self: *const Self) bool {
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     if (self.connection_editor != null) return .{ .title = "Connections", .leave = "esc" };
-    return if (self.view.connectionsOpen()) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
+    return if (self.shown.connectionsOpen()) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
 }
 
 /// Whether a reference shows over the rows with no connection editor over it.
 pub fn referenceShown(self: *const Self) bool {
-    return self.view.referenceOpen() and self.connection_editor == null;
+    return self.shown.referenceOpen() and self.connection_editor == null;
 }
 
 /// Whether the person has a connection open in the editor.
@@ -175,7 +175,7 @@ fn cancelEdit(self: *Self) void {
 pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
     if (self.connection_editor != null) return true;
     if (@import("keypress.zig").named(key)) |name| {
-        if (self.view.referenceOpen() and (name == .page_up or name == .page_down)) return true;
+        if (self.shown.referenceOpen() and (name == .page_up or name == .page_down)) return true;
         if (@import("app_input.zig").keys.get(name) != null) return true;
     }
     return (self.model_choice.isActive() and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.connectionKey(key) != null;
@@ -206,7 +206,7 @@ const EditorAction = enum {
 
 /// The keys the open Connections reference acts on; the router must hand them to the page.
 fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
-    if (!self.view.connectionsOpen()) return null;
+    if (!self.shown.connectionsOpen()) return null;
     if (key.matches('c', .{})) return .check;
     if (key.matches('u', .{})) return .up;
     if (key.matches('d', .{})) return .down;
@@ -371,7 +371,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
             self.readConnections();
             self.refreshStep(.{ .opened = self.clock() });
         }
-        self.view.update(.{ .opened = if (row == .keys) .keys else .connections });
+        self.shown.update(.{ .opened = if (row == .keys) .keys else .connections });
         self.reference_list.rewind();
         ctx.consumeAndRedraw();
         return;
@@ -566,7 +566,7 @@ fn poll(self: *Self) !void {
 }
 
 pub fn closeReference(self: *Self) void {
-    self.view.update(.closed);
+    self.shown.update(.closed);
     self.connection_detail_pending = null;
     self.closeConnectionEditor();
 }
@@ -783,12 +783,12 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .tick) {
         if (self.connection_dirty) {
             self.connection_dirty = false;
-            if (self.view.connectionsOpen()) ctx.redraw = true;
+            if (self.shown.connectionsOpen()) ctx.redraw = true;
         }
         const was_saving = self.saving_row != null;
         try self.poll();
         if (was_saving) ctx.redraw = true;
-        if (self.view.connectionsOpen()) {
+        if (self.shown.connectionsOpen()) {
             self.refreshStep(.{ .tick = self.clock() });
             const drawn = if (self.connection_facts) |facts| facts.now else null;
             self.readConnections();
@@ -812,7 +812,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         if (self.connection_editor_cancelled) self.closeConnectionEditor();
         return;
     }
-    if (self.view.referenceOpen()) {
+    if (self.shown.referenceOpen()) {
         if (input == .key_press) if (self.connectionKey(input.key_press)) |pressed| {
             switch (pressed) {
                 .check => self.askCheck(),
@@ -825,7 +825,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             return ctx.consumeAndRedraw();
         };
-        if (input == .mouse and self.view.connectionsOpen() and self.backend != null and self.backend.?.edit_connections != null) return;
+        if (input == .mouse and self.shown.connectionsOpen() and self.backend != null and self.backend.?.edit_connections != null) return;
         return self.reference_list.widget().handleEvent(ctx, input);
     }
     self.bind();
@@ -844,7 +844,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         surface.widget = self.widget();
         return surface;
     }
-    if (self.view.referenceOpen()) return self.drawReference(ctx);
+    if (self.shown.referenceOpen()) return self.drawReference(ctx);
     self.bind();
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.widget());
@@ -861,7 +861,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const caps = if (self.backend) |backend| backend.caps(backend.context) else Caps{};
     const keys = keys_panel.panel(caps);
-    if (!self.view.connectionsOpen()) {
+    if (!self.shown.connectionsOpen()) {
         self.reference_list.present(keys);
         var surface = try self.reference_list.widget().draw(ctx);
         surface.widget = self.widget();
@@ -1274,7 +1274,7 @@ test "App settings and nested Keys share Composer input lines and preserve the d
     defer arena.deinit();
     for ([_]vxfw.Size{ .{ .width = 140, .height = 40 }, .{ .width = 46, .height = 30 } }) |size| {
         for ([_]bool{ false, true }) |keys| {
-            page.view = .{ .open = if (keys) .keys else null };
+            page.shown = .{ .open = if (keys) .keys else null };
             const shown = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = size.width, .height = size.height }, .cell_size = .{} });
             const composer = shown.children[0].surface;
             try std.testing.expect(composer.widget.eql(input.composer.widget()));
@@ -1612,13 +1612,13 @@ test "App settings Keys and Connections are last and Keys opens by Enter or clic
             page.select(.keys);
             try press(&page, &ctx, vaxis.Key.enter);
         }
-        try std.testing.expect(page.view.referenceOpen());
+        try std.testing.expect(page.shown.referenceOpen());
         try std.testing.expect(ctx.consume_event);
         const drawn = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} });
         try std.testing.expectEqualStrings("e", drawn.readCell(1, 0).char.grapheme);
         try std.testing.expect(drawn.widget.eql(page.widget()));
         try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expect(page.view.referenceOpen());
+        try std.testing.expect(page.shown.referenceOpen());
         try std.testing.expect(page.saving_row == null);
     };
 }
@@ -1740,7 +1740,7 @@ test "Keys scrolls every shortcut within the retained draft viewport" {
     for ([_]u16{ 46, 140 }) |width| for ([_]u16{ 12, 20 }) |height| for ([_][]const u8{ "", "one\ntwo\nthree\nfour\nfive\nsix" }) |draft| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        var page: Self = .{ .view = .{ .open = .keys } };
+        var page: Self = .{ .shown = .{ .open = .keys } };
         var storage: [128]u8 = undefined;
         var editor: @import("DraftEditor.zig") = .initText(&storage, draft, draft.len);
         var input: @import("InputArea.zig") = .{
@@ -1801,7 +1801,7 @@ test "Keys reclamps on resize and starts at the top when reopened" {
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     page.select(.keys);
     try press(&page, &events, vaxis.Key.enter);
-    try std.testing.expect(page.view.referenceOpen());
+    try std.testing.expect(page.shown.referenceOpen());
     const narrow: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 4 }, .cell_size = .{} };
     const wide: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 4 }, .cell_size = .{} };
     const tall: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 20 }, .cell_size = .{} };
@@ -1817,10 +1817,10 @@ test "Keys reclamps on resize and starts at the top when reopened" {
     _ = try page.widget().draw(narrow);
     try press(&page, &events, vaxis.Key.down);
     try std.testing.expectEqual(@as(usize, 1), page.reference_list.row_offset);
-    page.view = .{};
+    page.shown = .{};
     page.select(.keys);
     try press(&page, &events, vaxis.Key.enter);
-    try std.testing.expect(page.view.referenceOpen());
+    try std.testing.expect(page.shown.referenceOpen());
     try std.testing.expectEqual(@as(usize, 0), page.reference_list.row_offset);
 }
 
@@ -1842,7 +1842,7 @@ test "SUI-193 an open Connections reference asks its owner for a newer reading o
     fixture.clock += 60;
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expectEqual(@as(usize, 0), fixture.connection_asks);
-    page.view = .{};
+    page.shown = .{};
     page.select(.connections);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.connection_asks);
@@ -1881,7 +1881,7 @@ test "SUI-251 c checks the selected connection of the open Connections reference
     try std.testing.expectEqual(@as(usize, 0), fixture.checked_count);
     page.select(.connections);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expect(page.view.referenceOpen());
+    try std.testing.expect(page.shown.referenceOpen());
     try std.testing.expectEqualStrings("c check · u/d move · r restart · esc", page.edgeLabels().leave);
     // A draw places the blocks the selection moves over.
     _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
@@ -2033,7 +2033,7 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         page.select(.connections);
         try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expect(page.view.referenceOpen());
+        try std.testing.expect(page.shown.referenceOpen());
         const drawn = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (0..drawn.size.height) |row| {
@@ -2046,7 +2046,7 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
             try std.testing.expect(std.mem.indexOf(u8, text.written(), "no usage for browser sign-ins") != null);
         } else try std.testing.expect(std.mem.indexOf(u8, text.written(), "the Host cannot be read") != null);
         try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expect(page.view.referenceOpen());
+        try std.testing.expect(page.shown.referenceOpen());
         try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
     }
 }
