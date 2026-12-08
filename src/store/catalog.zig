@@ -355,9 +355,6 @@ pub const tables = blk: {
                 .{ .name = "import_dropped_reasoning", .type = .int, .nullable = true, .range = .{ .min = 0 } },
                 .{ .name = "import_begun_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "import_sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
-                // The skills catalog the Session offers now, the head copy of the newest reload entry's snapshot;
-                // NULL for a Session that never captured a catalog (#2369).
-                .{ .name = "skill_catalog_content_id", .type = .int, .nullable = true },
             },
             .primary_key = &.{"session_ref"},
             .uniques = &.{ &.{"created_seq"}, &.{"import_id"}, &.{ "import_source_system", "import_source_id" } },
@@ -378,7 +375,6 @@ pub const tables = blk: {
                 references("app_tool_set_id", "tool_set", &.{"tool_set_id"}),
                 references("app_lane", "session", session_reference),
                 references("pin_command_key", "command", command_reference),
-                references("skill_catalog_content_id", "content", content_reference),
             },
         },
         .{
@@ -738,8 +734,8 @@ pub const tables = blk: {
                 .{ .name = "source_admission_id", .type = .int, .nullable = true },
                 .{ .name = "source_kind", .type = .int, .nullable = true },
                 .{ .name = "source_revision", .type = .int, .nullable = true },
-                // The skills catalog snapshot this entry announced, which `session.skill_catalog_content_id` copies
-                // while it is the newest; set on a skills entry and NULL on every other (#2369).
+                // The skills catalog snapshot this entry announced; the newest such entry names the catalog the
+                // Session offers now. Set on a skills entry and NULL on every other (#2369).
                 .{ .name = "catalog_content_id", .type = .int, .nullable = true },
                 .{ .name = "source_skill_admission_id", .type = .int, .nullable = true },
                 .{ .name = "source_skill_position", .type = .int, .nullable = true },

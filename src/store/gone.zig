@@ -49,7 +49,6 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "session(app_tool_set_id)->tool_set", .undecided },
     .{ "session(app_lane)->session", .session_not_found },
     .{ "session(pin_command_key)->command", .undecided },
-    .{ "session(skill_catalog_content_id)->content", .content_unavailable },
     .{ "command(primary_content_id)->content", .content_unavailable },
     .{ "command(secondary_content_id)->content", .content_unavailable },
     .{ "command(session_ref)->session", .session_not_found },
