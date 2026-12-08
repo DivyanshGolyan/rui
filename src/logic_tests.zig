@@ -35,13 +35,18 @@ const per_client = .{
     .{ "feed_window.zig", @import("feed_window.zig") },
     .{ "FeedView.zig", @import("FeedView.zig") },
     .{ "focus_place.zig", @import("focus_place.zig") },
+    .{ "GroupedList.zig", @import("GroupedList.zig") },
+    .{ "widgets/Hover.zig", @import("widgets/Hover.zig") },
     .{ "ImageViewer.zig", @import("ImageViewer.zig") },
     .{ "InputArea.zig", @import("InputArea.zig") },
     .{ "InputCapture.zig", @import("InputCapture.zig") },
     .{ "model_choice.zig", @import("model_choice.zig") },
+    .{ "overview_search_worker.zig", @import("overview_search_worker.zig") },
+    .{ "OverviewLines.zig", @import("OverviewLines.zig") },
     .{ "Palette.zig", @import("Palette.zig") },
     .{ "widgets/Panel.zig", @import("widgets/Panel.zig") },
     .{ "PermissionCard.zig", @import("PermissionCard.zig") },
+    .{ "ReleaseWatch.zig", @import("ReleaseWatch.zig") },
     .{ "SessionChrome.zig", @import("SessionChrome.zig") },
     .{ "SessionInput.zig", @import("SessionInput.zig") },
     .{ "SessionScreen.zig", @import("SessionScreen.zig") },
@@ -50,6 +55,7 @@ const per_client = .{
     .{ "settings_read.zig", @import("settings_read.zig") },
     .{ "settings_requests.zig", @import("settings_requests.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
+    .{ "UpgradeJob.zig", @import("UpgradeJob.zig") },
 };
 
 /// Values client cores exchange with their shells, which another client must be able to send and
@@ -349,6 +355,7 @@ const cores = .{
     .{ "tool_record.zig", @import("tool_record.zig") },
     .{ "tool_schema.zig", @import("tool_schema.zig") },
     .{ "transport_policy.zig", @import("transport_policy.zig") },
+    .{ "tui_keys.zig", @import("tui_keys.zig") },
     .{ "tui_settle.zig", @import("tui_settle.zig") },
     .{ "turn_ending.zig", @import("turn_ending.zig") },
     .{ "turn_policy.zig", @import("turn_policy.zig") },
@@ -440,6 +447,20 @@ test "functional cores stay within the core boundary" {
         if (core_boundary.check(@embedFile(core[0]), &names)) |violation| {
             std.debug.print("{s}:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ core[0], violation.line, violation.text });
             return error.CoreBoundaryViolation;
+        }
+    }
+}
+
+// Which key means what belongs to the terminal client alone (src/tui_keys.zig), so another client binds its own keys to the
+// same actions. The cores that decide what a key does take intents and actions and cannot name a key at all.
+test "only tui_keys binds keys to actions" {
+    inline for (.{ "session_keys.zig", "app_input.zig", "overview_view.zig", "overview_search.zig" }) |core| {
+        const source = @embedFile(core);
+        inline for (.{ "keymap.zig", "keypress.zig", "tui_keys.zig", "vaxis" }) |banned| {
+            if (std.mem.indexOf(u8, source, "@import(\"" ++ banned ++ "\")")) |found| {
+                std.debug.print("{s}:{d}: imports {s}; key names belong in src/tui_keys.zig\n", .{ core, 1 + std.mem.count(u8, source[0..found], "\n"), banned });
+                return error.KeyNamesInCore;
+            }
         }
     }
 }

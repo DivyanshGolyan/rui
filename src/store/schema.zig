@@ -497,6 +497,10 @@ pub const mysql_session = [_][:0]const u8{
     std.fmt.comptimePrint("SET SESSION group_concat_max_len={d}", .{tool_name.max_offered_names_bytes}),
     std.fmt.comptimePrint("SET SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}),
     "SET SESSION autocommit=1",
+    // MySQL 8.4.13 answers a dependent subquery wrongly when it runs a hash join whose build side filters on the
+    // outer row: it reuses one outer row's hash table for the next (#3264's readiness statement gave every Session
+    // the first Session's MCP call). Rui's reads are index walks, so no hash join is worth that risk.
+    "SET SESSION optimizer_switch='block_nested_loop=off'",
 };
 
 const MysqlObjects = union(enum) { refused: []const u8, objects: []const Object };
@@ -1695,9 +1699,11 @@ test "MySQL sessions read literals as rsql copies them, and strictly" {
 /// no longer holds its text.
 fn retiredByFold(statement: []const u8) bool {
     const retired = [_][]const u8{
-        "core_command",        "session_stop(",               "session_pin_command",        "action_control_command",
-        "action_stop_command", "permission_decision_command", "model_interruption_command", "session_archive_command",
-        "session_admission",   "message_admission",           "message_skill",              "agents_md_capture",
+        "core_command",        "session_stop(",                   "session_pin_command",        "action_control_command",
+        "action_stop_command", "permission_decision_command",     "model_interruption_command", "session_archive_command",
+        "session_admission",   "message_admission",               "message_skill",              "agents_md_capture",
+        "session_pin(",        "session_compaction_choice",       "history_import",             "session_change(",
+        "session_metadata",    "session_compaction_instructions",
     };
     for (retired) |name| if (std.mem.indexOf(u8, statement, name) != null) return true;
     return false;
@@ -1787,14 +1793,14 @@ test "schema 75 preserves Commands and references while adding empty pin organiz
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_commands EXCEPT SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM command)"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM command EXCEPT SELECT * FROM original_commands)"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_stops EXCEPT SELECT command_key,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at,parent_caused FROM command WHERE session_ref IS NOT NULL)"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_pin"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE pin_command_key IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE pinned IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
     try sqlite.exec(database, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,pinned) VALUES('pin-migration',7,'d8mv7p',zeroblob(32),1,'',0,0,100,1)");
-    try sqlite.exec(database, "INSERT INTO session_pin(session_ref,command_key) VALUES('d8mv7p','pin-migration')");
-    try sqlite.exec(database, "UPDATE session_pin SET command_key=NULL WHERE session_ref='d8mv7p'");
+    try sqlite.exec(database, "UPDATE session SET pin_command_key='pin-migration' WHERE session_ref='d8mv7p'");
+    try sqlite.exec(database, "UPDATE session SET pin_command_key=NULL WHERE session_ref='d8mv7p'");
     try openExisting(std.testing.io, database, root, null, null);
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_pin WHERE command_key IS NULL"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='d8mv7p' AND pin_command_key IS NULL"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT pinned FROM command WHERE command_key='pin-migration'"));
 }
 
@@ -2232,9 +2238,12 @@ test "schema 80 creator migration retains all prior session facts and backfills 
         for (tables) |table| {
             if (!std.mem.eql(u8, table.name, "session")) continue;
             for (table.columns) |column| {
-                // creator_ref (80), archive_seq (85), app_tool_set_id and app_lane (94) are added after format 79.
+                // creator_ref (80), archive_seq (85), app_tool_set_id and app_lane (94), and the pin, compaction choice and
+                // history import columns (120) are added after format 79.
                 if (std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
-                    std.mem.eql(u8, column.name, "app_tool_set_id") or std.mem.eql(u8, column.name, "app_lane")) continue;
+                    std.mem.eql(u8, column.name, "app_tool_set_id") or std.mem.eql(u8, column.name, "app_lane") or
+                    std.mem.eql(u8, column.name, "pin_command_key") or std.mem.eql(u8, column.name, "compaction_default_derived") or
+                    std.mem.startsWith(u8, column.name, "import_")) continue;
                 if (names.len != 0) names = names ++ ",";
                 names = names ++ column.name;
             }
@@ -2471,6 +2480,27 @@ pub const unfold_admission_for_testing =
     "INSERT INTO agents_md_capture SELECT session_ref,sequence,directory,directory_digest,content_id,recorded_at FROM context_capture WHERE kind='agents_md';" ++
     "DROP TABLE context_capture;DROP TABLE admission;";
 
+/// Splits a current Store's Session and settings columns back into the seven tables format 119 held, so a test can
+/// recreate an older format from a fresh Store.
+pub const unfold_session_for_testing: []const u8 = blk: {
+    const settings = @import("../session_settings.zig");
+    break :blk "CREATE TABLE session_pin(session_ref TEXT PRIMARY KEY NOT NULL, command_key TEXT UNIQUE) STRICT, WITHOUT ROWID;" ++
+        "INSERT INTO session_pin SELECT session_ref,pin_command_key FROM session WHERE pin_command_key IS NOT NULL;" ++
+        "CREATE TABLE session_compaction_choice(session_ref TEXT PRIMARY KEY NOT NULL, default_derived INTEGER NOT NULL) STRICT, WITHOUT ROWID;" ++
+        "INSERT INTO session_compaction_choice SELECT session_ref,compaction_default_derived FROM session WHERE compaction_default_derived IS NOT NULL;" ++
+        "CREATE TABLE history_import(import_id INTEGER PRIMARY KEY NOT NULL, session_ref TEXT NOT NULL UNIQUE, source_system TEXT NOT NULL, source_version TEXT NOT NULL, source_id TEXT NOT NULL, transcript_version INTEGER NOT NULL, next_ordinal INTEGER NOT NULL, lost_calls INTEGER NOT NULL, dropped_reasoning INTEGER NOT NULL, begun_at INTEGER NOT NULL, sealed_at INTEGER, UNIQUE(source_system,source_id)) STRICT;" ++
+        "INSERT INTO history_import SELECT import_id,session_ref,import_source_system,import_source_version,import_source_id,import_transcript_version,import_next_ordinal,import_lost_calls,import_dropped_reasoning,import_begun_at,import_sealed_at FROM session WHERE import_id IS NOT NULL;" ++
+        "CREATE TABLE history_import_turn(turn_id INTEGER PRIMARY KEY NOT NULL, import_id INTEGER NOT NULL) STRICT, WITHOUT ROWID;" ++
+        "INSERT INTO history_import_turn SELECT t.turn_id,s.import_id FROM turn t JOIN session s ON s.session_ref=t.session_ref WHERE t.imported=1;" ++
+        "CREATE TABLE session_compaction_instructions(session_ref TEXT NOT NULL, revision INTEGER NOT NULL, content_id INTEGER, PRIMARY KEY(session_ref,revision)) STRICT, WITHOUT ROWID;" ++
+        "INSERT INTO session_compaction_instructions SELECT session_ref,revision,compaction_instructions_content_id FROM session_revision WHERE compaction_instructions_content_id IS NOT NULL;" ++
+        "CREATE TABLE session_metadata(session_ref TEXT NOT NULL, revision INTEGER NOT NULL, content_id INTEGER, PRIMARY KEY(session_ref,revision)) STRICT, WITHOUT ROWID;" ++
+        "INSERT INTO session_metadata SELECT session_ref,revision,metadata_content_id FROM session_revision WHERE metadata_content_id IS NOT NULL;" ++
+        "CREATE TABLE session_change(session_ref TEXT NOT NULL, position INTEGER NOT NULL, ordinal INTEGER NOT NULL, revision INTEGER NOT NULL, field TEXT NOT NULL, changed_at INTEGER NOT NULL, provider_text TEXT, refused_operation_id INTEGER, PRIMARY KEY(session_ref,position,ordinal), UNIQUE(session_ref,revision,field)) STRICT, WITHOUT ROWID;" ++
+        "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at) WITH RECURSIVE " ++ settings.revision_fields_cte ++ " SELECT r.session_ref,r.change_position,row_number() OVER (PARTITION BY r.session_ref,r.revision ORDER BY f.bit)-1,r.revision," ++ settings.revisionFieldNameSql("f.bit") ++ ",r.changed_at FROM session_revision r JOIN revision_fields f ON (r.changed_fields/f.weight)%2=1;" ++
+        "INSERT INTO session_change SELECT session_ref,refused_position,0,revision,'reasoning_effort_refused',refused_at,'',refused_operation_id FROM session_revision WHERE refused_operation_id IS NOT NULL;";
+};
+
 test "schema 107 migration preserves the SQLite Store's CHECK form" {
     inline for (.{ Form.strict, Form.plain }) |form| {
         var tmp = std.testing.tmpDir(.{});
@@ -2486,7 +2516,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2509,7 +2539,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2520,13 +2550,15 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
     }
 }
 
-test "schema migrations rebuild canonical admission and conversation tables" {
+test "schema migrations rebuild canonical admission, conversation and Session tables" {
     const rebuilt = [_]struct { name: []const u8, step: u32, form: Form }{
         .{ .name = "admission", .step = 118, .form = .strict },
         .{ .name = "context_capture", .step = 118, .form = .strict },
-        .{ .name = "turn", .step = 118, .form = .strict },
         .{ .name = "action_value", .step = 118, .form = .strict },
         .{ .name = "conversation_entry", .step = 118, .form = .strict },
+        .{ .name = "session", .step = 119, .form = .strict },
+        .{ .name = "session_revision", .step = 119, .form = .strict },
+        .{ .name = "turn", .step = 119, .form = .strict },
     };
     inline for (rebuilt) |table| {
         const object = for (comptime objectsIn(.sqlite, table.form)) |object| {

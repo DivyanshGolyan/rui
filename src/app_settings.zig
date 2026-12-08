@@ -170,7 +170,7 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
     if (self.connection_editor != null) return true;
     if (@import("keypress.zig").named(key)) |name| {
         if (self.shown.referenceOpen() and (name == .page_up or name == .page_down)) return true;
-        if (@import("app_input.zig").keys.get(name) != null) return true;
+        if (@import("tui_keys.zig").focus.get(name) != null) return true;
     }
     return (self.model_choice.isActive() and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.connectionKey(key) != null;
 }
@@ -819,7 +819,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
     self.bind();
     if (!self.model_choice.isActive() and input == .key_press) {
-        if (@import("keypress.zig").named(input.key_press)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
+        if (@import("keypress.zig").named(input.key_press)) |name| if (@import("tui_keys.zig").focus.get(name)) |direction| {
             return self.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
         };
     }

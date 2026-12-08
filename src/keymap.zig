@@ -172,15 +172,6 @@ pub fn letter(comptime action: Local) u21 {
     @compileError("no screen key for " ++ @tagName(action));
 }
 
-/// The Keys page heading for a screen's rows.
-pub fn screenTitle(screen: Screen) []const u8 {
-    return switch (screen) {
-        .connections => "Connections",
-        .sign_in => "Sign-in",
-        .host_stopped_chat => "Chat with Host stopped",
-    };
-}
-
 pub const retry_hint = hint("ctrl+r", "retries");
 
 fn hint(comptime key: []const u8, comptime does: []const u8) []const u8 {
@@ -188,120 +179,9 @@ fn hint(comptime key: []const u8, comptime does: []const u8) []const u8 {
     @compileError("no key " ++ key);
 }
 
-pub const ListError = enum { empty_row, missing_bound_key, unbound_row, duplicate_key };
-
-pub fn listError(maps: anytype) ?ListError {
-    return referenceError(&list, maps);
-}
-
-fn referenceError(rows: []const Reference, maps: anytype) ?ListError {
-    var bound: std.enums.EnumSet(Key) = .empty;
-    inline for (maps) |map| {
-        for (std.enums.values(Key)) |key| if (map.get(key) != null) {
-            bound.insert(key);
-        };
-    }
-    var shown: std.enums.EnumSet(Key) = .empty;
-    var other_inputs: std.enums.EnumSet(std.meta.Tag(ReferenceInput)) = .empty;
-    for (rows) |row| {
-        if (row.keys.len == 0) return .empty_row;
-        for (row.keys) |input| switch (input) {
-            .key => |key| {
-                if (shown.contains(key)) return .duplicate_key;
-                if (!bound.contains(key)) return .unbound_row;
-                shown.insert(key);
-            },
-            .enter, .newline, .slash, .paste_image => {
-                const tag = std.meta.activeTag(input);
-                if (other_inputs.contains(tag)) return .duplicate_key;
-                other_inputs.insert(tag);
-            },
-        };
-        for (row.aliases) |key| {
-            if (shown.contains(key)) return .duplicate_key;
-            if (!bound.contains(key)) return .unbound_row;
-            shown.insert(key);
-        }
-    }
-    return if (shown.eql(bound)) null else .missing_bound_key;
-}
-
-const bindable: Keymap(Key) = blk: {
-    var map = every;
-    map.meanings.set(.left, null);
-    break :blk map;
-};
-
-test "keys reference rejects unbound rows and covers every screen key" {
-    try std.testing.expectEqual(@as(?ListError, null), listError(.{bindable}));
-    var missing = bindable;
-    missing.meanings.set(.ctrl_x, null);
-    try std.testing.expectEqual(@as(?ListError, .unbound_row), listError(.{missing}));
-    try std.testing.expectEqual(@as(?ListError, null), listError(.{ missing, bindable }));
-    try std.testing.expectEqual(@as(?ListError, .missing_bound_key), referenceError(list[0 .. list.len - 1], .{bindable}));
-    const duplicate = list ++ .{list[list.len - 1]};
-    try std.testing.expectEqual(@as(?ListError, .duplicate_key), referenceError(&duplicate, .{bindable}));
-}
-
 test "keys reference gives Enter both its list and chat meanings" {
     try std.testing.expectEqualStrings("enter", list[0].key);
     try std.testing.expectEqualStrings("open / send", list[0].meaning);
-}
-
-test "keys reference aliases are explicit under their listed rows" {
-    for ([_]struct { key: Key, row: []const u8 }{
-        .{ .key = .ctrl_d, .row = "ctrl+c" },
-        .{ .key = .page_up, .row = "⇧↑↓" },
-        .{ .key = .page_down, .row = "⇧↑↓" },
-        .{ .key = .home, .row = "⇧↑↓" },
-        .{ .key = .end, .row = "⇧↑↓" },
-        .{ .key = .ctrl_end, .row = "⇧↑↓" },
-    }) |expected| {
-        var found = false;
-        for (list) |row| for (row.aliases) |key| if (key == expected.key) {
-            try std.testing.expectEqualStrings(expected.row, row.key);
-            found = true;
-        };
-        try std.testing.expect(found);
-    }
-    var missing_alias = list;
-    missing_alias[list.len - 1].aliases = &.{};
-    try std.testing.expectEqual(@as(?ListError, .missing_bound_key), referenceError(&missing_alias, .{bindable}));
-    var duplicate = list;
-    duplicate[1].aliases = &.{.escape};
-    try std.testing.expectEqual(@as(?ListError, .duplicate_key), referenceError(&duplicate, .{bindable}));
-    duplicate[1].aliases = &.{ .ctrl_d, .ctrl_d };
-    try std.testing.expectEqual(@as(?ListError, .duplicate_key), referenceError(&duplicate, .{bindable}));
-    var unbound = bindable;
-    unbound.meanings.set(.ctrl_d, null);
-    try std.testing.expectEqual(@as(?ListError, .unbound_row), referenceError(&list, .{unbound}));
-}
-
-test "every keys reference row names its input including non-table input" {
-    for (list, 0..) |row, index| {
-        try std.testing.expect(row.keys.len > 0);
-        var empty = list;
-        empty[index].keys = &.{};
-        try std.testing.expectEqual(@as(?ListError, .empty_row), referenceError(&empty, .{bindable}));
-    }
-    for ([_]struct { key: []const u8, input: ReferenceInput }{
-        .{ .key = "enter", .input = .enter },
-        .{ .key = "⇧enter", .input = .newline },
-        .{ .key = "ctrl+v", .input = .paste_image },
-        .{ .key = "/", .input = .slash },
-    }) |expected| {
-        const index = for (list, 0..) |row, at| {
-            if (std.mem.eql(u8, expected.key, row.key)) break at;
-        } else return error.MissingReferenceRow;
-        try std.testing.expectEqual(expected.input, list[index].keys[0]);
-        const duplicate = list ++ .{list[index]};
-        try std.testing.expectEqual(@as(?ListError, .duplicate_key), referenceError(&duplicate, .{bindable}));
-    }
-    const option = for (list) |row| {
-        if (std.mem.eql(u8, "alt+←→", row.key)) break row;
-    } else return error.MissingReferenceRow;
-    try std.testing.expectEqualStrings("fold / expand tree", option.meaning);
-    try std.testing.expectEqualSlices(ReferenceInput, &.{ .{ .key = .alt_left }, .{ .key = .alt_right } }, option.keys);
 }
 
 test "the retry hint names the listed retry key and what it does" {

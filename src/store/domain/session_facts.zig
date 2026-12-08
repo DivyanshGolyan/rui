@@ -73,12 +73,12 @@ pub const session_facts = rsql.Read(.{
         "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=item.operation_id AND tool_call.session_ref=item.session_ref AND tool_call.item_ordinal=item.item_ordinal " ++
         "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.session_ref=tool_call.session_ref AND action.call_ordinal=tool_call.call_ordinal ") ++ ")," ++
         "called AS (" ++ openTurnSql(",count(*) AS calls", "JOIN model_tool_call tool_call ON tool_call.operation_id=active.operation_id AND tool_call.session_ref=active.session_ref ") ++ ") " ++
-        "SELECT s.session_ref,s.provider,i.import_id IS NOT NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued," ++
+        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued," ++
         "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
         "selecting.session_ref IS NOT NULL AS selected,initial.retry_turn_id IS NOT NULL AS retry_start,responded.session_ref IS NOT NULL AS responded," ++
         "current.operation_id IS NOT NULL AND current.session_ref=active.session_ref AS own,current.resolution_code,current.retry_due_at_ms,current.attempt_ordinal," ++
         "coalesce(proposed.proposals,0) AS proposals,coalesce(called.calls,0) AS calls,coalesce(proposed.unanswered,0) AS unanswered,coalesce(proposed.unbound,0) AS unbound " ++
-        "FROM session s LEFT JOIN history_import i ON i.session_ref=s.session_ref AND i.sealed_at IS NULL " ++
+        "FROM session s " ++
         "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
         "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
         "LEFT JOIN model_operation current ON current.operation_id=active.operation_id " ++

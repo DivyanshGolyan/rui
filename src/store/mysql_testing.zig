@@ -556,7 +556,7 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
 }
 
 test "store.mysql row corruption keeps the schema reusable and restores foreign keys after refusal" {
-    const insert_pin = "INSERT INTO session_pin(session_ref,command_key) VALUES(?1,NULL)";
+    const insert_pin = "INSERT INTO session_skill_catalog(session_ref,position,catalog_content_id) VALUES(?1,0,1)";
     const database_name = scope: {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -564,7 +564,7 @@ test "store.mysql row corruption keeps the schema reusable and restores foreign 
         try openLive(&storage, &tmp);
         defer storage.close() catch unreachable;
         try testing.withoutForeignKeys(&storage, insert_pin, .{"aaaaaa"});
-        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_pin", .{}));
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog", .{}));
         try std.testing.expectError(error.MysqlFixtureFailed, testing.withoutForeignKeys(&storage, insert_pin, .{"aaaaaa"}));
         try std.testing.expectError(error.MysqlFixtureFailed, testing.exec(&storage, insert_pin, .{"bbbbbb"}));
         break :scope try Bounded(39).from(database(&storage));
@@ -575,7 +575,7 @@ test "store.mysql row corruption keeps the schema reusable and restores foreign 
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     try std.testing.expectEqualStrings(database_name.slice(), database(&storage));
-    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM session_pin", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog", .{}));
 }
 
 test "store.mysql fixture disables binary logging only on its root session" {

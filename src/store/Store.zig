@@ -809,7 +809,7 @@ pub const Store = struct {
     };
 
     pub fn configureWithCreationCommittedInto(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, receipt: ?*command_reply.CreationConfiguration, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.queue().write(configureHeld, .{ self, command, preset, initial_skills, reload_capture, allocator, committed, receipt, faults });
+        return self.queue().write(configureHeld, .{ self, command, preset, initial_skills, reload_capture, allocator, committed, receipt, null, faults });
     }
 
     pub fn configureWithCreationCommitted(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, faults: Faults) error{OutOfMemory}!ConfigureReply {
@@ -829,6 +829,7 @@ pub const Store = struct {
         allocator: std.mem.Allocator,
         committed: ?CreationCommitted,
         receipt: ?*command_reply.CreationConfiguration,
+        import_step: ?*const history_import_domain.Step,
         faults: Faults,
     ) error{OutOfMemory}!ConfigureReply {
         var reply: ConfigureReply = undefined;
@@ -844,6 +845,7 @@ pub const Store = struct {
             .committed = committed,
             .reply = &reply,
             .receipt = receipt,
+            .import_step = import_step,
         }, faults) catch |err| {
             stderr.print("rui: Store configure transition failed: {s}{f}\n", .{ @errorName(err), self.engine.lastError() });
             switch (err) {
@@ -1800,6 +1802,17 @@ pub const Store = struct {
         return transition.apply(self, import_result.ResolveImported, .{ .session = session, .step = &step, .call_id = call_id, .outcome = recorded, .saving = saving, .io = self.io }, faults);
     }
 
+    /// Land an instructions item of import `step.import_id` as the Session's next instructions
+    /// revision, so the last one landed is the system prompt the Session holds. Its key must be
+    /// `step.key`; a repeated item replays the revision it already made.
+    pub fn configureImported(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
+        return self.queue().write(configureImportedHeld, .{ self, command, step, faults });
+    }
+
+    fn configureImportedHeld(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
+        return configureHeld(self, command, null, null, null, std.heap.c_allocator, null, null, &step, faults);
+    }
+
     /// Land a user item of import `step.import_id` as the Session's next Message. Its key must
     /// be `step.key`; a repeated item replays the Message it already landed.
     pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, step: history_import_domain.Step, faults: Faults) MessageReply {
@@ -2568,7 +2581,7 @@ const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_
 const accepted_settlement_growth = 16248;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 23584 or scratch_bytes != @sizeOf(command_domain.Configuring))
+    if (@sizeOf(command_domain.Configuring) > 23624 or scratch_bytes != @sizeOf(command_domain.Configuring))
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes and the configuring scratch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }

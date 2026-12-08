@@ -278,7 +278,7 @@ pub fn expectModelRevisions(storage: *Store, session: []const u8, phase: []const
         try std.testing.expectEqualStrings("codex", after.provider.?.slice());
         try std.testing.expectEqualStrings(if (update.configuration.model.state == .value) update.configuration.model.value.slice() else before.model.slice(), after.model.slice());
         if (variant == 5) {
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND revision=?2 AND field='model'", .{ session, after.revision }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND revision=?2 AND field='model'", .{ session, after.revision }));
         }
         try std.testing.expectEqual(before.tool_set_id, after.tool_set_id);
         try std.testing.expectEqualStrings(before.permission_mode.slice(), after.permission_mode.slice());

@@ -18,8 +18,7 @@ pub const Entry = struct {
     cli: ?Cli,
     digest: enum { always, unless_omitted } = .always,
     column: []const u8,
-    /// Kept in its own table `session_<field>`, one row per revision that holds a value, rather than as a head and
-    /// revision column (a new setting adds a table instead of changing existing ones).
+    /// Kept only on the Session's revisions, not copied onto the Session's head.
     beside: bool = false,
     /// Added after the refused marker: its revision tag follows `reasoning_effort_refused`, so the tags before it
     /// never move (revision tags are append-only).
@@ -44,10 +43,10 @@ pub const entries = [_]Entry{
     .{ .field = "app_tools", .spec = "appTools", .kind = .app_tools, .nullable = true, .cli = null, .digest = .unless_omitted, .column = "app_tool_set_id", .since_refused = true },
     // Instructions for a Host-written compaction (#1650). Set, the Session compacts by asking its model for a summary
     // under these instructions; null, it compacts the provider's way where its codec can.
-    .{ .field = "compaction_instructions", .spec = "compactionInstructions", .kind = .content, .nullable = true, .cli = .{ .name = "compaction-instructions", .on_start = false }, .digest = .unless_omitted, .column = "content_id", .beside = true, .since_refused = true },
+    .{ .field = "compaction_instructions", .spec = "compactionInstructions", .kind = .content, .nullable = true, .cli = .{ .name = "compaction-instructions", .on_start = false }, .digest = .unless_omitted, .column = "compaction_instructions_content_id", .beside = true, .since_refused = true },
     // The app's own flat object of strings (#1654), sent under `dev.rui/sessionMetadata` on every MCP call the Session's
     // Operations make, as it stood when each was admitted. An agent's child carries its parent's unless it names its own.
-    .{ .field = "metadata", .spec = "metadata", .kind = .content, .json_object = true, .nullable = true, .cli = null, .digest = .unless_omitted, .column = "content_id", .beside = true, .since_refused = true },
+    .{ .field = "metadata", .spec = "metadata", .kind = .content, .json_object = true, .nullable = true, .cli = null, .digest = .unless_omitted, .column = "metadata_content_id", .beside = true, .since_refused = true },
 };
 
 /// The CLI spelling of a Session setting: every grammar, requirement and
@@ -84,6 +83,20 @@ pub const SessionField = blk: {
     for (&values, 0..) |*value, i| value.* = @intCast(i);
     break :blk @Enum(Tag, .exhaustive, revision_fields, &values);
 };
+
+/// A recursive common table `revision_fields(bit,weight)`: each revision tag's bit and its weight in
+/// `session_revision.changed_fields`. Recursive because the SQLite Store caps a compound SELECT at five terms; a statement
+/// that names it starts `WITH RECURSIVE`.
+pub const revision_fields_cte = std.fmt.comptimePrint("revision_fields(bit,weight) AS (SELECT 0,1 UNION ALL SELECT bit+1,weight*2 FROM revision_fields WHERE bit<{d})", .{revision_fields.len - 1});
+
+/// The tag name of the revision tag whose bit `bit` holds, for tests and migrations that spell a change's field.
+pub fn revisionFieldNameSql(comptime bit: []const u8) []const u8 {
+    comptime {
+        var sql: []const u8 = "CASE " ++ bit;
+        for (revision_fields, 0..) |field, index| sql = sql ++ std.fmt.comptimePrint(" WHEN {d} THEN '{s}'", .{ index, field });
+        return sql ++ " END";
+    }
+}
 
 test "Session settings revision tags retain persisted names ordinals and backing type" {
     const Before = enum { provider, model, instructions, tools, loaded_tools, permission_mode, output_schema, compaction_trigger, output_reservation, reasoning_effort, label };
