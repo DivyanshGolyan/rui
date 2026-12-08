@@ -145,7 +145,7 @@ fn startupModelOpen(self: *const Self) bool {
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     if (self.connection_editor != null) return .{ .title = "Connections", .leave = "esc" };
-    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = comptime std.fmt.comptimePrint("{u} check · {u} up · {u} down · {u} restart · esc", .{ keymap.letter(.check), keymap.letter(.up), keymap.letter(.down), keymap.letter(.restart) }) } else edges;
+    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = comptime std.fmt.comptimePrint("{u} check · {u}/{u} move · {u} restart · esc", .{ keymap.letter(.check), keymap.letter(.up), keymap.letter(.down), keymap.letter(.restart) }) } else edges;
 }
 
 pub fn hasChoice(self: *const Self) bool {
@@ -1897,7 +1897,7 @@ test "SUI-251 c checks the selected connection of the open Connections reference
     page.select(.connections);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.reference_open);
-    try std.testing.expectEqualStrings("c check · u up · d down · r restart · esc", page.edgeLabels().leave);
+    try std.testing.expectEqualStrings("c check · u/d move · r restart · esc", page.edgeLabels().leave);
     // A draw places the blocks the selection moves over.
     _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 20 }, .cell_size = .{} });
     // The router asks takesKey first; without it the key never reaches the page.
@@ -1999,7 +1999,7 @@ test "SUI-255 r restarts the Host from the open Connections reference, shows the
     const dc: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 44, .height = 20 }, .cell_size = .{} };
     _ = try page.widget().draw(dc);
     try std.testing.expect(page.takesKey(.{ .codepoint = 'r' }));
-    try std.testing.expectEqualStrings("c check · u up · d down · r restart · esc", page.edgeLabels().leave);
+    try std.testing.expectEqualStrings("c check · u/d move · r restart · esc", page.edgeLabels().leave);
     try press(&page, &ctx, 'r');
     try std.testing.expectEqual(@as(usize, 1), fixture.restarts);
     const Shown = struct { view: RestartView, words: []const u8, line: []const u8 };

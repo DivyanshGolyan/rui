@@ -5118,7 +5118,8 @@
             "esc[ ]+back",
             "⇧enter[ ]+new line",
             "ctrl\\+x[ ]+stop",
-            "↑↓[ ]+scroll · earlier message \\(empty box\\)",
+            "↑↓[ ]+earlier/later message",
+          "⇧↑↓[ ]+scroll",
             "ctrl\\+o[ ]+tool output",
             "ctrl\\+n[ ]+new chat",
             "ctrl\\+r[ ]+retry",
@@ -5387,7 +5388,7 @@
       "expect": [
         "codex",
         "no model list to check",
-        "c check · u up · d down · r restart · esc"
+        "c check · u/d move · r restart · esc"
       ],
       "absent": [
         "Browsing",
@@ -5450,7 +5451,7 @@
       "expect": [
         "codex",
         "not in host.json; can't move",
-        "c check · u up · d down · r restart · esc"
+        "c check · u/d move · r restart · esc"
       ],
       "absent": [
         "Browsing",
