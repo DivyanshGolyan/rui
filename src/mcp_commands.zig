@@ -233,19 +233,6 @@ pub fn serverValue(writer: *std.Io.Writer, target: []const u8, args: []const []c
 /// `rui mcp add` and `rui mcp remove`: one saved server's whole setting, refused
 /// when adding a name already saved or removing one that is not.
 pub fn edit(init: std.process.Init, command: Command, store: []const u8, name: []const u8, target: ?[]const u8, args: []const []const u8, failure: *start_report.Failure) !void {
-    const saved = saved: {
-        const settings = try readSettings(init, command, store);
-        defer init.gpa.destroy(settings);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(settings));
-        defer settings.deinit();
-        const servers = &settings.tools.mcp;
-        for (servers.names[0..servers.len]) |*saved_name| {
-            if (std.mem.eql(u8, saved_name.slice(), name)) break :saved true;
-        }
-        break :saved false;
-    };
-    if (command == .add and saved) return refuse(command, "MCP server {s} is already saved; run rui mcp remove {s} first to replace it. Nothing was changed.", .{ name, name });
-    if (command == .remove and !saved) return refuse(command, "no MCP server named {s} is saved in this Store's Host settings. Nothing was changed.", .{name});
     var path_buffer: [128]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}", .{name}) catch return refuse(command, "{s} is too long for an MCP server name. Nothing was changed.", .{name});
     var value: std.Io.Writer.Allocating = .init(init.gpa);
@@ -254,7 +241,13 @@ pub fn edit(init: std.process.Init, command: Command, store: []const u8, name: [
         error.ArgumentsNeedCommand => return refuse(command, "--arg passes arguments to a local command; a URL takes none. Nothing was changed.", .{}),
         else => return err,
     };
-    try host_start.savedEdit(init, store, path, if (target != null) value.written() else null, failure);
+    host_start.savedEditExpecting(init, store, path, if (target != null) value.written() else null, if (command == .add) .absent else .present, failure) catch |err| switch (err) {
+        error.SavedPresence => return switch (command) {
+            .add => refuse(command, "MCP server {s} is already saved; run rui mcp remove {s} first to replace it. Nothing was changed.", .{ name, name }),
+            else => refuse(command, "no MCP server named {s} is saved in this Store's Host settings. Nothing was changed.", .{name}),
+        },
+        else => return err,
+    };
 }
 
 /// The saved Host settings of `store`; the caller deinits, wipes and frees them.
