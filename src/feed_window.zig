@@ -217,10 +217,11 @@ pub const Window = struct {
         }
     };
 
-    /// The images of the held row whose text starts at document `offset`, or null when no held row starts there.
+    /// The images of the held row whose text holds document `offset`, or null when no held row holds it. A tool row's
+    /// tile band sits on a line inside its text, after the step's header line.
     pub fn imagesAt(self: *const Window, offset: usize) ?Images {
         for (self.entries[0..self.count]) |entry| {
-            if (entry.offset == offset) return entry.images;
+            if (offset >= entry.offset and offset < entry.offset + entry.length) return entry.images;
         }
         return null;
     }
@@ -279,8 +280,13 @@ pub const Window = struct {
 
     pub fn replace(self: *Window, key: Key, new_text: Text) Error!void {
         const index = self.indexOf(key) orelse unreachable;
+        try self.replaceShown(key, new_text, self.entries[index].images);
+    }
+
+    fn replaceShown(self: *Window, key: Key, new_text: Text, images: Images) Error!void {
+        const index = self.indexOf(key) orelse unreachable;
         const old = self.entries[index];
-        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group, .images = old.images }});
+        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group, .images = images }});
     }
 
     pub fn replaceFrom(self: *Window, first: Key, entries: []const Entry) Error!void {
@@ -313,12 +319,13 @@ pub const Window = struct {
 
     /// Records the open state of a tool row and replaces its text when the row is resident; returns its index then.
     /// A row that is not resident records the state and returns null. A text that does not fit leaves the state unchanged.
-    pub fn showTool(self: *Window, key: Key, open: bool, new_text: Text) Error!?usize {
+    /// `images` replace the row's too: an opened tool row shows its output's images, a closed one none.
+    pub fn showTool(self: *Window, key: Key, open: bool, new_text: Text, images: Images) Error!?usize {
         const index = self.indexOf(key) orelse {
             self.setOpen(key, open);
             return null;
         };
-        try self.replace(key, new_text);
+        try self.replaceShown(key, new_text, images);
         self.setOpen(key, open);
         return index;
     }
@@ -1128,6 +1135,31 @@ test "feed_window keeps each held row's image digests through append and replace
     try testing.expectEqual(@as(?Image, null), replaced.next());
 }
 
+test "feed_window showing a tool row sets its images: opened shows its output's, closed none" {
+    var window: Window = .{};
+    try window.append(&.{testEntry(10, "tool")});
+    var output: Images = .{ .total = 1 };
+    output.add(.{ .digest = @splat(7), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    _ = try window.showTool(.{ .position = 10 }, true, .{ .bytes = "tool open" }, output);
+    var opened = window.heldImages();
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(7)), &opened.next().?.digest);
+    try testing.expectEqual(@as(?Image, null), opened.next());
+    _ = try window.showTool(.{ .position = 10 }, false, .{ .bytes = "tool" }, .{});
+    var closed = window.heldImages();
+    try testing.expectEqual(@as(?Image, null), closed.next());
+}
+
+test "feed_window finds a row's images from any offset inside its text, as a tool row's band line inside it" {
+    var window: Window = .{};
+    var tool = testEntry(20, "Read an image\nband");
+    tool.images.add(.{ .digest = @splat(3), .media = .{ .format = .png, .width = 1, .height = 1 } });
+    try window.append(&.{ testEntry(10, "text"), tool });
+    const start = window.entries[1].offset;
+    try testing.expectEqual(@as(usize, 1), window.imagesAt(start + "Read an image\n".len).?.slice().len);
+    try testing.expectEqual(@as(usize, 0), window.imagesAt(window.entries[0].offset).?.slice().len);
+    try testing.expectEqual(@as(?Images, null), window.imagesAt(start + window.entries[1].length));
+}
+
 test "feed_window keeps each shown image's media and the row's total image count" {
     var window: Window = .{};
     var pictured = testEntry(20, "a\nb");
@@ -1235,7 +1267,7 @@ test "feed_window open keys survive trimming either edge and reloading" {
     var window: Window = .{};
     try window.append(&.{ testEntry(10, "old tool"), testEntry(20, "middle"), testEntry(30, "new tool") });
     window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 10 }, .high = .{ .position = 30 }, .at_start = true, .at_end = true });
-    for ([_]u64{ 10, 30 }) |position| try testing.expect((try window.showTool(.{ .position = position }, true, .{ .bytes = "tool open" })) != null);
+    for ([_]u64{ 10, 30 }) |position| try testing.expect((try window.showTool(.{ .position = position }, true, .{ .bytes = "tool open" }, .{})) != null);
     window.trim(1, 1);
     try testing.expect(!window.at_start and !window.at_end);
     try testing.expectEqualDeep(@as(?Key, .{ .position = 20 }), window.low);
@@ -1246,20 +1278,20 @@ test "feed_window open keys survive trimming either edge and reloading" {
     window.trim(3, 0);
     try window.append(&.{testEntry(10, "opened again")});
     try testing.expect(toolIsOpen(&window, .{ .position = 10 }));
-    try testing.expectEqual(@as(?usize, 0), try window.showTool(.{ .position = 10 }, false, .{ .bytes = "closed again" }));
+    try testing.expectEqual(@as(?usize, 0), try window.showTool(.{ .position = 10 }, false, .{ .bytes = "closed again" }, .{}));
     try testing.expect(!toolIsOpen(&window, .{ .position = 10 }));
-    try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 30, .ordinal = 1 }, true, .{ .bytes = "" }));
-    try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 30 }, false, .{ .bytes = "" }));
+    try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 30, .ordinal = 1 }, true, .{ .bytes = "" }, .{}));
+    try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 30 }, false, .{ .bytes = "" }, .{}));
     try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
     var position: u64 = 100;
     while (window.toolToggle(.{ .position = position })) |open| : (position += 1) {
         try testing.expect(open);
-        try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = position }, open, .{ .bytes = "" }));
+        try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = position }, open, .{ .bytes = "" }, .{}));
     } else |err| try testing.expectEqual(error.OpenToolsFull, err);
     try testing.expectEqual(Opened.capacity, window.opened.count);
     try testing.expectError(error.OpenToolsFull, window.toolToggle(.{ .position = position }));
     try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
-    try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 100 }, false, .{ .bytes = "" }));
+    try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 100 }, false, .{ .bytes = "" }, .{}));
     try testing.expect(!window.opened.full());
     try testing.expect(try window.toolToggle(.{ .position = position }));
 }
@@ -1284,7 +1316,7 @@ test "feed_window showTool leaves the open state unchanged when the text does no
     });
     var expanded: [31744]u8 = undefined;
     @memset(&expanded, 'y');
-    try testing.expectError(error.WindowFull, window.showTool(.{ .position = 30 }, true, .{ .bytes = &expanded }));
+    try testing.expectError(error.WindowFull, window.showTool(.{ .position = 30 }, true, .{ .bytes = &expanded }, .{}));
     try testing.expect(!toolIsOpen(&window, .{ .position = 30 }));
     try testing.expectEqualStrings("tool\n", window.text(.{ .position = 30 }).bytes);
 }

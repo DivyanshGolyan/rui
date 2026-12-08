@@ -34,6 +34,8 @@ pub const Output = struct {
     line_overflow: bool = false,
     cut: bool = false,
     lines: u64 = 0,
+    /// The result's images draw as tiles above its text, so the output opens with the tiles mark its band reads.
+    tiled: bool = false,
 
     pub fn feed(self: *Output, bytes: []const u8) !void {
         for (bytes) |byte| self.printByte(byte);
@@ -71,6 +73,7 @@ pub const Output = struct {
 
     pub fn finish(self: *Output, sink: anytype) !void {
         self.endLine();
+        if (self.tiled) try sink.feed(Text.tiles_on);
         if (self.lines == 0) return sink.feed(output_marker ++ "    \n");
         var at: usize = 0;
         var shown: u64 = 0;

@@ -76,6 +76,13 @@ pub const RowImages = struct {
     pub fn slice(self: *const RowImages) []const RowImage {
         return self.shown[0..self.count];
     }
+
+    /// The images as the feed window keeps them: digest and media, and the total.
+    pub fn resident(self: *const RowImages) feed_window.Images {
+        var images: feed_window.Images = .{ .total = self.total };
+        for (self.slice()) |image| images.add(.{ .digest = image.reference.digest, .media = image.media });
+        return images;
+    }
 };
 
 pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
@@ -707,6 +714,8 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         if (row.length == 0 and !row.provisional) continue;
         if (job.request.tiles) switch (item.value) {
             .admission, .received, .user => |message| collectImages(job, task, reads, message.content, &row),
+            // An opened tool result draws its images as tiles above its output; a closed one shows none of them.
+            .tool_result => |result| if (open) collectImages(job, task, reads, result.content, &row),
             else => {},
         };
         job.result.rows[job.result.row_count] = row;
@@ -1566,9 +1575,12 @@ const FakeHost = struct {
                 const io = std.testing.io;
                 const inspection = try dir.createFile(io, "inspection", .{ .read = true });
                 defer inspection.close(io);
+                // Part bytes get their own file so a part read does not overwrite the rendered row text.
+                const parts = try dir.createFile(io, "parts", .{ .read = true });
+                defer parts.close(io);
                 action.job.env.store = root;
                 if (action.job.env.session.len == 0) action.job.env.session = "k7m2qx";
-                action.job.env.files = .{ .scratch = inspection, .action = inspection, .inspection = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = inspection };
+                action.job.env.files = .{ .scratch = inspection, .action = inspection, .inspection = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = parts };
                 var task: Task = .{ .io = io };
                 try action.run_read(action.job, &task);
                 host.shown = host.output[0..try inspection.readPositionalAll(io, &host.output, 0)];
@@ -2134,6 +2146,106 @@ test "session_reads with tiles off reads no image bytes and keeps no row images"
     try std.testing.expectEqual(@as(usize, 0), parts_host.part_reads);
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
+}
+
+/// One tool result whose content is the Parts value with two images, owned by the action, as the opened or closed row reads it.
+const ImageToolResult = struct {
+    fn tail() ![1]FakeHost.Tail {
+        const line = try protocol.ToolLine.plain("Read");
+        return .{.{ .value = .{ .tool_result = .{ .content = .{ .value = value_reads.PartsHost.value }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 1 } } } }};
+    }
+
+    fn parts() [3]content_value.Part {
+        return .{ value_reads.PartsHost.textPart(0, ImageMessage.caption), imagePartOf(1, ImageMessage.first), imagePartOf(2, ImageMessage.second) };
+    }
+};
+
+test "session_reads with tiles on fills an opened tool result's image rows with its action owner and no image labels" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home_length = try tmp.dir.realPath(io, &home_buffer);
+    const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+    defer store.remove(io) catch {};
+    const parts = ImageToolResult.parts();
+    var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &ImageMessage.texts, .served_owner = .{ .action = 9 } };
+    const tail = try ImageToolResult.tail();
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
+    var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .tiles = true, .target = .{ .tool = .{ .key = .{ .position = 1, .ordinal = 1 }, .open = true } }, .line_read = .{ .revision = 1, .end = 1 } } };
+    try host.read(&job);
+
+    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+    const images = job.result.rows[0].images;
+    try std.testing.expectEqual(@as(u32, 2), images.total);
+    try std.testing.expectEqual(@as(u8, 2), images.count);
+    const shown = images.slice();
+    try std.testing.expectEqualDeep(content_value.Owner{ .action = 9 }, shown[0].owner);
+    try std.testing.expectEqual(@as(u32, 1), shown[0].ordinal);
+    try std.testing.expectEqual(@as(u32, 2), shown[1].ordinal);
+    try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.first), shown[0].reference.digest);
+    try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.second), shown[1].reference.digest);
+    // The output's text carries the tiles mark and no detailed image label: the tiles draw the images.
+    const row = job.result.rows[0];
+    const text = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
+    try std.testing.expect(std.mem.indexOf(u8, text, TerminalText.tiles_on) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, ImageMessage.caption) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[image ") == null);
+    // One read per shown image, plus the caption text the output renders as its first line.
+    try std.testing.expectEqual(@as(usize, 3), parts_host.part_reads);
+
+    const first = try store.read(std.testing.allocator, io, imageDigestOf(ImageMessage.first));
+    defer std.testing.allocator.free(first);
+    try std.testing.expectEqualStrings(ImageMessage.first, first);
+}
+
+test "session_reads with tiles on leaves a closed tool result's images out of the row" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home_length = try tmp.dir.realPath(io, &home_buffer);
+    const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+    defer store.remove(io) catch {};
+    const parts = ImageToolResult.parts();
+    var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &ImageMessage.texts, .served_owner = .{ .action = 9 } };
+    const tail = try ImageToolResult.tail();
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
+    var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .tiles = true, .line_read = .{ .revision = 1, .end = 1 } } };
+    try host.read(&job);
+
+    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+    try std.testing.expectEqual(@as(u32, 0), job.result.rows[0].images.total);
+    try std.testing.expectEqual(@as(usize, 0), parts_host.part_reads);
+    try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
+}
+
+test "session_reads with tiles off keeps an opened tool result's image text and reads no image bytes" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home_length = try tmp.dir.realPath(io, &home_buffer);
+    const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+    defer store.remove(io) catch {};
+    const parts = ImageToolResult.parts();
+    var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &ImageMessage.texts, .served_owner = .{ .action = 9 } };
+    const tail = try ImageToolResult.tail();
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
+    var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .tiles = false, .target = .{ .tool = .{ .key = .{ .position = 1, .ordinal = 1 }, .open = true } }, .line_read = .{ .revision = 1, .end = 1 } } };
+    try host.read(&job);
+
+    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+    try std.testing.expectEqual(@as(u32, 0), job.result.rows[0].images.total);
+    try std.testing.expectEqual(@as(usize, 0), job.result.rows[0].images.slice().len);
+    const row = job.result.rows[0];
+    const text = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
+    // The detailed label stays in the output text, and no tiles mark is written.
+    try std.testing.expect(std.mem.indexOf(u8, text, "[image 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, TerminalText.tiles_on) == null);
+    // Only the caption text is read, for the output's first line; no image bytes are read.
+    try std.testing.expectEqual(@as(usize, 1), parts_host.part_reads);
+    try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
 }
 
 test "session_reads a failed image content read leaves that image absent and the row renders" {
