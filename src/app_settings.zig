@@ -342,6 +342,8 @@ fn bind(self: *Self) void {
         .title = if (startup_choice) self.model_choice.pickProvider().slice() else "Rui",
         .top_rule = false,
         .natural_height = true,
+        .natural_width = true,
+        .bottom_gap = false,
         .unicode = caps.unicode,
         .fields = &self.fields,
         .custom_choice = custom_choice,
@@ -895,6 +897,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         .title = notice orelse "",
         .show_title = notice != null,
         .top_rule = false,
+        .natural_width = true,
         .actions = actions,
         .on_activate = clickEditorAction,
         .userdata = self,
@@ -905,7 +908,8 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = toolbar };
     children[1] = .{ .origin = .{ .row = toolbar_height, .col = 0 }, .surface = content };
-    return .{ .widget = self.widget(), .size = size, .buffer = &.{}, .children = children };
+    // The page ends where the list ends, so the dialog's box is no larger than what it shows.
+    return .{ .widget = self.widget(), .size = .{ .width = @max(toolbar.size.width, content.size.width), .height = toolbar_height + content.size.height }, .buffer = &.{}, .children = children };
 }
 
 const Fixture = struct {

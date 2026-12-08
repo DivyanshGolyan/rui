@@ -102,7 +102,7 @@ test "preset unknown rejection survives reopen and later resolution" {
                 try std.testing.expect(replay == .rejected and replay.rejected.replayed);
                 try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_preset, replay.rejected.code);
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&reopened, "SELECT count(*) FROM session", .{}));
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&reopened, "SELECT count(*) FROM core_command", .{}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&reopened, "SELECT count(*) FROM command", .{}));
                 try request.preset.?.set("other");
                 try std.testing.expect(try reopened.configureWithPreset(&resolved, &.{ .request_digest = request.presetRequestDigest() }, .{}) == .conflict);
                 try request.preset.?.set("review");

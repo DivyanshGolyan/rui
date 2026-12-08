@@ -58,10 +58,8 @@ test "Full Message projection work does not multiply Messages by stops" {
             }
             for (1..stop_count + 1) |index| {
                 const insert = try std.testing.allocator.printSentinel(
-                    "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) " ++
-                        "VALUES('stop-{0}',3,'{2s}',zeroblob(32),NULL,NULL,1,'accepted',0,0,(SELECT coalesce(max(command_seq),0)+1 FROM core_command));" ++
-                        "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,position,stopped_at) " ++
-                        "VALUES('stop-{0}','{2s}',NULL,{1},{0},1)",
+                    "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
+                        "VALUES('stop-{0}',3,'{2s}',zeroblob(32),1,'accepted',0,0,(SELECT coalesce(max(command_seq),0)+1 FROM command),'{2s}',NULL,{1},0,{0},1,0)",
                     .{ index, message_count, session.slice() },
                     0,
                 );
@@ -335,9 +333,9 @@ test "a Full list takes a statement per 256 rows, and lists each row once in ord
         try settleItemsForTesting(&storage, &tmp, successor.permit.binding, &items, "ok");
     }
     for ([_]usize{ 256, 257, 513 }) |rows| {
-        while (try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM core_command WHERE kind=3", .{}) < rows) {
+        while (try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM command WHERE kind=3", .{}) < rows) {
             var key: [32]u8 = undefined;
-            var stop = try completeSessionStop(try std.fmt.bufPrint(&key, "chunked-stop-{d:0>4}", .{try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM core_command WHERE kind=3", .{})}), session.slice());
+            var stop = try completeSessionStop(try std.fmt.bufPrint(&key, "chunked-stop-{d:0>4}", .{try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM command WHERE kind=3", .{})}), session.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
         }
         _ = testingRuns(&storage, report_domain.full_stops);
@@ -437,11 +435,12 @@ test "Full Messages refuse a position that leaves one out or lists one before an
     }
 }
 
-test "Full history refuses a decision or interruption command without its row, or one naming another Session" {
+test "Full history refuses a decision or interruption command without the ids it named" {
     const faults = [_][:0]const u8{
-        "DELETE FROM permission_decision_command WHERE command_key='missing-row-decision'",
-        "DELETE FROM model_interruption_command WHERE command_key='missing-row-interruption'",
-        "UPDATE model_interruption_command SET session_ref='elsewhere' WHERE command_key='missing-row-interruption'",
+        "UPDATE command SET action_id=NULL WHERE command_key='missing-row-decision'",
+        "UPDATE command SET decision=NULL WHERE command_key='missing-row-decision'",
+        "UPDATE command SET turn_id=NULL WHERE command_key='missing-row-interruption'",
+        "UPDATE command SET operation_id=NULL WHERE command_key='missing-row-interruption'",
     };
     for ([_]?[:0]const u8{null} ++ faults) |fault| {
         var tmp = std.testing.tmpDir(.{});
@@ -515,10 +514,8 @@ test "Full history answers a later row's failure before a kept row's content, wh
 
 test "Full history's step faults keep main's names, and its content and stop reads take their list's" {
     inline for (.{
-        .{ "session_stop", error.MessageReadFailed, false },
+        .{ "command", error.MessageReadFailed, false },
         .{ "content", error.SessionReadFailed, false },
-        .{ "permission_decision_command", error.PermissionReadFailed, true },
-        .{ "model_interruption_command", error.InterruptionReadFailed, true },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
