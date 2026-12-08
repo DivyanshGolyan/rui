@@ -25,17 +25,33 @@ consent: ?ConsentPolicy.Pending = null,
 drawn: struct { first: Position = .{}, rows: u16 = 0 } = .{},
 height: u16 = 1,
 colour: bool,
+/// Built and not yet torn down.
+live: bool = false,
+/// A chat has used it since it was built.
+lent: bool = false,
 
 pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map, colour: bool) !void {
     self.* = .{ .colour = colour };
     self.vx = try vaxis.init(io, self.memory.allocator(), environ, .{});
     self.vx.caps.no_color = !colour;
+    self.live = true;
 }
 
 pub fn deinit(self: *Self) void {
+    if (!self.live) return;
+    self.live = false;
     self.vx.screen.deinit(self.memory.allocator());
     self.vx.screen_last.deinit(self.memory.allocator());
     std.debug.assert(self.memory.used == 0);
+}
+
+/// Readies the screen for the chat about to open: one a chat already used is built afresh.
+pub fn lend(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !void {
+    if (self.lent) {
+        self.deinit();
+        try self.init(io, environ, self.colour);
+    }
+    self.lent = true;
 }
 
 pub fn textLayout(self: *const Self) Viewport.Layout {

@@ -1250,6 +1250,11 @@ pub const Default = struct {
         return binding;
     }
 
+    /// The connection and model a confirmed chat saved as the defaults.
+    pub fn confirmed(chat: configure_outcome.Confirmed) Default {
+        return .{ .provider = chat.accepted.choice.connection, .model = chat.accepted.choice.model };
+    }
+
     pub fn needsModel(self: Default) bool {
         return self.model.len == 0;
     }
@@ -1807,6 +1812,21 @@ pub const State = struct {
     /// The upgrade as the overview tracks it.
     pub fn upgradeFacts(self: *const State) session_upgrade.Upgrade {
         return self.upgrade;
+    }
+
+    /// Where the running or last Upgrade stands; null before the person starts one.
+    pub fn upgradeRun(self: *const State) ?upgrade_status.Run {
+        return self.upgrade.run;
+    }
+
+    /// The newer release the release watch last found, if any.
+    pub fn availableUpgrade(self: *const State) ?upgrade_status.Version {
+        return self.upgrade.available;
+    }
+
+    /// Whether an ended Upgrade blocks every chat; only another Upgrade or a changed Rui lifts it, not a new Host read.
+    pub fn upgradeBlocks(self: *const State) bool {
+        return self.upgrade.after == .blocked;
     }
 
     /// The row the person is on.
