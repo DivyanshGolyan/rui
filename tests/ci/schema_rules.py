@@ -15,6 +15,7 @@ RENAME = re.compile(r"ALTER TABLE \w+ RENAME TO ", re.IGNORECASE)
 MYSQL_RENAME = re.compile(r"RENAME TABLE (\w+) TO ", re.IGNORECASE)
 ADD_COLUMN = re.compile(r"\bADD\s+(?:COLUMN\b|\()", re.IGNORECASE)
 ADDED_NAME = re.compile(r"\bADD\s+COLUMN\s+(\w+)", re.IGNORECASE)
+CLAUSE = re.compile(r"\b(?:ADD|DROP|MODIFY|CHANGE|ALTER\s+COLUMN|RENAME)\b", re.IGNORECASE)
 CREATE = re.compile(r"CREATE TABLE (\w+)\s*\(", re.IGNORECASE)
 INSERT = re.compile(r"INSERT INTO (\w+)\s*\(([^)]*)\)\s*SELECT", re.IGNORECASE)
 COLUMN_LINE = re.compile(r"^\s*(\w+)\s+\w+", re.MULTILINE)
@@ -39,11 +40,13 @@ def statements(step, dialect):
 
 def added_to(sql):
     match = ALTER.match(sql)
-    if match is None or not ADD_COLUMN.search(sql):
-        return None
+    return match[1] if match and ADD_COLUMN.search(sql) else None
+
+
+def adds_only_stamps(sql):
+    clauses = CLAUSE.findall(sql)
     names = ADDED_NAME.findall(sql)
-    stamps_only = len(names) == len(ADD_COLUMN.findall(sql)) and all(name.lower() in STAMP_COLUMNS for name in names)
-    return None if stamps_only else match[1]
+    return len(names) == len(clauses) and all(name.lower() in STAMP_COLUMNS for name in names)
 
 
 def created_columns(sql):
@@ -67,7 +70,7 @@ def side_table_violations(steps, base=None):
             texts = [sql for sql in statements(step, dialect) if sql not in old[dialect]]
             for sql in texts:
                 table = added_to(sql)
-                if table in SIDE_TABLE_ONLY:
+                if table in SIDE_TABLE_ONLY and not adds_only_stamps(sql):
                     found.append((start, dialect, table))
                 rename = MYSQL_RENAME.match(sql)
                 if dialect == "mysql" and rename and rename[1] in SIDE_TABLE_ONLY:

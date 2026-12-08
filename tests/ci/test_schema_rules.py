@@ -34,10 +34,11 @@ class SchemaRulesTest(unittest.TestCase):
             self.assertEqual(side_table_violations({7: step(7, rebuild, ["SELECT 1"])}), [(7, "sqlite", table)])
 
     def test_the_stamp_columns_every_table_carries_pass_but_not_beside_another_column(self):
-        stamps = "ALTER TABLE command ADD COLUMN created_at BIGINT NOT NULL DEFAULT 0 AFTER a, ADD COLUMN updated_at BIGINT NOT NULL DEFAULT 0 AFTER created_at"
-        self.assertEqual(side_table_violations({7: step(7, ["ALTER TABLE command ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0"], [stamps])}), [])
-        mixed = stamps + ", ADD COLUMN extra BIGINT"
-        self.assertEqual(side_table_violations({7: step(7, ["SELECT 1"], [mixed])}), [(7, "mysql", "command")])
+        stamps = "ALTER TABLE command ADD COLUMN created_at BIGINT AFTER a, ADD COLUMN updated_at BIGINT AFTER created_at"
+        self.assertEqual(side_table_violations({7: step(7, ["ALTER TABLE command ADD COLUMN updated_at INTEGER"], [stamps])}), [])
+        for other in (", ADD COLUMN extra BIGINT", ", ADD CHECK(created_at>0)", ", MODIFY a BIGINT"):
+            self.assertEqual(side_table_violations({7: step(7, ["SELECT 1"], [stamps + other])}), [(7, "mysql", "command")])
+        self.assertTrue(copy_forcing(step(7, ["SELECT 1"], [stamps + ", ADD CHECK(created_at>0)"])))
 
     def test_a_rebuild_that_keeps_the_columns_passes(self):
         table = SIDE_TABLE_ONLY[0]

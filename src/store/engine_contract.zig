@@ -298,7 +298,7 @@ const TestingFollow = struct {
     const created = rsql.Read(.{
         .sql = "SELECT updated_at FROM session WHERE session_ref=?1",
         .Args = struct { session_ref: []const u8 },
-        .Row = struct { updated_at: u64 },
+        .Row = struct { updated_at: ?u64 },
         .cardinality = .one,
     });
 

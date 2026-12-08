@@ -188,7 +188,7 @@ const store_columns = blk: {
 };
 
 /// The two columns every table carries (Drift's database rules: an indexed created_at and updated_at on every table):
-/// the Host's second when rsql inserted the row and when it last wrote it. 0 marks a row written before Rui stamped them.
+/// the Host's second when rsql inserted the row and when it last wrote it. NULL marks a row written before Rui stamped them.
 pub const stamp_columns = [_][]const u8{ "created_at", "updated_at" };
 
 pub const tables = blk: {
@@ -197,7 +197,7 @@ pub const tables = blk: {
     for (&stamped) |*table| {
         const engines: Engines = if (streamsPayload(table.*)) .mysql else .all;
         for (stamp_columns) |name| {
-            if (!hasColumn(table.*, name)) table.columns = table.columns ++ .{Column{ .name = name, .type = .int, .default = "0", .stamp = true, .engines = engines }};
+            if (!hasColumn(table.*, name)) table.columns = table.columns ++ .{Column{ .name = name, .type = .int, .nullable = true, .stamp = true, .engines = engines }};
         }
     }
     break :blk stamped;
