@@ -439,10 +439,8 @@ line: ?line_client.Line = null,
 line_ticket: ?host_link.Ticket = null,
 /// The line broke while the shell wrote to it; the next tick tells host_link.
 line_lost: ?host_link.Ticket = null,
-upgrade_report: ?std.Io.Writer.Allocating = null,
-relaunch_build: ?[]const u8 = null,
-upgrade_guidance: bool = false,
-relaunch_line: @import("bounded.zig").Bounded(upgrade_status.max_line_bytes) = .{},
+/// What finished Upgrades left: the build to relaunch into, its line, the report and owed guidance.
+kept: @import("upgrade_kept.zig") = .{},
 title: session_chrome.Title = .{},
 commands: Commands = .{},
 job: Job = .list,
@@ -1272,13 +1270,10 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 fn leaveForUpgrade(self: *Self, ctx: *vxfw.EventContext, outcome: session_upgrade.Outcome) void {
-    if (self.relaunch_build == null) return;
-    if (session_upgrade.relaunch(outcome, self.upgrade_guidance or self.pendingDepartureGuidance())) {
+    if (self.kept.build == null) return;
+    if (session_upgrade.relaunch(outcome, self.kept.guidance or self.pendingDepartureGuidance())) {
         ctx.quit = true;
-    } else {
-        self.init.gpa.free(self.relaunch_build.?);
-        self.relaunch_build = null;
-    }
+    } else self.kept.forget(self.init.gpa);
 }
 
 noinline fn pendingDepartureGuidance(self: *const Self) bool {
@@ -1299,19 +1294,7 @@ fn conversationSettled(self: *const Self) bool {
 fn keepUpgrade(self: *Self) !void {
     const job = &self.upgrade_job;
     if (!job.life.started()) return;
-    self.upgrade_guidance = self.upgrade_guidance or job.hasWindowGuidance();
-    if (self.relaunch_build) |build| self.init.gpa.free(build);
-    self.relaunch_build = null;
-    if (job.relaunchBuild()) |build| {
-        self.relaunch_build = try self.init.gpa.dupe(u8, build);
-        const stands = job.status();
-        var line: [upgrade_status.max_line_bytes]u8 = undefined;
-        try self.relaunch_line.set(upgrade_status.relaunchLine(stands, &line, if (self.caps.drawsUnicode()) .unicode else .ascii));
-    }
-    if (job.reports()) {
-        if (self.upgrade_report == null) self.upgrade_report = .init(self.init.gpa);
-        try job.writeAfter(&self.upgrade_report.?.writer);
-    }
+    try self.kept.keep(self.init.gpa, job, if (self.caps.drawsUnicode()) .unicode else .ascii);
     job.deinit();
 }
 
@@ -1382,10 +1365,10 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     var text = std.Io.Writer.fixed(&bytes);
     self.departureText(&text);
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
-    const guidance = has_failure or self.upgrade_guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
+    const guidance = has_failure or self.kept.guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
     const outcome: session_upgrade.Outcome = if (self.state.upgradeFacts().run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
-    if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
+    if (session_upgrade.relaunch(outcome, guidance) and self.kept.build != null) {
         if (self.makeRelaunch(left, guidance)) |made| {
             if (guidance) self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
                 stderr.diagnostic("rui: leaving this window: {s}\n", .{@errorName(err)});
@@ -1397,7 +1380,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
 }
 
 noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void, left: ?Left, departure: ?SessionFrontend.Departure, text: []const u8) !void {
-    if (self.upgrade_report) |*report| _ = stderr.writeReceipt(report.written());
+    if (self.kept.report != null) _ = stderr.writeReceipt(self.kept.receipt());
     _ = stderr.write(text);
     const reported = self.reportConnectionFailures();
     if (left) |held| {
@@ -1465,14 +1448,14 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
         .open = if (open) |*ref| ref else null,
         .overview = .{ .bytes = "", .cursor = 0 },
         .drafts = entries.items,
-        .line = self.relaunch_line.slice(),
+        .line = self.kept.line.slice(),
         .prospect = prospect,
         .image_store = image_store,
     });
     errdefer gpa.free(bytes);
-    const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.relaunch_build.?});
+    const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.kept.build.?});
     errdefer gpa.free(executable);
-    const fallback: ?Relaunch.Fallback = if (guided) null else .{ .receipt = try gpa.dupe(u8, if (self.upgrade_report) |*report| report.written() else ""), .open = open };
+    const fallback: ?Relaunch.Fallback = if (guided) null else .{ .receipt = try gpa.dupe(u8, self.kept.receipt()), .open = open };
     errdefer if (fallback) |value| gpa.free(value.receipt);
     // Last, so a failure before it leaves the folder private to this TUI and deleted when it exits.
     try self.images.handOver();
@@ -1944,8 +1927,7 @@ fn destroy(self: *Self) void {
     std.debug.assert(self.worker.thread == null);
     self.upgrade_job.deinit();
     self.release_watch.deinit();
-    if (self.relaunch_build) |build| self.init.gpa.free(build);
-    if (self.upgrade_report) |*report| report.deinit();
+    self.kept.deinit(self.init.gpa);
     self.job.deinit(self.init.gpa);
     for (self.commands.queued()) |job| job.deinit(self.init.gpa);
     self.closeLine();
@@ -6033,7 +6015,7 @@ test "Esc while Upgrade waits for a held archive keeps the cancel: nothing check
     try std.testing.expect(overview.state.notice == null);
     var cancellation_line: [upgrade_status.max_line_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("Upgrade cancelled; nothing changed", upgrade_status.line(overview.state.upgrade.run.?, &cancellation_line, .unicode).text);
-    try std.testing.expect(overview.upgrade_report == null);
+    try std.testing.expect(overview.kept.report == null);
 }
 
 test "displayed memory override is captured at Overview initialization" {
@@ -6139,7 +6121,7 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     try std.testing.expect(overview.state.notice == null);
     var cancellation_line: [upgrade_status.max_line_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("Upgrade cancelled; nothing changed", upgrade_status.line(overview.state.upgrade.run.?, &cancellation_line, .unicode).text);
-    try std.testing.expect(overview.upgrade_report == null);
+    try std.testing.expect(overview.kept.report == null);
     frontend.presence = .{ .leaving = .returned };
     try appSessionLeft(overview, &ctx, .returned);
 }
@@ -8061,11 +8043,11 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     };
                     overview.state.upgrade.run = overview.upgrade_job.status();
                     try overview.keepUpgrade();
-                    try std.testing.expectEqual(guidance, overview.upgrade_guidance);
+                    try std.testing.expectEqual(guidance, overview.kept.guidance);
                     var ending_buffer: [upgrade_status.max_line_bytes]u8 = undefined;
                     const ending = upgrade_status.relaunchLine(overview.state.upgrade.run.?, &ending_buffer, .unicode);
                     if (outcome == .incompatible) {
-                        const report = overview.upgrade_report.?.written();
+                        const report = overview.kept.receipt();
                         try std.testing.expect(std.mem.indexOf(u8, report, "This client cannot safely resume Host requests") != null);
                         try std.testing.expect(std.mem.indexOf(u8, report, "Next: inspect") == null);
                         try std.testing.expect(std.mem.indexOf(u8, ending, "restart rui") == null);
@@ -8189,7 +8171,7 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
         old.overview.openImageStore();
         try keepImage(old.overview, image, png);
         try old.overview.session_drafts.putDraft(gpa, "aaaaaa", .{ .bytes = "look", .cursor = 4 }, &.{image});
-        old.overview.relaunch_build = try gpa.dupe(u8, "/build");
+        old.overview.kept.build = try gpa.dupe(u8, "/build");
         const request = try old.overview.makeRelaunch(null, false);
         defer request.deinit(gpa);
         break :parsed try handoff.decode(gpa, request.handoff, "/store");
@@ -9885,7 +9867,7 @@ test "historical empty Session upgrade handoff preserves model draft and caret t
     try fixture.chooseModel();
     try std.testing.expect(try fixture.rig.press("Unsent café\x1b[D\x1b[D") == null);
     const cursor = fixture.frontend().input.composition().cursor;
-    fixture.rig.overview.relaunch_build = try std.testing.allocator.dupe(u8, "/published/build");
+    fixture.rig.overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
     const request = try fixture.rig.overview.makeRelaunch(fixture.rig.overview.app_session, false);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
@@ -9981,7 +9963,7 @@ test "a prospective composer survives upgrade handoff without a Session ID" {
     try std.testing.expect(try fixture.rig.press("Unsent café\x1b[D\x1b[D") == null);
     const cursor = fixture.frontend().input.composition().cursor;
     const overview = fixture.rig.overview;
-    overview.relaunch_build = try std.testing.allocator.dupe(u8, "/published/build");
+    overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
     const request = try overview.makeRelaunch(overview.app_session, false);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
