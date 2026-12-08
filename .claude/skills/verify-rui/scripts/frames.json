@@ -4105,6 +4105,37 @@
       ]
     },
     {
+      "name": "chat-history-images",
+      "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+      "open": "Sent images",
+      "cast": [
+        {
+          "label": "Sent images",
+          "workspace": "code/chat-history-images",
+          "messages": [
+            "Seed a fresh chat."
+          ],
+          "mode": "bypass"
+        }
+      ],
+      "clipboard_image": true,
+      "steps": [
+        {"keys": ["C-v"]},
+        {"wait": "\u2715"},
+        {"sleep": 1.5},
+        {"keys": ["C-v"]},
+        {"sleep": 1.5},
+        {"text": "Compare these history screenshots"},
+        {"keys": ["Enter"]},
+        {"wait": "The deadline check now runs"},
+        {"sleep": 2}
+      ],
+      "expect": ["Compare these history screenshots"],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "chat-image-tiles-keys",
       "note": "the caret on the first line of a draft with three pasted images: Up selects the last tile, which draws its line and strong ✕ and the key hint in the foot",
       "open": "Fix retry deadline",

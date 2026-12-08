@@ -47,12 +47,7 @@ pub const DraftEdit = union(enum) {
     effort: ?catalog.ReasoningEffort,
 };
 
-pub const DraftChoice = struct {
-    connection: connection.Name,
-    model: []const u8,
-    effort: ?catalog.ReasoningEffort,
-    served: connection_names.NameSet,
-};
+pub const DraftChoice = @import("chat_creation.zig").Settings;
 
 pub const Backend = struct {
     context: *anyopaque,

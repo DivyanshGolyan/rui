@@ -137,6 +137,11 @@ pub const State = struct {
     pasting: bool = false,
     clipboard_generation: u64 = 0,
 
+    /// A bracketed paste is arriving: its keys are text, not commands.
+    pub fn inPaste(self: State) bool {
+        return self.pasting;
+    }
+
     pub fn clipboardDestination(self: State) ?u64 {
         if (!self.draftFocused() or self.pasting) return null;
         return self.clipboard_generation;

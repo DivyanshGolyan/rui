@@ -90,6 +90,11 @@ pub fn observe(self: *Self, facts: Observed) bool {
     return true;
 }
 
+/// Which of the card's selector and the composer takes keys while the card asks.
+pub fn focus(self: *const Self) policy.Row {
+    return self.row;
+}
+
 /// Whether the card asks the person to approve an action.
 pub fn asking(self: *const Self) bool {
     return self.request != null;

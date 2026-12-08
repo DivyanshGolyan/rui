@@ -12,10 +12,21 @@ const shells = .{
 };
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
+/// A widget joins once it keeps only what its own host needs (hover, pressed, measured sizes, the
+/// props its parent passed down) and anything the person chose lives in a core. A running task,
+/// its stop handle and its result slot are runtime, not state.
 const per_client = .{
+    .{ "BackgroundTools.zig", @import("BackgroundTools.zig") },
+    .{ "cancellation.zig", @import("cancellation.zig") },
+    .{ "ClientTask.zig", @import("ClientTask.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
     .{ "DraftEditor.zig", @import("DraftEditor.zig") },
+    .{ "ImageViewer.zig", @import("ImageViewer.zig") },
     .{ "InputCapture.zig", @import("InputCapture.zig") },
+    .{ "Palette.zig", @import("Palette.zig") },
+    .{ "PermissionCard.zig", @import("PermissionCard.zig") },
+    .{ "SessionChrome.zig", @import("SessionChrome.zig") },
+    .{ "SessionInput.zig", @import("SessionInput.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
 };
 
@@ -109,6 +120,7 @@ const cores = .{
     .{ "display_text.zig", @import("display_text.zig") },
     .{ "download_policy.zig", @import("download_policy.zig") },
     .{ "draft_layout.zig", @import("draft_layout.zig") },
+    .{ "draft_loan.zig", @import("draft_loan.zig") },
     .{ "draft_recall.zig", @import("draft_recall.zig") },
     .{ "endpoint_value.zig", @import("endpoint_value.zig") },
     .{ "entry_text.zig", @import("entry_text.zig") },
@@ -354,6 +366,7 @@ test {
     _ = @import("SessionInput.zig");
     _ = @import("composer_thumbnails.zig");
     _ = @import("image_tiles.zig");
+    _ = @import("tile_layout.zig");
     _ = @import("TerminalEditor.zig");
     _ = @import("DraftEditor.zig");
     _ = @import("keypress.zig");
