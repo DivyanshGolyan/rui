@@ -2285,7 +2285,7 @@
         "[ Open browser ]",
         "[ Change method ]",
         "[ Back ]",
-        "C copies code"
+        "c copies code"
       ],
       "absent": [
         "Provider: [c]",
@@ -3965,6 +3965,27 @@
       ]
     },
     {
+      "name": "chat-draft-recall",
+      "note": "Up in an empty chat box brings back the last message sent in this chat",
+      "open": "Fix retry deadline",
+      "steps": [{"wait": "Give me a tool demonstration"}, {"keys": ["Up"]}, {"sleep": 1.5}],
+      "expect": ["Give me a tool demonstration"],
+      "expect_regex": ["(?m)│ Give me a tool demonstration"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-draft-esc-clear",
+      "note": "Esc with text in the chat box asks for a second Esc to clear it instead of leaving",
+      "open": "Fix retry deadline",
+      "steps": [{"text": "half a thought"}, {"keys": ["Esc"]}, {"wait": "esc again to clear"}],
+      "expect": ["half a thought", "esc again to clear"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "chat-draft-multiline",
       "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
       "open": "Fix retry deadline",
@@ -5087,25 +5108,62 @@
           ]
         },
         {
-          "wait": "earlier message"
+          "wait": "new chat"
         }
       ],
       "expect": [
-        "enter    open / send",
-        "esc      back",
-        "⇧enter   new line",
-        "ctrl+x   stop",
-        "↑↓       scroll",
-        "ctrl+o   tool output",
-        "ctrl+p   earlier message",
-        "ctrl+r   retry",
-        "/        skills",
-        "ctrl+c   leave",
         "next focus",
         "previous focus",
-        "open chat · info actions",
         "fold / expand tree"
       ],
+      "expect_regex": [
+        "enter[ ]+open / send",
+        "esc[ ]+back",
+        "⇧enter[ ]+new line",
+        "ctrl\\+x[ ]+stop",
+        "↑↓[ ]+earlier/later message",
+        "⇧↑↓[ ]+scroll",
+        "ctrl\\+o[ ]+tool output",
+        "ctrl\\+n[ ]+new chat",
+        "ctrl\\+r[ ]+retry",
+        "/[ ]+skills",
+        "ctrl\\+c[ ]+leave"
+      ],
+      "expect_viewport": {
+        "140x40": {
+          "expect": [
+            "next focus",
+            "previous focus",
+            "open chat · info actions",
+            "fold / expand tree",
+            "Connections",
+            "Sign-in",
+            "Chat with Host stopped"
+          ],
+          "expect_regex": [
+            "enter[ ]+open / send",
+            "esc[ ]+back",
+            "⇧enter[ ]+new line",
+            "ctrl\\+x[ ]+stop",
+            "↑↓[ ]+earlier/later message",
+          "⇧↑↓[ ]+scroll",
+            "ctrl\\+o[ ]+tool output",
+            "ctrl\\+n[ ]+new chat",
+            "ctrl\\+r[ ]+retry",
+            "/[ ]+skills",
+            "ctrl\\+c[ ]+leave",
+            "\\bc[ ]+check",
+            "\\bu[ ]+up",
+            "\\bd[ ]+down",
+            "\\br[ ]+restart",
+            "\\ba[ ]+add",
+            "\\be[ ]+edit",
+            "\\bx[ ]+remove",
+            "\\bc[ ]+copy code",
+            "\\br[ ]+start Host"
+          ]
+        }
+      },
       "absent": [
         "/help",
         "Ctrl-X twice",
@@ -5119,7 +5177,6 @@
         "‹ Rui · settings",
         "ctrl+g",
         "ctrl+d",
-        "ctrl+n",
         "ctrl+end",
         "ctrl+c/d",
         "pgup/pgdn",
@@ -5186,7 +5243,7 @@
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
@@ -5358,11 +5415,11 @@
       "expect": [
         "codex",
         "no model list to check",
-        "c check · u/d move"
+        "c check · u/d move · r restart · esc"
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
@@ -5421,11 +5478,11 @@
       "expect": [
         "codex",
         "not in host.json; can't move",
-        "c check · u/d move"
+        "c check · u/d move · r restart · esc"
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
@@ -5488,7 +5545,7 @@
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
@@ -5551,7 +5608,7 @@
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
