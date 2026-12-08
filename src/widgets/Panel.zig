@@ -611,21 +611,21 @@ test "Panel key and mouse movement stops at ends and activates distinct actions"
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try pressKey(&panel, &ctx, vaxis.Key.up);
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     for (0..7) |_| try pressKey(&panel, &ctx, vaxis.Key.down);
-    try std.testing.expectEqual(@as(usize, 4), panel.selected);
+    try std.testing.expectEqual(@as(usize, 4), panel.cursor.selected);
     try pressKey(&panel, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(?usize, 4), fixture.activated);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .wheel_up, .type = .press, .mods = .{}, .row = 0, .col = 0 } });
-    try std.testing.expectEqual(@as(usize, 3), panel.selected);
+    try std.testing.expectEqual(@as(usize, 3), panel.cursor.selected);
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 8 }, .cell_size = .{} };
     _ = try panel.widget().draw(draw_ctx);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 3, .col = 2 } });
-    try std.testing.expectEqual(@as(usize, 1), panel.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.selected);
     try std.testing.expectEqual(@as(?usize, 1), fixture.activated);
     for ([_]i16{ 3, 14, 26 }, 2..) |col, index| {
         try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 4, .col = col } });
-        try std.testing.expectEqual(index, panel.selected);
+        try std.testing.expectEqual(index, panel.cursor.selected);
         try std.testing.expectEqual(@as(?usize, index), fixture.activated);
     }
     fixture.activated = null;
@@ -640,37 +640,37 @@ test "Panel inline choices open pick cancel and scroll in the same field" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     panel.openChoice(&.{ "alpha", "beta", "gamma", "delta" }, 1);
-    try std.testing.expectEqual(@as(usize, 1), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.choice.?.selected);
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 28, .height = 8 }, .cell_size = .{} };
     const drawn = try panel.widget().draw(draw_ctx);
     try std.testing.expectEqualStrings("✓", drawn.readCell(5, 4).char.grapheme);
     try std.testing.expect(drawn.readCell(7, 4).style.reverse);
     try pressKey(&panel, &ctx, vaxis.Key.up);
     try pressKey(&panel, &ctx, vaxis.Key.up);
-    try std.testing.expectEqual(@as(usize, 0), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.choice.?.selected);
     try pressKey(&panel, &ctx, vaxis.Key.down);
     try pressKey(&panel, &ctx, vaxis.Key.enter);
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
     try std.testing.expectEqual(@as(?usize, 0), fixture.picked_field);
     try std.testing.expectEqual(@as(?usize, 1), fixture.picked);
     panel.openChoice(&.{ "alpha", "beta" }, 0);
     try pressKey(&panel, &ctx, vaxis.Key.escape);
     try std.testing.expect(!ctx.consume_event);
-    try std.testing.expect(panel.choice != null);
+    try std.testing.expect(panel.cursor.choice != null);
     panel.closeChoice();
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
     try std.testing.expectEqual(@as(?usize, 1), fixture.picked);
     panel.openChoice(&.{ "alpha", "beta", "gamma", "delta" }, 0);
     for (0..5) |_| try pressKey(&panel, &ctx, vaxis.Key.down);
-    try std.testing.expectEqual(@as(usize, 3), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 3), panel.cursor.choice.?.selected);
     const clipped = try panel.widget().draw(draw_ctx.withConstraints(.{}, .{ .width = 28, .height = 4 }));
     try std.testing.expectEqualStrings("d", clipped.readCell(7, 3).char.grapheme);
     try std.testing.expect(panel.scroll > 0);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .wheel_up, .type = .press, .mods = .{}, .row = 3, .col = 7 } });
-    try std.testing.expectEqual(@as(usize, 2), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 2), panel.cursor.choice.?.selected);
     _ = try panel.widget().draw(draw_ctx);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 3, .col = 7 } });
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
     try std.testing.expectEqual(@as(?usize, 0), fixture.picked);
 }
 
@@ -681,18 +681,18 @@ test "Panel read-only fields skip navigation clicks and activation" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try pressKey(&panel, &ctx, vaxis.Key.down);
-    try std.testing.expectEqual(@as(usize, 2), panel.selected);
+    try std.testing.expectEqual(@as(usize, 2), panel.cursor.selected);
     try pressKey(&panel, &ctx, vaxis.Key.up);
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     _ = try panel.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} });
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 3, .col = 2 } });
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     try std.testing.expectEqual(@as(?usize, null), fixture.activated);
-    panel.selected = 1;
+    panel.cursor.selected = 1;
     try pressKey(&panel, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(?usize, null), fixture.activated);
     panel.openChoice(&.{"no"}, null);
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
 }
 
 test "Panel full-width choice and editable title remain bounded and own input" {
@@ -713,7 +713,7 @@ test "Panel full-width choice and editable title remain bounded and own input" {
     };
     var child: Child = .{};
     var title: Child = .{};
-    var panel: Self = .{ .props = .{ .title = "Title", .title_widget = title.widget(), .fields = &.{ .{ .label = "One", .value = "1" }, .{ .label = "Model", .value = "x" } }, .custom_choice = .{ .field = 1, .widget = child.widget() } }, .selected = 1 };
+    var panel: Self = .{ .props = .{ .title = "Title", .title_widget = title.widget(), .fields = &.{ .{ .label = "One", .value = "1" }, .{ .label = "Model", .value = "x" } }, .custom_choice = .{ .field = 1, .widget = child.widget() } }, .cursor = .{ .selected = 1 } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -742,14 +742,14 @@ test "Panel stacked actions retain independent navigation and mouse targets" {
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     _ = try panel.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} });
     for (0..3) |at| {
-        const selected = panel.selected;
+        const selected = panel.cursor.selected;
         try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .none, .type = .motion, .mods = .{}, .row = @intCast(3 + at), .col = 3 } });
         const hovered = try panel.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} });
         try std.testing.expectEqual(panel.style().hover, hovered.readCell(3, @intCast(3 + at)).style);
         try std.testing.expect(panel.hover.pointing);
-        try std.testing.expectEqual(selected, panel.selected);
+        try std.testing.expectEqual(selected, panel.cursor.selected);
         try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(3 + at), .col = 3 } });
-        try std.testing.expectEqual(at + 1, panel.selected);
+        try std.testing.expectEqual(at + 1, panel.cursor.selected);
         try std.testing.expectEqual(@as(?usize, at + 1), fixture.activated);
     }
     for (0..10) |width| for (0..8) |height| {
@@ -807,12 +807,12 @@ test "Panel hidden fields compact rows while preserving navigation actions and c
         const actions_row = model_row + 2;
         for (0..46) |col| try std.testing.expectEqualStrings(" ", drawn.readCell(@intCast(col), actions_row - 1).char.grapheme);
         try pressKey(&panel, &events, vaxis.Key.down);
-        try std.testing.expectEqual(@as(usize, 3), panel.selected);
+        try std.testing.expectEqual(@as(usize, 3), panel.cursor.selected);
         try pressKey(&panel, &events, vaxis.Key.down);
-        try std.testing.expectEqual(@as(usize, 4), panel.selected);
+        try std.testing.expectEqual(@as(usize, 4), panel.cursor.selected);
         try panel.widget().handleEvent(&events, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(actions_row), .col = 3 } });
         try std.testing.expectEqual(@as(?usize, 4), fixture.activated);
-        panel.selected = 3;
+        panel.cursor.selected = 3;
         panel.openChoice(&.{ "first", "second" }, 0);
         const choice = try panel.widget().draw(ctx);
         try std.testing.expectEqualStrings("f", choice.readCell(7, model_row + 1).char.grapheme);
@@ -1613,7 +1613,7 @@ test "SUI-184 a Panel keeps its selection and open choice fitted to its inputs, 
     panel.closeChoice();
 
     panel.select(4);
-    panel.cursor.choice = .{ .field = 3, .labels = &.{ "x", "y" }, .current = .{ .one = null }, .selected = 0 };
+    panel.cursor.choice = .{ .field = 3, .list = .{ .labels = &.{ "x", "y" }, .current = .{ .one = null } }, .count = 2, .selected = 0 };
     panel.present(.{ .fields = fields[0..4], .actions = &.{"Save"} });
     try std.testing.expect(panel.cursor.choice != null);
     try std.testing.expectEqual(@as(usize, 4), panel.selectedIndex());

@@ -2111,7 +2111,7 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
             try std.testing.expectEqualStrings(fixture.session.model.slice(), page.model_choice.current);
         } else {
             const choice = page.panel.cursor.choice.?;
-            try std.testing.expectEqualStrings("high", choice.labels[choice.current.one.?]);
+            try std.testing.expectEqualStrings("high", choice.list.labels[choice.list.current.one.?]);
         }
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(before_save + 1, fixture.save_calls);
