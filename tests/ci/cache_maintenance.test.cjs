@@ -19,9 +19,10 @@ async function run(caches, faults = {}) {
   const remaining = new Map(caches.map(c => [c.id, c]));
   let error;
   const logs = [];
+  const dispatched = [];
   try {
     await prune({
-      context: {repo: {owner: 'test', repo: 'rui'}}, core: {info(message) { logs.push(message); }},
+      context: {repo: {owner: 'test', repo: 'rui'}, eventName: faults.event}, core: {info(message) { logs.push(message); }},
       github: {
         paginate: async () => {
           if (faults.inventory) throw new Error('Inventory unavailable');
@@ -30,6 +31,7 @@ async function run(caches, faults = {}) {
         rest: {
           actions: {
             getActionsCacheList() {},
+            createWorkflowDispatch: async request => { dispatched.push(request.workflow_id); },
             deleteActionsCacheById: async ({cache_id}) => {
               if (faults.deletion === 404) remaining.delete(cache_id);
               if (faults.deletion) throw Object.assign(new Error('Delete failed'), {status: faults.deletion});
@@ -40,7 +42,7 @@ async function run(caches, faults = {}) {
       },
     });
   } catch (failure) { error = failure; }
-  return {ids: [...remaining.keys()].sort((a, b) => a - b), error, logs};
+  return {ids: [...remaining.keys()].sort((a, b) => a - b), error, logs, dispatched};
 }
 
 test('prune every PR snapshot and old main snapshots without crossing platform or partition boundaries', async () => {
@@ -65,6 +67,17 @@ test('prune every PR snapshot and old main snapshots without crossing platform o
   const result = await run(caches);
   assert.ifError(result.error);
   assert.deepEqual(result.ids, [3, 7, 8, 9, 10, 14, 15, 16, 18, 20, 21]);
+});
+
+test('a completed main run rewarms a platform whose baseline GitHub evicted', async () => {
+  const main = 'refs/heads/main';
+  const both = [cache(1, main, 'Linux-X64', 'baseline'), cache(2, main, 'macOS-ARM64', 'baseline')];
+  assert.deepEqual((await run(both, {event: 'workflow_run'})).dispatched, []);
+  const evicted = await run([both[1], cache(3, main, 'Linux-X64', 'compiled')], {event: 'workflow_run'});
+  assert.ifError(evicted.error);
+  assert.deepEqual(evicted.dispatched, ['cache-maintenance.yml']);
+  assert.deepEqual((await run([both[1]], {event: 'workflow_dispatch'})).dispatched, [],
+    'the warmup run itself never redispatches, so a failed save cannot loop');
 });
 
 test('maintenance attributes deleted snapshots and reports retained group bytes', async () => {
