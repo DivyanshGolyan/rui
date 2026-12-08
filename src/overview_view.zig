@@ -1818,6 +1818,71 @@ pub const State = struct {
         return self.upgrade.going();
     }
 
+    /// Whether the person left the app: nothing new starts after that.
+    pub fn hasLeft(self: *const State) bool {
+        return self.left;
+    }
+
+    /// Counts every change the overview presents; a shell redraws when it moves.
+    pub fn revision(self: *const State) u64 {
+        return self.presentation_revision;
+    }
+
+    /// The upgrade as the overview tracks it.
+    pub fn upgradeFacts(self: *const State) session_upgrade.Upgrade {
+        return self.upgrade;
+    }
+
+    /// The row the person is on.
+    pub fn selection(self: *const State) Selection {
+        return self.cursor.selected;
+    }
+
+    /// The Host memory the overview shows.
+    pub fn memoryShown(self: *const State) ?Memory {
+        return self.memory;
+    }
+
+    /// The providers the Host serves; null before the Host has answered.
+    pub fn served(self: *const State) ?@FieldType(Host, "served") {
+        return if (self.host) |host| host.served else null;
+    }
+
+    /// How many chats need the person.
+    pub fn needsYou(self: *const State) @FieldType(Counts, "needs_you") {
+        return self.summary.counts.needs_you;
+    }
+
+    /// Whether the list shows archived chats.
+    pub fn showsArchived(self: *const State) bool {
+        return self.archive == .archived;
+    }
+
+    /// Whether a carried press is waiting for its release.
+    pub fn carrying(self: *const State) bool {
+        return self.carry.pressed != null;
+    }
+
+    /// The notice the footer shows.
+    pub fn noticeShown(self: *const State) ?Notice {
+        return self.notice;
+    }
+
+    /// Whether the list draws as a card.
+    pub fn drawsCard(self: *const State) bool {
+        return self.card;
+    }
+
+    /// The default provider and model, once known.
+    pub fn defaultChoice(self: *const State) ?Default {
+        return self.default;
+    }
+
+    /// Whether the pointer is over the list.
+    pub fn pointerOver(self: *const State) bool {
+        return self.pointer_over;
+    }
+
     pub fn holdsHost(self: *const State) bool {
         return self.upgrade.held();
     }
