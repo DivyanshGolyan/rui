@@ -3249,8 +3249,8 @@ fn refreshAcceptedMessage(self: *Self) void {
     self.notice.update(.{ .post = Say.quiet("Message accepted; refreshing conversation.") });
 }
 
-fn settleAccepted(self: *Self, key: [36]u8, verdict: Submission.Verdict) void {
-    if (!((self.submission.send(.{ .settle = .{ .key = key, .verdict = verdict } }) catch unreachable).settled)) return;
+fn settleAccepted(self: *Self, probe: Submission.Probe, verdict: Submission.Verdict) void {
+    if (!((self.submission.send(.{ .settle = .{ .probe = probe, .verdict = verdict } }) catch unreachable).settled)) return;
     switch (verdict) {
         .taken => self.notice.update(.{ .post = Say.quiet("Message sent earlier in the conversation") }),
         .queued => self.notice.update(.{ .post = Say.quiet("Message accepted and still queued") }),
@@ -4383,7 +4383,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
             _ = self.submission.send(.{ .observe = .{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queue.facts() } } }) catch unreachable;
         };
-        if (request.accepted) |probe| if (adopted.accepted) |verdict| self.settleAccepted(probe.key, verdict);
+        if (request.accepted) |probe| if (adopted.accepted) |verdict| self.settleAccepted(probe, verdict);
         if (adopted.status or request.open_status or request.watch_status) try self.applyStatus();
         if (adopted.line) |*line| self.line.update(.{ .read = line.* });
         if (adopted.tools) |*rows| {
@@ -8521,7 +8521,7 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         try std.testing.expectEqual(key, self.freeze(.activity).request.accepted.?.key);
         try std.testing.expectEqualStrings("/canonical-store", self.job.request.accepted.?.store.slice());
         self.notice.update(.withdraw);
-        self.settleAccepted(key, verdict);
+        self.settleAccepted(.{ .store = store, .key = key }, verdict);
         const released = verdict == .taken or verdict == .stopped;
         try std.testing.expectEqual(!released, self.submission.facts().message_settled);
         const said: []const u8 = switch (verdict) {
@@ -8537,7 +8537,7 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         } else try say_text.expect(said, self.notice.pending().?);
         try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
         self.notice.update(.withdraw);
-        self.settleAccepted(key, verdict);
+        self.settleAccepted(.{ .store = store, .key = key }, verdict);
         try std.testing.expectEqual(released, self.notice.pending() == null and self.notice.current(self.nowMs()) == null);
         self.input.clear();
     }
