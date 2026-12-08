@@ -205,21 +205,24 @@ test "a new chat takes the effort last used on its own route in its Store, else 
     const Values = @import("preference_document.zig").Values;
     const work = Connection.parse("work").?;
     const other = Connection.parse("other").?;
-    var model: @FieldType(Choice, "model") = .{};
-    try model.set("gpt-x");
-    var saved: Values = .{ .reasoning_effort = .low, .permission_mode = .ask };
-    saved.last_chat = .{ .store = try .from("/s"), .connection = work, .model = try .from("gpt-x"), .effort = .high };
-    const Case = struct { connection: Connection, store: ?[]const u8, effort: ?model_capability.ReasoningEffort, preferred: ?model_capability.ReasoningEffort };
+    var remembered: Values = .{ .reasoning_effort = .low, .permission_mode = .ask };
+    remembered.last_chat = .{ .store = try .from("/s"), .connection = work, .model = try .from("gpt-x"), .effort = .high };
+    const forgotten: Values = .{ .reasoning_effort = .low, .permission_mode = .ask };
+    const Case = struct { saved: *const Values, connection: Connection, model: []const u8, store: ?[]const u8, effort: ?model_capability.ReasoningEffort, preferred: ?model_capability.ReasoningEffort };
     for ([_]Case{
-        .{ .connection = work, .store = "/s", .effort = .high, .preferred = null },
-        .{ .connection = other, .store = "/s", .effort = null, .preferred = .low },
-        .{ .connection = work, .store = "/elsewhere", .effort = null, .preferred = .low },
-        .{ .connection = work, .store = null, .effort = null, .preferred = .low },
+        .{ .saved = &remembered, .connection = work, .model = "gpt-x", .store = "/s", .effort = .high, .preferred = null },
+        .{ .saved = &remembered, .connection = other, .model = "gpt-x", .store = "/s", .effort = null, .preferred = .low },
+        .{ .saved = &remembered, .connection = work, .model = "gpt-y", .store = "/s", .effort = null, .preferred = .low },
+        .{ .saved = &remembered, .connection = work, .model = "gpt-x", .store = "/elsewhere", .effort = null, .preferred = .low },
+        .{ .saved = &remembered, .connection = work, .model = "gpt-x", .store = null, .effort = null, .preferred = .low },
+        .{ .saved = &forgotten, .connection = work, .model = "gpt-x", .store = "/s", .effort = null, .preferred = .low },
     }) |case| {
-        const creation = try FirstCreation.first(case.connection, model, &saved, case.store, "/work");
+        var model: @FieldType(Choice, "model") = .{};
+        try model.set(case.model);
+        const creation = try FirstCreation.first(case.connection, model, case.saved, case.store, "/work");
         try std.testing.expectEqual(case.effort, creation.route.effort);
         try std.testing.expectEqual(case.preferred, creation.preferences.reasoning_effort);
-        try std.testing.expectEqual(saved.permission_mode, creation.preferences.permission_mode);
+        try std.testing.expectEqual(case.saved.permission_mode, creation.preferences.permission_mode);
         try std.testing.expectEqualStrings("/work", creation.workspace.slice());
     }
 }
