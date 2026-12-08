@@ -9,6 +9,7 @@ const shells = .{
     .{ "TerminalApp.zig", @import("TerminalApp.zig") },
     .{ "keys_panel.zig", @import("keys_panel.zig") },
     .{ "panel_editor.zig", @import("panel_editor.zig") },
+    .{ "SessionFrontend.zig", @import("SessionFrontend.zig") },
 };
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
@@ -18,8 +19,11 @@ const shells = .{
 const per_client = .{
     .{ "BackgroundTools.zig", @import("BackgroundTools.zig") },
     .{ "cancellation.zig", @import("cancellation.zig") },
+    .{ "chat_info.zig", @import("chat_info.zig") },
+    .{ "chat_info_read.zig", @import("chat_info_read.zig") },
     .{ "ClientTask.zig", @import("ClientTask.zig") },
     .{ "Composer.zig", @import("Composer.zig") },
+    .{ "composer_thumbnails.zig", @import("composer_thumbnails.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
     .{ "DocumentView.zig", @import("DocumentView.zig") },
     .{ "DraftEditor.zig", @import("DraftEditor.zig") },
@@ -82,6 +86,7 @@ const cores = .{
     .{ "chat_compose.zig", @import("chat_compose.zig") },
     .{ "chat_core.zig", @import("chat_core.zig") },
     .{ "chat_creation.zig", @import("chat_creation.zig") },
+    .{ "chat_info_edit.zig", @import("chat_info_edit.zig") },
     .{ "chat_info_focus.zig", @import("chat_info_focus.zig") },
     .{ "chat_info_rows.zig", @import("chat_info_rows.zig") },
     .{ "chat_info_save.zig", @import("chat_info_save.zig") },

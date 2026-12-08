@@ -567,7 +567,7 @@ test "SH-180 a CASE hole splices a rule value, an alias and a set into its arms"
 test "SH-180 a scalar subquery renders the text it parses from, with an alias or without, an ORDER BY and LIMIT 1 as written" {
     const texts = .{
         "coalesce(m.source_action_id,(SELECT v.action_id FROM action_value v WHERE v.admission_id=m.admission_id))",
-        "EXISTS(SELECT 1 FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))",
+        "EXISTS(SELECT 1 FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))",
         "(SELECT t.a FROM t t WHERE t.k=1 ORDER BY t.a,t.b DESC LIMIT 1)>0",
         "(SELECT t.a FROM t t WHERE t.k=1 ORDER BY t.a,t.b DESC)>0",
         "(SELECT t.a FROM t t WHERE t.k=1) IS NULL",

@@ -16,6 +16,31 @@ const Entry = struct { digest: [32]u8, image: ?vaxis.Image, unread: bool = false
 /// memory does not grow with the draft's cap or the history on screen.
 pub const max_tiles = 32;
 
+/// The images a frame's thumbnails are reconciled for, in held order: the draft's, then the history images on screen.
+pub const Holding = struct {
+    images: [max_tiles]Held = undefined,
+    count: usize = 0,
+
+    /// Holds `image` while there is room; `distinct` skips one whose digest is held already.
+    pub fn add(self: *Holding, image: Held, how: enum { any, distinct }) void {
+        if (self.count == max_tiles) return;
+        if (how == .distinct and heldDigest(self.slice(), image.digest)) return;
+        self.images[self.count] = image;
+        self.count += 1;
+    }
+
+    pub fn slice(self: *const Holding) []const Held {
+        return self.images[0..self.count];
+    }
+
+    /// Whether `shown` has an image this holding lacks while one more could be held, so a reconcile would change it.
+    pub fn misses(self: *const Holding, shown: []const Held) bool {
+        if (self.count == max_tiles) return false;
+        for (shown) |image| if (!heldDigest(self.slice(), image.digest)) return true;
+        return false;
+    }
+};
+
 /// Each held image's thumbnail, in held order; null where the terminal shows none (no kitty graphics, not a PNG, bytes missing).
 pub const Shown = [max_tiles]?vaxis.Image;
 
@@ -266,4 +291,19 @@ test "an unread digest is read once across reconciles until clearUnread, then re
     try std.testing.expectEqual(1, thumbnails.reconcile(gpa, &.{a}, &terminal, &files)[0].?.id);
     try std.testing.expectEqual(3, files.reads);
     try std.testing.expectEqual(1, terminal.uploads);
+}
+
+test "a holding keeps the draft's images as given, skips history images it holds, and misses only what it could still hold" {
+    const media: @import("input_media.zig").Metadata = undefined;
+    var holding: Holding = .{};
+    holding.add(.{ .digest = @splat(1), .media = media }, .any);
+    holding.add(.{ .digest = @splat(1), .media = media }, .any);
+    holding.add(.{ .digest = @splat(1), .media = media }, .distinct);
+    try std.testing.expectEqual(@as(usize, 2), holding.slice().len);
+    const shown = [_]Held{ .{ .digest = @splat(1), .media = media }, .{ .digest = @splat(2), .media = media } };
+    try std.testing.expect(holding.misses(&shown));
+    try std.testing.expect(!holding.misses(shown[0..1]));
+    for (0..max_tiles) |_| holding.add(.{ .digest = @splat(3), .media = media }, .any);
+    try std.testing.expectEqual(@as(usize, max_tiles), holding.slice().len);
+    try std.testing.expect(!holding.misses(&shown));
 }

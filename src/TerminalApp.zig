@@ -115,8 +115,7 @@ pub const Attention = struct {
     /// Copies what the terminal answered into `caps`: the width method it measures graphemes with, and whether it
     /// places images at a known cell size.
     pub fn readCaps(self: *const Attention, caps: *terminal.Caps) void {
-        caps.width = self.vx.caps.unicode;
-        caps.images = placesImagesOn(self.vx);
+        caps.answered(self.vx.caps.unicode, placesImagesOn(self.vx));
     }
 };
 

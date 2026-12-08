@@ -109,7 +109,7 @@ fn openTurnSql(comptime selected: []const u8, comptime joins: []const u8) []cons
 
 /// `stopped`: the highest admission cutoff of the stops of each Session `sessions` (` IN (...)` or `=?1`) names.
 pub fn stoppedSql(comptime sessions: []const u8) []const u8 {
-    return "stopped AS (SELECT session_ref,max(admission_cutoff) AS cutoff FROM session_stop WHERE session_ref" ++ sessions ++ " GROUP BY session_ref)";
+    return "stopped AS (SELECT session_ref,max(admission_cutoff) AS cutoff FROM command WHERE session_ref" ++ sessions ++ " GROUP BY session_ref)";
 }
 
 /// Input `m` of the Sessions `sessions` names, joined to `stopped`, that no Turn took and no stop covers.
@@ -123,7 +123,7 @@ const session_facts = rsql.Read(.{
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM session_admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
         "owed AS (SELECT child_ref FROM session_stop_owed WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref)," ++
-        "selecting AS (" ++ openTurnSql("", "JOIN session_stop source_stop ON source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id ") ++ ")," ++
+        "selecting AS (" ++ openTurnSql("", "JOIN command source_stop ON source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id ") ++ ")," ++
         "responded AS (" ++ openTurnSql("", "JOIN model_operation response ON response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0 ") ++ ")," ++
         "proposed AS (" ++ openTurnSql(",count(*) AS proposals,sum(CASE WHEN tool_call.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END) AS unanswered", "JOIN model_output_item item ON item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3 " ++
         "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=item.operation_id AND tool_call.session_ref=item.session_ref AND tool_call.item_ordinal=item.item_ordinal " ++
@@ -173,11 +173,10 @@ const SessionRow = struct {
 };
 
 /// The highest action cutoff of each named Session's stops.
-const action_cutoffs_sql = "stopped AS (SELECT session_ref,max(action_cutoff) AS cutoff FROM session_stop WHERE session_ref" ++ in_batch ++ " GROUP BY session_ref)";
-const action_stops_selected = "stopped.cutoff,selecting.command_key IS NOT NULL AS selected,direct_stop.stop_key IS NOT NULL AS direct";
+const action_cutoffs_sql = "stopped AS (SELECT session_ref,max(action_cutoff) AS cutoff FROM command WHERE session_ref" ++ in_batch ++ " GROUP BY session_ref)";
+const action_stops_selected = "stopped.cutoff,selecting.command_key IS NOT NULL AS selected," ++ rules.render(action_domain.directStop("action")) ++ " AS direct";
 const action_stops_joins = "LEFT JOIN stopped ON stopped.session_ref=action.session_ref " ++
-    "LEFT JOIN session_stop selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id " ++
-    "LEFT JOIN action_stop direct_stop ON direct_stop.target_action_id=action.action_id ";
+    "LEFT JOIN command selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
 
 /// The named Sessions' authorized calls not attempted or resolved, once per offered tool their name matches.
 const unstarted_calls = rsql.Read(.{

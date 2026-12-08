@@ -45,32 +45,24 @@ const facts = rsql.Read(.{
     },
     .cardinality = .optional,
 });
-const save_selection = rsql.Write(.{
-    .sql = "INSERT INTO action_control_command(command_key,action_id,selected_action_id,selection,selection_position) VALUES(?1,?2,?3,?4,?5)",
-    .Args = struct { key: []const u8, action_id: []const u8, selected_action_id: ?u64, selection: ?@FieldType(control.Selection, "kind"), position: ?u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
 const accept_background = rsql.Write(.{
     .sql = "UPDATE action_operation SET background_content_id=?3,background_position=?4,background_at=@now WHERE action_id=?1 AND session_ref=@session(?2) AND background_position IS NULL AND resolution_code IS NULL",
     .Args = struct { action_id: u64, session: rsql.SessionHead, content_id: u64, position: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
 const saved_selection = rsql.Read(.{
-    .sql = "SELECT action_id,selected_action_id,selection,selection_position FROM action_control_command WHERE command_key=?1",
+    .sql = "SELECT action_id,selection,selection_position FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { action_id: Bounded(20), selected_action_id: ?rsql.Positive, selection: ?@FieldType(control.Selection, "kind"), selection_position: ?rsql.Positive },
+    .Row = struct { action_id: ?i64, selection: ?@FieldType(control.Selection, "kind"), selection_position: ?rsql.Positive },
     .cardinality = .one,
 });
 
 pub const Observation = control.Observation;
 
 fn observation(row: saved_selection.Row) error{CorruptStore}!Observation {
-    const action_id = std.fmt.parseInt(u64, row.action_id.slice(), 10) catch return error.CorruptStore;
-    const selected = if (row.selected_action_id) |selected| selection: {
-        if (selected.get() != action_id) return error.CorruptStore;
-        break :selection control.Selection{ .kind = row.selection orelse return error.CorruptStore, .position = (row.selection_position orelse return error.CorruptStore).get() };
-    } else null;
-    if (selected == null and (row.selection != null or row.selection_position != null)) return error.CorruptStore;
+    const action_id = try command_domain.requestId(row.action_id);
+    if ((row.selection == null) != (row.selection_position == null)) return error.CorruptStore;
+    const selected: ?control.Selection = if (row.selection) |kind| .{ .kind = kind, .position = row.selection_position.?.get() } else null;
     return .{ .action_id = action_id, .selection = selected };
 }
 
@@ -102,7 +94,6 @@ pub const Control = struct {
     replay: saved_selection.Result = undefined,
     content: content_domain.Import = undefined,
     text: []const u8 = &.{},
-    action_text: [20]u8 = undefined,
     answer: command_domain.StoredAnswer = undefined,
     reply: Result = undefined,
 
@@ -156,8 +147,6 @@ pub const Control = struct {
         const found = t.action.?;
         const choice = control.choose(found.selected());
         if (choice == .refused) return t.refuse(r, choice.refused);
-        t.answer = .{ .accepted = true };
-        try command_domain.queueCommand(r, request.key.slice(), .action_background, request.session.slice(), &t.digest, null, null, &t.answer);
         const selection: control.Selection = switch (choice) {
             .selected => |selected| selected,
             .background => selected: {
@@ -167,23 +156,17 @@ pub const Control = struct {
             },
             .refused => unreachable,
         };
-        t.save(r, selection);
+        t.answer = .{ .accepted = true };
+        try command_domain.queueCommand(r, request.key.slice(), .action_background, request.session.slice(), &t.digest, null, null, &t.answer, .{ .action_id = request.action_id, .selection = selection.kind, .selection_position = selection.position });
         t.reply = .{ .accepted = .{ .replayed = false, .action_id = request.action_id, .selection = selection } };
         return t.finish(r);
-    }
-
-    fn save(t: *Control, r: *transition.Round(Control), selection: ?control.Selection) void {
-        const request = t.requestValue();
-        const action_id = std.fmt.bufPrint(&t.action_text, "{d}", .{request.action_id}) catch unreachable;
-        r.write(save_selection, .{ .key = request.key.slice(), .action_id = action_id, .selected_action_id = if (selection != null) request.action_id else null, .selection = if (selection) |selected| selected.kind else null, .position = if (selection) |selected| selected.position else null });
     }
 
     fn refuse(t: *Control, r: *transition.Round(Control), code: control.Rejection) !transition.Next(Control) {
         const request = t.requestValue();
         t.answer = .{ .accepted = false };
         try t.answer.code.set(@tagName(code));
-        try command_domain.queueCommand(r, request.key.slice(), .action_background, request.session.slice(), &t.digest, null, null, &t.answer);
-        t.save(r, null);
+        try command_domain.queueCommand(r, request.key.slice(), .action_background, request.session.slice(), &t.digest, null, null, &t.answer, .{ .action_id = request.action_id });
         t.reply = .{ .rejected = .{ .replayed = false, .code = code } };
         return t.finish(r);
     }

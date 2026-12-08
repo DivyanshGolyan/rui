@@ -1222,7 +1222,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = .of(&self.root), .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
         self.follow.return_to = null;
@@ -8025,6 +8025,8 @@ fn sidebarLateListing() !void {
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     try std.testing.expect(try rig.press("\x1b") == null);
     try std.testing.expect(frontend.input.editor().set("", 0) == null);
+    var laid: @import("draft_layout.zig").FixedBottom = undefined;
+    frontend.app_input.bottom = &laid;
     for ([_]u16{ 46, 140 }) |width| for ([_]enum { idle, notice, unconfirmed, rejected, info }{ .idle, .notice, .unconfirmed, .rejected, .info }) |mode| {
         errdefer std.debug.print("geometry mode={s} width={d}\n", .{ @tagName(mode), width });
         frontend.notice.update(.dismiss);
@@ -8039,7 +8041,7 @@ fn sidebarLateListing() !void {
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
         const row: u16 = if (mode == .unconfirmed or mode == .rejected) 26 else 27;
-        try std.testing.expectEqual(row, overview.root.bottom.rule.?);
+        try std.testing.expectEqual(row, laid.rule.?);
         // An open info panel grows the box upward past the rule, so its top rule is not seated there.
         // Hand-computed as above: the feed column starts at 1 in the 46-wide pane and at 49 in the 140-wide one (41 + 8).
         const box_left: u16 = if (width == 46) 1 else 49;
@@ -8063,7 +8065,7 @@ fn sidebarLateListing() !void {
         const height: u16 = @intCast(h);
         var shown = try rig.shown(140, height);
         defer shown.deinit();
-        const bottom = overview.root.bottom;
+        const bottom = laid;
         if (bottom.rule) |row| {
             // The open line box's bottom rule runs along the feed column, from its left edge: 41 + 8 at 140 columns (the 99-cell chat pane, inset 2, 84 cells centred).
             const box_left: u16 = 49;
@@ -8360,10 +8362,10 @@ test "App settings Model borrow rebinds on every Overview menu replacement and e
         try overview.root.openSettings(&ctx);
         const page = &overview.root.settings_page;
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(page.model_choice.active);
+        try std.testing.expect(page.model_choice.state.active);
         try std.testing.expectEqual(view.models(&overview.state).menu.?, page.model_choice.menu);
         try std.testing.expect(try overview.event(.{ .models = .unanswered }) == null);
-        try std.testing.expect(page.model_choice.active);
+        try std.testing.expect(page.model_choice.state.active);
         if (release) {
             try std.testing.expect(try overview.event(.leave) == null);
         } else {
@@ -8447,7 +8449,7 @@ fn sui4ModelFilter() !void {
         try overview.root.openSettings(&ctx);
         const page = &overview.root.settings_page;
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(page.model_choice.active);
+        try std.testing.expect(page.model_choice.state.active);
         try std.testing.expectEqual(view.models(&overview.state).menu.?, page.model_choice.menu);
         try app_events.send(&ctx, id, overview.root.widget(), page.widget());
         var filtered = try rig.shown(width, 24);
@@ -9546,7 +9548,7 @@ const EmptySessionOwner = struct {
 
     fn chooseModelFrom(self: *EmptySessionOwner, gesture: []const u8) !void {
         try std.testing.expect(try self.rig.press(gesture) == null);
-        try std.testing.expect(self.frontend().app_info.model_choice.active);
+        try std.testing.expect(self.frontend().app_info.model_choice.state.active);
         try std.testing.expect(try self.rig.press("gpt-5.5") == null);
         const choice = &self.frontend().app_info.model_choice;
         try std.testing.expectEqualStrings("gpt-5.5", choice.editor.text());
@@ -11188,7 +11190,6 @@ test "SUI-4 Settings focus navigation and retained draft" {
         sui4Tab,
         OverviewLines.sui4WordBounds,
         OverviewLines.sui4BottomControls,
-        SessionFrontend.sui4DraftHandoff,
         @import("Composer.zig").sui4InactivePrompt,
         @import("app_input.zig").sui4ChoiceFocus,
         @import("app_input.zig").sui4PasteOwnership,

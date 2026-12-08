@@ -19,6 +19,7 @@ const Dialog = @import("Dialog.zig");
 const line = @import("widgets/cell_line.zig");
 const Editor = @import("DraftEditor.zig");
 const protocol = @import("protocol.zig");
+const keymap = @import("keymap.zig");
 const Self = @This();
 const host_launch = @import("host_launch.zig");
 
@@ -947,7 +948,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.redraw = true;
     } else if (key.matchExact(vaxis.Key.enter, .{})) {
         if (focused_action) |action| try self.activateDrawn(ctx, action);
-    } else if (key.matchExact('c', .{}) and self.drawn.copy != null) {
+    } else if (key.matchExact(keymap.letter(.copy_code), .{}) and self.drawn.copy != null) {
         try self.activateDrawn(ctx, .{ .copy = self.drawn.copy.? });
     }
 }
@@ -1024,7 +1025,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (size.width == 0 or size.height == 0) return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
     const look = self.palette();
     const fit = Dialog.bound(size);
-    const width = fit.width;
+    const room = fit.width;
     var rows: std.ArrayList(Row) = .empty;
     var buttons: std.ArrayList(Button) = .empty;
     var code_field: ?usize = null;
@@ -1076,7 +1077,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .api => {
             if (self.form) |mapped| {
                 const form = mapped.value;
-                const field_width = Panel.valueWidth(width) -| 1;
+                const field_width = Panel.valueWidth(room) -| 1;
                 try appendEditor(&rows, ctx, form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
                 try appendEditor(&rows, ctx, form.label(.key), &form.key, .key, field_width, if (form.original.reusable()) "Existing source (type to replace)" else "Paste your API key");
                 try appendEditor(&rows, ctx, form.label(.model), &form.model, .model, field_width, "Required for custom services");
@@ -1085,14 +1086,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             }
         },
         .browser => {
-            const value_width = Panel.valueWidth(width);
+            const value_width = Panel.valueWidth(room);
             const visible = line.fit(ctx, browser_link, value_width).text;
             const link_label = if (visible.len < browser_link.len and value_width > 3)
                 try std.fmt.allocPrint(a, "{s}...", .{line.fit(ctx, browser_link, value_width - 3).text})
             else
                 visible;
             try append(&rows, a, "Sign-in URL", if (browser_link.len != 0) link_label else "Connecting to ChatGPT...", .link, if (browser_link.len != 0) .{ .open = browser_link } else null);
-            const mask = try a.alloc(u8, @min(browser_typed, Panel.valueWidth(width) -| 1));
+            const mask = try a.alloc(u8, @min(browser_typed, Panel.valueWidth(room) -| 1));
             @memset(mask, '*');
             try append(&rows, a, "Paste callback", if (browser_typed != 0) mask else if (browser_stray) "Not the sign-in address. Paste again." else if (browser_checking) "Checking address..." else "Paste final browser address, then Enter", .callback, .callback);
             try button(&buttons, a, "Open browser", .open_page, if (browser_link.len != 0) .{ .open = browser_link } else null);
@@ -1101,7 +1102,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             try button(&buttons, a, "Back", .back, .back);
         },
         .device => {
-            try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, width);
+            try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
             code_field = rows.items.len;
             try append(&rows, a, "Code", if (code.len != 0) try a.dupe(u8, code.slice()) else "Waiting for code...", null, null);
             try button(&buttons, a, "Copy code", .copy_code, if (code.len != 0) .{ .copy = code } else null);
@@ -1125,8 +1126,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             try append(&rows, a, "Warning", "Pause interrupts ALL chats on this Store.", null, null);
             const pause_command = try hostCommand(a, "pause", self.target.slice());
             const start_command = try hostCommand(a, "start", self.target.slice());
-            try appendWrapped(&rows, ctx, "Copy pause cmd", pause_command, .pause_command, .{ .command = pause_command }, width);
-            try appendWrapped(&rows, ctx, "Copy start cmd", start_command, .start_command, .{ .command = start_command }, width);
+            try appendWrapped(&rows, ctx, "Copy pause cmd", pause_command, .pause_command, .{ .command = pause_command }, room);
+            try appendWrapped(&rows, ctx, "Copy start cmd", start_command, .start_command, .{ .command = start_command }, room);
             if (self.launchSummary()) |report| try append(&rows, a, "Host", report.words(), null, null);
             try button(&buttons, a, "Recheck", .recheck, .recheck);
             try button(&buttons, a, "Back", .back, .back);
@@ -1138,8 +1139,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         },
     }
     if (try self.pasteStatus(a)) |message| {
-        try appendProse(&rows, ctx, "Status", message, width);
-    } else if (self.issue) |issue| try appendProse(&rows, ctx, "Status", issue, width);
+        try appendProse(&rows, ctx, "Status", message, room);
+    } else if (self.issue) |issue| try appendProse(&rows, ctx, "Status", issue, room);
     const fields = try a.alloc(Panel.Field, rows.items.len);
     const labels = try a.alloc([]const u8, buttons.items.len);
     var selected: usize = 0;
@@ -1160,10 +1161,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }
     var footer_surface: ?vxfw.Surface = null;
-    if (width > 6 and self.state.page == .device) {
+    if (room > 6 and self.state.page == .device) {
         const footer = try a.create(vxfw.Text);
-        footer.* = .{ .text = "C copies code. Esc back.", .style = look.quiet, .width_basis = .parent };
-        const natural = try footer.draw(ctx.withConstraints(.{}, .{ .width = width - 6 }));
+        footer.* = .{ .text = comptime std.fmt.comptimePrint("{u} copies code. Esc back.", .{keymap.letter(.copy_code)}), .style = look.quiet };
+        const natural = try footer.draw(ctx.withConstraints(.{}, .{ .width = room - 6 }));
         if (natural.size.height + 3 + size.height - fit.height <= size.height) footer_surface = natural;
     }
     const footer_height = if (footer_surface) |surface| surface.size.height else @as(u16, 0);
@@ -1175,8 +1176,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             .fields = fields,
             .actions = labels,
             .action_gap = 1,
-            .stacked_actions = button_width > width,
+            .stacked_actions = button_width > room,
             .natural_height = true,
+            .natural_width = true,
+            .bottom_gap = false,
             .top_rule = !Dialog.framed(size),
             .centered_heading = true,
             .style = .{
@@ -1190,12 +1193,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .cursor = .{ .selected = selected },
         .scroll = self.scroll,
     };
-    const panel_surface = try panel.widget().draw(ctx.withConstraints(.{}, .{ .width = width, .height = fit.height - footer_height }));
+    const panel_surface = try panel.widget().draw(ctx.withConstraints(.{}, .{ .width = room, .height = fit.height - footer_height }));
+    // The box ends where the rows end: as wide as the widest row (or the footer), never the whole room.
+    const width = @max(panel_surface.size.width, if (footer_surface) |surface| surface.size.width + 6 else 0);
     const height = panel_surface.size.height + footer_height;
     const origin = Dialog.origin(size, .{ .width = width, .height = height });
     var child = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height });
     @memset(child.buffer, .{ .style = look.ground });
-    @memcpy(child.buffer[0..panel_surface.buffer.len], panel_surface.buffer);
+    for (0..panel_surface.size.height) |row| @memcpy(child.buffer[row * width ..][0..panel_surface.size.width], panel_surface.buffer[row * panel_surface.size.width ..][0..panel_surface.size.width]);
     child.cursor = panel_surface.cursor;
     const extra: usize = @intFromBool(footer_surface != null);
     const parts = try a.alloc(vxfw.SubSurface, panel_surface.children.len + extra);
@@ -1962,7 +1967,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
             try std.testing.expectEqualStrings(url, readable.items);
             try std.testing.expectEqual(@as(usize, if (width == 46) 2 else 1), url_rows);
             try std.testing.expectEqualStrings("ABCD-1234", page.drawn.copy.?.slice());
-            try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "C copies code. Esc back.") != null);
+            try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "c copies code. Esc back.") != null);
             try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
             var copied = false;
             for (page.drawn.hits) |hit| if (hit.action == .copy) {
@@ -1993,7 +1998,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         const tiny = try testingDraw(&page, ctx.alloc, 72, 3);
         try std.testing.expect(page.drawn.copy == null);
         try std.testing.expect(std.mem.indexOf(u8, try testingText(tiny, ctx.alloc), "ABCD-1234") == null);
-        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'c', .text = "c" } });
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = keymap.letter(.copy_code), .text = "c" } });
         try std.testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
         for ([_]u16{ 0, 1, 2, 3 }) |height| for ([_]u16{ 0, 1, 8, 9, 28, 72 }) |width| {
             page.state.focus = .copy_code;
@@ -2187,7 +2192,7 @@ test "SUI-7 Sign-in Escape cancels waiting browser and device journeys and retur
             try std.testing.expect(std.mem.indexOf(u8, text, "BDL9-KI88H") != null);
             try std.testing.expect(std.mem.indexOf(u8, text, "auth.openai.com/codex/device") != null);
             try std.testing.expect(std.mem.indexOf(u8, text, "[ Copy code ]") != null);
-            try std.testing.expect(std.mem.indexOf(u8, text, "C copies code") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "c copies code") != null);
         }
         try rig.page.widget().handleEvent(&rig.ctx, .{ .key_press = .{ .codepoint = vaxis.Key.escape } });
         try std.testing.expect(rig.page.state.page == .stopping);

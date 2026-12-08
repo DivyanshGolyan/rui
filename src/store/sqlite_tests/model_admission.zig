@@ -666,7 +666,7 @@ test "runnable discovery measures eligible ineligible and history populations in
         };
 
         fn reset(database: *c.sqlite3, eligible: usize, ineligible: usize, history: usize) !void {
-            try sqlite.exec(database, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM session_stop; DELETE FROM model_operation; DELETE FROM turn; DELETE FROM session_revision; DELETE FROM session");
+            try sqlite.exec(database, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM model_operation; DELETE FROM turn; DELETE FROM session_revision; DELETE FROM session");
             if (ineligible != 0) {
                 try sqlite.exec(
                     database,
@@ -681,8 +681,8 @@ test "runnable discovery measures eligible ineligible and history populations in
                         "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                         "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
                         "SELECT value,'st0ped',printf('stopped-%d',value),1,1,1 FROM sequence; " ++
-                        "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) " ++
-                        "VALUES('stop','st0ped',NULL,{0},1)",
+                        "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
+                        "VALUES('stop',3,'st0ped',zeroblob(32),1,'',0,0,1000000,'st0ped',NULL,{0},0,NULL,1,0)",
                     .{ineligible},
                     0,
                 );

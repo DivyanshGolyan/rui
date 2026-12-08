@@ -19,6 +19,8 @@ facts: vxfw.Widget = empty.widget(),
 status: ?vxfw.Widget = empty.widget(),
 /// The way back to the end of the feed, drawn in the middle of the box's top edge; null while the feed is at its end.
 marker: ?vxfw.Widget = null,
+/// Where a draw reports the fixed bottom rows it laid out (footer, status, the box's rule), for tests
+/// that check the layout; nothing reads it in a running app.
 bottom: ?*@import("draft_layout.zig").FixedBottom = null,
 /// The columns the box and its footer sit in; null is the whole pane. The feed sets this to its message column.
 column: ?Span = null,

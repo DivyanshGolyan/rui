@@ -12,9 +12,9 @@ pub fn restore(r: anytype, head: rsql.SessionHead) void {
 
 pub fn stateSql(comptime alias: []const u8) []const u8 {
     return comptime "CASE WHEN " ++ alias ++ ".archive_seq IS NULL THEN 'active' " ++
-        "WHEN EXISTS(SELECT 1 FROM core_command ac JOIN session_stop astop ON astop.command_key=ac.command_key " ++
+        "WHEN EXISTS(SELECT 1 FROM command astop " ++
         "LEFT JOIN turn aturn ON aturn.turn_id=astop.selected_turn_id " ++
-        "WHERE ac.command_seq=" ++ alias ++ ".archive_seq AND " ++ rules.render(rules.of("NOT {completed}", .{ .completed = action_domain.stopCompleted("astop", "aturn", rules.of("NULL", .{})) })) ++ ") THEN 'archiving' " ++
+        "WHERE astop.command_seq=" ++ alias ++ ".archive_seq AND astop.session_ref IS NOT NULL AND " ++ rules.render(rules.of("NOT {completed}", .{ .completed = action_domain.stopCompleted("astop", "aturn", rules.of("NULL", .{})) })) ++ ") THEN 'archiving' " ++
         "ELSE 'archived' END";
 }
 

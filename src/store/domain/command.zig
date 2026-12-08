@@ -60,7 +60,7 @@ const failure_report = @import("../../failure_report.zig");
 
 /// The admission cutoff of a Session's newest stop, NULL when it was never stopped.
 pub fn newestStopCutoff(comptime session: rules.Expr) rules.Expr {
-    return rules.of("(SELECT admission_cutoff FROM session_stop WHERE session_ref={session} ORDER BY admission_cutoff DESC LIMIT 1)", .{ .session = session });
+    return rules.of("(SELECT admission_cutoff FROM command WHERE session_ref={session} ORDER BY admission_cutoff DESC LIMIT 1)", .{ .session = session });
 }
 /// The newest stop's cutoff as a standalone statement: the subquery's own text, without its parentheses.
 const newest_stop_cutoff_rendered = rules.render(newestStopCutoff(rules.of("?1", .{})));
@@ -84,6 +84,28 @@ pub const StoredAnswer = struct {
     created: bool = false,
     missing: ?required_settings.Missing = null,
 };
+
+/// The columns of a command row that only some kinds fill: the ids a request names, as sent, and what it selected.
+pub const Detail = struct {
+    turn_id: ?u64 = null,
+    operation_id: ?u64 = null,
+    action_id: ?u64 = null,
+    decision: ?mutation_answer.PermissionDecision = null,
+    archived: ?bool = null,
+    pinned: ?bool = null,
+    selection: ?@FieldType(@import("../../action_control.zig").Selection, "kind") = null,
+    selection_position: ?u64 = null,
+    resolution_position: ?u64 = null,
+};
+
+/// A request id is a u64 and a column is a signed integer: an id past its range is stored as its two's complement.
+pub fn storedId(id: ?u64) ?i64 {
+    return if (id) |value| @bitCast(value) else null;
+}
+
+pub fn requestId(stored: ?i64) error{CorruptStore}!u64 {
+    return @bitCast(stored orelse return error.CorruptStore);
+}
 
 pub const CommandObservation = command_reply.CommandObservation;
 
@@ -226,7 +248,7 @@ fn queueMessageCommand(a: anytype, target: *const rsql.SessionHead, key: []const
     if (configured) |applied| {
         try configuration_domain.queueConfiguredCommand(a, applied, key, .message, digest, content_id, null, answer);
     } else {
-        try queueCommand(a, key, .message, &target.ref, digest, content_id, null, answer);
+        try queueCommand(a, key, .message, &target.ref, digest, content_id, null, answer, .{});
     }
 }
 
@@ -616,7 +638,7 @@ pub const SubmitMessage = struct {
         const message = t.reads();
         t.answer = .{ .accepted = false, .missing = if (t.rejection == .missing_settings) t.missing.? else null };
         try t.answer.code.set(@tagName(t.rejection));
-        try queueCommand(r, command.key.slice(), .message, command.session.slice(), &message.digest, content_id, if (t.refusal_diagnostic == 0) null else t.refusal_diagnostic, &t.answer);
+        try queueCommand(r, command.key.slice(), .message, command.session.slice(), &message.digest, content_id, if (t.refusal_diagnostic == 0) null else t.refusal_diagnostic, &t.answer, .{});
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1401,7 +1423,7 @@ pub const Configure = struct {
         const status = result.reload_status orelse return error.CorruptStore;
         t.state.answer = .{ .accepted = true, .revision = reads.next.revision };
         try t.state.answer.code.set(if (status == .unchanged) "skills_unchanged" else "skills_reloaded");
-        try queueCommand(r, command.key.slice(), .configure, command.session.slice(), &t.state.digest, outcome_id, null, &t.state.answer);
+        try queueCommand(r, command.key.slice(), .configure, command.session.slice(), &t.state.digest, outcome_id, null, &t.state.answer, .{});
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1423,7 +1445,7 @@ pub const Configure = struct {
         const reads = t.reads;
         t.state.answer = .{ .accepted = false, .missing = if (t.rejection.? == .missing_settings) reads.missing.? else null };
         try t.state.answer.code.set(@tagName(t.rejection.?));
-        try queueCommand(r, command.key.slice(), .configure, command.session.slice(), &t.state.digest, outcome_id, null, &t.state.answer);
+        try queueCommand(r, command.key.slice(), .configure, command.session.slice(), &t.state.digest, outcome_id, null, &t.state.answer, .{});
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1536,12 +1558,6 @@ const cancellable_actions = rsql.Read(.{
     .cardinality = .each,
 });
 
-const insert_stop = rsql.Write(.{
-    .sql = "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,position,stopped_at,parent_caused,action_cutoff) VALUES(?1,@session(?2),?3,?4,?5,@now,?6,?7)",
-    .Args = struct { key: []const u8, session: rsql.SessionHead, selected_turn_id: ?u64, admission_cutoff: u64, position: u64, parent_caused: bool, action_cutoff: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
 const settle_owed_stop = rsql.Write(.{
     .sql = "UPDATE session_stop_owed SET settled=1 WHERE child_ref=?1 AND settled=0",
     .Args = struct { session: []const u8 },
@@ -1607,8 +1623,8 @@ const CancelChunk = struct {
 
 const stop_selection = rsql.Read(.{
     .sql = "SELECT stop.selected_turn_id,stop.admission_cutoff,stop.action_cutoff," ++
-        rules.render(action_domain.stopCompleted("stop", "t", rules.of("NULL", .{}))) ++ " AS completed FROM session_stop stop " ++
-        "LEFT JOIN turn t ON t.turn_id=stop.selected_turn_id WHERE stop.command_key=?1",
+        rules.render(action_domain.stopCompleted("stop", "t", rules.of("NULL", .{}))) ++ " AS completed FROM command stop " ++
+        "LEFT JOIN turn t ON t.turn_id=stop.selected_turn_id WHERE stop.command_key=?1 AND stop.session_ref IS NOT NULL",
     .Args = struct { key: []const u8 },
     .Row = struct { selected_turn_id: ?rsql.Positive, admission_cutoff: u64, action_cutoff: u64, completed: bool },
     .cardinality = .one,
@@ -1723,7 +1739,7 @@ pub const StopSession = struct {
         if (rejection) |code| {
             t.answer = .{ .accepted = false };
             try t.answer.code.set(@tagName(code));
-            try queueCommand(r, key, kind, session, &t.input.digest, null, null, &t.answer);
+            try queueCommand(r, key, kind, session, &t.input.digest, null, null, &t.answer, .{});
             if (r.faults().before_commit) return error.InjectedCommitFailure;
             t.reply = .{ .rejected = .{ .replayed = false, .code = code } };
             return .commit;
@@ -1733,13 +1749,11 @@ pub const StopSession = struct {
         const head = &found.session;
         const positions = try r.positions(head.*);
         t.answer = .{ .accepted = true };
-        const seq = try queueCommandWithSeq(r, key, kind, session, &t.input.digest, null, null, &t.answer);
         const selection = SessionStopSelection{ .selected_turn_id = if (t.turn) |open| open.turn_id.get() else null, .admission_cutoff = found.admission_cutoff };
         const stop_position = try positions.take(1);
-        r.write(insert_stop, .{ .key = key, .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = found.owed_cause != null, .action_cutoff = found.action_cutoff });
+        const seq = try queueStop(r, key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = found.owed_cause != null, .action_cutoff = found.action_cutoff });
         if (t.input.archive) {
             r.write(clear_pin, .{ .session = head.* });
-            r.write(insert_archive_command, .{ .key = key, .archived = true });
             archive_membership.archive(r, head.*, seq);
             if (t.archive_endings.count != 0) r.writeCount(suppress_archive_endings, .{ .parent = &head.ref }, t.archive_endings.count);
         }
@@ -1831,16 +1845,10 @@ const suppress_archive_endings = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.StopSelectionChanged } },
 });
 
-const insert_archive_command = rsql.Write(.{
-    .sql = "INSERT INTO session_archive_command(command_key,archived) VALUES(?1,?2)",
-    .Args = struct { key: []const u8, archived: bool },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
 const archive_request = rsql.Read(.{
-    .sql = "SELECT archived FROM session_archive_command WHERE command_key=?1",
+    .sql = "SELECT archived FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { archived: bool },
+    .Row = struct { archived: ?bool },
     .cardinality = .one,
 });
 
@@ -1921,9 +1929,8 @@ pub const ArchiveSession = struct {
             t.rejection = if (!session_id.valid(session)) .invalid_session_reference else if (t.target == null) .unknown_session else if (t.target.?.archive_state == .archiving) .archive_pending else null;
             t.answer = .{ .accepted = t.rejection == null };
             if (t.rejection) |code| try t.answer.code.set(@tagName(code));
-            try queueCommand(r, key, .session_archive, session, &t.digest, null, null, &t.answer);
+            try queueCommand(r, key, .session_archive, session, &t.digest, null, null, &t.answer, .{ .archived = if (t.rejection == null) false else null });
             if (t.rejection == null) {
-                r.write(insert_archive_command, .{ .key = key, .archived = false });
                 const head = t.target.?.session;
                 archive_membership.restore(r, head);
                 _ = try (try r.positions(head)).take(1);
@@ -1939,16 +1946,10 @@ pub const ArchiveSession = struct {
 };
 
 const pin_record = rsql.Read(.{
-    .sql = "SELECT core_command.command_seq FROM session_pin LEFT JOIN core_command ON core_command.command_key=session_pin.command_key WHERE session_pin.session_ref=?1",
+    .sql = "SELECT command.command_seq FROM session_pin LEFT JOIN command ON command.command_key=session_pin.command_key WHERE session_pin.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { command_seq: ?rsql.Positive },
     .cardinality = .optional,
-});
-
-const insert_pin_command = rsql.Write(.{
-    .sql = "INSERT INTO session_pin_command(command_key,pinned) VALUES(?1,?2)",
-    .Args = struct { key: []const u8, pinned: bool },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 const insert_pin = rsql.Write(.{
@@ -1970,9 +1971,9 @@ const clear_pin = rsql.Write(.{
 });
 
 const pin_request = rsql.Read(.{
-    .sql = "SELECT pinned FROM session_pin_command WHERE command_key=?1",
+    .sql = "SELECT pinned FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { pinned: bool },
+    .Row = struct { pinned: ?bool },
     .cardinality = .one,
 });
 
@@ -2078,7 +2079,6 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
             const session = t.target.?.session;
             switch (kind) {
                 .session_pin => {
-                    r.write(insert_pin_command, .{ .key = key, .pinned = request.pinned });
                     switch (change) {
                         .keep => {},
                         .pin => if (t.pin != null) r.write(update_pin, .{ .session = session, .key = key }) else r.write(insert_pin, .{ .session = session, .key = key }),
@@ -2115,7 +2115,8 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
             const decision = t.decide(request);
             t.answer = .{ .accepted = decision == .accept };
             if (decision == .reject) try t.answer.code.set(@tagName(decision.reject));
-            try queueCommand(r, key, kind, session, &t.digest, null, null, &t.answer);
+            const detail: Detail = if (kind == .session_pin and decision == .accept) .{ .pinned = request.pinned } else .{};
+            try queueCommand(r, key, kind, session, &t.digest, null, null, &t.answer, detail);
             t.reply = switch (decision) {
                 .accept => |change| reply: {
                     try t.applyChange(r, request, change);
@@ -2179,10 +2180,10 @@ pub fn pendingAdmissionAfterStop(comptime session: rules.Expr) rules.Expr {
 }
 
 test "stop cutoff and pending-after-stop rules render the text the stop statements were built from" {
-    try std.testing.expectEqualStrings("SELECT admission_cutoff FROM session_stop WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1", session_stop_cutoff_sql);
-    try std.testing.expectEqualStrings("(SELECT admission_cutoff FROM session_stop WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1)", comptime rules.render(newestStopCutoff(rules.of("work_session.session_ref", .{}))));
-    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))));
-    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM session_admission WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("work_session.session_ref", .{}))));
+    try std.testing.expectEqualStrings("SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1", session_stop_cutoff_sql);
+    try std.testing.expectEqualStrings("(SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1)", comptime rules.render(newestStopCutoff(rules.of("work_session.session_ref", .{}))));
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))));
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM session_admission WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("work_session.session_ref", .{}))));
 }
 
 const applicable_pending = rsql.Read(.{
@@ -2193,16 +2194,10 @@ const applicable_pending = rsql.Read(.{
 });
 
 const interruption_target = rsql.Read(.{
-    .sql = "SELECT session_ref,turn_id,operation_id FROM model_interruption_command WHERE command_key=?1",
+    .sql = "SELECT target,turn_id,operation_id FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { session_ref: Bounded(session_id.max_reference_bytes), turn_id: Bounded(20), operation_id: Bounded(20) },
+    .Row = struct { target: Bounded(session_id.max_reference_bytes), turn_id: ?i64, operation_id: ?i64 },
     .cardinality = .one,
-});
-
-const save_interruption = rsql.Write(.{
-    .sql = "INSERT INTO model_interruption_command(command_key,session_ref,turn_id,operation_id) VALUES(?1,?2,?3,?4)",
-    .Args = struct { key: []const u8, session: []const u8, turn_id: []const u8, operation_id: []const u8 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 const interrupt_operation = model_attempt.Write(.{
@@ -2215,9 +2210,9 @@ const interrupt_operation = model_attempt.Write(.{
 
 fn modelInterruptionTarget(row: *const interruption_target.Row) error{CorruptStore}!ModelInterruptionTarget {
     var target: ModelInterruptionTarget = .{ .session = .{}, .turn_id = 0, .operation_id = 0 };
-    target.session.set(row.session_ref.slice()) catch unreachable;
-    target.turn_id = std.fmt.parseInt(u64, row.turn_id.slice(), 10) catch return error.CorruptStore;
-    target.operation_id = std.fmt.parseInt(u64, row.operation_id.slice(), 10) catch return error.CorruptStore;
+    target.session.set(row.target.slice()) catch unreachable;
+    target.turn_id = try requestId(row.turn_id);
+    target.operation_id = try requestId(row.operation_id);
     return target;
 }
 
@@ -2255,8 +2250,6 @@ pub const InterruptModel = struct {
     pending: applicable_pending.Result = .{ .pending = false },
     saved_target: interruption_target.Result = undefined,
     answer: StoredAnswer = undefined,
-    turn_text: [20]u8 = undefined,
-    operation_text: [20]u8 = undefined,
     reply: ModelInterruptionReply = undefined,
     trace: ?store_core.ControlTrace = null,
 
@@ -2296,13 +2289,7 @@ pub const InterruptModel = struct {
         const rejection = interruptionRejection(command, t.target, t.operation);
         t.answer = .{ .accepted = rejection == null };
         if (rejection) |code| try t.answer.code.set(@tagName(code));
-        try queueCommand(r, command.key.slice(), .model_interruption, session, &t.digest, null, null, &t.answer);
-        r.write(save_interruption, .{
-            .key = command.key.slice(),
-            .session = session,
-            .turn_id = try std.fmt.bufPrint(&t.turn_text, "{d}", .{command.turn_id}),
-            .operation_id = try std.fmt.bufPrint(&t.operation_text, "{d}", .{command.operation_id}),
-        });
+        try queueCommand(r, command.key.slice(), .model_interruption, session, &t.digest, null, null, &t.answer, .{ .turn_id = command.turn_id, .operation_id = command.operation_id });
         if (rejection == null) {
             const head = t.target.?.session;
             interrupt_operation.queue(r, .{ .operation_id = command.operation_id, .command_key = command.key.slice(), .session = head });
@@ -2336,12 +2323,6 @@ const external_decision_eligible = rsql.Read(.{
     .Args = struct { action_id: u64 },
     .Row = struct { eligible: bool },
     .cardinality = .optional,
-});
-
-const save_decision = rsql.Write(.{
-    .sql = "INSERT INTO permission_decision_command(command_key,action_id,decision) VALUES(?1,?2,?3)",
-    .Args = struct { key: []const u8, action_id: []const u8, decision: mutation_answer.PermissionDecision },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 const allow_action = rsql.Write(.{
@@ -2402,7 +2383,6 @@ pub const DecidePermission = struct {
     external_eligible: external_decision_eligible.Result = null,
     content: content_domain.Import = denial,
     answer: StoredAnswer = undefined,
-    action_text: [20]u8 = undefined,
     rejection: ?mutation_answer.PermissionDecisionRejection = null,
     trace: ?store_core.ControlTrace = null,
 
@@ -2436,8 +2416,7 @@ pub const DecidePermission = struct {
         t.rejection = decisionRejection(command, t.target, t.action, t.input.denial_reason != null, t.external_eligible);
         t.answer = .{ .accepted = t.rejection == null };
         if (t.rejection) |code| try t.answer.code.set(@tagName(code));
-        try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer);
-        r.write(save_decision, .{ .key = command.key.slice(), .action_id = try std.fmt.bufPrint(&t.action_text, "{d}", .{command.action_id}), .decision = command.decision });
+        try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer, .{ .action_id = command.action_id, .decision = command.decision });
         if (t.rejection == null) {
             const found = &t.action.?;
             const head = found.session;
@@ -2489,7 +2468,7 @@ fn Replay(comptime Rejection: type) type {
 }
 
 pub const saved_command = rsql.Read(.{
-    .sql = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,missing_settings FROM core_command WHERE command_key=?1",
+    .sql = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,missing_settings FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct {
         kind: u8,
@@ -2568,41 +2547,57 @@ pub const stop_cutoff = rsql.Read(.{
     .cardinality = .each,
 });
 
+const command_columns = "command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,missing_settings," ++
+    "turn_id,operation_id,action_id,decision,archived,pinned,selection,selection_position,resolution_position";
+
+const CommandArgs = struct {
+    key: []const u8,
+    kind: u8,
+    target: []const u8,
+    digest: [32]u8,
+    primary_content_id: ?u64,
+    secondary_content_id: ?u64,
+    accepted: bool,
+    code: []const u8,
+    revision: u64,
+    created: bool,
+    command_seq: u64,
+    missing_settings: ?u8,
+    turn_id: ?i64,
+    operation_id: ?i64,
+    action_id: ?i64,
+    decision: ?mutation_answer.PermissionDecision,
+    archived: ?bool,
+    pinned: ?bool,
+    selection: ?@FieldType(Detail, "selection"),
+    selection_position: ?u64,
+    resolution_position: ?u64,
+};
+
 const insert_command = rsql.Write(.{
-    .sql = "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,missing_settings) " ++
-        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-    .Args = struct {
-        key: []const u8,
-        kind: u8,
-        target: []const u8,
-        digest: [32]u8,
-        primary_content_id: ?u64,
-        secondary_content_id: ?u64,
-        accepted: bool,
-        code: []const u8,
-        revision: u64,
-        created: bool,
-        command_seq: u64,
-        missing_settings: ?u8,
-    },
+    .sql = "INSERT INTO command(" ++ command_columns ++ ") VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+    .Args = CommandArgs,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub noinline fn queueCommand(
-    a: anytype,
-    key: []const u8,
-    kind: cli_value.CommandKind,
-    target: []const u8,
-    digest: *const [32]u8,
-    primary_content_id: ?u64,
-    secondary_content_id: ?u64,
-    answer: *const StoredAnswer,
-) !void {
-    _ = try queueCommandWithSeq(a, key, kind, target, digest, primary_content_id, secondary_content_id, answer);
-}
+/// A Session stop's selection, written on the command row that stops the Session.
+pub const Stop = struct { session: rsql.SessionHead, selected_turn_id: ?u64, admission_cutoff: u64, position: u64, parent_caused: bool, action_cutoff: u64 };
 
-pub noinline fn queueCommandWithSeq(
-    a: anytype,
+const StopArgs = blk: {
+    const command_fields = @typeInfo(CommandArgs).@"struct";
+    const names = command_fields.field_names.* ++ [_][]const u8{ "session", "selected_turn_id", "admission_cutoff", "position", "parent_caused", "action_cutoff" };
+    const types = command_fields.field_types.* ++ [_]type{ rsql.SessionHead, ?u64, u64, u64, bool, u64 };
+    break :blk @Struct(.auto, null, &names, &types, &@splat(.{}));
+};
+
+const insert_stop = rsql.Write(.{
+    .sql = "INSERT INTO command(" ++ command_columns ++ ",session_ref,selected_turn_id,admission_cutoff,stop_position,stopped_at,parent_caused,action_cutoff) " ++
+        "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,@session(?22),?23,?24,?25,@now,?26,?27)",
+    .Args = StopArgs,
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+fn commandArgs(
     key: []const u8,
     kind: cli_value.CommandKind,
     target: []const u8,
@@ -2610,9 +2605,10 @@ pub noinline fn queueCommandWithSeq(
     primary_content_id: ?u64,
     secondary_content_id: ?u64,
     answer: *const StoredAnswer,
-) !u64 {
-    const seq = try a.identity(.command_seq);
-    a.write(insert_command, .{
+    detail: Detail,
+    seq: u64,
+) CommandArgs {
+    return .{
         .key = key,
         .kind = command_replay.codeOf(kind),
         .target = target,
@@ -2625,7 +2621,45 @@ pub noinline fn queueCommandWithSeq(
         .created = answer.created,
         .command_seq = seq,
         .missing_settings = if (answer.missing) |missing| missing.stored() else null,
-    });
+        .turn_id = storedId(detail.turn_id),
+        .operation_id = storedId(detail.operation_id),
+        .action_id = storedId(detail.action_id),
+        .decision = detail.decision,
+        .archived = detail.archived,
+        .pinned = detail.pinned,
+        .selection = detail.selection,
+        .selection_position = detail.selection_position,
+        .resolution_position = detail.resolution_position,
+    };
+}
+
+pub noinline fn queueCommand(
+    a: anytype,
+    key: []const u8,
+    kind: cli_value.CommandKind,
+    target: []const u8,
+    digest: *const [32]u8,
+    primary_content_id: ?u64,
+    secondary_content_id: ?u64,
+    answer: *const StoredAnswer,
+    detail: Detail,
+) !void {
+    a.write(insert_command, commandArgs(key, kind, target, digest, primary_content_id, secondary_content_id, answer, detail, try a.identity(.command_seq)));
+}
+
+/// Saves an accepted Session stop, or an archive that stops its Session, with its selection; returns its sequence.
+noinline fn queueStop(a: anytype, key: []const u8, kind: cli_value.CommandKind, target: []const u8, digest: *const [32]u8, answer: *const StoredAnswer, detail: Detail, stop: Stop) !u64 {
+    const seq = try a.identity(.command_seq);
+    const row = commandArgs(key, kind, target, digest, null, null, answer, detail, seq);
+    var args: StopArgs = undefined;
+    inline for (@typeInfo(CommandArgs).@"struct".field_names) |name| @field(args, name) = @field(row, name);
+    args.session = stop.session;
+    args.selected_turn_id = stop.selected_turn_id;
+    args.admission_cutoff = stop.admission_cutoff;
+    args.position = stop.position;
+    args.parent_caused = stop.parent_caused;
+    args.action_cutoff = stop.action_cutoff;
+    a.write(insert_stop, args);
     return seq;
 }
 
@@ -2638,9 +2672,8 @@ const recovery_range_sql =
 const message_observation = rsql.Read(.{
     .sql = "SELECT m.session_ref,m.content_id,m.admission_id,demand.command_key,demand.turn_id,t.operation_id,o.attempt_ordinal," ++
         "t.outcome_code,t.outcome_content_id,CASE WHEN demand.turn_id IS NULL THEN (" ++
-        "SELECT stopped.command_key FROM session_stop stopped JOIN core_command stop_command " ++
-        "ON stop_command.command_key=stopped.command_key WHERE stopped.session_ref=m.session_ref " ++
-        "AND m.admission_id<=stopped.admission_cutoff ORDER BY stop_command.command_seq LIMIT 1) END AS excluding_stop," ++
+        "SELECT stopped.command_key FROM command stopped WHERE stopped.session_ref=m.session_ref " ++
+        "AND m.admission_id<=stopped.admission_cutoff ORDER BY stopped.command_seq LIMIT 1) END AS excluding_stop," ++
         content_domain.Field.columns("input", "m.content_id") ++ ",answer.byte_length AS answer_length,answer.digest AS answer_digest," ++
         "s.created_at,demand.admitted_at,EXISTS(SELECT 1 FROM action_operation a @index(action_operation_indeterminate) WHERE " ++ recovery_range_sql ++ ") AS has_recovery " ++
         "FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id " ++ content_domain.Field.join("input", "m.content_id") ++ "JOIN session s ON s.session_ref=m.session_ref " ++
@@ -2675,9 +2708,9 @@ const message_observation = rsql.Read(.{
 });
 
 const permission_target = rsql.Read(.{
-    .sql = "SELECT action_id,decision FROM permission_decision_command WHERE command_key=?1",
+    .sql = "SELECT action_id,decision FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { action_id: Bounded(20), decision: mutation_answer.PermissionDecision },
+    .Row = struct { action_id: ?i64, decision: ?mutation_answer.PermissionDecision },
     .cardinality = .one,
 });
 
@@ -2744,13 +2777,14 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
             a.read(archive_request, .{ .key = key }, &request);
             try a.run();
             var completion: mutation_answer.SessionStopCompletion = .completed;
-            if (request.archived) {
+            const archived = request.archived orelse return error.CorruptStore;
+            if (archived) {
                 var selection: stop_selection.Row = undefined;
                 a.read(stop_selection, .{ .key = key }, &selection);
                 try a.run();
                 completion = stopObservation(&selection).completion;
             }
-            observation.kind.session_archive = .{ .archived = request.archived, .completion = completion };
+            observation.kind.session_archive = .{ .archived = archived, .completion = completion };
         },
         .session_retry => {
             observation.kind = .{ .session_retry = if (command.accepted) try readRetryReceipt(a, key) else null };
@@ -2761,7 +2795,7 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
             var request: pin_request.Row = undefined;
             a.read(pin_request, .{ .key = key }, &request);
             try a.run();
-            observation.kind.session_pin = .{ .pinned = request.pinned };
+            observation.kind.session_pin = .{ .pinned = request.pinned orelse return error.CorruptStore };
         },
         .model_interruption => {
             var row: interruption_target.Row = undefined;
@@ -2780,8 +2814,8 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
             a.read(permission_target, .{ .key = key }, &row);
             try a.run();
             observation.kind = .{ .permission_decision = .{
-                .action_id = std.fmt.parseInt(u64, row.action_id.slice(), 10) catch return error.CorruptStore,
-                .decision = row.decision,
+                .action_id = try requestId(row.action_id),
+                .decision = row.decision orelse return error.CorruptStore,
             } };
         },
     }
@@ -2857,13 +2891,13 @@ fn readRecovery(a: anytype, key: []const u8, out: *reads_domain.Recovery) !void 
 const message_result = rsql.Read(.{
     .compound = true,
     .sql = "SELECT t.outcome_code,t.outcome_content_id,EXISTS(" ++
-        "SELECT 1 FROM session_stop stopped WHERE stopped.session_ref=m.session_ref " ++
+        "SELECT 1 FROM command stopped WHERE stopped.session_ref=m.session_ref " ++
         "AND m.admission_id<=stopped.admission_cutoff) AS stopped,answer.byte_length AS answer_length,answer.digest AS answer_digest,answer.private AS outcome_private,0 AS direct " ++
-        "FROM core_command command JOIN session_admission demand ON demand.command_key=command.command_key JOIN message_admission m ON m.admission_id=demand.admission_id " ++
+        "FROM command command JOIN session_admission demand ON demand.command_key=command.command_key JOIN message_admission m ON m.admission_id=demand.admission_id " ++
         "LEFT JOIN turn t ON t.turn_id=demand.turn_id " ++ content_domain.Field.join("answer", "t.outcome_content_id") ++
         "WHERE command.command_key=?1 AND command.kind=2 AND command.accepted=1 UNION ALL " ++
         "SELECT NULL,CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END,0,outcome.byte_length,outcome.digest,outcome.private,1 " ++
-        "FROM core_command command " ++ content_domain.Field.join("outcome", "CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END") ++
+        "FROM command command " ++ content_domain.Field.join("outcome", "CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END") ++
         "WHERE command.command_key=?1 AND (CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END) IS NOT NULL AND " ++
         "(command.accepted=0 OR (command.kind=1 AND command.code IN ('skills_reloaded','skills_unchanged')))",
     .Args = struct { key: []const u8 },

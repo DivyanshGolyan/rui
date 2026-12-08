@@ -28,16 +28,16 @@ INSERT INTO session(session_ref,workspace,provider,prefix_seal,model,instruction
 ('d8mv7p','/home/user/rui-pr6d','codex',NULL,'model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,6,1,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'d8mv7p'),
 ('brhkcj','/home/user/rui-pr6d','codex',NULL,'model-a',1,2,0,NULL,1,NULL,NULL,NULL,NULL,1793781720,6,2,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'brhkcj'),
 ('rhvzwc','/home/user/rui-pr6d','codex',NULL,'model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,2,3,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'rhvzwc');
-INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) VALUES
-('fixture-answer-config',1,'d8mv7p',X'da30d53055d72b570beed083a96a9fbff59605a11f6606d8c06009c43a705489',NULL,NULL,1,'',1,1,1),
-('fixture-answer-key',2,'d8mv7p',X'f1c556d56340cf43f947a5c7efa143b121b78165d59292dc801d9331b8e7206a',2,NULL,1,'',0,0,2),
-('fixture-ask-config',1,'brhkcj',X'cec44ce76850ac8d1faa17c7e708d732723b13fde5c482502faa9fd93f8581ac',NULL,NULL,1,'',1,1,3),
-('fixture-ask-message',2,'brhkcj',X'95937f206811b07f694d1973bece7e5a13bddb2f45fc92bfa330b713a8043aa3',6,NULL,1,'',0,0,4),
-('fixture-allow',5,'brhkcj',X'7cf72581b6f2592ba788fe2b2306da74e37d8ac8f2b115d67e5143d20eae18e9',NULL,NULL,1,'',0,0,5),
-('fixture-stop-config',1,'rhvzwc',X'da30d53055d72b570beed083a96a9fbff59605a11f6606d8c06009c43a705489',NULL,NULL,1,'',1,1,6),
-('fixture-stop',3,'rhvzwc',X'd3a4ebf602e078b77bf4e4ccc2b6ab98d0c70d556138a870ca01f9a655dca65f',NULL,NULL,1,'',0,0,7),
-('fixture-interrupt',4,'d8mv7p',X'f36b025999732c650e4e9c3ff7505e214dfcfd0c0e8cf3ef162d75d9f32d6129',NULL,NULL,0,'operation_resolved',0,0,8),
-('fixture-rejected',2,'k7m2qx',X'cc0e17dc4472ec1578e9a655c97150feecee8729a14928bc7382c9a61005e1b9',NULL,NULL,0,'unknown_session',0,0,9);
+INSERT INTO command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,turn_id,operation_id,action_id,decision,session_ref,selected_turn_id,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) VALUES
+('fixture-answer-config',1,'d8mv7p',X'da30d53055d72b570beed083a96a9fbff59605a11f6606d8c06009c43a705489',NULL,NULL,1,'',1,1,1,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+('fixture-answer-key',2,'d8mv7p',X'f1c556d56340cf43f947a5c7efa143b121b78165d59292dc801d9331b8e7206a',2,NULL,1,'',0,0,2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+('fixture-ask-config',1,'brhkcj',X'cec44ce76850ac8d1faa17c7e708d732723b13fde5c482502faa9fd93f8581ac',NULL,NULL,1,'',1,1,3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+('fixture-ask-message',2,'brhkcj',X'95937f206811b07f694d1973bece7e5a13bddb2f45fc92bfa330b713a8043aa3',6,NULL,1,'',0,0,4,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+('fixture-allow',5,'brhkcj',X'7cf72581b6f2592ba788fe2b2306da74e37d8ac8f2b115d67e5143d20eae18e9',NULL,NULL,1,'',0,0,5,NULL,NULL,1,'allow_once',NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+('fixture-stop-config',1,'rhvzwc',X'da30d53055d72b570beed083a96a9fbff59605a11f6606d8c06009c43a705489',NULL,NULL,1,'',1,1,6,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+('fixture-stop',3,'rhvzwc',X'd3a4ebf602e078b77bf4e4ccc2b6ab98d0c70d556138a870ca01f9a655dca65f',NULL,NULL,1,'',0,0,7,NULL,NULL,NULL,NULL,'rhvzwc',NULL,1,0,0,1793781720,0),
+('fixture-interrupt',4,'d8mv7p',X'f36b025999732c650e4e9c3ff7505e214dfcfd0c0e8cf3ef162d75d9f32d6129',NULL,NULL,0,'operation_resolved',0,0,8,1,1,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+('fixture-rejected',2,'k7m2qx',X'cc0e17dc4472ec1578e9a655c97150feecee8729a14928bc7382c9a61005e1b9',NULL,NULL,0,'unknown_session',0,0,9,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
 INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label) VALUES
 ('brhkcj',1,'fixture-ask-config','/home/user/rui-pr6d','codex','openai-responses/1','model-a',1,1,2,0,NULL,NULL,NULL,NULL,NULL),
 ('d8mv7p',1,'fixture-answer-config','/home/user/rui-pr6d','codex','openai-responses/1','model-a',1,1,4,1,NULL,NULL,NULL,NULL,NULL),
@@ -51,10 +51,6 @@ INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,ad
 INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,continuation_operation_id) VALUES
 (1,'d8mv7p',1,1,1,'completed',5,5,1793781720,NULL),
 (2,'brhkcj',2,2,2,NULL,NULL,NULL,NULL,NULL);
-INSERT INTO session_stop(command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at) VALUES
-('fixture-stop','rhvzwc',NULL,1,0,1793781720);
-INSERT INTO model_interruption_command(command_key,session_ref,turn_id,operation_id) VALUES
-('fixture-interrupt','d8mv7p','1','1');
 INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,output_item_count,attempt_ordinal,auth_refresh_claimed,retry_due_at_ms,last_failure_code,resolution_code,resolution_content_id,response_id,model_evidence,request_id,usage_uncached_tokens,usage_cache_read_tokens,usage_cache_write_tokens,usage_output_tokens,interrupted_by_command_key,attempt_at,retry_scheduled_at,resolved_at,tool_set_id,context_window) VALUES
 (1,1,'d8mv7p',1,1,3,0,115200,0,NULL,1,1,0,NULL,NULL,'answer',5,NULL,X'01000000000000',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1793781720,4,128000),
 (2,2,'brhkcj',1,2,3,0,115200,0,NULL,2,1,0,NULL,NULL,'tool_proposals',NULL,NULL,X'01000000000000',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1793781720,2,128000);
@@ -74,7 +70,5 @@ INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,n
 INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,attempt_ordinal,bash_timeout_override_ms,attempt_timeout_ms,sender_handle,resolution_code,resolution_content_id,acceptance_position,attempt_at,decided_at,resolved_at,approval_position) VALUES
 (1,2,0,'brhkcj',1,1,1,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1793781720,NULL,4),
 (2,2,1,'brhkcj',1,1,0,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,5);
-INSERT INTO permission_decision_command(command_key,action_id,decision) VALUES
-('fixture-allow','1','allow_once');
 
 UPDATE session SET obligation_since=1793781720 WHERE session_ref='brhkcj';

@@ -98,7 +98,7 @@ test "find_tools loads saved name and description matches once in one revision a
             try std.testing.expect(std.mem.indexOf(u8, names, "bash") != null and std.mem.indexOf(u8, names, "read_transcript") != null);
             try settleSearch(&storage, alloc, &input, .{});
             try std.testing.expectEqual(revisions + 1, try count(&storage, session.slice(), "session_revision"));
-            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key=?1", .{try std.fmt.allocPrint(alloc, "rui.core/find_tools/{d}", .{input.binding.action_id})}));
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{try std.fmt.allocPrint(alloc, "rui.core/find_tools/{d}", .{input.binding.action_id})}));
             const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             var view: store.testing.TestingPage = undefined;
             view.open(&storage, next);
@@ -140,7 +140,7 @@ test "find_tools no match and bad words resolve without revisions then equality 
                 try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ input.binding.action_id, code }));
                 if (index != 0) try std.testing.expect(std.mem.indexOf(u8, try result(&storage, session, alloc), "words") != null);
                 const key = try std.fmt.allocPrint(alloc, "rui.core/find_tools/{d}", .{input.binding.action_id});
-                try std.testing.expectEqual(@as(u64, @intFromBool(index != 0)), try testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key=?1 AND accepted=0 AND code='invalid_arguments'", .{key}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(index != 0)), try testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1 AND accepted=0 AND code='invalid_arguments'", .{key}));
             }
             const huge = try alloc.alloc(u8, 64 * 1024);
             @memset(huge, 'x');

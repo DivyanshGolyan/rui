@@ -1,6 +1,7 @@
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const connection_names = @import("connection_names.zig");
+const keymap = @import("keymap.zig");
 const provider_route = @import("provider_route.zig");
 const setting_words = @import("setting_words.zig");
 const connection = @import("connection.zig");
@@ -138,17 +139,17 @@ pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = 
 
 /// The Connections reference adds its one key to the Settings box's bottom edge.
 fn startupModelOpen(self: *const Self) bool {
-    return self.model_choice.active and self.model_choice.accept_typed;
+    return self.model_choice.takesTyped();
 }
 
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     if (self.connection_editor != null) return .{ .title = "Connections", .leave = "esc" };
-    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
+    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = comptime std.fmt.comptimePrint("{u} check · {u}/{u} move · {u} restart · esc", .{ keymap.letter(.check), keymap.letter(.up), keymap.letter(.down), keymap.letter(.restart) }) } else edges;
 }
 
 pub fn hasChoice(self: *const Self) bool {
-    return self.panel.choosing() or self.model_choice.active;
+    return self.panel.choosing() or self.model_choice.isActive();
 }
 
 pub fn cancelChoice(self: *Self) void {
@@ -168,7 +169,7 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
         if (self.reference_open and (name == .page_up or name == .page_down)) return true;
         if (@import("app_input.zig").keys.get(name) != null) return true;
     }
-    return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.connectionKey(key) != null;
+    return (self.model_choice.isActive() and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.connectionKey(key) != null;
 }
 
 const ConnectionKey = enum { check, up, down, restart, add, edit, remove };
@@ -187,9 +188,9 @@ const EditorAction = enum {
 
     fn label(self: EditorAction) []const u8 {
         return switch (self) {
-            .add => "a Add connection",
-            .edit => "e Edit",
-            .remove => "x Remove",
+            .add => comptime std.fmt.comptimePrint("{u} Add connection", .{keymap.letter(.add)}),
+            .edit => comptime std.fmt.comptimePrint("{u} Edit", .{keymap.letter(.edit)}),
+            .remove => comptime std.fmt.comptimePrint("{u} Remove", .{keymap.letter(.remove)}),
         };
     }
 };
@@ -197,25 +198,46 @@ const EditorAction = enum {
 /// The keys the open Connections reference acts on; the router must hand them to the page.
 fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
     if (!self.reference_open or self.reference != .connections) return null;
-    if (key.matches('c', .{})) return .check;
-    if (key.matches('u', .{})) return .up;
-    if (key.matches('d', .{})) return .down;
-    if (key.matches('r', .{})) return .restart;
+    if (key.matches(keymap.letter(.check), .{})) return .check;
+    if (key.matches(keymap.letter(.up), .{})) return .up;
+    if (key.matches(keymap.letter(.down), .{})) return .down;
+    if (key.matches(keymap.letter(.restart), .{})) return .restart;
     for (self.connection_toolbar.targets) |target| {
         if (target.index >= self.drawn_connection_actions.len) continue;
         const action = self.drawn_connection_actions[target.index];
         const shortcut: u21 = switch (action) {
-            .add => 'a',
-            .edit => 'e',
-            .remove => 'x',
+            .add => keymap.letter(.add),
+            .edit => keymap.letter(.edit),
+            .remove => keymap.letter(.remove),
         };
         if (key.matches(shortcut, .{})) return action.key();
     }
     return null;
 }
 
+test "every Connections screen key is read by the Connections screen, and its toolbar label shows the same letter" {
+    const page: Self = .{ .reference_open = true, .reference = .connections };
+    for (keymap.screen_rows) |row| {
+        if (row.screen != .connections) continue;
+        switch (row.action) {
+            .check, .up, .down, .restart => try std.testing.expect(page.connectionKey(.{ .codepoint = row.letter }) != null),
+            .add, .edit, .remove => {
+                const action: EditorAction = switch (row.action) {
+                    .add => .add,
+                    .edit => .edit,
+                    else => .remove,
+                };
+                var buf: [4]u8 = undefined;
+                const letter = buf[0..try std.unicode.utf8Encode(row.letter, &buf)];
+                try std.testing.expect(std.mem.startsWith(u8, action.label(), letter));
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
 pub fn takesPaste(self: *const Self) bool {
-    return self.model_choice.active or self.connection_editor != null;
+    return self.model_choice.isActive() or self.connection_editor != null;
 }
 
 pub fn upgradeTakesEscape(self: *const Self) bool {
@@ -299,7 +321,7 @@ fn tail(self: *Self, row: Row) ?[]const u8 {
 
 fn bind(self: *Self) void {
     _ = self.model_choice.validate();
-    const custom_choice = if (self.model_choice.active) self.model_choice.field(@backingInt(Row.model)) else null;
+    const custom_choice = if (self.model_choice.isActive()) self.model_choice.field(@backingInt(Row.model)) else null;
     const startup_choice = self.startupModelOpen();
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
@@ -331,9 +353,11 @@ fn bind(self: *Self) void {
         .quiet = look.quiet,
     });
     self.panel.present(.{
-        .title = if (startup_choice) self.model_choice.providerName() else "Rui",
+        .title = if (startup_choice) self.model_choice.pickProvider().slice() else "Rui",
         .top_rule = false,
         .natural_height = true,
+        .natural_width = true,
+        .bottom_gap = false,
         .unicode = caps.unicode,
         .fields = &self.fields,
         .custom_choice = custom_choice,
@@ -403,7 +427,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
                 self.model_choice.openSource(.{ .context = backend.context, .read = models }, saved_provider, self.model())
             else
                 self.model_choice.open(null, saved_provider, self.model());
-            if (!self.model_choice.active) self.failures.set(.model, " · models unavailable");
+            if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
         .effort => {
             self.effort_choices[0] = setting_words.effort_default;
@@ -441,12 +465,12 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
 
 fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.model_choice.accept_typed) {
+    if (self.model_choice.pickedForStartup()) {
         const backend = self.backend.?;
-        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.provider, id);
+        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.pickProvider().*, id);
     }
     try self.save(ctx, .model, .{
-        .provider = .{ .set = self.model_choice.providerName() },
+        .provider = .{ .set = self.model_choice.pickProvider().slice() },
         .model = .{ .set = id },
     });
 }
@@ -767,7 +791,7 @@ fn clickEditorAction(raw: *anyopaque, _: *vxfw.EventContext, at: usize) !void {
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.model_choice.active and !self.model_choice.validate()) {
+    if (self.model_choice.isActive() and !self.model_choice.validate()) {
         ctx.consumeAndRedraw();
         return;
     }
@@ -820,7 +844,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return self.reference_list.widget().handleEvent(ctx, input);
     }
     self.bind();
-    if (!self.model_choice.active and input == .key_press) {
+    if (!self.model_choice.isActive() and input == .key_press) {
         if (@import("keypress.zig").named(input.key_press)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
             return self.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
         };
@@ -899,6 +923,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         .title = notice orelse "",
         .show_title = notice != null,
         .top_rule = false,
+        .natural_width = true,
         .actions = actions,
         .on_activate = clickEditorAction,
         .userdata = self,
@@ -909,7 +934,8 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = toolbar };
     children[1] = .{ .origin = .{ .row = toolbar_height, .col = 0 }, .surface = content };
-    return .{ .widget = self.widget(), .size = size, .buffer = &.{}, .children = children };
+    // The page ends where the list ends, so the dialog's box is no larger than what it shows.
+    return .{ .widget = self.widget(), .size = .{ .width = @max(toolbar.size.width, content.size.width), .height = toolbar_height + content.size.height }, .buffer = &.{}, .children = children };
 }
 
 const Fixture = struct {
@@ -1060,7 +1086,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.hasChoice());
     try press(&page, &ctx, vaxis.Key.down);
-    const chosen_model = page.model_choice.menu.entries[page.model_choice.focus.selected().?].id;
+    const chosen_model = page.model_choice.menu.entries[page.model_choice.state.focus.selected().?].id;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(!page.hasChoice());
     const model_edit = fixture.last_edit.?;
@@ -1455,7 +1481,7 @@ test "App settings Model shares the provider list at full width and preserves ma
     }
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'f', .text = "future" } });
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'z', .text = "zzzz" } });
-    try std.testing.expect(page.model_choice.no_match);
+    try std.testing.expect(page.model_choice.state.no_match);
     try std.testing.expectEqualStrings("future", page.model_choice.editor.text());
     for ([_]u16{ 99, 46 }) |width| {
         const drawn = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} });
@@ -1495,7 +1521,7 @@ test "App settings shared ASCII capability reaches the panel and model choice ta
             } else if (state >= 2) {
                 page.select(.model);
                 try press(&page, &ctx, vaxis.Key.enter);
-                page.model_choice.no_match = state == 3;
+                page.model_choice.state.no_match = state == 3;
             }
             fixture.status = .checking;
             page.failures.set(.notifications, " · couldn't save");
@@ -1727,7 +1753,6 @@ test "Tab wraps only drawn selectable targets and inline choices" {
 }
 
 test "Keys scrolls every shortcut within the retained draft viewport" {
-    const keymap = @import("keymap.zig");
     for ([_]u16{ 46, 140 }) |width| for ([_]u16{ 12, 20 }) |height| for ([_][]const u8{ "", "one\ntwo\nthree\nfour\nfive\nsix" }) |draft| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -1741,21 +1766,24 @@ test "Keys scrolls every shortcut within the retained draft viewport" {
         };
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        var seen: [keymap.list.len]bool = undefined;
+        var seen: [keys_panel.fields.len]bool = undefined;
         @memset(&seen, false);
         while (true) {
             const shown = try input.widget().draw(draw_ctx);
             const surface = shown.children[0].surface.children[0].surface;
             try std.testing.expect(page.reference_list.viewport_height > 0);
-            const columns: usize = if (page.reference_list.total_rows == keymap.list.len) 1 else 2;
+            const columns: usize = if (page.reference_list.total_rows == keys_panel.fields.len) 1 else 2;
             for (0..page.reference_list.viewport_height) |row| {
                 var line: std.Io.Writer.Allocating = .init(arena.allocator());
                 for (0..surface.size.width) |col| try line.writer.writeAll(surface.readCell(@intCast(col), @intCast(row)).char.grapheme);
                 for (0..columns) |column| {
                     const index = (page.reference_list.row_offset + row) * columns + column;
-                    if (index >= keymap.list.len) continue;
-                    try std.testing.expect(std.mem.indexOf(u8, line.written(), keymap.list[index].key) != null);
-                    try std.testing.expect(std.mem.indexOf(u8, line.written(), keymap.list[index].meaning) != null);
+                    if (index >= keys_panel.fields.len) continue;
+                    // At 46 columns a one-column row cuts long meanings, so only the first word must show there.
+                    const meaning = keys_panel.fields[index].value;
+                    const first_word = meaning[0 .. std.mem.indexOfScalar(u8, meaning, ' ') orelse meaning.len];
+                    try std.testing.expect(std.mem.indexOf(u8, line.written(), keys_panel.fields[index].label) != null);
+                    try std.testing.expect(std.mem.indexOf(u8, line.written(), if (width == 140) meaning else first_word) != null);
                     seen[index] = true;
                 }
             }

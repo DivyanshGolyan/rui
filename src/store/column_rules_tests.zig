@@ -340,7 +340,7 @@ const key_long: [129]u8 = @splat('k');
 test "SH-179 a statement binding a value to a column the column refuses fails before anything is sent" {
     const Command = struct { key: []const u8, kind: u64, target: []const u8 };
     const W = rsql.Write(.{
-        .sql = "INSERT INTO core_command(command_key,kind,target) VALUES(?1,?2,?3)",
+        .sql = "INSERT INTO command(command_key,kind,target) VALUES(?1,?2,?3)",
         .Args = Command,
         .expect = .{ .at_most = 1 },
     });
@@ -752,7 +752,6 @@ test "SH-184 a cross-column rule counts the rows the rule value answers false, a
     const database = try plainDatabase(&raw);
     const all = comptime store_check.checks(.sqlite);
     var false_rows: usize = 0;
-    var unknown_rows: usize = 0;
     var true_rows: usize = 0;
     inline for (schema.tables) |table| {
         if (comptime !table.engines.on(.sqlite) or table.checks.len == 0) continue;
@@ -779,11 +778,12 @@ test "SH-184 a cross-column rule counts the rows the rule value answers false, a
                 try clearTable(database, arena, table.name);
                 try insertCells(database, arena, table, &.{variant});
                 try std.testing.expectEqual(@as(u32, @intFromBool(violating)), try countOf(database, all, name));
-                if (violating) false_rows += 1 else if (answer == .null) unknown_rows += 1 else true_rows += 1;
+                if (violating) false_rows += 1 else if (answer != .null) true_rows += 1;
             }
         }
     }
     try std.testing.expect(false_rows > 10);
     try std.testing.expect(true_rows > 100);
-    try std.testing.expect(unknown_rows > 0);
+    // No cross-column rule answers unknown since action_stop.source_action_id became NOT NULL (#2369); a row one
+    // answers unknown for would still count as unbroken above.
 }
