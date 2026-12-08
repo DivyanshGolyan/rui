@@ -272,6 +272,7 @@ const cores = .{
     .{ "oauth/discovery.zig", @import("oauth/discovery.zig") },
     .{ "oauth/grant.zig", @import("oauth/grant.zig") },
     .{ "oauth/registration.zig", @import("oauth/registration.zig") },
+    .{ "obligation_rule.zig", @import("obligation_rule.zig") },
     .{ "outcome_code.zig", @import("outcome_code.zig") },
     .{ "output_item.zig", @import("output_item.zig") },
     .{ "overview_search.zig", @import("overview_search.zig") },
