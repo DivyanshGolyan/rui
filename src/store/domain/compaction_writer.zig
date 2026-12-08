@@ -34,10 +34,7 @@ pub fn itemKindSql(comptime base: []const u8) []const u8 {
 test "one rule says the Host writes a Session's compactions, for the Operation settling and the base replaying" {
     // The Operation being settled names its own columns; the base is read under its join alias.
     const settling = comptime hostWritesSql("o.session_ref", "o.settings_revision");
-    try std.testing.expectEqualStrings(
-        "(SELECT ci.content_id FROM session_compaction_instructions ci WHERE ci.session_ref=o.session_ref AND ci.revision<=o.settings_revision ORDER BY ci.revision DESC LIMIT 1) IS NOT NULL",
-        settling,
-    );
+    try std.testing.expectEqualStrings(comptime instructionsSql("o.session_ref", "o.settings_revision") ++ " IS NOT NULL", settling);
     const base = comptime hostWritesSql("base.session_ref", "base.settings_revision");
     try std.testing.expectEqualStrings("(" ++ base ++ ")", comptime hostWrittenSql("base"));
     // What the rule decides: the item kind the base's summary is stored and replayed as.
