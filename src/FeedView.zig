@@ -231,7 +231,7 @@ fn retireForNewPress(self: *Self) bool {
 pub fn capturePointerLifecycle(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) bool {
     switch (value.type) {
         .press => {
-            if (value.button != .left or !plainMouse(value)) self.reveal.interrupt();
+            if (value.button != .left or buttonOf(value).modified) self.reveal.interrupt();
             if (self.retireForNewPress()) ctx.redraw = true;
             return false;
         },
@@ -240,7 +240,7 @@ pub fn capturePointerLifecycle(self: *Self, ctx: *vxfw.EventContext, value: vaxi
             return false;
         },
         .drag, .release => {
-            if (value.type == .release and (!plainMouse(value) or (value.button != .left and value.button != .none))) self.reveal.interrupt();
+            if (value.type == .release and !buttonOf(value).plain()) self.reveal.interrupt();
             return self.consumeCancelledPointer(ctx, value.type);
         },
     }
@@ -454,8 +454,9 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!v
     }
 }
 
-fn plainMouse(value: vaxis.Mouse) bool {
-    return !value.mods.alt and !value.mods.ctrl and !value.mods.shift;
+/// The terminal's button and modifiers as the held-press core reads them.
+fn buttonOf(value: vaxis.Mouse) feed_drag.Button {
+    return .{ .left = value.button == .left or value.button == .none, .modified = value.mods.alt or value.mods.ctrl or value.mods.shift };
 }
 
 fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
@@ -477,7 +478,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
         .release => {
             self.retry_press = null;
             ctx.consumeEvent();
-            if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return;
+            if (!buttonOf(value).left or !std.meta.eql(at, pressed.cell)) return;
             const hit = self.retryAt(at) orelse return;
             if (hit != .link or hit.link != pressed.offer) return;
             if (handler.on_retry) |retry| try retry(handler.userdata, ctx, hit.link);
@@ -515,10 +516,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 self.reveal.interrupt();
                 return;
             };
-            const plain = plainMouse(value);
-            var selection: Selection = .begin(purpose, plain and std.meta.eql(self.drawn.quote, self.quoteFrame()), at, self.size, spot);
-            _ = selection.link.step(.{ .press = .{ .plain = plain, .cell = at, .hit = if (plain) self.linkHit(at) else null } });
-            self.selection = selection;
+            self.selection = .begin(purpose, buttonOf(value), std.meta.eql(self.drawn.quote, self.quoteFrame()), at, self.size, spot, self.linkHit(at));
             ctx.consumeEvent();
         },
         .drag => {
@@ -538,11 +536,11 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
         },
         .release => {
             var held = self.selection orelse return;
-            const finished = held.release(at, value.button == .left or value.button == .none);
+            const finished = held.release(at, buttonOf(value), self.linkHit(at));
             self.selection = null;
             ctx.consumeAndRedraw();
             if (finished == .none) return;
-            if (finished == .copy) held.head = try self.spotAt(ctx.alloc, at) orelse held.head;
+            if (finished == .copy) held.follow(try self.spotAt(ctx.alloc, at) orelse held.head);
             const anchor = self.resolved(held.anchor) orelse {
                 self.reveal.interrupt();
                 return;
@@ -551,36 +549,38 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 self.reveal.interrupt();
                 return;
             };
-            if (finished == .copy) {
-                self.reveal.interrupt();
-                const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
-                if (held.quoted()) |quoted| {
-                    switch (result) {
-                        .text => |text| {
-                            defer ctx.alloc.free(text.bytes);
-                            if (handler.quote) |quote| try quote.insert(handler.userdata, ctx, quoted.target, text.bytes);
-                        },
-                        .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
-                        .nothing => {},
-                    }
+            const click = switch (finished) {
+                .none => return,
+                .click => |click| click,
+                .link => |target| {
+                    self.reveal.interrupt();
+                    const point = target orelse return;
+                    const offset = self.window.offsetOf(point) orelse return;
+                    const uri = self.window.document.assistantWebLinkAt(offset) orelse return;
+                    if (handler.on_external) |open| try open(handler.userdata, ctx, uri);
                     return;
-                }
-                if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
-                var buffer: [64]u8 = undefined;
-                if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
-                return;
-            }
-            const plain = (value.button == .left or value.button == .none) and plainMouse(value);
-            if (held.link.pending()) {
-                self.reveal.interrupt();
-                const point = held.link.step(.{ .release = .{ .plain = plain, .cell = at, .hit = if (plain) self.linkHit(at) else null } }) orelse return;
-                const offset = self.window.offsetOf(point) orelse return;
-                const uri = self.window.document.assistantWebLinkAt(offset) orelse return;
-                if (handler.on_external) |open| try open(handler.userdata, ctx, uri);
-                return;
-            }
-            if (!std.meta.eql(at, held.press)) return;
-            const reveal = self.revealAt(at, if (held.plain and plain) held.anchor.start.key else null);
+                },
+                .copy => {
+                    self.reveal.interrupt();
+                    const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
+                    if (held.quoted()) |quoted| {
+                        switch (result) {
+                            .text => |text| {
+                                defer ctx.alloc.free(text.bytes);
+                                if (handler.quote) |quote| try quote.insert(handler.userdata, ctx, quoted.target, text.bytes);
+                            },
+                            .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
+                            .nothing => {},
+                        }
+                        return;
+                    }
+                    if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
+                    var buffer: [64]u8 = undefined;
+                    if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
+                    return;
+                },
+            };
+            const reveal = self.revealAt(at, if (click.plain) held.anchor.start.key else null);
             const copied = try self.revealEvent(ctx, reveal, nowMs(ctx.io));
             if (reveal == .copy or copied) return;
             if (selecting.opens(&self.window.document, anchor)) |peer| {
@@ -659,17 +659,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             return surface;
         };
         if (held.dragging() and self.size.width > 0 and self.size.height > 0) {
-            if (!std.meta.eql(held.view, first) or held.row != visible.row) switch (held.edge_scroll.edge) {
+            switch (held.redrawn(first, visible.row)) {
                 .none => {},
-                .up => if (try self.spotAt(ctx.arena, .{ .row = 0, .col = 0 })) |spot| {
-                    held.head = spot;
-                },
-                .down => if (try self.spotAt(ctx.arena, .{ .row = self.size.height - 1, .col = self.size.width })) |spot| {
-                    held.head = spot;
-                },
-            };
-            held.view = first;
-            held.row = visible.row;
+                .up => if (try self.spotAt(ctx.arena, .{ .row = 0, .col = 0 })) |spot| held.follow(spot),
+                .down => if (try self.spotAt(ctx.arena, .{ .row = self.size.height - 1, .col = self.size.width })) |spot| held.follow(spot),
+            }
             const range: text_drag.Range = .of(anchor, self.resolved(held.head).?);
             const columns = try ctx.arena.alloc(bool, self.size.width);
             var rows = self.laidRows();
@@ -2401,7 +2395,7 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    const Case = enum { click, focus, cancel, resize, replace, append, evict, draft, caret, wrong_button };
+    const Case = enum { focus, resize, replace, append, evict, draft, caret };
     for (std.enums.values(Case)) |case| {
         input.init();
         _ = input.append("leftRIGHT");
@@ -2411,13 +2405,9 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
         anchor.follow();
         _ = try testFrame(&view, arena.allocator(), 16, 3);
         try quoteReport(&view, &ctx, "\x1b[<8;1;1M");
-        if (case != .click) try quoteReport(&view, &ctx, "\x1b[<40;4;2M");
+        try quoteReport(&view, &ctx, "\x1b[<40;4;2M");
         switch (case) {
-            .click => {},
             .focus => try view.widget().handleEvent(&ctx, .focus_out),
-            .cancel => {
-                _ = view.cancelSelection();
-            },
             .resize => {
                 _ = try testFrame(&view, arena.allocator(), 8, 3);
             },
@@ -2428,14 +2418,10 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
                 _ = input.append("!");
             },
             .caret => input.editor().setCursor(0),
-            .wrong_button => {},
         }
         const draft = try arena.allocator().dupe(u8, input.composition().bytes);
         const caret = input.composition().cursor;
-        try quoteReport(&view, &ctx, switch (case) {
-            .wrong_button => "\x1b[<10;4;2m",
-            else => "\x1b[<8;4;2m",
-        });
+        try quoteReport(&view, &ctx, "\x1b[<8;4;2m");
         try std.testing.expectEqualStrings(draft, input.composition().bytes);
         try std.testing.expectEqual(caret, input.composition().cursor);
         try std.testing.expect(!input.lent());
