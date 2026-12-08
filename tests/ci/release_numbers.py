@@ -1,4 +1,5 @@
 import fnmatch
+import os
 import re
 import subprocess
 
@@ -33,6 +34,17 @@ def main_base(root):
                       capture_output=True).returncode:
         return None
     return git(root, "merge-base", "HEAD", "origin/main").strip()
+
+
+def stack_bases(root):
+    """The commits a PR's own changes start from: every merge base with the branch it stacks on, named by
+    GITHUB_BASE_REF (CI sets it; set it by hand to push a stacked PR), else main's merge base. A stack that merged
+    main on both levels has several merge bases."""
+    base_ref = os.environ.get("GITHUB_BASE_REF")
+    if base_ref and base_ref != "main":
+        return git(root, "merge-base", "--all", "HEAD", f"origin/{base_ref}").split()
+    main = main_base(root)
+    return [] if main is None else [main]
 
 
 def has_file(root, revision, path):

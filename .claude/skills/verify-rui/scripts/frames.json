@@ -3990,6 +3990,29 @@
       ]
     },
     {
+      "name": "chat-draft-row-up",
+      "note": "Up from the last line of a wrapped draft moves one row on screen, to the wrapped row above, keeping the column",
+      "open": "Fix retry deadline",
+      "sizes": ["46x30"],
+      "steps": [{"text": "First line of a multi-line draft\nsecond line long enough to wrap at forty-six columns of the narrow layout\nthird"}, {"keys": ["Up"]}, {"wait": "third"}],
+      "expect": ["First line of a multi-line draft", "third"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-draft-row-erase",
+      "note": "Ctrl+U (Cmd+Delete in Ghostty) on a wrapped row erases from that row's start to the caret, not from the line's start",
+      "open": "Fix retry deadline",
+      "sizes": ["46x30"],
+      "steps": [{"text": "First line of a multi-line draft\nsecond line long enough to wrap at forty-six columns of the narrow layout\nthird"}, {"keys": ["Up", "C-u"]}, {"wait": "-six"}],
+      "expect": ["second line long enough to wrap at", "-six", "third"],
+      "absent": ["forty-six"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "chat-draft-images",
       "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and ✕ each where they fit, +N for the rest",
       "open": "Fix retry deadline",
@@ -4068,6 +4091,64 @@
       "absent": ["Compare these screenshots", "Fix retry deadline"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-history-images",
+      "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+      "open": "Sent images",
+      "cast": [
+        {
+          "label": "Sent images",
+          "workspace": "code/chat-history-images",
+          "messages": [
+            "Seed a fresh chat."
+          ],
+          "mode": "bypass"
+        }
+      ],
+      "clipboard_image": true,
+      "steps": [
+        {"keys": ["C-v"]},
+        {"wait": "\u2715"},
+        {"sleep": 1.5},
+        {"keys": ["C-v"]},
+        {"sleep": 1.5},
+        {"text": "Compare these history screenshots"},
+        {"keys": ["Enter"]},
+        {"wait": "The deadline check now runs"},
+        {"sleep": 2}
+      ],
+      "expect": ["Compare these history screenshots"],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-tool-image",
+      "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+      "open": "Checkout image",
+      "cast": [
+        {
+          "label": "Checkout image",
+          "workspace": "code/shop",
+          "image": "design/checkout.png",
+          "mode": "bypass",
+          "messages": ["Review the checkout design with an image consent check."],
+          "settle": "answered"
+        }
+      ],
+      "steps": [
+        {"wait": "Read an image"},
+        {"mouse": {"at": "Read an image", "do": "click"}},
+        {"sleep": 1.5},
+        {"gone": "Opening tool output"},
+        {"sleep": 2}
+      ],
+      "expect": ["Read an image"],
+      "absent": ["[image 1", "[Image 1]"],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {

@@ -1366,7 +1366,7 @@ def term_record(run, name):
 
 EXIT_KEY = "C-c"
 
-KEYS = {"M-Left": b"\x1b[1;3D", "M-Right": b"\x1b[1;3C", "Enter": b"\r", "Esc": b"\x1b", "C-c": b"\x03", "C-o": b"\x0f", "C-r": b"\x12", "C-s": b"\x13", "C-v": b"\x16", "C-x": b"\x18", "BSpace": b"\x7f",
+KEYS = {"M-Left": b"\x1b[1;3D", "M-Right": b"\x1b[1;3C", "Enter": b"\r", "Esc": b"\x1b", "C-c": b"\x03", "C-o": b"\x0f", "C-r": b"\x12", "C-u": b"\x15", "C-s": b"\x13", "C-v": b"\x16", "C-x": b"\x18", "BSpace": b"\x7f",
         "PgUp": b"\x1b[5~", "PgDn": b"\x1b[6~", "Up": b"\x1b[A", "Down": b"\x1b[B", "Right": b"\x1b[C", "Left": b"\x1b[D", "End": b"\x1b[F", "Home": b"\x1b[H",
         "Tab": b"\t", "S-Up": b"\x1b[1;2A", "S-Down": b"\x1b[1;2B", "S-PgUp": b"\x1b[5;2~",
         "SGRWheelUp": b"\x1b[<64;10;10M", "SGRWheelDown": b"\x1b[<65;10;10M"}
@@ -2466,6 +2466,8 @@ def validate_scenario(data, sizes=None):
             require("attached" not in entry or "creator" in entry and type(entry["attached"]) is bool,
                     f"{name}: attached requires creator and a boolean")
             require("tools" not in entry or isinstance(entry["tools"], str), f"{name}: tools must be a string")
+            require("image" not in entry or isinstance(entry["image"], str) and entry["image"] and not pathlib.PurePath(entry["image"]).is_absolute()
+                    and ".." not in pathlib.PurePath(entry["image"]).parts, f"{name}: image must be a path relative to the workspace")
             require("creator" not in entry or len(entry.get("messages", [])) == 1 and "count" not in entry,
                     f"{name}: creator cast requires one task and no count")
             require("sender" not in entry or entry.get("settle", "answered") != "stop",
@@ -2699,6 +2701,10 @@ def seed_cast(run, entries, *, ordered=False):
         workspace.mkdir(parents=True, exist_ok=True)
         (workspace / "README.md").write_text("verify-rui project\n")
         (workspace / "src").mkdir(exist_ok=True)
+        if entry.get("image"):
+            picture = workspace / entry["image"]
+            picture.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(HERE.parents[4] / "src/codecs/fixtures/image-input/pixel.png", picture)
         for skill in entry.get("skills", []):
             folder = workspace / ".agents" / "skills" / skill
             folder.mkdir(parents=True, exist_ok=True)

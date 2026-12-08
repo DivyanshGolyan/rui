@@ -35,9 +35,10 @@ const rename_row = @backingInt(focus.Focus.rename);
 const archive_row = @backingInt(focus.Focus.archive);
 const copy_row = @backingInt(focus.Focus.copy);
 const context_row = account_row + 1;
-const row_count = copy_row + 1;
+const info_rows = @import("chat_info_rows.zig");
+const row_count = info_rows.row_count;
 
-pub const SaveState = enum { idle, pending, saved, failed, unconfirmed };
+pub const SaveState = @import("chat_info_save.zig").SaveState;
 pub const Edit = @import("pending_command.zig").Edit;
 
 pub const DraftEdit = union(enum) {
@@ -46,12 +47,7 @@ pub const DraftEdit = union(enum) {
     effort: ?catalog.ReasoningEffort,
 };
 
-pub const DraftChoice = struct {
-    connection: connection.Name,
-    model: []const u8,
-    effort: ?catalog.ReasoningEffort,
-    served: connection_names.NameSet,
-};
+pub const DraftChoice = @import("chat_creation.zig").Settings;
 
 pub const Backend = struct {
     context: *anyopaque,
@@ -59,22 +55,36 @@ pub const Backend = struct {
     configure: *const fn (*anyopaque, Edit) anyerror!void,
     archive: *const fn (*anyopaque) anyerror!view.IntentAdmission,
     copy_last_answer: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
-    state: *const fn (*anyopaque) SaveState,
-    unconfirmed_key: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
     models: *const fn (*anyopaque) ModelChoice.Snapshot,
     ask_models: *const fn (*anyopaque) void,
-    caps: *const fn (*anyopaque) Caps,
-    copied: *const fn (*anyopaque) bool,
-    draft: ?*const fn (*anyopaque) ?DraftChoice = null,
     choose_draft: ?*const fn (*anyopaque, DraftEdit) anyerror!void = null,
 };
+
+/// What the chat screen gives the panel each frame.
+pub const Props = struct {
+    caps: Caps = .{},
+    /// The copy action shows that its answer was just copied.
+    copied: bool = false,
+    /// The settings of a chat not created yet, which the panel edits instead of a Session.
+    draft: ?DraftChoice = null,
+    /// How the panel's last save, archive or copy stands.
+    save: SaveState = .idle,
+    /// The Configure an unconfirmed save waits on.
+    configure_latest: ?@import("configure_outcome.zig").Original = null,
+};
+
+/// Takes the screen's props and lays the panel out from them.
+pub fn present(self: *Self, props: Props) void {
+    self.props = props;
+    self.bind();
+}
 
 pub const Row = enum {
     connection,
     model,
     effort,
 
-    fn index(self: Row) usize {
+    pub fn index(self: Row) usize {
         return switch (self) {
             .connection => account_row,
             .model => model_row,
@@ -83,10 +93,8 @@ pub const Row = enum {
     }
 };
 
-const Phase = enum { open, pending, failed, unconfirmed };
-const Standalone = struct { row: Row, phase: Phase = .open };
-
-standalone: ?Standalone = null,
+rows: info_rows.State = .{},
+props: Props = .{},
 backend: Backend,
 home: []const u8 = "",
 session: status.Session = undefined,
@@ -96,9 +104,6 @@ capture_failed: bool = false,
 panel: Panel = .{ .props = .{ .title = "Chat", .action_gap = 1, .natural_height = true, .top_rule = false } },
 fields: [rename_row]Panel.Field = undefined,
 actions: [3][]const u8 = undefined,
-failures: [row_count]?[]const u8 = @splat(null),
-unconfirmed_keys: [row_count]?@import("configure_outcome.zig").Original = @splat(null),
-pending: ?usize = null,
 effort_labels: [std.enums.values(catalog.ReasoningEffort).len + 1][]const u8 = undefined,
 effort_count: usize = 0,
 tool_draft: ?tools.Selection = null,
@@ -113,22 +118,11 @@ rename_editor: Editor = .initLocked(&.{}, .line_refusals_release),
 pasting: bool = false,
 
 pub fn clearUnconfirmed(self: *Self, resolved: @import("configure_outcome.zig").Resolved) void {
-    const original = resolved.original;
-    for (&self.unconfirmed_keys, &self.failures) |*saved, *failure| {
-        if (saved.*) |value| if (std.mem.eql(u8, &value.key, &original.key) and value.store.eql(original.store.slice())) {
-            saved.* = null;
-            failure.* = null;
-        };
-    }
+    _ = info_rows.step(&self.rows, .{ .resolved = resolved.original });
 }
 
-fn clearUnconfirmedPresentation(self: *Self) void {
-    for (&self.unconfirmed_keys, &self.failures) |*saved, *failure| {
-        if (saved.* != null) {
-            saved.* = null;
-            failure.* = null;
-        }
-    }
+fn note(self: *Self, row: usize, text: ?[]const u8) void {
+    _ = info_rows.step(&self.rows, .{ .noted = .{ .row = row, .note = text } });
 }
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -144,31 +138,37 @@ pub fn footerWidget(self: *Self) vxfw.Widget {
 }
 
 pub fn openStandaloneChoice(self: *Self, ctx: *vxfw.EventContext, row: Row) !void {
-    if (self.pending != null) return;
-    self.closeStandaloneChoice();
-    self.standalone = .{ .row = row };
     const index = row.index();
+    if (info_rows.step(&self.rows, .{ .opened = index }) != .open) return;
+    self.cancelEdit();
     self.bind();
     self.panel.select(index);
     try activate(self, ctx, index);
 }
 
 pub fn standaloneOpen(self: *const Self) bool {
-    return if (self.standalone) |shown| shown.phase != .pending else false;
+    return self.rows.standalone != null and !info_rows.pending(self.rows);
 }
 
 pub fn standaloneField(self: *const Self) ?Row {
-    return if (self.standalone) |shown| shown.row else null;
+    const shown = self.rows.standalone orelse return null;
+    return for (std.enums.values(Row)) |row| {
+        if (row.index() == shown.row) break row;
+    } else unreachable;
 }
 
 pub fn standaloneUnconfirmed(self: *const Self) bool {
-    return if (self.standalone) |shown| shown.phase == .unconfirmed else false;
+    return info_rows.standaloneUnconfirmed(self.rows);
+}
+
+/// A save, archive or copy from the panel is out.
+pub fn saving(self: *const Self) bool {
+    return self.rows.saving != null;
 }
 
 pub fn closeStandaloneChoice(self: *Self) void {
-    self.standalone = null;
+    _ = info_rows.step(&self.rows, .closed);
     self.cancelEdit();
-    self.clearUnconfirmedPresentation();
 }
 
 pub fn standaloneWidget(self: *Self) vxfw.Widget {
@@ -179,7 +179,7 @@ fn drawStandalone(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const self: *Self = @ptrCast(@alignCast(raw));
     self.bind();
     if (!self.standaloneOpen()) return .empty(self.standaloneWidget());
-    var surface = try self.panel.drawChoice(ctx, self.standalone.?.row.index());
+    var surface = try self.panel.drawChoice(ctx, self.rows.standalone.?.row);
     surface.widget = self.standaloneWidget();
     return surface;
 }
@@ -189,7 +189,7 @@ pub fn hasChoice(self: *const Self) bool {
 }
 
 pub fn cancelChoice(self: *Self) void {
-    if (self.standalone != null) {
+    if (self.rows.standalone != null) {
         self.closeStandaloneChoice();
         return;
     }
@@ -216,7 +216,7 @@ fn cancelEdit(self: *Self) void {
 pub fn capture(self: *Self, outcome: enum { failed, retained, shown }) void {
     self.capture_failed = outcome == .failed;
     // A status re-read updates the values only: a save's outcome stays until its owner clears it.
-    if (outcome == .shown and !self.hasChoice() and self.pending == null) self.readSession();
+    if (outcome == .shown and !self.hasChoice() and self.rows.saving == null) self.readSession();
 }
 
 pub fn refresh(self: *Self) void {
@@ -239,29 +239,25 @@ fn title(self: *const Self) []const u8 {
 }
 
 fn draftChoice(self: *const Self) ?DraftChoice {
-    const read = self.backend.draft orelse return null;
-    return read(self.backend.context);
+    return self.props.draft;
 }
 
 fn bind(self: *Self) void {
     const model_was_active = self.model_choice.active;
-    if (!self.model_choice.validate() and model_was_active and self.standalone != null) self.closeStandaloneChoice();
+    if (!self.model_choice.validate() and model_was_active and self.rows.standalone != null) self.closeStandaloneChoice();
     const draft = self.draftChoice();
     if (draft) |choice| self.draft_connection = choice.connection;
     self.fields = .{
-        .{ .label = "Effort", .value = if (draft) |choice| setting_words.effort(choice.effort) else if (!self.ready) "unavailable" else setting_words.effort(if (self.session.effort_override) self.session.effort else null), .tail = self.failures[0] },
-        .{ .label = "Permissions", .value = if (!self.ready) "unavailable" else setting_words.permission(self.session.permission), .tail = self.failures[1] },
-        .{ .label = "Allowed tools", .value = "", .tail = self.failures[2] },
+        .{ .label = "Effort", .value = if (draft) |choice| setting_words.effort(choice.effort) else if (!self.ready) "unavailable" else setting_words.effort(if (self.session.effort_override) self.session.effort else null), .tail = info_rows.tail(self.rows, 0) },
+        .{ .label = "Permissions", .value = if (!self.ready) "unavailable" else setting_words.permission(self.session.permission), .tail = info_rows.tail(self.rows, 1) },
+        .{ .label = "Allowed tools", .value = "", .tail = info_rows.tail(self.rows, 2) },
         .{ .label = "Folder", .value = if (self.ready) self.session.workspace.slice() else "unavailable", .selectable = false },
-        .{ .label = "Model", .value = if (draft) |choice| choice.model else if (self.ready) self.session.model.slice() else "unavailable", .tail = self.failures[model_row] },
-        .{ .label = "Connection", .value = if (draft != null) self.draft_connection.slice() else "", .tail = self.failures[account_row], .visible = draft != null },
+        .{ .label = "Model", .value = if (draft) |choice| choice.model else if (self.ready) self.session.model.slice() else "unavailable", .tail = info_rows.tail(self.rows, model_row) },
+        .{ .label = "Connection", .value = if (draft != null) self.draft_connection.slice() else "", .tail = info_rows.tail(self.rows, account_row), .visible = draft != null },
         .{ .label = "Context", .value = "", .selectable = false, .visible = self.ready and self.contextReading() != null },
     };
-    if (self.pending) |row| if (row < self.fields.len) {
-        self.fields[row].tail = " · saving";
-    };
-    self.actions = .{ "Rename", "Archive", if (self.backend.copied(self.backend.context)) "Copied          " else "Copy last answer" };
-    const caps = self.backend.caps(self.backend.context);
+    self.actions = .{ "Rename", "Archive", if (self.props.copied) "Copied          " else "Copy last answer" };
+    const caps = self.props.caps;
     const look: Panel.Style = .{
         .ground = widget_style.of(caps, .{}),
         .selection = widget_style.of(caps, .{ .background = .selection }),
@@ -271,7 +267,7 @@ fn bind(self: *Self) void {
     };
     self.model_choice.present(.{
         .unicode = caps.unicode,
-        .show_more = self.standalone == null,
+        .show_more = self.rows.standalone == null,
         .userdata = self,
         .on_pick = pickModel,
         .ground = look.ground,
@@ -295,28 +291,24 @@ fn bind(self: *Self) void {
 
 fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.pending != null) return;
-    defer if (self.standalone) |*shown| {
-        if (self.pending == null) shown.phase = if (self.failures[row] != null) .failed else .open;
-    };
+    if (self.rows.saving != null) return;
     const draft = self.draftChoice();
     if (draft == null) {
         if (row == account_row) return;
         self.readSession();
         if (self.read_failed) {
-            self.failures[row] = " · couldn't read chat";
+            self.note(row, " · couldn't read chat");
             ctx.redraw = true;
             return;
         }
     }
-    self.failures[row] = null;
-    self.unconfirmed_keys[row] = null;
+    _ = info_rows.step(&self.rows, .{ .cleared = row });
     switch (row) {
         0 => {
             self.effort_labels[0] = setting_words.effort_default;
             self.effort_count = 1;
             const model = if (draft) |choice| choice.model else self.session.model.slice();
-            const shown = if (draft) |choice| choice.effort else if (self.standalone != null or self.session.effort_override) self.session.effort else null;
+            const shown = if (draft) |choice| choice.effort else if (self.rows.standalone != null or self.session.effort_override) self.session.effort else null;
             var current: ?usize = if (shown == null) 0 else null;
             for (std.enums.values(catalog.ReasoningEffort)) |effort| {
                 if (!capability.supportsReasoningEffort(catalog.shipped, model, effort)) continue;
@@ -342,17 +334,16 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
         archive_row, copy_row => {
             if (row == archive_row) {
                 if (try self.backend.archive(self.backend.context) == .refused) {
-                    self.failures[row] = " · couldn't archive";
+                    self.note(row, " · couldn't archive");
                     ctx.redraw = true;
                     return;
                 }
             } else self.backend.copy_last_answer(self.backend.context, ctx) catch {
-                self.failures[row] = " · couldn't copy";
+                self.note(row, " · couldn't copy");
                 ctx.redraw = true;
                 return;
             };
-            self.pending = row;
-            self.poll();
+            _ = info_rows.step(&self.rows, .{ .started = row });
         },
         else => {},
     }
@@ -364,7 +355,7 @@ fn openModel(self: *Self, draft: ?DraftChoice) void {
     const provider = if (draft) |choice| choice.connection else self.session.provider;
     const model = if (draft) |choice| choice.model else self.session.model.slice();
     self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models }, provider, model);
-    if (!self.model_choice.active) self.failures[model_row] = " · models unavailable";
+    if (!self.model_choice.active) self.note(model_row, " · models unavailable");
 }
 
 fn openConnections(self: *Self, draft: DraftChoice) void {
@@ -411,30 +402,26 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !vo
 }
 
 fn save(self: *Self, ctx: *vxfw.EventContext, row: usize, edit: Edit) !void {
-    self.failures[row] = null;
-    self.unconfirmed_keys[row] = null;
+    _ = info_rows.step(&self.rows, .{ .cleared = row });
     if (self.draftChoice() != null) return switch (edit) {
         .model => |value| self.saveDraft(ctx, row, .{ .model = value }),
         .effort => |value| self.saveDraft(ctx, row, .{ .effort = value }),
         else => unreachable,
     };
     self.backend.configure(self.backend.context, edit) catch {
-        self.failures[row] = " · couldn't save";
-        if (self.standalone) |*shown| shown.phase = .failed;
+        self.note(row, " · couldn't save");
         ctx.redraw = true;
         return;
     };
-    self.pending = row;
-    if (self.standalone) |*shown| shown.phase = .pending;
-    self.poll();
+    _ = info_rows.step(&self.rows, .{ .started = row });
     ctx.redraw = true;
 }
 
 fn saveDraft(self: *Self, ctx: *vxfw.EventContext, row: usize, edit: DraftEdit) void {
-    self.failures[row] = null;
+    self.note(row, null);
     const choose = self.backend.choose_draft orelse return;
     choose(self.backend.context, edit) catch {
-        self.failures[row] = " · choice no longer available";
+        self.note(row, " · choice no longer available");
         ctx.redraw = true;
         return;
     };
@@ -443,40 +430,28 @@ fn saveDraft(self: *Self, ctx: *vxfw.EventContext, row: usize, edit: DraftEdit) 
 }
 
 fn poll(self: *Self) void {
-    const row = self.pending orelse return;
-    const state = self.backend.state(self.backend.context);
+    if (self.rows.saving == null) return;
+    const state = self.props.save;
     if (state == .idle or state == .pending) return;
     self.readSession();
-    if (state == .failed or state == .unconfirmed or self.read_failed) {
-        if (self.standalone) |*shown| shown.phase = if (state == .unconfirmed) .unconfirmed else .failed;
-    } else {
-        self.closeStandaloneChoice();
-    }
-    if (state == .unconfirmed) if (self.backend.unconfirmed_key) |read| {
-        self.unconfirmed_keys[row] = read(self.backend.context);
-    };
-    self.failures[row] = if (state == .unconfirmed) " · not confirmed · /requests" else if (state == .failed) switch (row) {
-        archive_row => " · couldn't archive",
-        copy_row => " · couldn't copy",
-        else => " · couldn't save",
-    } else if (self.read_failed) " · couldn't read chat" else null;
-    self.pending = null;
+    const key = if (state == .unconfirmed) self.props.configure_latest else null;
+    if (info_rows.step(&self.rows, .{ .settled = .{ .state = state, .read_failed = self.read_failed, .key = key } }) == .cancel_edit) self.cancelEdit();
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.model_choice.active and !self.model_choice.validate()) {
-        if (self.standalone != null) self.closeStandaloneChoice();
+        if (self.rows.standalone != null) self.closeStandaloneChoice();
         ctx.consumeAndRedraw();
         return;
     }
     if (input == .tick) {
-        const was_pending = self.pending != null;
+        const was_pending = self.rows.saving != null;
         self.poll();
         if (was_pending) ctx.redraw = true;
         return;
     }
-    if (!self.ready and self.standalone == null) {
+    if (!self.ready and self.rows.standalone == null) {
         ctx.consume_event = true;
         return;
     }
@@ -484,8 +459,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     defer if (input == .paste_end) {
         self.pasting = false;
     };
-    if (input == .key_press and keypress.named(input.key_press) == .escape and (self.hasChoice() or self.standalone != null) and !self.pasting) {
-        if (self.standalone != null) self.closeStandaloneChoice() else self.cancelChoice();
+    if (input == .key_press and keypress.named(input.key_press) == .escape and (self.hasChoice() or self.rows.standalone != null) and !self.pasting) {
+        if (self.rows.standalone != null) self.closeStandaloneChoice() else self.cancelChoice();
         ctx.consumeAndRedraw();
         return;
     }
@@ -494,15 +469,17 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     if (self.renaming) {
-        const outcome = panel_editor.event(&self.rename_editor, input, self.pasting, &self.failures[rename_row]);
+        var refused = info_rows.note(self.rows, rename_row);
+        const outcome = panel_editor.event(&self.rename_editor, input, self.pasting, &refused);
+        self.note(rename_row, refused);
         switch (outcome) {
             .submit => {
                 const text = self.rename_editor.text();
                 if (std.mem.indexOfAny(u8, text, "\r\n\t") != null) {
-                    self.failures[rename_row] = " · name must be one line";
+                    self.note(rename_row, " · name must be one line");
                 } else {
                     try self.save(ctx, rename_row, .{ .label = text });
-                    if (self.pending != null or self.failures[rename_row] == null) self.renaming = false;
+                    if (self.rows.saving != null or info_rows.note(self.rows, rename_row) == null) self.renaming = false;
                 }
             },
             else => {},
@@ -523,7 +500,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             self.cancelChoice();
             var edit: @import("configuration_admission.zig").ToolEdit = .{};
             edit.replaceBuiltIns(&self.session.tools, &self.session.loaded_tools, selected) catch |err| {
-                self.failures[tools_row] = if (err == error.LoadedToolsNotAllowed) " · loaded tools aren't allowed" else " · too many tool names";
+                self.note(tools_row, if (err == error.LoadedToolsNotAllowed) " · loaded tools aren't allowed" else " · too many tool names");
                 ctx.consumeAndRedraw();
                 return;
             };
@@ -535,13 +512,13 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     self.bind();
     if (!self.pasting and !self.model_choice.active and input == .key_press) {
         if (keypress.named(input.key_press)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
-            if (self.standalone == null or self.standalone.?.phase != .pending)
+            if (!info_rows.pending(self.rows))
                 return self.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
         };
     }
-    if (self.standalone) |shown| {
-        if (shown.phase == .pending) return;
-        try self.panel.choiceEvent(ctx, input, shown.row.index());
+    if (self.rows.standalone) |shown| {
+        if (info_rows.pending(self.rows)) return;
+        try self.panel.choiceEvent(ctx, input, shown.row);
     } else {
         if (!self.hasChoice() and input == .key_press) {
             if (focusMove(input.key_press)) |move| {
@@ -630,7 +607,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.bodyWidget());
     if (!self.ready) {
-        const caps = self.backend.caps(self.backend.context);
+        const caps = self.props.caps;
         const notice: Footer = .{
             .left = if (self.read_failed or self.capture_failed) "Couldn't read chat" else if (caps.unicode) "Loading…" else "Loading...",
             .right = "",
@@ -644,7 +621,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     const name = try safe(ctx.arena, self.title());
     var panel_props = self.panel.props;
     panel_props.title = if (show_title) name else "";
-    panel_props.show_title = show_title or self.renaming or self.failures[rename_row] != null or self.pending == rename_row;
+    panel_props.show_title = show_title or self.renaming or info_rows.tail(self.rows, rename_row) != null;
     var tool_text: std.Io.Writer.Allocating = .init(ctx.arena);
     if (self.ready) {
         var selected = self.session.tools.iterator();
@@ -656,7 +633,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     self.fields[2].value = if (!self.ready) "unavailable" else if (tool_text.written().len == 0) "no tools" else tool_text.written();
     const tail = try Panel.displayText(ctx.arena, self.fields[2].tail orelse "", self.panel.props.unicode);
     const tool_room = Panel.valueWidth(size.width) -| @as(u16, @intCast(@min(ctx.stringWidth(tail), std.math.maxInt(u16))));
-    self.fields[2].value = (try view.fitted(ctx.arena, self.backend.caps(self.backend.context), self.fields[2].value, tool_room, .head)).bytes;
+    self.fields[2].value = (try view.fitted(ctx.arena, self.props.caps, self.fields[2].value, tool_room, .head)).bytes;
     if (self.ready) {
         self.fields[3].value = try self.folderValue(ctx, Panel.valueWidth(size.width));
         self.fields[model_row].value = try safe(ctx.arena, self.session.model.slice());
@@ -671,7 +648,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     const actions = try ctx.arena.alloc([]const u8, 3);
     var action_width: usize = 3 + 2 * 5;
     for (self.panel.props.actions, rename_row..) |label, row| {
-        const message = if (row == rename_row) "" else self.failures[row] orelse if (self.pending == row) " · saving" else "";
+        const message = if (row == rename_row) "" else info_rows.tail(self.rows, row) orelse "";
         actions[row - rename_row] = if (message.len > 0)
             try std.fmt.allocPrint(ctx.arena, "{s}: {s}", .{ if (row == copy_row) "Copy" else label, message[" · ".len..] })
         else
@@ -696,7 +673,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
 
 fn drawFooterContents(raw: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const caps = self.backend.caps(self.backend.context);
+    const caps = self.props.caps;
     const name = try safe(ctx.arena, self.title());
     const refresh_label = if (caps.unicode) " Couldn't refresh · esc " else " Couldn't refresh . esc ";
     const show_refresh = self.ready and (self.capture_failed or self.read_failed) and
@@ -720,7 +697,7 @@ fn drawTitle(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.panel.style().ground });
     if (size.width == 0 or size.height == 0) return surface;
-    const failure = try Panel.displayText(ctx.arena, self.failures[rename_row] orelse if (self.pending == rename_row) " · saving" else "", self.panel.props.unicode);
+    const failure = try Panel.displayText(ctx.arena, info_rows.tail(self.rows, rename_row) orelse "", self.panel.props.unicode);
     const tail_width: u16 = @intCast(@min(ctx.stringWidth(failure), size.width));
     const edit_width = size.width - tail_width;
     const original = if (self.renaming) self.rename_editor.text() else self.panel.props.title;
@@ -766,7 +743,7 @@ const Fixture = struct {
         self.session.context_estimate = 18;
     }
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .state = state, .models = models, .ask_models = askModels, .caps = caps, .copied = copied };
+        return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .models = models, .ask_models = askModels };
     }
     fn read(raw: *anyopaque, out: *status.Session) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -794,10 +771,6 @@ const Fixture = struct {
         self.copies += 1;
         self.state_value = .pending;
     }
-    fn state(raw: *anyopaque) SaveState {
-        const self: *Fixture = @ptrCast(@alignCast(raw));
-        return self.state_value;
-    }
     fn models(raw: *anyopaque) ModelChoice.Snapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return .{ .menu = self.menu };
@@ -806,15 +779,15 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.model_asks += 1;
     }
-    fn copied(raw: *anyopaque) bool {
-        const self: *Fixture = @ptrCast(@alignCast(raw));
-        return self.copy_notice.showsPanelCopy(0);
-    }
-    fn caps(raw: *anyopaque) Caps {
-        const self: *Fixture = @ptrCast(@alignCast(raw));
-        return .{ .unicode = self.unicode, .background = self.background };
+    fn props(self: *const Fixture) Props {
+        return .{ .caps = .{ .unicode = self.unicode, .background = self.background }, .copied = self.copy_notice.showsPanelCopy(0), .save = self.state_value };
     }
 };
+
+fn tick(page: *Self, fixture: *const Fixture, ctx: *vxfw.EventContext) !void {
+    page.present(fixture.props());
+    try page.widget().handleEvent(ctx, .tick);
+}
 
 fn press(page: *Self, ctx: *vxfw.EventContext, codepoint: u21) !void {
     ctx.consume_event = false;
@@ -851,7 +824,7 @@ fn dumpWidget(widget_: vxfw.Widget, arena: std.mem.Allocator, width: u16, height
 test "Chat info draws standalone ground and facts at 99 and 46 columns" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend(), .home = "/home/d" };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props(), .home = "/home/d" };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -881,7 +854,7 @@ test "Chat info draws standalone ground and facts at 99 and 46 columns" {
 test "Chat info effort permissions and tools choices pick and cancel typed edits" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -910,7 +883,7 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
     try std.testing.expectEqual(catalog.ReasoningEffort.high, page.session.effort.?);
     fixture.session.effort_override = false;
     fixture.state_value = .saved;
-    try page.widget().handleEvent(&ctx, .tick);
+    try tick(&page, &fixture, &ctx);
     page.panel.selected = 1;
     try press(&page, &ctx, vaxis.Key.enter);
     try press(&page, &ctx, vaxis.Key.down);
@@ -918,7 +891,7 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
     try std.testing.expectEqual(.ask, fixture.edit.?.permission);
     fixture.session.permission = .ask;
     fixture.state_value = .saved;
-    try page.widget().handleEvent(&ctx, .tick);
+    try tick(&page, &fixture, &ctx);
     page.panel.selected = 2;
     try press(&page, &ctx, vaxis.Key.enter);
     for (page.panel.choice.?.labels) |label| try std.testing.expect(std.mem.indexOf(u8, label, "web_search") == null);
@@ -961,7 +934,7 @@ test "Chat info Allowed tools marks checked tools in the column Effort uses and 
     fixture.init();
     fixture.session.tools = try .of(&.{ "bash", "skill", "web_search" });
     fixture.session.effort_override = false;
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1002,7 +975,7 @@ test "Chat info Allowed tools marks checked tools in the column Effort uses and 
 test "Chat info read-only rows are skipped by arrows and never activated" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1030,7 +1003,7 @@ test "Chat info read-only rows are skipped by arrows and never activated" {
 test "Chat info rename edits title saves label and Escape cancels only edit" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1053,14 +1026,14 @@ test "Chat info rename edits title saves label and Escape cancels only edit" {
     try std.testing.expectEqualStrings("Fix retry deadline", page.title());
     try fixture.session.label.set(fixture.edit.?.label);
     fixture.state_value = .saved;
-    try page.widget().handleEvent(&ctx, .tick);
+    try tick(&page, &fixture, &ctx);
     try std.testing.expectEqualStrings("Fix retry deadline revised", page.title());
 }
 
 test "Chat info failures remain on their row and recover from backend answers" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1070,8 +1043,8 @@ test "Chat info failures remain on their row and recover from backend answers" {
         fixture.fail_submit = true;
         try press(&page, &ctx, vaxis.Key.enter);
         if (row < archive_row) try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expect(page.failures[row] != null);
-        try std.testing.expectEqual(@as(?usize, null), page.pending);
+        try std.testing.expect(page.rows.notes[row] != null);
+        try std.testing.expectEqual(@as(?usize, null), page.rows.saving);
         for ([_]u16{ 99, 46 }) |width| {
             const text = try dump(&page, arena.allocator(), width, 12);
             try std.testing.expect(std.mem.indexOf(u8, text, if (row == archive_row) "couldn't archive" else if (row == copy_row) "couldn't copy" else "couldn't save") != null);
@@ -1083,27 +1056,27 @@ test "Chat info failures remain on their row and recover from backend answers" {
     try press(&page, &ctx, vaxis.Key.enter);
     try press(&page, &ctx, vaxis.Key.enter);
     fixture.state_value = .failed;
-    try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqualStrings(" · couldn't save", page.failures[1].?);
-    try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqualStrings(" · couldn't save", page.failures[1].?);
+    try tick(&page, &fixture, &ctx);
+    try std.testing.expectEqualStrings(" · couldn't save", page.rows.notes[1].?);
+    try tick(&page, &fixture, &ctx);
+    try std.testing.expectEqualStrings(" · couldn't save", page.rows.notes[1].?);
     try press(&page, &ctx, vaxis.Key.enter);
     try press(&page, &ctx, vaxis.Key.enter);
     fixture.state_value = .saved;
-    try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqual(@as(?[]const u8, null), page.failures[1]);
+    try tick(&page, &fixture, &ctx);
+    try std.testing.expectEqual(@as(?[]const u8, null), page.rows.notes[1]);
     page.panel.selected = 8;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.archives);
     fixture.state_value = .saved;
-    try page.widget().handleEvent(&ctx, .tick);
+    try tick(&page, &fixture, &ctx);
     page.panel.selected = 9;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.copies);
     fixture.fail_read = true;
     fixture.state_value = .saved;
-    try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqualStrings(" · couldn't read chat", page.failures[9].?);
+    try tick(&page, &fixture, &ctx);
+    try std.testing.expectEqualStrings(" · couldn't read chat", page.rows.notes[9].?);
     fixture.fail_read = false;
     page.panel.selected = 1;
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1116,7 +1089,7 @@ test "Chat info completion reports every backend outcome and read failure on edi
         for ([_]bool{ false, true }) |fail_read| {
             var fixture: Fixture = .{};
             fixture.init();
-            var page: Self = .{ .backend = fixture.backend() };
+            var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
             page.refresh();
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
@@ -1124,22 +1097,22 @@ test "Chat info completion reports every backend outcome and read failure on edi
             page.panel.selected = 1;
             try press(&page, &ctx, vaxis.Key.enter);
             try press(&page, &ctx, vaxis.Key.enter);
-            try std.testing.expectEqual(@as(?usize, 1), page.pending);
+            try std.testing.expectEqual(@as(?usize, 1), page.rows.saving);
             page.panel.selected = 8;
             try press(&page, &ctx, vaxis.Key.enter);
             try std.testing.expectEqual(@as(usize, 0), fixture.archives);
-            try std.testing.expectEqual(@as(?usize, 1), page.pending);
+            try std.testing.expectEqual(@as(?usize, 1), page.rows.saving);
             fixture.fail_read = fail_read;
             fixture.state_value = state_value;
-            try page.widget().handleEvent(&ctx, .tick);
-            try std.testing.expectEqual(@as(?usize, null), page.pending);
+            try tick(&page, &fixture, &ctx);
+            try std.testing.expectEqual(@as(?usize, null), page.rows.saving);
             try std.testing.expectEqual(fail_read, page.read_failed);
             const failure: ?[]const u8 = if (state_value == .failed) " · couldn't save" else if (fail_read) " · couldn't read chat" else null;
             if (failure) |message| {
-                try std.testing.expectEqualStrings(message, page.failures[1].?);
+                try std.testing.expectEqualStrings(message, page.rows.notes[1].?);
                 const text = try dump(&page, arena.allocator(), 46, 12);
                 try std.testing.expect(std.mem.indexOf(u8, text, message) != null);
-            } else try std.testing.expectEqual(@as(?[]const u8, null), page.failures[1]);
+            } else try std.testing.expectEqual(@as(?[]const u8, null), page.rows.notes[1]);
         }
     }
 }
@@ -1147,7 +1120,7 @@ test "Chat info completion reports every backend outcome and read failure on edi
 test "Chat info rename rejects oversized multiline input and preserves cancelled name" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1156,7 +1129,7 @@ test "Chat info rename rejects oversized multiline input and preserves cancelled
     try press(&page, &ctx, vaxis.Key.enter);
     try typeText(&page, &ctx, &(@as([status.max_label_bytes + 1]u8, @splat('a'))));
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expect(page.failures[rename_row] != null);
+    try std.testing.expect(page.rows.notes[rename_row] != null);
     try std.testing.expectEqual(@as(?Edit, null), fixture.edit);
     page.cancelChoice();
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1164,7 +1137,7 @@ test "Chat info rename rejects oversized multiline input and preserves cancelled
     try typeText(&page, &ctx, "\nsecond line");
     try page.widget().handleEvent(&ctx, .paste_end);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expect(page.failures[rename_row] != null);
+    try std.testing.expect(page.rows.notes[rename_row] != null);
     try std.testing.expectEqual(@as(?Edit, null), fixture.edit);
     page.cancelChoice();
     try std.testing.expectEqualStrings("Fix retry deadline", page.title());
@@ -1173,7 +1146,7 @@ test "Chat info rename rejects oversized multiline input and preserves cancelled
 test "Chat info model choice is a full-width field and saves a typed model" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1208,14 +1181,14 @@ test "Chat info model choice is a full-width field and saves a typed model" {
     try std.testing.expectEqualStrings(id, fixture.edit.?.model);
     try std.testing.expect(!page.hasChoice());
     fixture.state_value = .failed;
-    try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqualStrings(" · couldn't save", page.failures[4].?);
+    try tick(&page, &fixture, &ctx);
+    try std.testing.expectEqualStrings(" · couldn't save", page.rows.notes[4].?);
 }
 
 test "Chat info pasted keys never approve a field choice" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1239,7 +1212,7 @@ test "Chat info rename failure words remain visible beside long editable names" 
         var fixture: Fixture = .{};
         fixture.init();
         try fixture.session.label.set(&(@as([70]u8, @splat('n'))));
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -1280,7 +1253,7 @@ test "Chat info rename failure words remain visible beside long editable names" 
 test "Chat info action failures persist after navigation and fit narrow rows together" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1291,7 +1264,7 @@ test "Chat info action failures persist after navigation and fit narrow rows tog
         for (0..9) |_| try press(&page, &ctx, vaxis.Key.up);
         try std.testing.expectEqual(@as(usize, 0), page.panel.selected);
         fixture.state_value = .failed;
-        try page.widget().handleEvent(&ctx, .tick);
+        try tick(&page, &fixture, &ctx);
         for ([_]u16{ 99, 46 }) |width| {
             const text = try dump(&page, arena.allocator(), width, 14);
             try std.testing.expect(std.mem.indexOf(u8, text, if (row == archive_row) "Archive: couldn't archive" else "Copy: couldn't copy") != null);
@@ -1307,7 +1280,7 @@ test "Chat info static title keeps late and cancelled rename failures visible fo
         var fixture: Fixture = .{};
         fixture.init();
         try fixture.session.label.set(name);
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -1323,7 +1296,7 @@ test "Chat info static title keeps late and cancelled rename failures visible fo
             for ([_]u16{ 99, 46 }) |width| try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 12), "saving") != null);
             fixture.fail_read = outcome == 1;
             fixture.state_value = if (outcome == 1) .saved else .failed;
-            try page.widget().handleEvent(&ctx, .tick);
+            try tick(&page, &fixture, &ctx);
         }
         try std.testing.expect(!page.renaming);
         for ([_]u16{ 99, 46 }) |width| {
@@ -1336,7 +1309,7 @@ test "Chat info static title keeps late and cancelled rename failures visible fo
 test "Chat info shared ASCII capability reaches tools model rename failures and footer" {
     var fixture: Fixture = .{ .unicode = false };
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1344,8 +1317,8 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
     for ([_]u16{ 46, 99 }) |width| {
         for (0..5) |state| {
             page.cancelChoice();
-            page.failures[1] = " · couldn't save";
-            page.failures[rename_row] = " · name couldn't be entered";
+            page.rows.notes[1] = " · couldn't save";
+            page.rows.notes[rename_row] = " · name couldn't be entered";
             if (state > 0) {
                 page.panel.selected = switch (state) {
                     1 => 0,
@@ -1371,14 +1344,15 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
 test "Chat info footer draws only quiet labels, leaving the edge cells around them as ground, in both themes and widths" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| for ([_]u16{ 140, 46 }) |width| {
         fixture.background = background;
+        page.present(fixture.props());
         const surface = try page.footerWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
-        const plain = widget_style.of(fixture.backend().caps(&fixture), .{ .colour = .quiet });
+        const plain = widget_style.of(fixture.props().caps, .{ .colour = .quiet });
         // The name starts two cells in and esc ends one cell early: the chat chrome draws the box's line around them.
         for (surface.buffer, 0..) |cell, col| {
             try std.testing.expectEqual(plain, cell.style);
@@ -1391,7 +1365,7 @@ test "Chat info footer draws only quiet labels, leaving the edge cells around th
 test "Chat info hosted idle has no title row but rename and errors retain one" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1405,11 +1379,11 @@ test "Chat info hosted idle has no title row but rename and errors retain one" {
         const standalone = try page.widget().draw(ctx);
         try std.testing.expectEqual(idle_height + 2, standalone.size.height);
         try std.testing.expectEqual(@as(u16, 1), page.panel.body.top);
-        page.failures[rename_row] = " · couldn't save";
+        page.rows.notes[rename_row] = " · couldn't save";
         const failed = try page.bodyWidget().draw(ctx);
         try std.testing.expectEqual(idle_height + 1, failed.size.height);
         try std.testing.expectEqual(@as(?u16, 1), page.panel.fieldRow(0));
-        page.failures[rename_row] = null;
+        page.rows.notes[rename_row] = null;
         page.renaming = true;
         const editing = try page.bodyWidget().draw(ctx);
         try std.testing.expectEqual(idle_height + 1, editing.size.height);
@@ -1426,12 +1400,13 @@ test "Chat info hosted tools advertise clipping at wide and narrow widths" {
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
     });
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]bool{ true, false }) |unicode| for ([_]u16{ 140, 46 }) |width| {
         fixture.unicode = unicode;
+        page.present(fixture.props());
         const body = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 16);
         const mark = if (unicode) "…" else ".";
         try std.testing.expect(std.mem.endsWith(u8, page.fields[2].value, mark));
@@ -1441,23 +1416,24 @@ test "Chat info hosted tools advertise clipping at wide and narrow widths" {
         const footer = try dumpWidget(page.footerWidget(), arena.allocator(), width, 1);
         try std.testing.expect(std.mem.indexOf(u8, footer, "Fix retry deadline") != null);
         try std.testing.expect(std.mem.endsWith(u8, footer, "esc\n"));
-        page.failures[2] = " · couldn't save";
+        page.rows.notes[2] = " · couldn't save";
         const failed = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 16);
         try std.testing.expect(std.mem.endsWith(u8, page.fields[2].value, mark));
         try std.testing.expect(std.mem.indexOf(u8, failed, "couldn't save") != null);
-        page.failures[2] = null;
+        page.rows.notes[2] = null;
     };
 }
 
 test "Chat info hosted body excludes its independent single-row footer" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend(), .home = "/home/d" };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props(), .home = "/home/d" };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]bool{ true, false }) |unicode| for ([_]u16{ 46, 99 }) |width| {
         fixture.unicode = unicode;
+        page.present(fixture.props());
         const body = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 14);
         const footer = try dumpWidget(page.footerWidget(), arena.allocator(), width, 1);
         const complete = try dump(&page, arena.allocator(), width, 15);
@@ -1480,7 +1456,7 @@ test "Chat info hosted body excludes its independent single-row footer" {
 test "Chat info Context appears only for measured estimates regardless of work or history" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for (std.enums.values(@FieldType(status.Work, "state"))) |work| for ([_]bool{ false, true }) |history| for ([_]?u64{ null, 0, 18, 31_200 }) |estimate| {
@@ -1511,7 +1487,7 @@ test "Chat info Context appears only for measured estimates regardless of work o
 test "SUI-171 Chat info Context shows the Host reported threshold" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const cases = [_]struct { estimate: ?u64, trigger: ?u64, value: ?[]const u8 }{
@@ -1527,6 +1503,7 @@ test "SUI-171 Chat info Context shows the Host reported threshold" {
         fixture.session.context_estimate = case.estimate;
         fixture.session.compaction_trigger = case.trigger;
         fixture.unicode = unicode;
+        page.present(fixture.props());
         page.refresh();
         const text = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 14);
         try std.testing.expectEqual(case.value != null, page.fields[context_row].visible);
@@ -1541,7 +1518,7 @@ test "SUI-171 Chat info Context shows the Host reported threshold" {
 test "Chat info hidden Context preserves action IDs failures and the blank action separator" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -1558,12 +1535,12 @@ test "Chat info hidden Context preserves action IDs failures and the blank actio
             try press(&page, &ctx, if (selected == 4) vaxis.Key.up else vaxis.Key.left);
             try std.testing.expectEqual(selected, page.panel.selected);
         }
-        page.failures[archive_row] = " · couldn't archive";
-        page.pending = 9;
+        page.rows.notes[archive_row] = " · couldn't archive";
+        page.rows.saving = 9;
         fixture.state_value = .pending;
         const text = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 15);
         try std.testing.expectEqual(@as(usize, 7), page.panel.props.fields.len);
-        try std.testing.expectEqual(@as(?usize, 9), page.pending);
+        try std.testing.expectEqual(@as(?usize, 9), page.rows.saving);
         try std.testing.expectEqual(@as(u16, 1), page.panel.props.action_gap);
         try std.testing.expect(std.mem.indexOf(u8, text, "\n\n   Rename") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Archive: couldn't archive") != null);
@@ -1574,19 +1551,19 @@ test "Chat info hidden Context preserves action IDs failures and the blank actio
         }
         fixture.session.context_estimate = if (estimate == null) 18 else null;
         fixture.state_value = .failed;
-        try page.widget().handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(@as(?usize, null), page.pending);
-        try std.testing.expectEqualStrings(" · couldn't copy", page.failures[copy_row].?);
-        try std.testing.expectEqualStrings(" · couldn't archive", page.failures[archive_row].?);
-        page.failures[archive_row] = null;
-        page.failures[copy_row] = null;
+        try tick(&page, &fixture, &ctx);
+        try std.testing.expectEqual(@as(?usize, null), page.rows.saving);
+        try std.testing.expectEqualStrings(" · couldn't copy", page.rows.notes[copy_row].?);
+        try std.testing.expectEqualStrings(" · couldn't archive", page.rows.notes[archive_row].?);
+        page.rows.notes[archive_row] = null;
+        page.rows.notes[copy_row] = null;
     };
 }
 
 test "Chat info Folder prefers whole components then a grapheme-aligned basename suffix" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const cases = [_]struct { home: []const u8 = "/home/d", path: []const u8, room: u16, unicode: bool = true, expected: []const u8 }{
@@ -1622,6 +1599,7 @@ test "Chat info Folder prefers whole components then a grapheme-aligned basename
     for (cases) |case| {
         errdefer std.debug.print("Folder path={s} room={d} unicode={}\n", .{ case.path, case.room, case.unicode });
         fixture.unicode = case.unicode;
+        page.present(fixture.props());
         fixture.session.workspace.set(case.path) catch unreachable;
         page.home = case.home;
         page.refresh();
@@ -1641,6 +1619,7 @@ test "Chat info Folder prefers whole components then a grapheme-aligned basename
     try fixture.session.workspace.set("/home/d/parent/" ++ basename);
     page.home = "/home/d";
     fixture.unicode = true;
+    page.present(fixture.props());
     page.refresh();
     page.bind();
     for (0..basename.len + 2) |room| {
@@ -1661,16 +1640,17 @@ fn expectSurfaceBounds(surface: vxfw.Surface) !void {
 test "Chat info hosted parts and standalone wrapper respect finite zero and small bounds" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]bool{ true, false }) |unicode| for ([_]bool{ false, true }) |failed| for (0..65) |width| for (0..15) |height| {
         fixture.unicode = unicode;
-        page.failures[1] = if (failed) " · couldn't save" else null;
-        page.failures[rename_row] = if (failed) " · name couldn't be entered" else null;
-        page.failures[archive_row] = if (failed) " · couldn't archive" else null;
-        page.failures[copy_row] = if (failed) " · couldn't copy" else null;
+        page.present(fixture.props());
+        page.rows.notes[1] = if (failed) " · couldn't save" else null;
+        page.rows.notes[rename_row] = if (failed) " · name couldn't be entered" else null;
+        page.rows.notes[archive_row] = if (failed) " · couldn't archive" else null;
+        page.rows.notes[copy_row] = if (failed) " · couldn't copy" else null;
         for ([_]vxfw.Widget{ page.bodyWidget(), page.footerWidget(), page.widget() }, 0..) |part, index| {
             const surface = try part.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = @intCast(height) }, .cell_size = .{} });
             try std.testing.expect(surface.size.width <= width);
@@ -1688,7 +1668,7 @@ test "Chat info Rename recovers refused input without reopening its field" {
         errdefer std.debug.print("Rename recovery fault={s}\n", .{@tagName(fault)});
         var fixture: Fixture = .{};
         fixture.init();
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -1739,14 +1719,14 @@ test "Chat info Rename recovers refused input without reopening its field" {
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(!page.renaming);
         try std.testing.expectEqualStrings(corrected, fixture.edit.?.label);
-        try std.testing.expectEqual(@as(?[]const u8, null), page.failures[rename_row]);
+        try std.testing.expectEqual(@as(?[]const u8, null), page.rows.notes[rename_row]);
     }
 }
 
 test "Chat info Model asks the shared model read before it opens the choice" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     page.openModel(null);
     try std.testing.expectEqual(@as(usize, 1), fixture.model_asks);
@@ -1766,7 +1746,7 @@ test "Chat info natural body matches the mock grows by actual Model rows and shr
         var fixture: Fixture = .{ .unicode = unicode };
         fixture.init();
         if (!context) fixture.session.context_estimate = null;
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -1799,8 +1779,8 @@ test "Chat info natural body matches the mock grows by actual Model rows and shr
         try std.testing.expect(std.mem.indexOf(u8, narrowed_text, "Filter:") == null);
         try press(&page, &events, vaxis.Key.escape);
         try std.testing.expectEqual(base_height, (try page.bodyWidget().draw(ctx)).size.height);
-        page.failures[archive_row] = " · couldn't archive";
-        page.failures[copy_row] = " · couldn't copy";
+        page.rows.notes[archive_row] = " · couldn't archive";
+        page.rows.notes[copy_row] = " · couldn't copy";
         const failed = try page.bodyWidget().draw(ctx);
         try std.testing.expectEqual(base_height + @as(u16, if (width == 46) 2 else 0), failed.size.height);
         try std.testing.expectEqual(width == 46, page.panel.props.stacked_actions);
@@ -1811,7 +1791,7 @@ test "Chat info hover follows editable fields and action click regions without c
     for ([_]u16{ 46, 99 }) |width| {
         var fixture: Fixture = .{};
         fixture.init();
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -1853,26 +1833,26 @@ test "Chat info hover follows editable fields and action click regions without c
 test "Chat info standalone choices reuse edits hide pending preserve failures and close success" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try page.openStandaloneChoice(&ctx, .effort);
     try std.testing.expect(page.standaloneOpen());
-    try std.testing.expectEqual(Row.effort, page.standalone.?.row);
+    try std.testing.expectEqual(Row.effort, page.standaloneField().?);
     const drawn = try page.standaloneWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} });
     try std.testing.expectEqualStrings("E", drawn.readCell(1, 0).char.grapheme);
     try std.testing.expectEqual(@as(u16, @intCast(1 + page.effort_count)), drawn.size.height);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expect(!page.hasChoice());
     try std.testing.expect(!page.standaloneOpen());
-    try std.testing.expectEqual(@as(?usize, 0), page.pending);
+    try std.testing.expectEqual(@as(?usize, 0), page.rows.saving);
     try page.openStandaloneChoice(&ctx, .model);
-    try std.testing.expectEqual(Row.effort, page.standalone.?.row);
+    try std.testing.expectEqual(Row.effort, page.standaloneField().?);
     fixture.state_value = .failed;
-    try page.widget().handleEvent(&ctx, .tick);
+    try tick(&page, &fixture, &ctx);
     try std.testing.expect(page.standaloneOpen());
-    try std.testing.expectEqualStrings(" · couldn't save", page.failures[0].?);
+    try std.testing.expectEqualStrings(" · couldn't save", page.rows.notes[0].?);
     page.closeStandaloneChoice();
     try std.testing.expect(!page.standaloneOpen());
     try page.openStandaloneChoice(&ctx, .model);
@@ -1888,9 +1868,9 @@ test "Chat info standalone choices reuse edits hide pending preserve failures an
     try std.testing.expect(!page.model_choice.props.show_more);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     fixture.state_value = .saved;
-    try page.widget().handleEvent(&ctx, .tick);
+    try tick(&page, &fixture, &ctx);
     try std.testing.expect(!page.standaloneOpen());
-    try std.testing.expect(page.standalone == null);
+    try std.testing.expect(page.rows.standalone == null);
     try page.openStandaloneChoice(&ctx, .effort);
     page.refresh();
     try std.testing.expect(!page.standaloneOpen());
@@ -1916,7 +1896,7 @@ test "Chat info standalone draw invalidation never falls through to enclosing pa
     };
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -1952,7 +1932,7 @@ test "Chat info standalone effort checks the actual Session effort without chang
         try fixture.session.model.set("azure/gpt-5-pro");
         fixture.session.effort = effort;
         fixture.session.effort_override = explicit;
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -1976,7 +1956,7 @@ test "Chat info standalone effort checks the actual Session effort without chang
 test "SUI-136 an unconfirmed choice opens a new edit instead of retrying" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -1984,7 +1964,7 @@ test "SUI-136 an unconfirmed choice opens a new edit instead of retrying" {
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.save_calls);
     fixture.state_value = .unconfirmed;
-    try page.widget().handleEvent(&ctx, .tick);
+    try tick(&page, &fixture, &ctx);
     try std.testing.expect(page.standaloneUnconfirmed() and !page.hasChoice());
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.hasChoice());
@@ -1994,7 +1974,7 @@ test "SUI-136 an unconfirmed choice opens a new edit instead of retrying" {
 test "SUI-136 a status re-read keeps an unconfirmed outcome in the panel and the standalone choice" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2011,11 +1991,11 @@ test "SUI-136 a status re-read keeps an unconfirmed outcome in the panel and the
         }
         try press(&page, &ctx, vaxis.Key.enter);
         fixture.state_value = .unconfirmed;
-        try page.widget().handleEvent(&ctx, .tick);
+        try tick(&page, &fixture, &ctx);
         // The Host may have applied the edit; the re-read shows its value beside the notice.
         fixture.session.permission = .ask;
         page.capture(.shown);
-        try std.testing.expectEqualStrings(" · not confirmed · /requests", page.failures[row].?);
+        try std.testing.expectEqualStrings(" · not confirmed · /requests", page.rows.notes[row].?);
         try std.testing.expectEqual(standalone, page.standaloneUnconfirmed());
         try std.testing.expectEqual(.ask, page.session.permission);
         page.closeStandaloneChoice();
@@ -2032,19 +2012,19 @@ test "SUI-136 field notices clear only for the observed Configure key" {
     const same_key_other_store: @import("configure_outcome.zig").Original = .{ .key = a, .store = other_store };
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
-    page.unconfirmed_keys[0] = original_a;
-    page.unconfirmed_keys[1] = original_b;
-    page.unconfirmed_keys[2] = same_key_other_store;
-    page.failures[2] = " · not confirmed · /requests";
-    page.failures[0] = " · not confirmed · /requests";
-    page.failures[1] = " · not confirmed · /requests";
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
+    page.rows.unconfirmed[0] = original_a;
+    page.rows.unconfirmed[1] = original_b;
+    page.rows.unconfirmed[2] = same_key_other_store;
+    page.rows.notes[2] = " · not confirmed · /requests";
+    page.rows.notes[0] = " · not confirmed · /requests";
+    page.rows.notes[1] = " · not confirmed · /requests";
     page.clearUnconfirmed(.{ .original = original_a, .accepted = false });
-    try std.testing.expect(page.failures[0] == null and page.unconfirmed_keys[0] == null);
-    try std.testing.expectEqual(b, page.unconfirmed_keys[1].?.key);
-    try std.testing.expectEqualStrings(" · not confirmed · /requests", page.failures[1].?);
-    try std.testing.expectEqual(a, page.unconfirmed_keys[2].?.key);
-    try std.testing.expect(page.unconfirmed_keys[2].?.store.eql("/store-b"));
+    try std.testing.expect(page.rows.notes[0] == null and page.rows.unconfirmed[0] == null);
+    try std.testing.expectEqual(b, page.rows.unconfirmed[1].?.key);
+    try std.testing.expectEqualStrings(" · not confirmed · /requests", page.rows.notes[1].?);
+    try std.testing.expectEqual(a, page.rows.unconfirmed[2].?.key);
+    try std.testing.expect(page.rows.unconfirmed[2].?.store.eql("/store-b"));
 }
 
 test "Chat info standalone failure retry preserves field-only presentation and the actual effort check" {
@@ -2053,7 +2033,7 @@ test "Chat info standalone failure retry preserves field-only presentation and t
     try fixture.session.model.set("azure/gpt-5-pro");
     fixture.session.effort = .high;
     fixture.session.effort_override = false;
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2061,16 +2041,16 @@ test "Chat info standalone failure retry preserves field-only presentation and t
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(Edit{ .effort = .high }, fixture.edit.?);
     fixture.state_value = .failed;
-    try page.widget().handleEvent(&ctx, .tick);
+    try tick(&page, &fixture, &ctx);
     try std.testing.expect(page.standaloneOpen());
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqual(Row.effort, page.standalone.?.row);
-    try std.testing.expectEqual(Row.effort, page.standalone.?.row);
+    try std.testing.expectEqual(Row.effort, page.standaloneField().?);
+    try std.testing.expectEqual(Row.effort, page.standaloneField().?);
     try std.testing.expectEqual(@as(?usize, 1), page.panel.choice.?.current.one);
     try press(&page, &ctx, vaxis.Key.enter);
     fixture.state_value = .saved;
-    try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(!page.standaloneOpen() and page.standalone == null);
+    try tick(&page, &fixture, &ctx);
+    try std.testing.expect(!page.standaloneOpen() and page.rows.standalone == null);
     try page.openStandaloneChoice(&ctx, .effort);
     page.refresh();
     try std.testing.expect(!page.standaloneOpen());
@@ -2083,7 +2063,7 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
         var fixture: Fixture = .{ .fail_read = failure == .read };
         fixture.init();
         fixture.session.effort_override = false;
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2097,7 +2077,7 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
             fixture.fail_submit = false;
             if (failure == .save) {
                 try std.testing.expect(!page.standaloneOpen());
-                try std.testing.expectEqual(Phase.pending, page.standalone.?.phase);
+                try std.testing.expect(page.rows.saving != null and page.standaloneField() != null);
                 const pending = try page.standaloneWidget().draw(draw_ctx);
                 try std.testing.expectEqual(@as(u16, 0), pending.size.height);
                 const reads = fixture.read_calls;
@@ -2107,12 +2087,12 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
                 try std.testing.expectEqual(reads, fixture.read_calls);
                 try std.testing.expectEqual(saves, fixture.save_calls);
                 fixture.state_value = .failed;
-                try page.widget().handleEvent(&ctx, .tick);
+                try tick(&page, &fixture, &ctx);
             }
         }
         try std.testing.expect(page.standaloneOpen() and !page.hasChoice());
-        try std.testing.expectEqual(Phase.failed, page.standalone.?.phase);
-        try std.testing.expectEqualStrings(if (failure == .read) " · couldn't read chat" else " · couldn't save", page.failures[index].?);
+        try std.testing.expect(page.rows.saving == null and !page.standaloneUnconfirmed());
+        try std.testing.expectEqualStrings(if (failure == .read) " · couldn't read chat" else " · couldn't save", page.rows.notes[index].?);
         const retained = try page.standaloneWidget().draw(draw_ctx);
         try std.testing.expectEqual(@as(u16, 2), retained.size.height);
         try std.testing.expect(!std.mem.eql(u8, " ", retained.readCell(3, 1).char.grapheme));
@@ -2123,8 +2103,8 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
         try std.testing.expectEqual(before_read + 1, fixture.read_calls);
         try std.testing.expectEqual(before_save, fixture.save_calls);
         try std.testing.expect(page.standaloneOpen() and page.hasChoice());
-        try std.testing.expectEqual(field, page.standalone.?.row);
-        try std.testing.expect(page.failures[index] == null);
+        try std.testing.expectEqual(field, page.standaloneField().?);
+        try std.testing.expect(page.rows.notes[index] == null);
         if (field == .model) {
             try std.testing.expect(page.model_choice.active);
             try std.testing.expect(page.model_choice.provider.eql(fixture.session.provider));
@@ -2137,7 +2117,7 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
         try std.testing.expectEqual(before_save + 1, fixture.save_calls);
         if (field == .model) try std.testing.expectEqualStrings(fixture.session.model.slice(), fixture.edit.?.model) else try std.testing.expectEqual(Edit{ .effort = .high }, fixture.edit.?);
         fixture.state_value = .saved;
-        try page.widget().handleEvent(&ctx, .tick);
+        try tick(&page, &fixture, &ctx);
         const saved = try page.standaloneWidget().draw(draw_ctx);
         try std.testing.expectEqual(@as(u16, 0), saved.size.height);
         const saves = fixture.save_calls;
@@ -2155,7 +2135,7 @@ test "Chat info standalone lifetime domain closes every phase without cancelling
         for (std.enums.values(Outcome)) |outcome| {
             var fixture: Fixture = .{ .fail_read = case.phase == .read_failed };
             fixture.init();
-            var page: Self = .{ .backend = fixture.backend() };
+            var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2166,35 +2146,32 @@ test "Chat info standalone lifetime domain closes every phase without cancelling
                 try press(&page, &ctx, vaxis.Key.enter);
                 if (case.phase == .save_failed) {
                     fixture.state_value = .failed;
-                    try page.widget().handleEvent(&ctx, .tick);
+                    try tick(&page, &fixture, &ctx);
                 }
             }
-            const phase: Phase = switch (case.phase) {
-                .open => .open,
-                .pending => .pending,
-                .read_failed, .save_failed => .failed,
-            };
             try std.testing.expectEqual(@as(?Row, row), page.standaloneField());
-            try std.testing.expectEqual(phase, page.standalone.?.phase);
+            try std.testing.expectEqual(case.phase == .pending, page.rows.saving != null);
+            try std.testing.expectEqual(case.phase == .read_failed or case.phase == .save_failed, page.rows.notes[index] != null);
             try std.testing.expectEqual(case.phase != .pending, page.standaloneOpen());
-            const admitted = page.pending;
+            const admitted = page.rows.saving;
             switch (case.ending) {
                 .refresh => page.refresh(),
                 .escape, .close_click, .navigate => page.closeStandaloneChoice(),
             }
             try std.testing.expect(!page.standaloneOpen());
             try std.testing.expect(page.standaloneField() == null);
-            try std.testing.expect(page.standalone == null);
-            try std.testing.expectEqual(admitted, page.pending);
+            try std.testing.expect(page.rows.standalone == null);
+            try std.testing.expectEqual(admitted, page.rows.saving);
             try std.testing.expect(!page.hasChoice());
             if (admitted != null) {
                 fixture.fail_read = outcome == .unread;
                 fixture.state_value = if (outcome == .failed) .failed else .saved;
                 const reads = fixture.read_calls;
+                page.present(fixture.props());
                 try page.standaloneWidget().handleEvent(&ctx, .tick);
                 try std.testing.expectEqual(reads + 1, fixture.read_calls);
-                try std.testing.expect(page.pending == null);
-                if (outcome != .saved) try std.testing.expect(page.failures[index] != null);
+                try std.testing.expect(page.rows.saving == null);
+                if (outcome != .saved) try std.testing.expect(page.rows.notes[index] != null);
             }
             try std.testing.expect(page.standaloneField() == null);
             try std.testing.expect(!page.standaloneOpen());
@@ -2219,7 +2196,7 @@ test "Chat info standalone lifetime domain closes every phase without cancelling
 test "Chat info copy label follows successful short reply dismissal replacement and failure" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2227,26 +2204,30 @@ test "Chat info copy label follows successful short reply dismissal replacement 
     for ([_]u16{ 140, 46 }) |width| {
         page.panel.selected = 9;
         try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expectEqual(@as(?usize, 9), page.pending);
+        try std.testing.expectEqual(@as(?usize, 9), page.rows.saving);
         try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Copied") == null);
         fixture.copy_notice.showCopy(0, .panel_copy);
+        page.present(fixture.props());
         fixture.state_value = .saved;
-        try page.widget().handleEvent(&ctx, .tick);
+        try tick(&page, &fixture, &ctx);
         const copied = try dump(&page, arena.allocator(), width, 15);
         try std.testing.expect(std.mem.indexOf(u8, copied, "Rename     Archive     Copied") != null);
         try std.testing.expect(std.mem.indexOf(u8, copied, "Copy last answer") == null);
         try std.testing.expect(!page.panel.props.stacked_actions);
         try std.testing.expectEqual(@as(usize, "Copy last answer".len), page.panel.props.actions[2].len);
         fixture.copy_notice.dismiss();
+        page.present(fixture.props());
         try press(&page, &ctx, vaxis.Key.left);
         try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Copy last answer") != null);
         fixture.copy_notice.showCopy(0, .panel_copy);
+        page.present(fixture.props());
         fixture.copy_notice.show(@import("marks.zig").Say.quiet("another reply"), 0);
+        page.present(fixture.props());
         try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Copied") == null);
         page.panel.selected = 9;
         try press(&page, &ctx, vaxis.Key.enter);
         fixture.state_value = .failed;
-        try page.widget().handleEvent(&ctx, .tick);
+        try tick(&page, &fixture, &ctx);
         const failed = try dump(&page, arena.allocator(), width, 15);
         try std.testing.expect(std.mem.indexOf(u8, failed, "Copy: couldn't copy") != null);
         try std.testing.expect(std.mem.indexOf(u8, failed, "Copied") == null);
@@ -2260,7 +2241,7 @@ test "Chat info copy label follows successful short reply dismissal replacement 
 test "Chat info routes horizontal and forward reverse Tab without opening choices" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2283,10 +2264,10 @@ test "Chat info focus consumes drawn action layout across pending failures and C
         fixture.init();
         fixture.session.context_estimate = context;
         fixture.state_value = .pending;
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
-        page.failures[archive_row] = if (archive_failed) " · couldn't archive" else null;
-        page.pending = if (copy_pending) 9 else null;
+        page.rows.notes[archive_row] = if (archive_failed) " · couldn't archive" else null;
+        page.rows.saving = if (copy_pending) 9 else null;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2311,7 +2292,7 @@ test "Chat info focus consumes drawn action layout across pending failures and C
 test "Chat info contains only chat settings and never an app Memory row" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]?u64{ null, 18 }) |context| for ([_]u16{ 46, 99 }) |width| {
@@ -2332,7 +2313,7 @@ test "Chat info allowed picker retains MCP names on no-op cancellation and built
         fixture.init();
         fixture.session.tools = try .of(&.{ "bash", "find_tools", "lookup", "none" });
         fixture.session.loaded_tools = try .of(&.{ "find_tools", "none" });
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -2370,7 +2351,7 @@ test "Chat info distinguishes empty allowed intent from an MCP tool named none" 
         var fixture: Fixture = .{};
         fixture.init();
         fixture.session.tools = try .of(if (singleton) &.{"none"} else &.{});
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -2384,7 +2365,7 @@ test "Chat info explains invalid loaded membership on the allowed tools row" {
     fixture.init();
     fixture.session.tools = try .of(&.{"bash"});
     fixture.session.loaded_tools = try .of(&.{"web_search"});
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2392,7 +2373,7 @@ test "Chat info explains invalid loaded membership on the allowed tools row" {
     page.panel.selected = 2;
     try press(&page, &ctx, vaxis.Key.enter);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqualStrings(" · loaded tools aren't allowed", page.failures[2].?);
+    try std.testing.expectEqualStrings(" · loaded tools aren't allowed", page.rows.notes[2].?);
     try std.testing.expect(fixture.edit == null);
 }
 
@@ -2415,7 +2396,7 @@ test "SUI-4 Chat info tools rejection reopens saved intent and accepts retry at 
         fixture.init();
         fixture.session.tools = try .of(case.allowed);
         fixture.session.loaded_tools = try .of(case.loaded);
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -2429,12 +2410,12 @@ test "SUI-4 Chat info tools rejection reopens saved intent and accepts retry at 
         try std.testing.expectEqual(@as(usize, 1), fixture.save_calls);
         try std.testing.expectEqualStrings(case.rejected_allowed, fixture.edit.?.tools.allowed.names.slice());
         try std.testing.expectEqualStrings(case.rejected_loaded, fixture.edit.?.tools.loaded.names.slice());
-        try std.testing.expectEqual(@as(?usize, 2), page.pending);
+        try std.testing.expectEqual(@as(?usize, 2), page.rows.saving);
         fixture.state_value = .failed;
-        try page.widget().handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(@as(?usize, null), page.pending);
+        try tick(&page, &fixture, &ctx);
+        try std.testing.expectEqual(@as(?usize, null), page.rows.saving);
         try std.testing.expectEqual(@as(usize, 2), page.panel.selected);
-        try std.testing.expectEqualStrings(" · couldn't save", page.failures[2].?);
+        try std.testing.expectEqualStrings(" · couldn't save", page.rows.notes[2].?);
         const failed = try dump(&page, arena.allocator(), width, 30);
         try std.testing.expect(std.mem.indexOf(u8, failed, "couldn't save") != null);
         try press(&page, &ctx, vaxis.Key.enter);
@@ -2450,9 +2431,9 @@ test "SUI-4 Chat info tools rejection reopens saved intent and accepts retry at 
         try std.testing.expectEqualStrings(case.saved_allowed, fixture.edit.?.tools.allowed.names.slice());
         try std.testing.expectEqualStrings(case.saved_loaded, fixture.edit.?.tools.loaded.names.slice());
         fixture.state_value = .saved;
-        try page.widget().handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(@as(?usize, null), page.pending);
-        try std.testing.expectEqual(@as(?[]const u8, null), page.failures[2]);
+        try tick(&page, &fixture, &ctx);
+        try std.testing.expectEqual(@as(?usize, null), page.rows.saving);
+        try std.testing.expectEqual(@as(?[]const u8, null), page.rows.notes[2]);
     };
 }
 
@@ -2467,7 +2448,7 @@ test "SUI-4 Chat info saves explicit empty restricted and singleton MCP tools" {
         fixture.init();
         fixture.session.tools = try .of(case.allowed);
         fixture.session.loaded_tools = try .of(case.loaded);
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -2491,7 +2472,7 @@ test "SUI-4 Chat info permission wording follows mode across tool sets" {
         fixture.session.permission = mode;
         fixture.session.tools = try .of(set);
         fixture.session.loaded_tools = try .of(set);
-        var page: Self = .{ .backend = fixture.backend() };
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
         page.refresh();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -2508,7 +2489,7 @@ test "SUI-4 Chat info permission wording follows mode across tool sets" {
 test "SUI-181 Chat info skips the connection choice for an admitted Session" {
     var fixture: Fixture = .{};
     fixture.init();
-    var page: Self = .{ .backend = fixture.backend() };
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
     page.refresh();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
