@@ -132,7 +132,8 @@ pub const list = [_]Reference{
     .{ .key = "tab", .meaning = "next focus", .keys = &.{.{ .key = .tab }} },
     .{ .key = "⇧tab", .meaning = "previous focus", .keys = &.{.{ .key = .shift_tab }} },
     .{ .key = "ctrl+x", .meaning = "stop", .keys = &.{.{ .key = .ctrl_x }} },
-    .{ .key = "↑↓", .meaning = "earlier/later message", .keys = &.{ .{ .key = .up }, .{ .key = .down } }, .aliases = &.{ .shift_up, .shift_down, .page_up, .page_down, .home, .end, .ctrl_end } },
+    .{ .key = "↑↓", .meaning = "earlier/later message", .keys = &.{ .{ .key = .up }, .{ .key = .down } } },
+    .{ .key = "⇧↑↓", .meaning = "scroll", .keys = &.{ .{ .key = .shift_up }, .{ .key = .shift_down } }, .aliases = &.{ .page_up, .page_down, .home, .end, .ctrl_end } },
     .{ .key = "←→", .meaning = "open chat · info actions", .keys = &.{.{ .key = .right }} },
     .{ .key = "alt+←→", .meaning = "fold / expand tree", .keys = &.{ .{ .key = .alt_left }, .{ .key = .alt_right } } },
     .{ .key = "ctrl+o", .meaning = "tool output", .keys = &.{.{ .key = .ctrl_o }} },
@@ -215,13 +216,11 @@ test "keys reference gives Enter both its list and chat meanings" {
 test "keys reference aliases are explicit under their listed rows" {
     for ([_]struct { key: Key, row: []const u8 }{
         .{ .key = .ctrl_d, .row = "ctrl+c" },
-        .{ .key = .shift_up, .row = "↑↓" },
-        .{ .key = .shift_down, .row = "↑↓" },
-        .{ .key = .page_up, .row = "↑↓" },
-        .{ .key = .page_down, .row = "↑↓" },
-        .{ .key = .home, .row = "↑↓" },
-        .{ .key = .end, .row = "↑↓" },
-        .{ .key = .ctrl_end, .row = "↑↓" },
+        .{ .key = .page_up, .row = "⇧↑↓" },
+        .{ .key = .page_down, .row = "⇧↑↓" },
+        .{ .key = .home, .row = "⇧↑↓" },
+        .{ .key = .end, .row = "⇧↑↓" },
+        .{ .key = .ctrl_end, .row = "⇧↑↓" },
     }) |expected| {
         var found = false;
         for (list) |row| for (row.aliases) |key| if (key == expected.key) {
