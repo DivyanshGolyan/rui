@@ -89,20 +89,24 @@ pub const Options = struct {
 pub const Relaunch = struct {
     executable: []const u8,
     handoff: []const u8,
-    receipt: []const u8,
-    open: ?view.Reference,
-    departed: bool = false,
+    /// What to show if the new Rui cannot start; null when this window already wrote its parting guidance.
+    fallback: ?Fallback,
+
+    pub const Fallback = struct {
+        receipt: []const u8,
+        open: ?view.Reference,
+    };
 
     pub fn deinit(self: Relaunch, gpa: std.mem.Allocator) void {
         gpa.free(self.executable);
         gpa.free(self.handoff);
-        gpa.free(self.receipt);
+        if (self.fallback) |fallback| gpa.free(fallback.receipt);
     }
 
     pub fn writeFallback(self: Relaunch, store: []const u8) void {
-        if (self.departed) return;
-        _ = stderr.writeReceipt(self.receipt);
-        TerminalApp.detached(store, if (self.open) |*id| id else null, null);
+        const fallback = self.fallback orelse return;
+        _ = stderr.writeReceipt(fallback.receipt);
+        TerminalApp.detached(store, if (fallback.open) |*id| id else null, null);
     }
 };
 
@@ -403,14 +407,8 @@ animation_time_ms: ?*const u64 = null,
 attention: *TerminalApp.Attention = undefined,
 /// The open chat draft's image thumbnails in the terminal; none while no chat is open.
 thumbnails: @import("composer_thumbnails.zig") = .{},
-/// Where pasted draft images are kept, named by digest; null without a home folder or when it could not be opened.
-image_store: ?draft_image_store.Store = null,
-image_directory: [std.Io.Dir.max_path_bytes]u8 = undefined,
-image_directory_len: usize = 0,
-/// Set once the store's descriptor is handed to the relaunched TUI, which then owns the folder and its lock.
-image_store_handed: bool = false,
-/// How many images the open chat's input held at the last draw, so a drop sweeps the store once.
-images_held: usize = 0,
+/// The draft image store and its bookkeeping.
+images: @import("overview_images.zig") = .{},
 root: Root = undefined,
 sign_in: SignIn = .{},
 app_screen: AppScreen.Overview = undefined,
@@ -434,7 +432,7 @@ interrupted: *client.Cancellation,
 worker: ClientTask = .{},
 upgrade_job: UpgradeJob = .{},
 release_watch: ReleaseWatch = .{},
-host_process: ?struct { started_at: u64, pid: i32 } = null,
+host_process: @import("host_pid.zig") = .{},
 memory_override: ?view.Memory,
 host: host_facts.HostFacts = .{},
 connections_seen: ?AppSettings.ConnectionsSnapshot = null,
@@ -446,8 +444,7 @@ line_lost: ?host_link.Ticket = null,
 upgrade_report: ?std.Io.Writer.Allocating = null,
 relaunch_build: ?[]const u8 = null,
 upgrade_guidance: bool = false,
-relaunch_line: [upgrade_status.max_line_bytes]u8 = undefined,
-relaunch_line_len: usize = 0,
+relaunch_line: @import("bounded.zig").Bounded(upgrade_status.max_line_bytes) = .{},
 title: session_chrome.Title = .{},
 commands: Commands = .{},
 job: Job = .list,
@@ -1116,32 +1113,20 @@ const StoredImages = struct {
     overview: *Self,
 
     pub fn read(self: StoredImages, gpa: std.mem.Allocator, digest: draft_image_store.Digest) ![]u8 {
-        const store = self.overview.image_store orelse return error.NoDraftImageStore;
+        const store = self.overview.images.store orelse return error.NoDraftImageStore;
         return store.read(gpa, self.overview.init.io, digest);
     }
 };
 
 fn openImageStore(self: *Self) void {
     if (self.options.home.len == 0) return;
-    const io = self.init.io;
-    const handed = if (self.options.restoration) |value| value.image_store else null;
-    const store = (if (handed) |held| draft_image_store.Store.inherit(io, self.options.home, held.owner, held.fd) else draft_image_store.Store.open(io, self.options.home)) catch |err| {
-        std.log.warn("opening the draft image store: {}", .{err});
-        return;
-    };
-    const directory = store.path(io, &self.image_directory) catch |err| {
-        std.log.warn("naming the draft image store: {}", .{err});
-        store.remove(io) catch {};
-        return;
-    };
-    self.image_directory_len = directory.len;
-    self.image_store = store;
+    self.images.open(self.init.io, self.options.home, if (self.options.restoration) |value| value.image_store else null);
 }
 
 /// Keeps a pasted image's bytes in the store under its digest, first deleting images no draft holds any more.
 fn keepImage(raw: *anyopaque, image: @import("SessionInput.zig").Image, bytes: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const store = self.image_store orelse return error.NoDraftImageStore;
+    const store = self.images.store orelse return error.NoDraftImageStore;
     self.sweepImages();
     try store.put(self.init.io, image.digest(), bytes);
 }
@@ -1150,14 +1135,13 @@ fn keepImage(raw: *anyopaque, image: @import("SessionInput.zig").Image, bytes: [
 fn sweepDroppedImages(self: *Self) void {
     const held = self.openHeldImages();
     const count = held[0].len + held[1].len;
-    defer self.images_held = count;
-    if (count < self.images_held) self.sweepImages();
+    if (self.images.dropped(count)) self.sweepImages();
 }
 
 /// The draft image store for a chat's history reads to write shown images into.
 fn storedImageStore(raw: *anyopaque) ?draft_image_store.Store {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.image_store;
+    return self.images.store;
 }
 
 fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Image {
@@ -1168,7 +1152,7 @@ fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Imag
 
 /// Deletes every stored image that neither the open chat's input, a parked draft nor the new chat's draft holds.
 fn sweepImages(self: *Self) void {
-    const store = self.image_store orelse return;
+    const store = self.images.store orelse return;
     const gpa = self.init.gpa;
     var live: std.ArrayList(draft_image_store.Digest) = .empty;
     defer live.deinit(gpa);
@@ -1186,10 +1170,7 @@ fn sweepImages(self: *Self) void {
 }
 
 fn closeImageStore(self: *Self) void {
-    const store = self.image_store orelse return;
-    self.image_store = null;
-    if (self.image_store_handed) return;
-    store.remove(self.init.io) catch |err| std.log.warn("removing the draft image store: {}", .{err});
+    self.images.close(self.init.io);
 }
 
 fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Reference, creation: ?SessionFrontend.FirstCreation) !void {
@@ -1209,7 +1190,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     }
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6] };
     const frontend = try self.init.gpa.create(SessionFrontend);
-    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.image_directory[0..self.image_directory_len], .image_store = storedImageStore, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
+    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.images.directory(), .image_store = storedImageStore, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     if (creation) |draft| {
@@ -1334,8 +1315,8 @@ fn keepUpgrade(self: *Self) !void {
     if (job.relaunchBuild()) |build| {
         self.relaunch_build = try self.init.gpa.dupe(u8, build);
         const stands = job.status();
-        const line = upgrade_status.relaunchLine(stands, &self.relaunch_line, if (self.caps.drawsUnicode()) .unicode else .ascii);
-        self.relaunch_line_len = line.len;
+        var line: [upgrade_status.max_line_bytes]u8 = undefined;
+        try self.relaunch_line.set(upgrade_status.relaunchLine(stands, &line, if (self.caps.drawsUnicode()) .unicode else .ascii));
     }
     if (job.reports()) {
         if (self.upgrade_report == null) self.upgrade_report = .init(self.init.gpa);
@@ -1415,14 +1396,10 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
         (if (departure) |value| value.has_guidance else left != null);
     const outcome: session_upgrade.Outcome = if (self.state.upgradeFacts().run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
     if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
-        if (self.makeRelaunch(left)) |made| {
-            var request = made;
-            if (guidance) {
-                self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
-                    stderr.diagnostic("rui: leaving this window: {s}\n", .{@errorName(err)});
-                request.departed = true;
-            }
-            return request;
+        if (self.makeRelaunch(left, guidance)) |made| {
+            if (guidance) self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
+                stderr.diagnostic("rui: leaving this window: {s}\n", .{@errorName(err)});
+            return made;
         } else |_| {}
     }
     try self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered());
@@ -1458,7 +1435,8 @@ fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
     for (self.connection_failures.items) |*failure| try failure.writeReport(writer);
 }
 
-fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
+/// `guided` says this window writes its parting guidance itself, so the relaunch carries no fallback.
+fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
     const gpa = self.init.gpa;
     if (left) |held| if (held.frontend) |frontend| {
         try frontend.keepDraft();
@@ -1490,28 +1468,25 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
         };
     } else null;
     // The relaunched TUI inherits the store still locked; without one, no draft holds an image.
-    const image_store: ?handoff.ImageStore = if (self.image_store) |store| .{ .owner = &store.owner, .fd = store.descriptor() } else null;
+    const image_store = self.images.handoffValue();
     const bytes = try handoff.encode(gpa, .{
         .v = if (prospect != null) 3 else version,
         .store = self.options.store,
         .open = if (open) |*ref| ref else null,
         .overview = .{ .bytes = "", .cursor = 0 },
         .drafts = entries.items,
-        .line = self.relaunch_line[0..self.relaunch_line_len],
+        .line = self.relaunch_line.slice(),
         .prospect = prospect,
         .image_store = image_store,
     });
     errdefer gpa.free(bytes);
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.relaunch_build.?});
     errdefer gpa.free(executable);
-    const receipt = try gpa.dupe(u8, if (self.upgrade_report) |*report| report.written() else "");
-    errdefer gpa.free(receipt);
+    const fallback: ?Relaunch.Fallback = if (guided) null else .{ .receipt = try gpa.dupe(u8, if (self.upgrade_report) |*report| report.written() else ""), .open = open };
+    errdefer if (fallback) |value| gpa.free(value.receipt);
     // Last, so a failure before it leaves the folder private to this TUI and deleted when it exits.
-    if (self.image_store) |store| {
-        try store.handOver();
-        self.image_store_handed = true;
-    }
-    return .{ .executable = executable, .handoff = bytes, .receipt = receipt, .open = open };
+    try self.images.handOver();
+    return .{ .executable = executable, .handoff = bytes, .fallback = fallback };
 }
 
 fn restoreRelaunch(self: *Self) !void {
@@ -1554,7 +1529,7 @@ fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.
     const Input = @import("SessionInput.zig");
     if (names.len > Input.max_images) return error.InvalidHandoffDraft;
     if (names.len == 0) return .{};
-    const store = self.image_store orelse return error.InvalidHandoffDraft;
+    const store = self.images.store orelse return error.InvalidHandoffDraft;
     const read = try self.init.gpa.alloc(Input.Image, names.len);
     defer self.init.gpa.free(read);
     for (names, read) |name, *image| {
@@ -2856,18 +2831,21 @@ fn hostFacts(self: *Self) HostRead {
     return .{ .observation = observation, .memory = self.liveMemory(if (observation.facts()) |host| host.started_at else null), .connections = connections };
 }
 
+/// Finds the running Host's process id, for its memory.
+const HostLookup = struct {
+    overview: *Self,
+
+    pub fn pid(self: HostLookup) ?i32 {
+        const process = client.observeHostProcess(self.overview.init.io, self.overview.options.store, null) catch return null;
+        return process.pid;
+    }
+};
+
 fn liveMemory(self: *Self, host_started_at: ?u64) view.Memory {
     if (self.memory_override) |memory| return memory;
-    if (host_started_at) |started_at| {
-        if (self.host_process == null or self.host_process.?.started_at != started_at) {
-            self.host_process = if (client.observeHostProcess(self.init.io, self.options.store, null)) |process|
-                .{ .started_at = started_at, .pid = process.pid }
-            else |_|
-                null;
-        }
-    } else self.host_process = null;
+    const host_pid = self.host_process.of(host_started_at, HostLookup{ .overview = self });
     var processes: host_identity.Processes = .{};
-    return process_memory.read(&processes, std.c.getpid(), if (self.host_process) |host| host.pid else null);
+    return process_memory.read(&processes, std.c.getpid(), host_pid);
 }
 
 fn listPage(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
@@ -6134,10 +6112,14 @@ test "memory counts this TUI alone while no Host runs, at open and after a Host 
     try std.testing.expect(first.observation.facts() == null);
     const alone = first.memory orelse return error.TestUnexpectedResult;
     try std.testing.expect(alone.rui > 0 and alone.tools == null);
-    overview.host_process = .{ .started_at = 1, .pid = std.c.getpid() };
+    try std.testing.expectEqual(@as(?i32, std.c.getpid()), overview.host_process.of(1, struct {
+        pub fn pid(_: @This()) ?i32 {
+            return std.c.getpid();
+        }
+    }{}));
     const second = overview.hostFacts();
     try std.testing.expect(second.observation.facts() == null);
-    try std.testing.expect(overview.host_process == null);
+    try std.testing.expect(overview.host_process.sampled == null);
     const after = second.memory orelse return error.TestUnexpectedResult;
     try std.testing.expect(after.rui > 0 and after.tools == null);
 }
@@ -8163,8 +8145,11 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     if (request) |value| {
                         defer value.deinit(gpa);
                         try std.testing.expectEqualStrings("/published/build/bin/rui", value.executable);
-                        if (outcome == .incompatible) try std.testing.expect(std.mem.indexOf(u8, value.receipt, "This client cannot safely resume Host requests") != null);
-                        try std.testing.expectEqual(conversation, value.open != null);
+                        try std.testing.expectEqual(guidance, value.fallback == null);
+                        if (value.fallback) |fallback| {
+                            if (outcome == .incompatible) try std.testing.expect(std.mem.indexOf(u8, fallback.receipt, "This client cannot safely resume Host requests") != null);
+                            try std.testing.expectEqual(conversation, fallback.open != null);
+                        }
                         var parsed = try handoff.decode(gpa, value.handoff, "/store");
                         defer parsed.deinit();
                         try std.testing.expectEqual(conversation, parsed.value.open != null);
@@ -8258,7 +8243,7 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
         try keepImage(old.overview, image, png);
         try old.overview.session_drafts.putDraft(gpa, "aaaaaa", .{ .bytes = "look", .cursor = 4 }, &.{image});
         old.overview.relaunch_build = try gpa.dupe(u8, "/build");
-        const request = try old.overview.makeRelaunch(null);
+        const request = try old.overview.makeRelaunch(null, false);
         defer request.deinit(gpa);
         break :parsed try handoff.decode(gpa, request.handoff, "/store");
     };
@@ -8268,7 +8253,7 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
     new.overview.options.restoration = &parsed.value;
     new.overview.openImageStore();
     try new.overview.restoreRelaunch();
-    const store = new.overview.image_store.?;
+    const store = new.overview.images.store.?;
     try std.testing.expectEqualStrings(parsed.value.image_store.?.owner, &store.owner);
     {
         const draft = new.overview.session_drafts.take(gpa, "aaaaaa").?;
@@ -8300,7 +8285,7 @@ test "a sweep keeps the images of held history rows and deletes the rest" {
     defer rig.close();
     const overview = rig.overview;
     overview.openImageStore();
-    const store = overview.image_store.?;
+    const store = overview.images.store.?;
     const held: draft_image_store.Digest = @splat(1);
     const stray: draft_image_store.Digest = @splat(2);
     try store.put(io, held, "held");
@@ -9954,7 +9939,7 @@ test "historical empty Session upgrade handoff preserves model draft and caret t
     try std.testing.expect(try fixture.rig.press("Unsent café\x1b[D\x1b[D") == null);
     const cursor = fixture.frontend().input.composition().cursor;
     fixture.rig.overview.relaunch_build = try std.testing.allocator.dupe(u8, "/published/build");
-    const request = try fixture.rig.overview.makeRelaunch(fixture.rig.overview.app_session);
+    const request = try fixture.rig.overview.makeRelaunch(fixture.rig.overview.app_session, false);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
     defer parsed.deinit();
@@ -10050,7 +10035,7 @@ test "a prospective composer survives upgrade handoff without a Session ID" {
     const cursor = fixture.frontend().input.composition().cursor;
     const overview = fixture.rig.overview;
     overview.relaunch_build = try std.testing.allocator.dupe(u8, "/published/build");
-    const request = try overview.makeRelaunch(overview.app_session);
+    const request = try overview.makeRelaunch(overview.app_session, false);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
     defer parsed.deinit();
