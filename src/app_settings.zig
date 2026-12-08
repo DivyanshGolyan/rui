@@ -116,8 +116,8 @@ panel: Panel = .{},
 model_choice: ModelChoice = .{},
 fields: [row_count]Panel.Field = undefined,
 failures: std.EnumArray(Row, ?[]const u8) = .initFill(null),
-effort_choices: [std.enums.values(catalog.ReasoningEffort).len + 1][]const u8 = undefined,
-effort_count: usize = 0,
+/// The effort labels the open effort choice shows; the panel points into them.
+effort_choices: setting_words.EffortChoices = .{},
 version: []const u8 = "",
 upgrade_buffer: [upgrade_status.max_line_bytes]u8 = undefined,
 
@@ -391,17 +391,8 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
             if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
         .effort => {
-            self.effort_choices[0] = setting_words.effort_default;
-            self.effort_count = 1;
-            const shown = self.choiceEffort();
-            var current: ?usize = if (shown == null) 0 else null;
-            for (std.enums.values(catalog.ReasoningEffort)) |effort| {
-                if (!capability.supportsReasoningEffort(catalog.shipped, self.model(), effort)) continue;
-                if (shown == effort) current = self.effort_count;
-                self.effort_choices[self.effort_count] = setting_words.effort(effort);
-                self.effort_count += 1;
-            }
-            self.panel.openChoice(self.effort_choices[0..self.effort_count], current);
+            self.effort_choices = .forModel(self.choiceEffort(), self.model());
+            self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
         },
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
         .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
@@ -416,7 +407,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
     try self.save(ctx, row, switch (row) {
         .effort => .{
             .reasoning_effort = if (choice == 0) .clear else .{
-                .set = std.meta.stringToEnum(catalog.ReasoningEffort, self.effort_choices[choice]).?,
+                .set = std.meta.stringToEnum(catalog.ReasoningEffort, self.effort_choices.labels[choice]).?,
             },
         },
         .permissions => .{ .permission_mode = .{ .set = setting_words.permissionAt(choice) } },
@@ -1070,9 +1061,9 @@ test "App settings choices submit typed edits and show saved values after the ba
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings("model default", page.effort_choices[0]);
-    for (page.effort_choices[1..page.effort_count]) |text| try std.testing.expect(capability.supportsReasoningEffort(catalog.shipped, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
-    try std.testing.expect(page.effort_count > 1);
-    const chosen_effort = std.meta.stringToEnum(catalog.ReasoningEffort, page.effort_choices[1]).?;
+    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.supportsReasoningEffort(catalog.shipped, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
+    try std.testing.expect(page.effort_choices.len > 1);
+    const chosen_effort = std.meta.stringToEnum(catalog.ReasoningEffort, page.effort_choices.labels[1]).?;
     page.panel.cursor.point(1);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(chosen_effort, fixture.last_edit.?.reasoning_effort.set);
