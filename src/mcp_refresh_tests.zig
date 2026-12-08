@@ -146,7 +146,7 @@ test "MCP offer projection covers identity changes removals additions and name n
                 try std.testing.expectEqual(scenario != .builtins and scenario != .removed and scenario != .name and scenario != .unloaded, try member(&storage, session.slice(), "fetch_a"));
                 try std.testing.expect(!try member(&storage, session.slice(), "fetch_new"));
                 if (scenario != .builtins and scenario != .removed and scenario != .name and scenario != .unloaded) {
-                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN host_tool_set h ON h.slot=1 JOIN tool_set_member hm ON hm.tool_set_id=h.tool_set_id AND hm.tool_record_id=m.tool_record_id WHERE o.operation_id=?1 AND t.name='fetch_a'", .{next.operation_id}));
+                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN store h ON h.slot=1 JOIN tool_set_member hm ON hm.tool_set_id=h.host_tool_set_id AND hm.tool_record_id=m.tool_record_id WHERE o.operation_id=?1 AND t.name='fetch_a'", .{next.operation_id}));
                 }
                 try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND settings_revision=1", .{first.operation_id}));
                 if (scenario == .owner or scenario == .narrowed) continue;
