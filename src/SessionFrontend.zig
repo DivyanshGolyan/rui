@@ -499,7 +499,6 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
 pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_hooks = hooks;
     if (hooks.notice) |said| self.notice.update(.{ .post = said }) else self.notice.update(.withdraw);
-    self.app_input.bottom = hooks.root.bottom();
     hooks.root.ownSessionFocus(.{ .context = self, .changed = focusChanged, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } });
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
     if (self.prospective == null) if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
@@ -1540,8 +1539,6 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
         try self.app_hooks.leave(self.app_hooks.context, ctx, outcome);
     }
 }
-
-const surfaceOrigin = FeedView.originIn;
 
 fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
@@ -2715,7 +2712,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(self.skills.end(initial, .{ .answered = .{ .entries = &first, .total = first.len + 1 } }, "ar") == .none);
         stage = "ranked frame";
         const before = try held.draw();
-        const origin = surfaceOrigin(before, self.app_input.widget(), 0, 0).?;
+        const origin = FeedView.originIn(before, self.app_input.widget(), 0, 0).?;
         const stale = self.menu.drawnPick().?;
         stage = "edited draft";
         _ = self.input.append("c");
@@ -2724,7 +2721,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
         stage = "waiting frame";
         const waiting = try held.draw();
-        try std.testing.expectEqual(origin, surfaceOrigin(waiting, self.app_input.widget(), 0, 0).?);
+        try std.testing.expectEqual(origin, FeedView.originIn(waiting, self.app_input.widget(), 0, 0).?);
         const text = try held.rendered(waiting);
         errdefer std.debug.print("waiting frame:\n{s}\n", .{text});
         try std.testing.expect(std.mem.indexOf(u8, text, "use /arc") != null);
@@ -12648,9 +12645,9 @@ test "chat standalone lifetime shared domain closes every phase through real scr
             .escape => try held.keys("\x1b"),
             .close_click => for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, footer, .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind }),
             .navigate => {
-                try self.app_hooks.root.openSettings(&ctx);
+                try held.root.openSettings(&ctx);
                 try std.testing.expect(!self.app_info.standaloneOpen() and self.app_info.standaloneField() == null);
-                try self.app_hooks.root.showMain(&ctx);
+                try held.root.showMain(&ctx);
             },
             .refresh => self.app_info.refresh(),
         }

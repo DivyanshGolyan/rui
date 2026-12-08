@@ -8027,7 +8027,7 @@ fn sidebarLateListing() !void {
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
         const row: u16 = if (mode == .unconfirmed or mode == .rejected) 26 else 27;
-        try std.testing.expectEqual(row, overview.root.bottom.rule.?);
+        try std.testing.expectEqual(row, frontend.app_input.drawn_bottom.rule.?);
         // An open info panel grows the box upward past the rule, so its top rule is not seated there.
         // Hand-computed as above: the feed column starts at 1 in the 46-wide pane and at 49 in the 140-wide one (41 + 8).
         const box_left: u16 = if (width == 46) 1 else 49;
@@ -8051,7 +8051,7 @@ fn sidebarLateListing() !void {
         const height: u16 = @intCast(h);
         var shown = try rig.shown(140, height);
         defer shown.deinit();
-        const bottom = overview.root.bottom;
+        const bottom = frontend.app_input.drawn_bottom;
         if (bottom.rule) |row| {
             // The open line box's bottom rule runs along the feed column, from its left edge: 41 + 8 at 140 columns (the 99-cell chat pane, inset 2, 84 cells centred).
             const box_left: u16 = 49;

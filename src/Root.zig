@@ -77,7 +77,6 @@ sidebar: SplitView = .{
     .min_width = list_min_width,
     .min_other_width = chat_min_width,
 },
-bottom: @import("draft_layout.zig").FixedBottom = @import("draft_layout.zig").fixedBottom(0, 0, .overview),
 session: ?vxfw.Widget = null,
 session_keys: ?Keys = null,
 settings_page: AppSettings = .{},
@@ -120,8 +119,10 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .captureHandler = capture, .eventHandler = event, .drawFn = draw };
 }
 
-/// What a chat screen may ask of the app root: the shared input core and the root's navigation. The
-/// chat screen holds this, never the root itself, so it cannot read or write the root's fields.
+/// What a chat screen may ask of the app root: the app_input core the two share, the root's
+/// navigation, and taking over as the root's focus owner. The chat screen holds this, never the
+/// root itself; the only root state it reaches is the shared input core, which it changes through
+/// the core's own steps.
 pub const Link = struct {
     context: *anyopaque,
 
@@ -147,25 +148,12 @@ pub const Link = struct {
         return self.root().listVisible();
     }
 
-    pub fn showMain(self: Link, ctx: *vxfw.EventContext) !void {
-        return self.root().showMain(ctx);
-    }
-
     pub fn focusInput(self: Link, ctx: *vxfw.EventContext) !void {
         return self.root().focusInput(ctx);
     }
 
     pub fn focusList(self: Link, ctx: *vxfw.EventContext) !bool {
         return self.root().focusList(ctx);
-    }
-
-    pub fn openSettings(self: Link, ctx: *vxfw.EventContext) !void {
-        return self.root().openSettings(ctx);
-    }
-
-    /// The draft area the root keeps fixed at the bottom of the screen.
-    pub fn bottom(self: Link) *@FieldType(Self, "bottom") {
-        return &self.root().bottom;
     }
 
     /// Makes the chat screen the owner the root asks about focus, pointer and clipboard.
@@ -625,7 +613,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     defer if (!session_shown) {
         if (self.session_focus) |owner| if (owner.hidden_frame) |hidden| hidden(owner.context);
     };
-    self.bottom = @import("draft_layout.zig").fixedBottom(size.height, 0, .overview);
     if (self.presentation_hold) |hold| if (hold.held(hold.context, size.width)) {
         return try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     };
