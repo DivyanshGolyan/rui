@@ -700,7 +700,7 @@ const SubtreeFold = struct {
 
 const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref,session.workspace,session.provider,session.model," ++ tool_set.namesSql("session.tool_set_id") ++ " AS tools,session.permission_mode,session.label,session.created_at,session.revision,session.next_position," ++
     archive_membership.stateSql("session") ++ " AS archive_state," ++
-    "(SELECT pin_command.command_seq FROM session_pin pin JOIN command pin_command ON pin_command.command_key=pin.command_key WHERE pin.session_ref=session.session_ref) AS pin_order," ++
+    "(SELECT pin_command.command_seq FROM command pin_command WHERE pin_command.command_key=session.pin_command_key) AS pin_order," ++
     "(" ++ report_domain.personMessageSql("session.session_ref") ++ ") AS from_person_at," ++
     "awaiting.action_id AS first_awaiting_action," ++ clockColumnsSql("session.session_ref") ++ ",";
 

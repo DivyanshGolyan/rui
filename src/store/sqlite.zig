@@ -163,10 +163,9 @@ pub fn dbConfig(database: *c.sqlite3, operation: c_int, value: c_int) !void {
 }
 
 pub const touch_oracle_tables = .{
-    "session_compaction_choice", "session",         "session_revision",                "admission",             "turn",
-    "command",                   "session_pin",     "model_operation",                 "action_operation",      "conversation_entry",
-    "model_output_item",         "model_tool_call", "session_change",                  "session_skill_catalog", "session_change_report",
-    "context_capture",           "history_import",  "session_compaction_instructions", "session_metadata",
+    "session",               "session_revision",      "admission",          "turn",              "command",
+    "model_operation",       "action_operation",      "conversation_entry", "model_output_item", "model_tool_call",
+    "session_skill_catalog", "session_change_report", "context_capture",
 };
 
 pub fn createTouchOracleForTesting(database: *c.sqlite3) !void {
