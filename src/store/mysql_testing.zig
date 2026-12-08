@@ -1062,7 +1062,7 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
                 defer rawExec(&storage, "SET SESSION foreign_key_checks=1") catch @panic("foreign keys stayed off");
                 try rawExec(&storage, seed);
             }
-            try rawExec(&storage, "ANALYZE TABLE turn,admission,admission,session");
+            try rawExec(&storage, "ANALYZE TABLE turn,admission,session");
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
             const before = try storeHistoryReads(&storage);
             try fixtures.refreshFrontierForTesting(&storage, child.slice());

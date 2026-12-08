@@ -52,6 +52,11 @@ test("the packed tarballs install and start a Host from the platform package", {
 		const installed = JSON.parse(readFileSync(join(app, "node_modules", "ruicode", "package.json"), "utf8"));
 		assert.deepEqual(Object.keys(installed.optionalDependencies).sort(), ["ruicode-darwin-arm64", "ruicode-linux-arm64", "ruicode-linux-x64"]);
 		assert.deepEqual(installed.os, ["linux", "darwin"]);
+		// The eager pi-durable import (#2082) is a command of the installed package, and it says
+		// what it needs without a Host.
+		assert.deepEqual(installed.bin, { "ruicode-pi-durable-import": "./dist/pi-durable/cli.js" });
+		const command = join(app, "node_modules", "ruicode", installed.bin["ruicode-pi-durable-import"]);
+		assert.match(execFileSync(process.execPath, [command, "--help"], { encoding: "utf8" }), /^Usage: npx ruicode-pi-durable-import --plan <file>/);
 		writeFileSync(
 			join(app, "run.mjs"),
 			`import { readlinkSync } from "node:fs";

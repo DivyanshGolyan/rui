@@ -987,7 +987,7 @@ pub const indexes = [_]Index{
     .{ .name = "admission_session_order", .table = "admission", .columns = &.{ "session_ref", "turn_id", "admission_id" } },
     .{ .name = "admission_pending", .table = "admission", .columns = &.{ "admission_id", "session_ref" }, .where = "turn_id IS NULL" },
     .{ .name = "admission_session_pending", .table = "admission", .columns = &.{ "session_ref", "admission_id" }, .where = "turn_id IS NULL" },
-    .{ .name = "admission_session_id", .table = "admission", .columns = &.{ "session_ref", "admission_id" } },
+    .{ .name = "admission_session_id", .table = "admission", .columns = &.{ "session_ref", "admission_id", "source_kind" } },
     .{ .name = "admission_person", .table = "admission", .columns = &.{ "session_ref", "admission_position" }, .where = "source_kind=1" },
     .{ .name = "admission_unpositioned", .table = "admission", .columns = &.{"session_ref"}, .where = "source_kind IS NOT NULL AND admission_position IS NULL" },
     .{ .name = "admission_position", .table = "admission", .columns = &.{ "session_ref", "admission_position" } },
