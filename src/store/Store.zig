@@ -1791,8 +1791,8 @@ pub const Store = struct {
         return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
-    /// Resolve the imported call `call_id` with what the source recorded for it, as the next item
-    /// of import `step.import_id`; see `import_result.ResolveImported`.
+    /// Resolve the imported call `call_id` with what the source recorded for it, as part of the
+    /// next item of import `step.import_id`; see `import_result.ResolveImported`.
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
         return self.queue().write(resolveImportedCallHeld, .{ self, session, step, call_id, recorded, faults });
     }
@@ -2410,7 +2410,7 @@ pub const Store = struct {
     }
 
     /// Settle the Operation `openImportedOperation` opened for an imported assistant item, from
-    /// `output` the Host framed from the item, and count the item as landed.
+    /// `output` the Host framed from the item; an item without calls counts as landed here.
     pub fn settleImportedOperation(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, item: model_settlement_domain.ImportedItem, faults: Faults) !void {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
         return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, item), faults });
