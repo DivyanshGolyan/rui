@@ -12,7 +12,6 @@ const AppSettings = @import("app_settings.zig");
 const connection_editor = @import("connection_edit_job.zig");
 const SavedConnections = @import("host_start.zig").SavedConnections;
 const ConnectionChange = @import("host_start.zig").ConnectionChange;
-const ConnectionFailure = @import("host_start.zig").ConnectionFailure;
 const ConnectionName = @import("connection.zig").Name;
 const SignIn = @import("SignIn.zig");
 const AppScreen = @import("AppScreen.zig");
@@ -71,21 +70,7 @@ const feed_window = @import("feed_window.zig");
 
 const Self = @This();
 
-pub const Options = struct {
-    store: []const u8,
-    workspace: []const u8,
-    home: []const u8,
-    directory: []const u8,
-    provider: ?[]const u8 = null,
-    model: ?[]const u8 = null,
-    login_at: ?u64 = null,
-    sign_in: bool = false,
-    selectors: new_session_selection.Intent = .{},
-    open: ?view.Reference = null,
-    restoration: ?*const handoff.Payload = null,
-    /// The start New Session already tried and the person can retry from the Host line.
-    launch: ?HostLaunch = null,
-};
+pub const Options = @import("overview_options.zig");
 
 pub const Relaunch = struct {
     executable: []const u8,
@@ -318,7 +303,7 @@ const Signals = struct {
 init: std.process.Init,
 options: Options,
 signed_in_store: protocol.Bounded(protocol.max_store_bytes) = .{},
-connection_failures: std.ArrayList(ConnectionFailure) = .empty,
+connection_failures: @import("connection_receipts.zig") = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
@@ -386,43 +371,6 @@ lent_failed: bool = false,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
 
-pub fn launchIntent(options: Options) view.LaunchIntent {
-    if (options.open != null) return .explicit_session;
-    if (options.restoration != null) return .restoring;
-    if (options.selectors.namesBinding()) return .named;
-    return .defaults;
-}
-
-test "launch intent maps the command line to one launch choice" {
-    const payload: handoff.Payload = undefined;
-    const selector_cases = [_]struct { provider: ?[]const u8, model: ?[]const u8 }{
-        .{ .provider = null, .model = null },
-        .{ .provider = "codex", .model = null },
-        .{ .provider = null, .model = "gpt-6-luna" },
-        .{ .provider = "codex", .model = "gpt-6-luna" },
-    };
-    for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |restore| for (selector_cases) |case| {
-        const options: Options = .{
-            .store = "/store",
-            .workspace = "/work",
-            .home = "/home",
-            .directory = "/requests",
-            .selectors = .{ .provider = case.provider, .model = case.model },
-            .open = if (open) "abcdef".* else null,
-            .restoration = if (restore) &payload else null,
-        };
-        const expected: view.LaunchIntent = if (open)
-            .explicit_session
-        else if (restore)
-            .restoring
-        else if (case.provider != null or case.model != null)
-            .named
-        else
-            .defaults;
-        try std.testing.expectEqual(expected, launchIntent(options));
-    };
-}
-
 test "a relaunch reopens the new-chat composer only when it was open" {
     for ([_]bool{ false, true }) |active| {
         var cancellation: client.Cancellation = .{};
@@ -466,7 +414,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     var app: TerminalApp = undefined;
     self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
     const ended = startup: {
-        self.prepareLaunch(launchIntent(options)) catch |err| break :startup @as(anyerror!void, err);
+        self.prepareLaunch(options.launchIntent()) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
         break :startup app.run(self.root.widget(), .{
             .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake },
@@ -1320,7 +1268,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     var text = std.Io.Writer.fixed(&bytes);
     self.departureText(&text);
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
-    const guidance = has_failure or self.kept.guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
+    const guidance = has_failure or self.kept.guidance or self.connection_failures.any() or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
     const outcome: session_upgrade.Outcome = if (self.state.upgradeRun()) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
     if (session_upgrade.relaunch(outcome, guidance) and self.kept.build != null) {
@@ -1352,7 +1300,7 @@ noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?
 }
 
 fn reportConnectionFailures(self: *const Self) !void {
-    if (self.connection_failures.items.len == 0) return;
+    if (!self.connection_failures.any()) return;
     var bytes: [1024]u8 = undefined;
     var output = std.Io.File.stderr().writerStreaming(self.init.io, &bytes);
     try self.writeConnectionFailures(&output.interface);
@@ -1360,7 +1308,7 @@ fn reportConnectionFailures(self: *const Self) !void {
 }
 
 fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
-    for (self.connection_failures.items) |*failure| try failure.writeReport(writer);
+    try self.connection_failures.write(writer);
 }
 
 /// `guided` says this window writes its parting guidance itself, so the relaunch carries no fallback.
@@ -1820,7 +1768,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             // Reserve the recovery receipt before a write can stage a private key.
-            try overview.connection_failures.ensureUnusedCapacity(overview.init.gpa, 1);
+            try overview.connection_failures.reserve(overview.init.gpa);
             const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
             overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change) } });
         }
@@ -2198,7 +2146,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.root.updateConnections(.{ .saved = answer.connection_edit.saved });
             } else |_| {}
             if (result == .answered and result.answered == .failed) {
-                self.connection_failures.appendAssumeCapacity(result.answered.failed);
+                self.connection_failures.record(result.answered.failed);
             }
             self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
             if (self.state.hasLeft()) switch (result) {
@@ -3205,7 +3153,7 @@ test "startup model picker owns focus on its first frame and accepts a typed ID"
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "loopback", .model = "" }, fake_operations, &cancellation);
         defer rig.close();
         const root = &rig.overview.root;
-        try rig.overview.prepareLaunch(launchIntent(rig.overview.options));
+        try rig.overview.prepareLaunch(rig.overview.options.launchIntent());
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try root.widget().handleEvent(&ctx, .init);
@@ -10674,10 +10622,10 @@ test "named launch waits for sign-in before choosing its binding" {
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .selectors = .{ .provider = "openai" }, .sign_in = true }, ops, &cancellation);
     defer rig.close();
-    try std.testing.expectEqual(view.LaunchIntent.named, launchIntent(rig.overview.options));
+    try std.testing.expectEqual(view.LaunchIntent.named, rig.overview.options.launchIntent());
     try std.testing.expectEqual(@as(?view.Default, null), rig.overview.state.default);
     try std.testing.expect(rig.overview.root.input.layer.signInOpen());
-    _ = try view.step(&rig.overview.state, .{ .launch_start = launchIntent(rig.overview.options) });
+    _ = try view.step(&rig.overview.state, .{ .launch_start = rig.overview.options.launchIntent() });
     var shown = try rig.shown(140, 40);
     defer shown.deinit();
     var ctx = rig.context();

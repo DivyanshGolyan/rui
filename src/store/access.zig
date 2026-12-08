@@ -164,6 +164,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         claimed: u8 = 0,
         obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
         obligation_count: u8 = 0,
+        reconciling: bool = false,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
         taken_count: u64 = 0,
@@ -549,6 +550,8 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             const touched = &a.store.touched;
             if (touched.needsEntry(&head.ref)) touched.add(.{ .session = head.ref, .workspace = head.workspace_key.get() });
             if (reads_only or mode == .single) return;
+            // The reconciliation writes the Sessions it decided; they are changed rows, not new obligation work.
+            if (a.reconciling) return;
             for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known.ref, &head.ref)) return;
             if (a.obligation_count == a.obligation_heads.len) {
                 a.reconcileObligations() catch |err| {
@@ -565,20 +568,30 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.touch(head);
         }
 
+        /// Records a Session the obligation reconciliation decided, which it may not have written, as changed.
         pub fn obligationTouch(a: *Self, head: rsql.SessionHead) void {
             const touched = &a.store.touched;
             if (touched.needsEntry(&head.ref)) touched.add(.{ .session = head.ref, .workspace = head.workspace_key.get() });
         }
 
-        pub fn visit(a: *Self, row: anytype) bool {
-            return obligation.hint(a, row);
+        /// Runs what is queued, so the next statement reads what the queued writes left. The obligation
+        /// reconciliation takes one of these for each level of parents it walks.
+        pub fn stepQueued(a: *Self) Error!void {
+            comptime std.debug.assert(!reads_only and mode != .single);
+            a.pass();
+            if (a.failure) |err| return err;
         }
 
         noinline fn reconcileObligations(a: *Self) Error!void {
             if (a.failure) |err| return err;
             if (a.obligation_count == 0) return;
-            obligation.reconcile(a, a.obligation_heads[0..a.obligation_count]);
+            var heads: [max_claims]rsql.SessionHead = undefined;
+            const count = a.obligation_count;
+            @memcpy(heads[0..count], a.obligation_heads[0..count]);
             a.obligation_count = 0;
+            a.reconciling = true;
+            defer a.reconciling = false;
+            try obligation.reconcile(a, heads[0..count]);
         }
 
         fn queueStatement(a: *Self, comptime S: type, args: *const S.Args, runner: Runner, target: @FieldType(Queued, "target")) bool {

@@ -871,41 +871,13 @@ fn boundOf(comptime statement: Statement) []const BoundColumn {
     }
 }
 
-pub const ObligationProjectionSpec = struct { sql: []const u8, Args: type };
-pub fn ObligationProjection(comptime spec: ObligationProjectionSpec) type {
-    _ = Read(.{
-        .sql = spec.sql,
-        .Args = spec.Args,
-        .Row = struct { session_ref: @import("../bounded.zig").Bounded(change_ring.id_bytes), saved_since: ?Positive, owed_since: ?Positive },
-        .cardinality = .each,
-        .compound = true,
-    });
-    const projected = "SELECT session_ref,min(saved_since) AS saved_since,min(owed_since) AS owed_since FROM (" ++ spec.sql ++ ") obligation_values GROUP BY session_ref";
-    const text = "UPDATE session SET updated_at=@now,obligation_since=(SELECT owed_since FROM (" ++ projected ++ ") obligation_new WHERE obligation_new.session_ref=session.session_ref) " ++
-        "WHERE session_ref IN (SELECT session_ref FROM (" ++ projected ++ ") obligation_changed WHERE @distinct(owed_since,saved_since))";
-    const mysql_text = "UPDATE session JOIN (" ++ projected ++ ") obligation_new ON obligation_new.session_ref=session.session_ref " ++
-        "SET session.updated_at=@now,session.obligation_since=obligation_new.owed_since WHERE @distinct(obligation_new.owed_since,obligation_new.saved_since)";
-    return struct {
-        pub const kind: StatementKind = .write;
-        pub const made_from = spec;
-        pub const Args = spec.Args;
-        pub const expect: Expect = .{ .at_most = std.math.maxInt(u32) };
-        pub const guarded = true;
-        pub const bound_columns: []const BoundColumn = &.{};
-        pub const sql = statementText(renderStatement(text, fieldCount(Args)));
-        pub const mysql: Template = mysqlTemplate(mysql_text);
-        pub const uses_now = true;
-        pub const session_fields: []const []const u8 = &.{};
-    };
-}
-
 pub fn isStatement(comptime S: type) bool {
     comptime {
         if (@typeInfo(S) != .@"struct" or !@hasDecl(S, "kind") or !@hasDecl(S, "made_from")) return false;
         if (@TypeOf(S.kind) != StatementKind) return false;
         return switch (S.kind) {
             .read => if (@TypeOf(S.made_from) == ReadSpec) S == Read(S.made_from) else @TypeOf(S.made_from) == PageSpec and S == Page(S.made_from),
-            .write => if (@TypeOf(S.made_from) == WriteSpec) S == Write(S.made_from) else @TypeOf(S.made_from) == ObligationProjectionSpec and S == ObligationProjection(S.made_from),
+            .write => @TypeOf(S.made_from) == WriteSpec and S == Write(S.made_from),
         };
     }
 }
@@ -3630,17 +3602,9 @@ test "only a type Read, Write or Page made counts as a typed statement" {
     try std.testing.expect(comptime isStatement(Real));
     try std.testing.expect(comptime isStatement(Written));
     try std.testing.expect(comptime isStatement(TestCalls));
-    const Projection = ObligationProjection(.{
-        .sql = "SELECT session_ref,obligation_since AS saved_since,obligation_since AS owed_since FROM session WHERE session_ref=?1 UNION SELECT session_ref,obligation_since AS saved_since,obligation_since AS owed_since FROM session WHERE session_ref=?1",
-        .Args = struct { session: []const u8 },
-    });
-    try std.testing.expect(comptime isStatement(Projection));
-    try std.testing.expect(std.mem.startsWith(u8, Projection.sql, "UPDATE session SET updated_at=?") and std.mem.indexOf(u8, Projection.sql, ",obligation_since=(SELECT") != null);
-    try std.testing.expect(std.mem.indexOf(u8, Projection.sql, "IS NOT") != null);
-    try std.testing.expectEqual(@as(usize, 0), Projection.session_fields.len);
     try std.testing.expect(!comptime isStatement(struct {
-        pub const kind = Projection.kind;
-        pub const made_from = Projection.made_from;
+        pub const kind = Written.kind;
+        pub const made_from = Written.made_from;
         pub const sql: [:0]const u8 = "UPDATE session SET parent_ref=NULL";
     }));
     try std.testing.expect(!comptime isStatement(struct {
