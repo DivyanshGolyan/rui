@@ -5514,7 +5514,7 @@ test "Session deadlines advance only the live document surface and expire hidden
         var ctx = held.context();
         try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 1, .button = .left, .type = .press, .mods = .{} } });
         try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .type = .drag, .mods = .{} } });
-        const due = view.selection.?.scroll_at.?;
+        const due = view.selection.?.edge_scroll.scroll_at.?;
         self.app_content.reveal = .{ .mark = .{ .copied = .{ .key = .{ .position = 1 }, .until_ms = due } } };
         switch (case) {
             .document, .preview => {},

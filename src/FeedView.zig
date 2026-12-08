@@ -8,6 +8,7 @@ const Window = resident.Window;
 const Feed = resident.Feed;
 const View = @import("session_view.zig");
 const selecting = @import("transcript_selection.zig");
+const text_drag = @import("text_drag.zig");
 const copy_gesture = @import("copy_gesture.zig");
 const Row = selecting.RowFor(@FieldType(Window, "document"));
 const Self = @This();
@@ -119,9 +120,7 @@ const Selection = struct {
     anchor: Spot,
     head: Spot,
     phase: copy_gesture.Phase = .pressed,
-    edge: enum { none, up, down } = .none,
-    /// When the drag's next edge scroll is due; null while the drag is not at an edge.
-    scroll_at: ?u64 = null,
+    edge_scroll: text_drag.EdgeScroll = .{},
     view: ?resident.Point = null,
     row: u32 = 0,
 };
@@ -216,8 +215,7 @@ pub fn cancelSelection(self: *Self) bool {
     if (self.selection) |*selection| {
         selection.phase = transition.phase;
         _ = selection.link.step(.cancel);
-        selection.edge = .none;
-        selection.scroll_at = null;
+        selection.edge_scroll = .{};
     }
     return true;
 }
@@ -356,11 +354,11 @@ pub fn openable(self: *Self, gpa: std.mem.Allocator) !?Openable {
     return null;
 }
 
-fn resolved(self: *const Self, spot: Spot) ?selecting.Spot {
+fn resolved(self: *const Self, spot: Spot) ?text_drag.Spot {
     return .{ .start = self.window.offsetOf(spot.start) orelse return null, .end = self.window.offsetOf(spot.end) orelse return null };
 }
 
-fn keyed(self: *const Self, spot: selecting.Spot) ?Spot {
+fn keyed(self: *const Self, spot: text_drag.Spot) ?Spot {
     return .{ .start = self.window.pointAt(@intCast(spot.start)) orelse return null, .end = self.window.pointAt(@intCast(spot.end)) orelse return null };
 }
 
@@ -778,9 +776,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
             held.head = try self.spotAt(ctx.alloc, at) orelse return;
             held.view = self.drawn.first;
             held.row = self.drawn.row;
-            held.edge = if (at.row <= 0) .up else if (at.row >= self.drawn.height - 1) .down else .none;
-            const now_ms = nowMs(ctx.io);
-            if (held.edge == .none) held.scroll_at = null else if (held.scroll_at == null) held.scroll_at = now_ms + selecting.edge_scroll_ms;
+            held.edge_scroll.held(at.row, self.drawn.height, nowMs(ctx.io));
             ctx.consumeAndRedraw();
         },
         .release => {
@@ -915,7 +911,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             return surface;
         };
         if (held.phase == .dragging and self.size.width > 0 and self.size.height > 0) {
-            if (!std.meta.eql(held.view, first) or held.row != visible.row) switch (held.edge) {
+            if (!std.meta.eql(held.view, first) or held.row != visible.row) switch (held.edge_scroll.edge) {
                 .none => {},
                 .up => if (try self.spotAt(ctx.arena, .{ .row = 0, .col = 0 })) |spot| {
                     held.head = spot;
@@ -926,7 +922,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             };
             held.view = first;
             held.row = visible.row;
-            const range: selecting.Range = .of(anchor, self.resolved(held.head).?);
+            const range: text_drag.Range = .of(anchor, self.resolved(held.head).?);
             const columns = try ctx.arena.alloc(bool, self.size.width);
             var rows = self.laidRows();
             for (0..self.size.height) |row| {
@@ -946,10 +942,8 @@ pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
 
 pub fn advanceDrag(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     const held = if (self.selection) |*value| value else return;
-    const due = held.scroll_at orelse return;
-    if (now_ms < due) return;
-    held.scroll_at = selecting.nextEdgeScroll(due, now_ms);
-    if (self.handler) |handler| try handler.on_scroll(handler.userdata, ctx, held.edge == .up);
+    const edge = held.edge_scroll.due(now_ms) orelse return;
+    if (self.handler) |handler| try handler.on_scroll(handler.userdata, ctx, edge == .up);
     ctx.redraw = true;
 }
 
@@ -2586,7 +2580,7 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
         // Press on "next", then drag to the top row: the drag is held at the top edge.
         try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;1;{d}M", .{row + 4}));
         try quoteReport(&view, &ctx, "\x1b[<32;1;1M");
-        const first = view.selection.?.scroll_at.?;
+        const first = view.selection.?.edge_scroll.scroll_at.?;
         const end = first + span_ms;
         var now = first - 16;
         while (now <= end + 15) : (now += 16) {
@@ -2594,7 +2588,7 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
             try view.advanceDrag(&ctx, now);
             try view.advanceDrag(&ctx, now);
         }
-        try std.testing.expectEqual(@as(usize, span_ms / selecting.edge_scroll_ms + 1), scrolls.count);
+        try std.testing.expectEqual(@as(usize, span_ms / text_drag.edge_scroll_ms + 1), scrolls.count);
         try std.testing.expect(!view.reveal.done());
         for (ctx.cmds.items) |command| try std.testing.expect(command != .tick);
     }
