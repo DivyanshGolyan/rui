@@ -24,6 +24,7 @@ const per_client = .{
     .{ "InputCapture.zig", @import("InputCapture.zig") },
     .{ "Palette.zig", @import("Palette.zig") },
     .{ "PermissionCard.zig", @import("PermissionCard.zig") },
+    .{ "SessionInput.zig", @import("SessionInput.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
 };
 
@@ -117,6 +118,7 @@ const cores = .{
     .{ "display_text.zig", @import("display_text.zig") },
     .{ "download_policy.zig", @import("download_policy.zig") },
     .{ "draft_layout.zig", @import("draft_layout.zig") },
+    .{ "draft_loan.zig", @import("draft_loan.zig") },
     .{ "draft_recall.zig", @import("draft_recall.zig") },
     .{ "endpoint_value.zig", @import("endpoint_value.zig") },
     .{ "entry_text.zig", @import("entry_text.zig") },

@@ -1125,7 +1125,7 @@ test "leaving disposes accepted presentation custody without changing current or
     var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .decision = .{ .action = 19, .choice = .deny } }, .key = @splat('B'), .settled_message = .{ .ticket = ticket, .key = @splat('A') }, .progress = .{ .state = .unconfirmed, .publication = .published } } };
     _ = self.send(.dispose) catch unreachable;
     _ = self.send(.dispose) catch unreachable;
-    try std.testing.expect(input.submitted == null);
+    try std.testing.expect(!input.lent());
     try std.testing.expectEqual(Kind.decision, self.facts().view.?.kind);
     try std.testing.expectEqual(@as([36]u8, @splat('B')), self.facts().recovery.saved.original.key);
 }

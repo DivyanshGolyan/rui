@@ -2438,7 +2438,7 @@ fn quoteIntentWitness() !void {
         _ = try testFrame(&view, arena.allocator(), 16, 4);
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<0;1;1m" else "\x1b[<0;4;3m");
         try std.testing.expectEqualStrings("left\n> 雪e\u{301}\n>\n> last\nRIGHT", input.composition().bytes);
-        try std.testing.expectEqual(null, input.submitted);
+        try std.testing.expect(!input.lent());
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
         const revision = input.revision;
         try quoteReport(&view, &ctx, "\x1b[<0;4;3m");
@@ -2504,7 +2504,7 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
         });
         try std.testing.expectEqualStrings(draft, input.composition().bytes);
         try std.testing.expectEqual(caret, input.composition().cursor);
-        try std.testing.expectEqual(null, input.submitted);
+        try std.testing.expect(!input.lent());
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
         try std.testing.expectEqual(@as(usize, 0), fixture.inserted);
         try std.testing.expectEqual(@as(usize, 0), fixture.clicked);
