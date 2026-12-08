@@ -62,6 +62,7 @@ const cores = .{
     .{ "activity_group.zig", @import("activity_group.zig") },
     .{ "activity_read.zig", @import("activity_read.zig") },
     .{ "activity_reply.zig", @import("activity_reply.zig") },
+    .{ "admission_rule.zig", @import("admission_rule.zig") },
     .{ "answer_link_click.zig", @import("answer_link_click.zig") },
     .{ "app_input.zig", @import("app_input.zig") },
     .{ "attempt.zig", @import("attempt.zig") },

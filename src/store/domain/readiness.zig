@@ -16,6 +16,7 @@ const action_domain = @import("action.zig");
 const sourced_input = @import("sourced_input.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const readiness_rule = @import("../../readiness_rule.zig");
+const admission_rule = @import("../../admission_rule.zig");
 const tool_defs = @import("../../tool_record.zig");
 const turn_policy = @import("../../turn_policy.zig");
 const rules = @import("../rules/rule.zig");
@@ -106,11 +107,21 @@ fn openTurnSql(comptime selected: []const u8, comptime joins: []const u8) []cons
         "WHERE active.session_ref" ++ in_batch ++ " AND active.outcome_code IS NULL GROUP BY active.session_ref";
 }
 
+/// `stopped`: the highest admission cutoff of the stops of each Session `sessions` (` IN (...)` or `=?1`) names.
+pub fn stoppedSql(comptime sessions: []const u8) []const u8 {
+    return "stopped AS (SELECT session_ref,max(admission_cutoff) AS cutoff FROM session_stop WHERE session_ref" ++ sessions ++ " GROUP BY session_ref)";
+}
+
+/// Input `m` of the Sessions `sessions` names, joined to `stopped`, that no Turn took and no stop covers.
+pub fn uncoveredInputSql(comptime sessions: []const u8) []const u8 {
+    return "m.session_ref" ++ sessions ++ " AND m.turn_id IS NULL AND (stopped.cutoff IS NULL OR m.admission_id>stopped.cutoff)";
+}
+
 /// Each named Session with its open Turn, the Turn's current Operation, and the counts over them the rule needs.
 const session_facts = rsql.Read(.{
-    .sql = "WITH stopped AS (SELECT session_ref,max(admission_cutoff) AS cutoff FROM session_stop WHERE session_ref" ++ in_batch ++ " GROUP BY session_ref)," ++
+    .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM session_admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
-        "WHERE m.session_ref" ++ in_batch ++ " AND m.turn_id IS NULL AND (stopped.cutoff IS NULL OR m.admission_id>stopped.cutoff) GROUP BY m.session_ref)," ++
+        "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
         "owed AS (SELECT child_ref FROM session_stop_owed WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref)," ++
         "selecting AS (" ++ openTurnSql("", "JOIN session_stop source_stop ON source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id ") ++ ")," ++
         "responded AS (" ++ openTurnSql("", "JOIN model_operation response ON response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0 ") ++ ")," ++
@@ -119,7 +130,7 @@ const session_facts = rsql.Read(.{
         "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.session_ref=tool_call.session_ref AND action.call_ordinal=tool_call.call_ordinal ") ++ ")," ++
         "called AS (" ++ openTurnSql(",count(*) AS calls", "JOIN model_tool_call tool_call ON tool_call.operation_id=active.operation_id AND tool_call.session_ref=active.session_ref ") ++ ") " ++
         "SELECT s.session_ref,s.provider,i.import_id IS NOT NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued," ++
-        "active.operation_id AS operation,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
+        "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
         "selecting.session_ref IS NOT NULL AS selected,initial.retry_turn_id IS NOT NULL AS retry_start,responded.session_ref IS NOT NULL AS responded," ++
         "current.operation_id IS NOT NULL AND current.session_ref=active.session_ref AS own,current.resolution_code,current.retry_due_at_ms,current.attempt_ordinal," ++
         "coalesce(proposed.proposals,0) AS proposals,coalesce(called.calls,0) AS calls,coalesce(proposed.unanswered,0) AS unanswered " ++
@@ -142,8 +153,11 @@ const SessionRow = struct {
     importing: bool,
     owed: bool,
     queued: ?rsql.Positive,
-    /// Null when the Session has no open Turn.
+    /// Null, with the open Turn's key and input range, when the Session has no open Turn.
     operation: ?rsql.Positive,
+    turn_id: ?rsql.Positive,
+    first_admission_id: ?rsql.Positive,
+    input_cutoff: ?rsql.Positive,
     continues: bool,
     selected: bool,
     retry_start: bool,
@@ -263,6 +277,31 @@ const Found = struct {
                 } else null,
             } else null,
         };
+    }
+};
+
+/// The Session the ready set picked, from its `session_facts` row, for model admission: its connection, and its own
+/// facts with its open Turn's key and input range.
+pub const Picked = struct {
+    provider: connection.Name = undefined,
+    /// Null when the Session has no row.
+    facts: ?admission_rule.Facts = null,
+
+    pub fn queue(picked: *Picked, reader: anytype, session: *const change_ring.Id) void {
+        picked.* = .{};
+        reader.readEach(session_facts, named(@as(*const [1]change_ring.Id, session)), 1, picked);
+    }
+
+    pub fn visit(picked: *Picked, row: *const SessionRow) bool {
+        const session = Found.sessionOf(row);
+        picked.provider = row.provider;
+        picked.facts = .{ .importing = session.importing, .owed = session.owed, .turn = if (session.turn) |state| .{
+            .id = row.turn_id.?.get(),
+            .first_admission = row.first_admission_id.?.get(),
+            .input_cutoff = row.input_cutoff.?.get(),
+            .state = state,
+        } else null };
+        return false;
     }
 };
 

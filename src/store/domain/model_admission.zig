@@ -37,6 +37,9 @@ const tool_offer = @import("tool_offer.zig");
 const store_schema = @import("../schema.zig");
 const turn_domain = @import("turn.zig");
 const history_import_domain = @import("history_import.zig");
+const admission_rule = @import("../../admission_rule.zig");
+const readiness_domain = @import("readiness.zig");
+const connection_pause = @import("../../connection_pause.zig");
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const AttemptBinding = store_core.AttemptBinding;
 const Faults = store_core.Faults;
@@ -44,7 +47,7 @@ const ModelOperationKind = historical_domain.ModelOperationKind;
 const SessionFacts = configuration_domain.SessionFacts;
 const accepted_resolutions = store_schema.accepted_resolutions;
 
-pub const ModelAdmissionKind = enum { message, open_turn_message, tool_continuation };
+pub const ModelAdmissionKind = admission_rule.Kind;
 pub const AdmissionProgress = union(enum) { progress, done: ?AttemptAdmission };
 const complete_tool_results_sql =
     store_schema.resolutionIs("current.resolution_code", .tool_proposals) ++ " AND EXISTS(" ++
@@ -135,6 +138,7 @@ const picked_scope = "m.session_ref=?1 AND ";
 pub const runnable_selection = RunnableSelection(runnable_eligibility_sql, "", struct {});
 /// The same, among messages an open Turn takes, while Turns are paused.
 pub const open_turn_selection = RunnableSelection(open_turn_eligibility_sql, "", struct {});
+/// The same for one Session: the admission rule's test oracle.
 const runnable_selection_in = RunnableSelection(runnable_eligibility_sql, picked_scope, PickedSession);
 const open_turn_selection_in = RunnableSelection(open_turn_eligibility_sql, picked_scope, PickedSession);
 pub const runnable_selection_sql = runnable_selection.sql;
@@ -191,7 +195,7 @@ pub const tool_continuation_selection = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// The continuation of the Session the ready set picked, if it is still ready.
+/// The continuation of one Session, if it is ready: the admission rule's test oracle.
 const tool_continuation_selection_in = rsql.Read(.{
     .sql = toolContinuationSql("turn active", "active.session_ref=?1 AND "),
     .Args = PickedSession,
@@ -200,6 +204,80 @@ const tool_continuation_selection_in = rsql.Read(.{
 });
 
 const PickedSession = struct { session: []const u8 };
+
+/// The picked Session's input that no Turn took and no stop covers, each with its skills.
+const picked_queue = rsql.Read(.{
+    .sql = "WITH " ++ readiness_domain.stoppedSql("=?1") ++ " SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills " ++
+        "FROM session_admission m @index(session_admission_session_pending) LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "LEFT JOIN message_skill k ON k.admission_id=m.admission_id WHERE " ++ readiness_domain.uncoveredInputSql("=?1") ++ " GROUP BY m.admission_id,m.retry_turn_id",
+    .Args = PickedSession,
+    .Row = struct { admission_id: rsql.Positive, retry: bool, skills: u64 },
+    .cardinality = .each,
+});
+
+/// What the plain reads of the picked Session found: its facts as the ready set reads them, and its queued input
+/// folded as each row lands.
+const PickedReads = struct {
+    facts: readiness_domain.Picked = .{},
+    queue: admission_rule.Queue = .{},
+
+    fn queueReads(reads: *PickedReads, reader: anytype, session: *const change_ring.Id) void {
+        reads.queue = .{};
+        reads.facts.queue(reader, session);
+        reader.readEach(picked_queue, .{ .session = session }, std.math.maxInt(u64), reads);
+    }
+
+    pub fn visit(reads: *PickedReads, row: *const picked_queue.Row) bool {
+        reads.queue.add(.{ .admission = row.admission_id.get(), .retry = row.retry, .skills = row.skills });
+        return true;
+    }
+
+    /// What the admission rule selects for `kind`, headed by the Session's context row; null when the Session is gone
+    /// or takes nothing now.
+    fn selection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) ?Selection {
+        if (!found.get()) return null;
+        const chosen = admission_rule.select(kind, .{
+            .admitted = gate.admits(reads.facts.provider.slice()),
+            .facts = reads.facts.facts orelse return null,
+            .queue = reads.queue,
+        }) orelse return null;
+        return .{
+            .session = context.session,
+            .first_admission = .of(chosen.first_admission),
+            .cutoff = .of(chosen.cutoff),
+            .selected = chosen.selected,
+            .session_retry = chosen.session_retry,
+            .skills = chosen.skills,
+            .turn_id = if (chosen.turn) |turn| .of(turn) else null,
+        };
+    }
+};
+
+/// Test builds: one Session's selection for a kind found two ways, by the plain reads and the admission rule, with the
+/// Session's head from its context read as admission takes it, and by the scoped selection statement, for a test to
+/// check that they agree.
+pub const Probe = if (@import("builtin").is_test) struct {
+    plain: PickedReads = .{},
+    context: SelectedRow = undefined,
+    context_found: store_access.Found = .pending,
+    statement: runnable_selection.Result = null,
+
+    pub const Answers = struct { plain: ?Selection, statement: ?Selection };
+
+    pub fn queue(probe: *Probe, reader: anytype, kind: ModelAdmissionKind, session: *const change_ring.Id) void {
+        probe.plain.queueReads(reader, session);
+        reader.readInto(picked_context, .{ .session = session }, &probe.context, &probe.context_found);
+        switch (kind) {
+            .message => reader.read(runnable_selection_in, .{ .session = session }, &probe.statement),
+            .open_turn_message => reader.read(open_turn_selection_in, .{ .session = session }, &probe.statement),
+            .tool_continuation => reader.read(tool_continuation_selection_in, .{ .session = session }, &probe.statement),
+        }
+    }
+
+    pub fn answers(probe: *const Probe, kind: ModelAdmissionKind, gate: connection_pause.Gate) Answers {
+        return .{ .plain = probe.plain.selection(kind, gate, &probe.context, probe.context_found), .statement = probe.statement };
+    }
+} else struct {};
 
 // Rows per read; AdmitRetry reads further pages until it has scanned one row more than the calls the Host may run.
 pub const retry_admission_page_rows: usize = 101;
@@ -670,24 +748,35 @@ const SelectedRow = struct {
     usage_base_host: bool,
 };
 
-fn SelectedContext(comptime candidate_sql: []const u8, comptime Args: type) type {
+/// The settings, facts and context measures of the Session that `from`, a clause after `FROM session s`, keeps;
+/// `with` names any CTE it reads, ending in a comma.
+fn selectedContextSql(comptime with: []const u8, comptime from: []const u8) []const u8 {
+    return "WITH " ++ with ++
+        contextCtesSql("SELECT s.session_ref,s.next_position AS boundary,s.provider,s.model,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec FROM session s " ++ from) ++
+        " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++ context_columns_sql ++
+        " FROM context_session context CROSS JOIN measured JOIN session s ON s.session_ref=context.session_ref" ++ factsJoinsSql("context.session_ref");
+}
+
+fn SelectedContext(comptime candidate_sql: []const u8) type {
     return rsql.Read(.{
-        .sql = "WITH admission_selection AS (" ++ candidate_sql ++ ")," ++
-            contextCtesSql("SELECT s.session_ref,s.next_position AS boundary,s.provider,s.model,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec FROM session s JOIN admission_selection chosen ON chosen.session_ref=s.session_ref") ++
-            " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++ context_columns_sql ++
-            " FROM context_session context CROSS JOIN measured JOIN session s ON s.session_ref=context.session_ref" ++ factsJoinsSql("context.session_ref"),
-        .Args = Args,
+        .sql = selectedContextSql("admission_selection AS (" ++ candidate_sql ++ "),", "JOIN admission_selection chosen ON chosen.session_ref=s.session_ref"),
+        .Args = struct {},
         .Row = SelectedRow,
         .cardinality = .optional,
     });
 }
-const selected_context = SelectedContext(runnableCandidateSql(runnable_eligibility_sql, ""), struct {});
+const selected_context = SelectedContext(runnableCandidateSql(runnable_eligibility_sql, ""));
 pub const selected_context_sql = selected_context.sql;
-const open_turn_context = SelectedContext(runnableCandidateSql(open_turn_eligibility_sql, ""), struct {});
-const selected_context_in = SelectedContext(runnableCandidateSql(runnable_eligibility_sql, picked_scope), PickedSession);
-const open_turn_context_in = SelectedContext(runnableCandidateSql(open_turn_eligibility_sql, picked_scope), PickedSession);
-const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql, struct {});
-const tool_continuation_context_in = SelectedContext(tool_continuation_selection_in.made_from.sql, PickedSession);
+const open_turn_context = SelectedContext(runnableCandidateSql(open_turn_eligibility_sql, ""));
+const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql);
+
+/// The same for the Session the ready set picked, read by its key whatever the admission rule selects.
+const picked_context = rsql.Read(.{
+    .sql = selectedContextSql("", "WHERE s.session_ref=?1"),
+    .Args = PickedSession,
+    .Row = SelectedRow,
+    .cardinality = .optional,
+});
 
 const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM session_admission m @index(session_admission_session_pending) " ++
     "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>coalesce(" ++ rules.render(@import("command.zig").newestStopCutoff(rules.of("?1", .{}))) ++ ",0) ORDER BY m.admission_id LIMIT 1) ";
@@ -1266,37 +1355,21 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     return .{ .binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
 
-fn queueSelection(reader: anytype, kind: ModelAdmissionKind, picked: ?*const change_ring.Id, found: *runnable_selection.Result) void {
+/// Every Session's oldest selection for `kind`, with its Session's facts: the admission path while the ready set is not trusted.
+fn queueSelection(reader: anytype, kind: ModelAdmissionKind, found: *runnable_selection.Result, row: *SelectedRow, facts_found: *store_access.Found) void {
     switch (kind) {
-        .message => if (picked) |session|
-            reader.read(runnable_selection_in, .{ .session = session }, found)
-        else
-            reader.read(runnable_selection, .{}, found),
-        .open_turn_message => if (picked) |session|
-            reader.read(open_turn_selection_in, .{ .session = session }, found)
-        else
-            reader.read(open_turn_selection, .{}, found),
-        .tool_continuation => if (picked) |session|
-            reader.read(tool_continuation_selection_in, .{ .session = session }, found)
-        else
-            reader.read(tool_continuation_selection, .{}, found),
-    }
-}
-
-fn queueSelectedContext(reader: anytype, kind: ModelAdmissionKind, picked: ?*const change_ring.Id, row: *SelectedRow, found: *store_access.Found) void {
-    switch (kind) {
-        .message => if (picked) |session|
-            reader.readInto(selected_context_in, .{ .session = session }, row, found)
-        else
-            reader.readInto(selected_context, .{}, row, found),
-        .open_turn_message => if (picked) |session|
-            reader.readInto(open_turn_context_in, .{ .session = session }, row, found)
-        else
-            reader.readInto(open_turn_context, .{}, row, found),
-        .tool_continuation => if (picked) |session|
-            reader.readInto(tool_continuation_context_in, .{ .session = session }, row, found)
-        else
-            reader.readInto(tool_continuation_context, .{}, row, found),
+        .message => {
+            reader.read(runnable_selection, .{}, found);
+            reader.readInto(selected_context, .{}, row, facts_found);
+        },
+        .open_turn_message => {
+            reader.read(open_turn_selection, .{}, found);
+            reader.readInto(open_turn_context, .{}, row, facts_found);
+        },
+        .tool_continuation => {
+            reader.read(tool_continuation_selection, .{}, found);
+            reader.readInto(tool_continuation_context, .{}, row, facts_found);
+        },
     }
 }
 
@@ -1349,10 +1422,8 @@ pub const AdmitModel = struct {
         .select = .{ .always, error.RunnableSelectionFailed, .{
             .{ selected_context, error.SessionReadFailed },
             .{ open_turn_context, error.SessionReadFailed },
-            .{ selected_context_in, error.SessionReadFailed },
-            .{ open_turn_context_in, error.SessionReadFailed },
             .{ tool_continuation_context, error.SessionReadFailed },
-            .{ tool_continuation_context_in, error.SessionReadFailed },
+            .{ picked_context, error.SessionReadFailed },
         } },
         .floor_facts = .{ .branch, error.CorruptStore },
         .floor_page = .{ .paged, error.CorruptStore },
@@ -1373,7 +1444,7 @@ pub const AdmitModel = struct {
         faults: Faults,
         start: ?Starting,
         scratch: *Scratch,
-        /// The Session the ready set picked for a continuation; null reads every Session's.
+        /// The Session the ready set picked; null reads every Session's.
         picked: ?*const change_ring.Id = null,
     };
     pub const Result = ?AttemptAdmission;
@@ -1397,6 +1468,7 @@ pub const AdmitModel = struct {
 
     input: Input,
     found: runnable_selection.Result = undefined,
+    plain: PickedReads = .{},
     facts_found: store_access.Found = undefined,
     admitting: Admitting = undefined,
     dropped: history_floor_domain.DroppedEntries = .{},
@@ -1428,12 +1500,19 @@ pub const AdmitModel = struct {
     pub fn step(t: *AdmitModel, r: *transition.Round(AdmitModel), ran: ?rounds.At) !transition.Next(AdmitModel) {
         const at = ran orelse {
             t.input.scratch.read = .{ .facts = undefined };
-            queueSelection(r, t.input.kind, t.input.picked, &t.found);
-            queueSelectedContext(r, t.input.kind, t.input.picked, &t.input.scratch.read.facts, &t.facts_found);
+            const facts = &t.input.scratch.read.facts;
+            if (t.input.picked) |session| {
+                t.plain.queueReads(r, session);
+                r.readInto(picked_context, .{ .session = session }, facts, &t.facts_found);
+            } else queueSelection(r, t.input.kind, &t.found, facts, &t.facts_found);
             return .{ .round = .select };
         };
         switch (at) {
-            .select => return t.decide(r),
+            .select => {
+                const store = t.input.entry.store;
+                if (t.input.picked != null) t.found = t.plain.selection(t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
+                return t.decide(r);
+            },
             .floor_facts, .floor_page => {
                 const search = &t.input.scratch.read.floor;
                 if (try search.next(r)) return .{ .round = .floor_page };
