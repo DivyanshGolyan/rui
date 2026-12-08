@@ -256,8 +256,9 @@ def main():
                         db.execute(corrupt)
                     process, fields = start_host(store, provider)
                     args = ("null", int(position)-1, "null", "forward") if mode == "page" else (position, ordinal)
-                    caller(store, mode, *args, ok=False)
                     # A damaged Session answers its own reads and leaves the Host serving (#3338).
+                    caller(store, mode, *args, ok=False)
+                    assert command("session", "list", "--store", store), "the Host stopped serving after a damaged Session's read"
                     assert process.poll() is None, "a damaged Session's read shut down the Host"
                     stop_process(process)
                     process = None
