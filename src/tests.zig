@@ -51,6 +51,7 @@ test {
     _ = @import("overview_frames.zig");
     _ = @import("overview_search_host.zig");
     _ = @import("Palette.zig");
+    _ = @import("mutation_reply.zig");
     _ = @import("list_walk.zig");
     _ = @import("overview_images.zig");
     _ = @import("host_pid.zig");
