@@ -31,6 +31,7 @@ test {
     _ = @import("Dialog.zig");
     _ = @import("SignIn.zig");
     _ = @import("choice_row.zig");
+    _ = @import("sign_in_run.zig");
     _ = @import("sign_in.zig");
     _ = @import("widgets/Layer.zig");
     _ = @import("widgets/Footer.zig");
