@@ -84,7 +84,7 @@ def mysql_world(inputs, prefix, responses_by_input=None, *, call_ceiling=None):
             with overview_fixture.world(prefix, responses_by_input, call_ceiling=call_ceiling,
                                         host_factory=store.start_host) as world:
                 status = json.loads(world.run("host", "status", "--store", world.store))
-                identity = store.sql(f"SELECT meta_value FROM {store.database}.store_meta WHERE meta_key='store_id'")
+                identity = store.sql(f"SELECT store_id FROM {store.database}.store")
                 assert status["status"] == "ready" and status["store"] == identity, status
                 assert not (world.store / "rui.sqlite3").exists(), "MySQL profile fixture created a SQLite Store"
                 yield world

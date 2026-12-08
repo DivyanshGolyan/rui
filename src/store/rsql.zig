@@ -3381,7 +3381,7 @@ test "fixture SQL meets the Store's own grammar, so MySQL takes what the build t
         "rsql: MySQL takes WITH only after INSERT INTO t(columns); write INSERT INTO t(columns) WITH ... SELECT",
         comptime fixtureError("WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<2) INSERT INTO turn(turn_id) SELECT value FROM sequence").?,
     );
-    try std.testing.expectEqualStrings("rsql: CAST converts differently on each engine", comptime fixtureError("SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'").?);
+    try std.testing.expectEqualStrings("rsql: CAST converts differently on each engine", comptime fixtureError("SELECT CAST(store_id AS INTEGER) FROM store WHERE slot=1").?);
     try std.testing.expectEqualStrings("rsql: expected SELECT at 'VALUES'", comptime fixtureError("WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<2) SELECT value FROM sequence").?);
     try std.testing.expectEqualStrings("rsql: X'...' holds an even count of hex digits", comptime fixtureError("SELECT count(*) FROM content WHERE payload=X'ABC'").?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("INSERT INTO turn(turn_id) WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<2) SELECT value FROM sequence"));
