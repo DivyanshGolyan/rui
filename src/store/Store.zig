@@ -1496,7 +1496,7 @@ pub const Store = struct {
         var refreshed = false;
         while (true) {
             const picked: ?change_ring.Id = if (ready.trusted()) pick: {
-                const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), admission_kind == .open_turn_message);
+                const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), admission_kind == .open_turn_message, null);
                 break :pick (if (admission_kind == .tool_continuation) answers.continuation else answers.message) orelse {
                     preparation.deinit();
                     return null;
@@ -1898,10 +1898,10 @@ pub const Store = struct {
         const queued = self.catchUpReady(&access, false);
         var oracle: readiness_domain.Oracle = .{};
         defer if (@import("builtin").is_test) oracle.deinit();
-        if (@import("builtin").is_test) oracle.queue(&access, self.servedSet(), paused);
+        if (@import("builtin").is_test) oracle.queue(&access, self.servedSet(), paused, capacity);
         var reads: model_admission_domain.DispatchSurvey = .{};
-        reads.queue(&access, capacity, self.idleScope(&through));
-        const surveyed = entry.finish(Ordinary.none, self.concludeSurvey(&access, &reads, queued, paused)) catch |err| {
+        reads.queue(&access, self.idleScope(&through));
+        const surveyed = entry.finish(Ordinary.none, self.concludeSurvey(&access, &reads, queued, paused, capacity)) catch |err| {
             ready.distrust();
             return err;
         };
@@ -1912,17 +1912,17 @@ pub const Store = struct {
     }
 
     /// Runs a survey's reads, applies its ready reads, and answers what it found.
-    fn concludeSurvey(self: *Store, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: ?readiness_domain.Ready.Queued, paused: bool) !model_admission_domain.Surveyed {
+    fn concludeSurvey(self: *Store, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: ?readiness_domain.Ready.Queued, paused: bool, capacity: action_domain.Capacity) !model_admission_domain.Surveyed {
         try model_admission_domain.DispatchSurvey.run(access);
         self.identities().ready.settle(queued, self.servedSet());
-        return survey.conclude(access, self.readyKept(paused));
+        return survey.conclude(access, self.readyKept(paused, capacity));
     }
 
     /// What the ready set answers for a survey, or `unknown` while it is not trusted, so admission reads the Store.
-    fn readyKept(self: *Store, paused: bool) model_admission_domain.Kept {
+    fn readyKept(self: *Store, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
         const ready = &self.identities().ready;
         if (!ready.trusted()) return .unknown;
-        return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused).kept();
+        return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
     /// Queues what brings the ready set up to the newest recorded commit, with this commit's touched Sessions when
@@ -2822,12 +2822,12 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (follow) |after| after.queue(&reads);
     var survey: model_admission_domain.DispatchSurvey = .{};
     var through: u64 = undefined;
-    if (surveyed) survey.queue(&reads, kept.capacity, self.idleScope(&through));
+    if (surveyed) survey.queue(&reads, self.idleScope(&through));
     const ready = &self.identities().ready;
     const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();
-    if (@import("builtin").is_test) if (surveyed and ready.trusted()) oracle.queue(&reads, self.servedSet(), kept.asked == .paused);
+    if (@import("builtin").is_test) if (surveyed and ready.trusted()) oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
     if (reads.failure != null) {
         ready.distrust();
         self.engine.dropTail();
@@ -2843,10 +2843,10 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (follow) |after| after.followed();
     if (!surveyed) return;
     if (ready.trusted()) ready.settle(queued, self.servedSet());
-    const answered = self.readyKept(kept.asked == .paused);
+    const answered = self.readyKept(kept.asked == .paused, kept.capacity);
     if (ready.trusted()) {
         if (@import("builtin").is_test)
-            oracle.expect(ready, &survey, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+            oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
     }
     const work = survey.work(answered) catch |err| {
         @as(anyerror!void, fence(self, err)) catch {};
