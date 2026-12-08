@@ -42,12 +42,11 @@ fn code(outcome: Outcome) action_domain.ActionResolutionCode {
     };
 }
 
-/// The Session's unresolved imported call with the id whose content has `digest` and `length`, and
-/// whether it is its Operation's last unresolved call. An imported call is authorized and never
+/// The Session's unresolved imported call with the id whose content has `digest` and `length`.
+/// An imported call is authorized and never
 /// attempted, so the executable index holds it.
 const open_call = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position," ++
-        "NOT EXISTS(SELECT 1 FROM action_operation other WHERE other.parent_operation_id=action.parent_operation_id AND other.action_id<>action.action_id AND other.resolution_code IS NULL) AS last_call " ++
+    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position " ++
         "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
@@ -56,7 +55,7 @@ const open_call = rsql.Read(.{
         "AND call_id.digest=?2 AND call_id.byte_length=?3 AND call_id.private=0 AND " ++
         action_domain.offered_name_sql ++ " AND " ++ tool_record.sql.runnerTest("tool.owner", "tool.name", .imported) ++ " ORDER BY action.action_id LIMIT 1",
     .Args = struct { session: []const u8, digest: [32]u8, length: u64 },
-    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, last_call: bool },
+    .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead },
     .cardinality = .optional,
 });
 
@@ -104,7 +103,7 @@ pub const ResolveImported = struct {
         };
         const binding: action_domain.ActionAttemptBinding = .{ .action_id = found.action_id.get(), .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() };
         try action_domain.queueResolution(r, binding, found.session, code(input.outcome), content_id, .call_line);
-        input.step.queueAdvance(r, found.session, .{ .finishes = found.last_call, .lost_calls = @intFromBool(input.outcome == .lost) });
+        input.step.queueAdvance(r, found.session, .{ .operation = binding.parent_operation_id, .lost_calls = @intFromBool(input.outcome == .lost) });
         return .commit;
     }
 

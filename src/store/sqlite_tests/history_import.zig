@@ -546,3 +546,44 @@ fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
 test "an imported tool result resolves its call once at its item step, and the last result counts the item" {
     try store_testing.forEachEngine(toolResultsResolveImportedCalls);
 }
+
+fn rejectedCallsLeaveNothingToWaitOn(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const tools = try importedSet(&storage);
+    var key: [history_import.Step.max_key_bytes]u8 = undefined;
+    const rejected: fixtures.TestingCall = .{ .item_id = "item-r", .name = "write_file", .encoded_call_id = "call-r", .decoded_call_id = "call-r", .encoded_arguments = "{}", .decoded_arguments = "{}" };
+    const also_rejected: fixtures.TestingCall = .{ .item_id = "item-q", .name = "write_file", .encoded_call_id = "call-q", .decoded_call_id = "call-q", .encoded_arguments = "{}", .decoded_arguments = "{}" };
+    const kept: fixtures.TestingCall = .{ .item_id = "item-k", .name = "read_file", .encoded_call_id = "call-k", .decoded_call_id = "call-k", .encoded_arguments = "{}", .decoded_arguments = "{}" };
+    // Each case: the item's calls, and whether its settlement already counts it.
+    const cases = [_]struct { name: []const u8, message: []const u8, calls: []const fixtures.TestingCall, counted: bool }{
+        .{ .name = "import-all-rejected", .message = "import-all-rejected-0", .calls = &.{ rejected, also_rejected }, .counted = true },
+        .{ .name = "import-some-rejected", .message = "import-some-rejected-0", .calls = &.{ rejected, kept }, .counted = false },
+    };
+    for (cases) |item| {
+        const session = try configure(&storage, item.name);
+        const s = session.slice();
+        const import = try begun(try storage.beginHistoryImport(s, .{ .system = "pi-durable", .version = pi_durable_release, .id = item.name }, 1, .{}));
+        const first: history_import.Step = .{ .import_id = import.import_id, .ordinal = 0 };
+        var request = try importedMessage(&tmp, item.message, first.key(&key), s, "go");
+        defer request.removeTemporaryContent(std.testing.io) catch unreachable;
+        try std.testing.expect(storage.appendImportedMessage(&request, first, .{}) == .accepted);
+        const opened = (try storage.openImportedOperation(s, .{ .import_id = import.import_id, .ordinal = 1 }, tools, .{})).opened;
+        try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, item.name, item.calls, importedItem(s, import.import_id, 1, 0));
+        // A call the import's tools do not name is rejected at settlement, so nothing waits on its result.
+        try std.testing.expectEqual(@as(u64, if (item.counted) 2 else 1), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{import.import_id}));
+        if (item.counted) continue;
+        try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, import.import_id, 1, "call-r", .{ .succeeded = .{ .text = "done" } }));
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{import.import_id}));
+        try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, import.import_id, 1, "call-k", .{ .succeeded = .{ .text = "notes" } }));
+        try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{import.import_id}));
+    }
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "an imported item counts once none of its calls waits on a result, rejected calls included" {
+    try store_testing.forEachEngine(rejectedCallsLeaveNothingToWaitOn);
+}

@@ -47,11 +47,12 @@ pub const Step = struct {
     }
 
     /// What one commit of an item adds to its import. An assistant item lands over several
-    /// commits at its step; only the one that `finishes` it moves `next_ordinal` on, so
+    /// commits at its step; only the one that finishes it moves `next_ordinal` on, so
     /// `next_ordinal` stays the ordinal of the item to send next.
     pub const Counts = struct {
-        /// Whether this commit lands the last of the item.
-        finishes: bool,
+        /// The Operation an assistant item opened: the item finishes on the commit after which
+        /// none of its Actions is unresolved. Null for an item that lands in one commit.
+        operation: ?u64,
         /// Reasoning parts the Host dropped from an assistant item (another model's reasoning).
         dropped_reasoning: u64 = 0,
         /// Calls whose source stopped before they returned.
@@ -59,8 +60,9 @@ pub const Step = struct {
     };
 
     /// Add what this commit of the item counts, and count the item as landed if it finishes it.
+    /// Queue it after the commit's other writes: the advance reads the Actions they leave.
     pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, counts: Counts) void {
-        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + @intFromBool(counts.finishes), .dropped_reasoning = counts.dropped_reasoning, .lost_calls = counts.lost_calls });
+        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .dropped_reasoning = counts.dropped_reasoning, .lost_calls = counts.lost_calls, .operation = counts.operation });
     }
 
     /// Name this import as the writer of `turn_id`, a Turn its item opened.
@@ -77,8 +79,9 @@ const next_item = rsql.Read(.{
 });
 
 const advance = rsql.Write(.{
-    .sql = "UPDATE history_import SET next_ordinal=?4,dropped_reasoning=dropped_reasoning+?5,lost_calls=lost_calls+?6 WHERE import_id=?1 AND session_ref=@session(?2) AND next_ordinal=?3 AND sealed_at IS NULL",
-    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, next: u64, dropped_reasoning: u64, lost_calls: u64 },
+    .sql = "UPDATE history_import SET next_ordinal=?3+CASE WHEN ?6 IS NULL THEN 1 WHEN EXISTS(SELECT 1 FROM action_operation WHERE action_operation.session_ref=@session(?2) AND parent_operation_id=?6 AND resolution_code IS NULL) THEN 0 ELSE 1 END," ++
+        "dropped_reasoning=dropped_reasoning+?4,lost_calls=lost_calls+?5 WHERE import_id=?1 AND session_ref=@session(?2) AND next_ordinal=?3 AND sealed_at IS NULL",
+    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, dropped_reasoning: u64, lost_calls: u64, operation: ?u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
