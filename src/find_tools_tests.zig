@@ -81,7 +81,7 @@ test "find_tools loads saved name and description matches once in one revision a
                 .{ .item_id = "hidden", .name = "bash", .encoded_call_id = "hidden", .decoded_call_id = "hidden", .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run\\\"}", .decoded_arguments = "{\"cmd\":\"true\",\"description\":\"Run\"}" },
             };
             try store.settleCallsForTesting(&storage, &tmp, model, "find-first", &calls);
-            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{model.operation_id}));
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{model.operation_id}));
             const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             try std.testing.expect(input.tool == .find_tools);
             const revisions = try count(&storage, session.slice(), "session_revision");

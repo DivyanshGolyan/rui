@@ -658,7 +658,7 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                 .{ .item_id = "gone-arguments-item", .name = tool, .encoded_call_id = "gone-arguments-call", .decoded_call_id = "gone-arguments-call", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments_text },
             });
             const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
-            const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call WHERE operation_id=?1", .{model.operation_id});
+            const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL", .{model.operation_id});
             const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
             if (private) {
                 // A private arguments row is damage, not a deletion: the call's runner reads it and fences.
@@ -1537,7 +1537,7 @@ test "background final input joins the next Turn boundary without changing an in
                 const action = try NativePromotion.promoted(&storage, &tmp, session.slice());
                 const effect = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                const cutoff = try store_testing.queryU64(&storage, "SELECT input_cutoff FROM model_operation WHERE operation_id=?1", .{current.operation_id});
+                const cutoff = try store_testing.queryU64(&storage, "SELECT input_cutoff FROM model_call WHERE operation_id=?1", .{current.operation_id});
                 if (timing != .running) try NativePromotion.finishModel(&storage, &tmp, current);
                 if (timing == .reopened_idle) {
                     try storage.close();
@@ -1546,7 +1546,7 @@ test "background final input joins the next Turn boundary without changing an in
                 const text = "Final result \u{96ea}\nwith original bytes";
                 _ = try storage.settleActionAttempt(effect, .succeeded, text, .{});
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission m JOIN action_operation a ON a.action_id=m.source_action_id JOIN admission d ON d.admission_id=m.admission_id WHERE a.action_id=?1 AND m.content_id=a.resolution_content_id AND d.turn_id IS NULL", .{action}));
-                try std.testing.expectEqual(cutoff, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM model_operation WHERE operation_id=?1", .{current.operation_id}));
+                try std.testing.expectEqual(cutoff, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM model_call WHERE operation_id=?1", .{current.operation_id}));
                 if (timing == .running) {
                     try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
                     const arguments = "{\"description\":\"Continue the running Turn\",\"cmd\":\"true\"}";
@@ -1836,13 +1836,13 @@ test "background owed stop suppresses final admission across settlement recovery
                 }
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{action}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{action}));
-                const operations = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation", .{});
+                const operations = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{});
                 try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
                 const work = (try storage.nextCoreWork(.fromFree(2, true))).?.stop;
                 var owed: protocol.SessionStopCommand = .{ .key = work.key, .session = child };
                 try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);
                 try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
-                try std.testing.expectEqual(operations, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation", .{}));
+                try std.testing.expectEqual(operations, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
             }
         }
     }.run);
@@ -1940,12 +1940,12 @@ test "background owed stop excludes person peer and previously admitted final in
                     try std.testing.expect(admissions > 0);
                     var stop = try completeSessionStop("stop-parent", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                    const operations = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation", .{});
+                    const operations = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{});
                     try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
                     try std.testing.expect((try storage.admitModelAttempt(.open_turn_message, .{})) == null);
                     try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
                     try std.testing.expectEqual(admissions, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()}));
-                    try std.testing.expectEqual(operations, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation", .{}));
+                    try std.testing.expectEqual(operations, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
                     const work = (try storage.nextCoreWork(.fromFree(2, true))).?.stop;
                     var owed: protocol.SessionStopCommand = .{ .key = work.key, .session = child };
                     try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);

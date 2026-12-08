@@ -1374,7 +1374,7 @@ fn sh3_canonical_step_faults_fence_rather_than_reading(case: *store_testing.Case
                 break :blk settleCallsForTesting(&storage, &tmp, binding, "step-fault-success", &.{});
             },
             .view, .purpose, .handoff, .failure => blk: {
-                try store_testing.failReadsOf(&storage, "model_operation");
+                try store_testing.failReadsOf(&storage, "model_call");
                 var view: TestingPage = undefined;
                 break :blk switch (route) {
                     .view => openCheckedView(&storage, binding, &view),
@@ -3054,7 +3054,7 @@ fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void
     try settleItemsForTesting(&storage, &tmp, unread.permit.binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
 
     try submitTestMessage(&storage, &tmp, "closed-view-two", "closed-view-two", session.slice(), "two");
-    try mt.rawExec(&storage, "CREATE TRIGGER refuse_operation BEFORE INSERT ON model_operation FOR EACH ROW SIGNAL SQLSTATE '45000'");
+    try mt.rawExec(&storage, "CREATE TRIGGER refuse_operation BEFORE INSERT ON model_call FOR EACH ROW SIGNAL SQLSTATE '45000'");
     defer mt.rawExec(&storage, "DROP TRIGGER refuse_operation") catch @panic("cannot restore Operation inserts");
     if (storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expect(!view.isActive());

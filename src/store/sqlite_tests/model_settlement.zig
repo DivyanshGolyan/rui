@@ -50,12 +50,12 @@ test "Core classifies trustworthy calls atomically without Action-shaped rejecti
     };
     try settleCallsForTesting(&storage, &tmp, binding, "mixed-metadata", &calls);
 
-    try std.testing.expectEqual(@as(u64, 7), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_tool_call", .{}));
-    try std.testing.expectEqual(@as(u64, 5), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE rejection_code IS NOT NULL", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE call_ordinal=4 AND rejection_code='unknown_tool'", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE call_ordinal=5 AND rejection_code='unknown_tool'", .{}));
+    try std.testing.expectEqual(@as(u64, 7), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 5), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE rejection_code IS NOT NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=4 AND rejection_code='unknown_tool'", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=5 AND rejection_code='unknown_tool'", .{}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal WHERE tool_call.rejection_code IS NOT NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal WHERE tool_call.rejection_code IS NOT NULL", .{}));
     try expectDenseSessionPositions(&storage, allocated_session_0.slice());
     {
         const rejected_action = try sqlite.prepare(storage.sqliteDatabase(), "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,resolution_code) VALUES(999,?1,1,?2,1,1,0,NULL)");
@@ -111,7 +111,7 @@ test "Core classifies trustworthy calls atomically without Action-shaped rejecti
         break :first try std.fmt.parseInt(u64, report.value.actions.unresolved[0].action, 10);
     };
     {
-        const content_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT rejection_content_id FROM model_tool_call WHERE call_ordinal=5", .{});
+        const content_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT rejection_content_id FROM model_output_item WHERE call_ordinal=5", .{});
         const metadata = try testingContentReference(&storage, content_id);
         var reader: ContentReader = undefined;
         reader.open(try storage.openContent(metadata));
@@ -199,7 +199,7 @@ test "a Bash call the Operation did not offer is rejected and keeps its descript
         .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\"}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "unoffered-metadata", &calls);
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE call_ordinal=0 AND rejection_code='unknown_tool' AND label='Run'", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=0 AND rejection_code='unknown_tool' AND call_label='Run'", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
 }
 
@@ -292,7 +292,7 @@ test "a full item batch followed by calls keeps every queued row's bound bytes" 
     try sqlite.bindBlob(statement, 1, &digest);
     try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
     try std.testing.expectEqual(1, c.sqlite3_column_int64(statement, 0));
-    try std.testing.expectEqual(64, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_tool_call", .{}));
+    try std.testing.expectEqual(64, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
     try expectDenseSessionPositions(&storage, session.slice());
 }
 
@@ -307,7 +307,7 @@ test "every Attempt write reads a gone Session or revision as a stale binding wi
         fn of(storage: *Store) ![4]u64 {
             return .{
                 try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM model_output_item", .{}),
-                try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM model_operation WHERE resolution_code IS NULL AND coalesce(retry_due_at_ms,0)=0 AND auth_refresh_claimed=0", .{}),
+                try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND coalesce(retry_due_at_ms,0)=0 AND auth_refresh_claimed=0", .{}),
                 try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM turn WHERE outcome_code IS NULL", .{}),
                 try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session WHERE prefix_seal IS NOT NULL", .{}),
             };
@@ -385,9 +385,9 @@ test "64 calls with distinct unknown names fit one call batch's identities" {
         };
     }
     try settleCallsForTesting(&storage, &tmp, binding, "unknown-calls", &calls);
-    try std.testing.expectEqual(64, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(DISTINCT rejection_content_id) FROM model_tool_call WHERE rejection_code='unknown_tool'", .{}));
-    try std.testing.expectEqual(64, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(DISTINCT name_content_id) FROM model_tool_call", .{}));
-    try std.testing.expectEqual(64, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(DISTINCT arguments_content_id) FROM model_tool_call", .{}));
+    try std.testing.expectEqual(64, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(DISTINCT rejection_content_id) FROM model_output_item WHERE rejection_code='unknown_tool'", .{}));
+    try std.testing.expectEqual(64, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(DISTINCT name_content_id) FROM model_output_item", .{}));
+    try std.testing.expectEqual(64, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(DISTINCT arguments_content_id) FROM model_output_item", .{}));
     try expectDenseSessionPositions(&storage, session.slice());
 }
 

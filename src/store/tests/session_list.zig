@@ -183,7 +183,7 @@ test "SUI-58 host_retry_work_version" {
             for ([_]@FieldType(@import("../domain/action.zig").Capacity, "free_credit"){ .none, .one }) |credit| {
                 try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = credit, .mcp_open = false })).retry_waiting);
             }
-            const due = try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_operation WHERE resolution_code IS NULL", .{});
+            const due = try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call WHERE resolution_code IS NULL", .{});
             try std.testing.expectEqual(@as(u64, 91_001), due);
             const full = try TestingListing.read(&storage, &tmp, .{});
             var before_row = try testingListRow(&storage, &tmp, session.slice());
@@ -1208,7 +1208,7 @@ test "SL-3: Session list dates meaningful work transitions" {
             try expectClock(&store, &tmp, session.slice(), 150);
             try store.settleModelAttemptFailure(first, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
             try expectClock(&store, &tmp, session.slice(), 150);
-            try store_testing.exec(&store, "UPDATE model_operation SET retry_due_at_ms=1 WHERE operation_id=?1", .{first.operation_id});
+            try store_testing.exec(&store, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{first.operation_id});
             const retry = (try shared_fixtures.admitRetryForTesting(&store)).?.permit.binding;
             try expectClock(&store, &tmp, session.slice(), 150);
             try store_testing.settleItemsForTesting(&store, &tmp, retry, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
@@ -1235,7 +1235,7 @@ test "SL-3: Session list dates meaningful work transitions" {
             try shared_fixtures.settleTwoActionsForTesting(&store, &tmp, model, "sl3-permission-tools");
             try store_testing.exec(&store, "UPDATE session SET created_at=100 WHERE session_ref=?1", .{session.slice()});
             try store_testing.exec(&store, "UPDATE conversation_entry SET recorded_at=150 WHERE session_ref=?1 AND entry_kind=1", .{session.slice()});
-            try store_testing.exec(&store, "UPDATE model_operation SET resolved_at=200 WHERE session_ref=?1 AND resolved_at IS NOT NULL", .{session.slice()});
+            try store_testing.exec(&store, "UPDATE model_call SET resolved_at=200 WHERE session_ref=?1 AND resolved_at IS NOT NULL", .{session.slice()});
             try expectClock(&store, &tmp, session.slice(), 200);
             const first = try store_testing.queryU64(&store, "SELECT min(action_id) FROM action_operation WHERE session_ref=?1", .{session.slice()});
             const second = try store_testing.queryU64(&store, "SELECT max(action_id) FROM action_operation WHERE session_ref=?1", .{session.slice()});
@@ -1317,7 +1317,7 @@ test "SL-3: Session list dates meaningful work transitions" {
                 .continuation => {
                     try store.settleModelAttemptFailure(compact, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
                     try expectClock(&store, &tmp, session.slice(), 300);
-                    try store_testing.exec(&store, "UPDATE model_operation SET retry_due_at_ms=1 WHERE operation_id=?1", .{compact.operation_id});
+                    try store_testing.exec(&store, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{compact.operation_id});
                     const retry = (try shared_fixtures.admitRetryForTesting(&store)).?.permit.binding;
                     try expectClock(&store, &tmp, session.slice(), 300);
                     try store_testing.settleCompactionForTesting(&store, &tmp, retry, &.{.compaction});
@@ -1519,7 +1519,7 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
             try store_testing.exec(&storage, "UPDATE admission SET admitted_at=110 WHERE admitted_at>0", .{});
             try store_testing.exec(&storage, "UPDATE conversation_entry SET recorded_at=CASE WHEN session_ref=?1 THEN 300 WHEN session_ref=?2 THEN 200 ELSE 150 END WHERE recorded_at>0", .{ nested.child.slice(), first.child.slice() });
             try store_testing.exec(&storage, "UPDATE turn SET outcome_at=CASE WHEN session_ref=?1 THEN 150 WHEN session_ref=?2 THEN 200 ELSE 180 END WHERE outcome_at IS NOT NULL", .{ root.slice(), first.child.slice() });
-            try store_testing.exec(&storage, "UPDATE model_operation SET resolved_at=CASE WHEN session_ref=?1 THEN 400 ELSE 150 END WHERE resolved_at IS NOT NULL", .{nested.child.slice()});
+            try store_testing.exec(&storage, "UPDATE model_call SET resolved_at=CASE WHEN session_ref=?1 THEN 400 ELSE 150 END WHERE resolved_at IS NOT NULL", .{nested.child.slice()});
             var root_row = try testingListRow(&storage, &tmp, root.slice());
             defer root_row.deinit();
             try std.testing.expectEqual(@as(u64, 11), try root_row.number(&.{"descendant_count"}));

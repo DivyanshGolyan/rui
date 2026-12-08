@@ -715,13 +715,13 @@ test "Current, activity pages and Message progress report one work in each state
             _ = try expectOneWork(&storage, &tmp, session.slice(), "pending");
             try expectProgress(&storage, "one-work-message", .runnable);
             const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT attempt_at FROM model_operation", .{}), try expectOneWork(&storage, &tmp, session.slice(), "working"));
+            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT attempt_at FROM model_call", .{}), try expectOneWork(&storage, &tmp, session.slice(), "working"));
             try expectProgress(&storage, "one-work-message", .in_flight);
 
             try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
-            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT retry_scheduled_at FROM model_operation", .{}), try expectOneWork(&storage, &tmp, session.slice(), "retrying"));
+            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT retry_scheduled_at FROM model_call", .{}), try expectOneWork(&storage, &tmp, session.slice(), "retrying"));
             try expectProgress(&storage, "one-work-message", .in_flight);
-            try store_testing.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
             _ = try expectOneWork(&storage, &tmp, session.slice(), "pending");
             try expectProgress(&storage, "one-work-message", .runnable);
 
@@ -1524,7 +1524,7 @@ test "a call field a database team deleted reads unavailable in both reports aft
                 .denied_arguments => .{ denied, 2, "arguments" },
             };
             const content_id = try store_testing.queryU64(&storage, "SELECT CASE ?2 WHEN 0 THEN t.name_content_id WHEN 1 THEN t.call_id_content_id ELSE t.arguments_content_id END " ++
-                "FROM model_tool_call t JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{ action, field });
+                "FROM model_output_item t JOIN action_operation a ON a.parent_operation_id=t.operation_id AND a.call_ordinal=t.call_ordinal WHERE a.action_id=?1", .{ action, field });
             const listed = action == background;
             if (private) {
                 try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});

@@ -191,7 +191,7 @@ func timing(binary, root string, e *retryEndpoint) (map[string]any, error) {
 	if err := errors.Join(work, host.Stop(measurement.TeardownAllowance)); err != nil {
 		return nil, err
 	}
-	row, err := sql(deadline, store, "SELECT operation_id||','||attempt_ordinal||','||(resolution_code IS NULL AND retry_due_at_ms IS 0)||','||ifnull(resolution_code,'') FROM model_operation;")
+	row, err := sql(deadline, store, "SELECT operation_id||','||attempt_ordinal||','||(resolution_code IS NULL AND retry_due_at_ms IS 0)||','||ifnull(resolution_code,'') FROM model_call;")
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +200,7 @@ func timing(binary, root string, e *retryEndpoint) (map[string]any, error) {
 		return nil, fmt.Errorf("unexpected initial retry facts: %s", row)
 	}
 	due := time.Now().UnixMilli() + 250
-	if _, err := sql(deadline, store, fmt.Sprintf("UPDATE model_operation SET retry_due_at_ms=%d WHERE operation_id=%s;", due, parts[0])); err != nil {
+	if _, err := sql(deadline, store, fmt.Sprintf("UPDATE model_call SET retry_due_at_ms=%d WHERE operation_id=%s;", due, parts[0])); err != nil {
 		return nil, err
 	}
 	started := time.Now().UnixMilli()
@@ -231,7 +231,7 @@ func timing(binary, root string, e *retryEndpoint) (map[string]any, error) {
 	if err := errors.Join(work, host.Stop(measurement.TeardownAllowance)); err != nil {
 		return nil, err
 	}
-	facts, err := sql(deadline, store, "SELECT attempt_ordinal||','||resolution_code FROM model_operation;")
+	facts, err := sql(deadline, store, "SELECT attempt_ordinal||','||resolution_code FROM model_call;")
 	if err != nil || facts != "2,provider_http_422" {
 		return nil, fmt.Errorf("unexpected timing retry facts: %s: %w", facts, err)
 	}
@@ -268,7 +268,7 @@ func replaceDue(binary, directory, store, session, operation, marker string, mod
 	if err := errors.Join(work, host.Stop(measurement.TeardownAllowance)); err != nil {
 		return nil, err
 	}
-	facts, err := sql(deadline, store, "SELECT attempt_ordinal||','||resolution_code FROM model_operation WHERE operation_id="+operation+";")
+	facts, err := sql(deadline, store, "SELECT attempt_ordinal||','||resolution_code FROM model_call WHERE operation_id="+operation+";")
 	if err != nil || facts != "2,provider_http_422" {
 		return nil, fmt.Errorf("unexpected replacement facts %s: %w", facts, err)
 	}
@@ -309,14 +309,14 @@ func history(binary, root string, e *retryEndpoint) (map[string]any, error) {
 		if err := errors.Join(work, host.Stop(measurement.TeardownAllowance)); err != nil {
 			return nil, err
 		}
-		operation, err := sql(deadline, store, fmt.Sprintf("SELECT operation_id FROM model_operation WHERE session_ref='%s';", sessions[target-1]))
+		operation, err := sql(deadline, store, fmt.Sprintf("SELECT operation_id FROM model_call WHERE session_ref='%s';", sessions[target-1]))
 		if err != nil {
 			return nil, err
 		}
-		if _, err := sql(deadline, store, "UPDATE model_operation SET retry_due_at_ms=1 WHERE operation_id="+operation+";"); err != nil {
+		if _, err := sql(deadline, store, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id="+operation+";"); err != nil {
 			return nil, err
 		}
-		futureText, err := sql(deadline, store, "SELECT count(*) FROM model_operation WHERE resolution_code IS NULL AND retry_due_at_ms>CAST(unixepoch('subsec')*1000 AS INTEGER);")
+		futureText, err := sql(deadline, store, "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND retry_due_at_ms>CAST(unixepoch('subsec')*1000 AS INTEGER);")
 		if err != nil {
 			return nil, err
 		}
@@ -331,7 +331,7 @@ func history(binary, root string, e *retryEndpoint) (map[string]any, error) {
 		rows = append(rows, row)
 		created = target
 	}
-	futureText, err := sql(deadline, store, "SELECT count(*) FROM model_operation WHERE resolution_code IS NULL AND retry_due_at_ms>CAST(unixepoch('subsec')*1000 AS INTEGER);")
+	futureText, err := sql(deadline, store, "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND retry_due_at_ms>CAST(unixepoch('subsec')*1000 AS INTEGER);")
 	if err != nil {
 		return nil, err
 	}
@@ -456,7 +456,7 @@ func churn(binary, root string, e *retryEndpoint) (result map[string]any, result
 		return result, errors.Join(work, stopError)
 	}
 	hostNeedsStop = false
-	groups, err := sql(deadline, store, "SELECT attempt_ordinal||','||resolution_code||','||count(*) FROM model_operation GROUP BY attempt_ordinal,resolution_code;")
+	groups, err := sql(deadline, store, "SELECT attempt_ordinal||','||resolution_code||','||count(*) FROM model_call GROUP BY attempt_ordinal,resolution_code;")
 	result["attempt_fact_groups"] = groups
 	result["offline_audit_after_host_reaped"] = true
 	if err == nil && groups != fmt.Sprintf("2,provider_http_422,%d", len(rows)*operationsPerRound) {

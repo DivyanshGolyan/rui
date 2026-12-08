@@ -187,7 +187,7 @@ pub const SessionReportCapture = struct {
 };
 
 const failed_response_turn = rsql.Read(.{
-    .sql = "SELECT turn_id FROM model_operation WHERE operation_id=?1 AND session_ref=?2 AND attempt_ordinal>=?3",
+    .sql = "SELECT turn_id FROM model_call WHERE operation_id=?1 AND session_ref=?2 AND attempt_ordinal>=?3",
     .Args = struct { operation: u64, session: []const u8, attempt: u64 },
     .Row = struct { turn_id: rsql.Positive },
     .cardinality = .optional,
@@ -294,9 +294,9 @@ pub fn firstMessage(row: anytype) error{CorruptStore}!?session_list.FirstMessage
 }
 
 const active_proposers_sql = "FROM turn active @index(turn_one_active_per_session) " ++
-    "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
+    "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
     "WHERE active.session_ref=?1 AND active.outcome_code IS NULL AND (" ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals) ++ " " ++
-    "OR EXISTS(SELECT 1 FROM model_tool_call proposal WHERE proposal.operation_id=operation.operation_id))";
+    "OR EXISTS(SELECT 1 FROM model_output_item proposal WHERE proposal.operation_id=operation.operation_id AND proposal.item_kind=3))";
 
 const active_proposer = rsql.Read(.{
     .sql = "SELECT operation.operation_id " ++ active_proposers_sql,
@@ -317,8 +317,8 @@ const action_count = rsql.Read(.{
 
 const rejected_call_count = rsql.Read(.{
     .sql = "SELECT count(*) AS rejected FROM turn active @index(turn_one_active_per_session) " ++
-        "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
-        "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=operation.operation_id " ++
+        "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
+        "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=operation.operation_id " ++
         "WHERE active.session_ref=?1 AND active.outcome_code IS NULL AND tool_call.rejection_code IS NOT NULL",
     .Args = struct { session: []const u8 },
     .Row = struct { rejected: u64 },
@@ -501,7 +501,7 @@ fn latestResolutionAtSql(comptime session: []const u8, comptime operation: []con
 const session_revision_of_action = "session_revision r ON r.session_ref=a.session_ref AND r.revision=a.permission_revision";
 
 fn oldestRunningSql(comptime columns: []const u8, comptime joins: []const u8, comptime operation: []const u8) []const u8 {
-    return "SELECT " ++ columns ++ " FROM action_operation a JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++ joins ++
+    return "SELECT " ++ columns ++ " FROM action_operation a JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++ joins ++
         "WHERE a.parent_operation_id=" ++ operation ++ " AND " ++ running_action ++ " ORDER BY a.attempt_at,a.action_id LIMIT 1";
 }
 
@@ -570,7 +570,7 @@ const WorkLatestRow = struct {
 
 pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
     return "SELECT approval.action_id FROM action_operation approval " ++
-        "JOIN model_operation source_operation ON source_operation.operation_id=approval.parent_operation_id " ++
+        "JOIN model_call source_operation ON source_operation.operation_id=approval.parent_operation_id " ++
         "JOIN turn source_turn ON source_turn.turn_id=source_operation.turn_id " ++
         "WHERE approval.session_ref=" ++ session ++ " AND " ++
         rules.render(action_domain.externalDecisionEligible("approval", "source_turn")) ++ " AND " ++
@@ -719,9 +719,9 @@ pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_se
     "work_session.obligation_since AS owed_since," ++ obligation.backgroundSql(work_session_ref) ++ " AS background";
 
 pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.turn_id " ++ command_domain.latestTurnFromSql(work_session_ref) ++ ") " ++
-    "LEFT JOIN model_operation work_operation ON work_operation.operation_id=work_turn.operation_id " ++
+    "LEFT JOIN model_call work_operation ON work_operation.operation_id=work_turn.operation_id " ++
     "LEFT JOIN action_operation work_running ON work_running.action_id=(" ++ oldestRunningSql("a.action_id", "", work_live_operation) ++ ") " ++
-    "LEFT JOIN model_tool_call work_running_call ON work_running_call.operation_id=work_running.parent_operation_id " ++
+    "LEFT JOIN model_output_item work_running_call ON work_running_call.operation_id=work_running.parent_operation_id " ++
     "AND work_running_call.call_ordinal=work_running.call_ordinal " ++
     reads_domain.call_line_joins("work_running_call", "work_running_name", "work_running_subject") ++ " " ++
     "LEFT JOIN admission work_queued ON work_queued.admission_id=(" ++ pendingAfterSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
@@ -1750,7 +1750,7 @@ pub const full_messages = rsql.Page(.{
             "WHERE stopped.session_ref=m.session_ref AND stopped.admission_cutoff>=m.admission_id " ++
             "ORDER BY stopped.admission_cutoff,stopped.stop_position LIMIT 1) END AS excluding_stop",
         .joins = content_domain.Field.join("input", "m.content_id") ++
-            "LEFT JOIN turn t ON t.turn_id=m.turn_id LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
+            "LEFT JOIN turn t ON t.turn_id=m.turn_id LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
             content_domain.Field.join("outcome", "t.outcome_content_id"),
     }},
     .Row = struct {
@@ -1840,8 +1840,10 @@ const full_conversation = rsql.Page(.{
     .arms = &.{.{
         .on = .{ .primary_key = "conversation_entry" },
         .alias = "e",
-        .columns = "e.session_position,e.entry_kind,e.turn_id,coalesce(e.source_admission_id,e.source_skill_admission_id) AS source_admission_id,e.source_revision,e.source_catalog_position,e.source_skill_position,e.source_operation_id," ++
-            content_domain.Field.columns("c", "e.content_id") ++ "," ++ reads_domain.publicEntryColumns("(e.entry_kind=2 AND (e.source_catalog_position IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR " ++
+        .columns = "e.session_position,e.entry_kind,e.turn_id,coalesce(e.source_admission_id,e.source_skill_admission_id) AS source_admission_id,e.source_revision," ++
+            // The snapshot an entry announced took the entry's own position, which the full report still names.
+            "CASE WHEN e.catalog_content_id IS NOT NULL THEN e.session_position END AS source_catalog_position,e.source_skill_position,e.source_operation_id," ++
+            content_domain.Field.columns("c", "e.content_id") ++ "," ++ reads_domain.publicEntryColumns("(e.entry_kind=2 AND (e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR " ++
             reads_domain.skill_entry_consistent ++ agents_md_domain.entry_consistent_sql),
         .joins = reads_domain.public_entry_joins,
     }},
@@ -1954,7 +1956,7 @@ const Turns = struct {
 
 const full_operations = rsql.Page(.{
     .arms = &.{.{
-        .on = .{ .index = "model_operation_session_history" },
+        .on = .{ .index = "model_call_session_history" },
         .alias = "o",
         .columns = "o.turn_id,o.resolution_code," ++ content_domain.Field.columns("resolution", "o.resolution_content_id") ++ ",o.interrupted_by_command_key,o.settings_revision,o.request_id,o.reasoning_effort," ++
             tool_set.namesSql("o.tool_set_id") ++ " AS offered_tools",
@@ -2015,7 +2017,7 @@ const call_contents = content_domain.Field.join("name", "tool_call.name_content_
 
 pub const full_calls = rsql.Page(.{
     .arms = &.{.{
-        .on = .{ .index = "model_tool_call_session_order" },
+        .on = .{ .index = "model_output_call_order" },
         .alias = "tool_call",
         .columns = "tool_call.item_ordinal,tool_call.rejection_code,tool_call.acceptance_position," ++
             content_domain.Field.textColumns("name", "tool_call.name_content_id") ++ "," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++
@@ -2249,7 +2251,7 @@ fn idText(buffer: *[20]u8, saved: i64) []const u8 {
 pub const full_results = rsql.Page(.{
     .arms = &.{
         .{
-            .on = .{ .index = "model_tool_call_session_results" },
+            .on = .{ .index = "model_output_call_results" },
             .alias = "tool_call",
             .columns = "tool_call.call_ordinal," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ ",tool_call.rejection_code AS code," ++
                 content_domain.Field.columns("result", "tool_call.rejection_content_id") ++ ",NULL AS owner_action",
@@ -2260,7 +2262,7 @@ pub const full_results = rsql.Page(.{
             .alias = "action",
             .columns = "action.call_ordinal," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ ",action.resolution_code AS code," ++
                 content_domain.Field.columns("result", "action.resolution_content_id") ++ ",action.action_id AS owner_action",
-            .joins = "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
+            .joins = "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
                 content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("result", "action.resolution_content_id"),
         },
         .{
@@ -2268,7 +2270,7 @@ pub const full_results = rsql.Page(.{
             .alias = "action",
             .columns = "action.call_ordinal," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ ",'background' AS code," ++
                 content_domain.Field.columns("result", "action.background_content_id") ++ ",NULL AS owner_action",
-            .joins = "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
+            .joins = "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
                 content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("result", "action.background_content_id"),
         },
     },

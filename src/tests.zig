@@ -28,9 +28,11 @@ test {
     _ = @import("chat_info.zig");
     _ = @import("model_choice.zig");
     _ = @import("panel_editor.zig");
+    _ = @import("sign_in_form.zig");
     _ = @import("Dialog.zig");
     _ = @import("SignIn.zig");
     _ = @import("choice_row.zig");
+    _ = @import("sign_in_run.zig");
     _ = @import("sign_in.zig");
     _ = @import("widgets/Layer.zig");
     _ = @import("widgets/Footer.zig");
@@ -46,6 +48,9 @@ test {
     _ = @import("card_box.zig");
     _ = @import("InputArea.zig");
     _ = @import("GroupedList.zig");
+    _ = @import("sign_in_handoff.zig");
+    _ = @import("sign_in_browser.zig");
+    _ = @import("connection_receipts.zig");
     _ = @import("overview_options.zig");
     _ = @import("GroupedList_press_tests.zig");
     _ = @import("OverviewLines.zig");

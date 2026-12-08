@@ -83,7 +83,7 @@ test "a statement that fails after an entry point touched its Session fails and 
 fn takeEveryIdentityForTesting(storage: *Store) ![std.enums.values(store_core.Identity).len]u64 {
     const maxima = [_][:0]const u8{
         "SELECT max(turn_id) FROM turn",
-        "SELECT max(operation_id) FROM model_operation",
+        "SELECT max(operation_id) FROM model_call",
         "SELECT max(action_id) FROM action_operation",
         "SELECT max(content_id) FROM content",
         "SELECT max(created_seq) FROM session",
@@ -258,7 +258,7 @@ test "every transition dates its fact from the Host clock" {
     const columns = [_]Column{
         .{ .table = "session", .column = "created_at" },
         .{ .table = "conversation_entry", .column = "recorded_at" },
-        .{ .table = "model_operation", .column = "resolved_at" },
+        .{ .table = "model_call", .column = "resolved_at" },
         .{ .table = "action_operation", .column = "decided_at" },
         .{ .table = "action_operation", .column = "attempt_at" },
         .{ .table = "action_operation", .column = "resolved_at" },
@@ -391,7 +391,7 @@ test "rollback failure fences mutation until fresh reopen restores committed fac
         {
             const partial = try sqlite.prepare(
                 storage.sqliteDatabase(),
-                "SELECT (SELECT count(*) FROM turn),(SELECT count(*) FROM model_operation)," ++
+                "SELECT (SELECT count(*) FROM turn),(SELECT count(*) FROM model_call)," ++
                     "(SELECT count(*) FROM conversation_entry)",
             );
             defer _ = c.sqlite3_finalize(partial);

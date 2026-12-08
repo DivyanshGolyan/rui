@@ -61,7 +61,7 @@ const executionAuditSQL = `WITH eligible_session(session_ref) AS (
 ), eligible_turn(turn_id) AS (
  SELECT turn_id FROM session_admission WHERE session_ref IN eligible_session AND turn_id IS NOT NULL
  UNION SELECT turn_id FROM turn WHERE session_ref IN eligible_session
- UNION SELECT turn_id FROM model_operation WHERE session_ref IN eligible_session
+ UNION SELECT turn_id FROM model_call WHERE session_ref IN eligible_session
 )
 SELECT row FROM (
  SELECT 1 AS kind,m.admission_id AS ordinal,'M|'||a.command_key||'|'||m.session_ref||'|'||coalesce(a.turn_id,'') AS row
@@ -71,7 +71,7 @@ SELECT row FROM (
  FROM turn t WHERE t.session_ref IN eligible_session OR t.turn_id IN eligible_turn
  UNION ALL
  SELECT 3,o.operation_id,'O|'||o.operation_id||'|'||o.turn_id||'|'||o.session_ref||'|'||coalesce(o.resolution_code,'')
- FROM model_operation o WHERE o.session_ref IN eligible_session OR o.turn_id IN eligible_turn
+ FROM model_call o WHERE o.session_ref IN eligible_session OR o.turn_id IN eligible_turn
 ) ORDER BY kind,ordinal;`
 
 func discoveryStatus(milliseconds int64, available bool) string {
@@ -208,7 +208,7 @@ func initializeTemplate(binary, sqliteBinary, directory, store string, deadline 
 	if err := errors.Join(work, host.Stop(measurement.TeardownAllowance), e.server.Close()); err != nil {
 		return nil, err
 	}
-	_, err = sql(deadline, sqliteBinary, store, "BEGIN; PRAGMA defer_foreign_keys=ON; DELETE FROM conversation_entry; DELETE FROM model_operation; DELETE FROM turn; DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM core_command WHERE command_key='template-message'; COMMIT;")
+	_, err = sql(deadline, sqliteBinary, store, "BEGIN; PRAGMA defer_foreign_keys=ON; DELETE FROM conversation_entry; DELETE FROM model_call; DELETE FROM turn; DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM core_command WHERE command_key='template-message'; COMMIT;")
 	return eligible, err
 }
 
@@ -230,7 +230,7 @@ INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_i
  SELECT 100+i,(SELECT target FROM core_command WHERE command_key='template-configure'),100+i,100+i,100+i,'provider_http_422',NULL,4*i,unixepoch() FROM n;
 UPDATE session_admission SET turn_id=admission_id WHERE admission_id BETWEEN 101 AND 100+%[1]d;
 WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[1]d>0 UNION ALL SELECT i+1 FROM n WHERE i<%[1]d)
-INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,attempt_ordinal,retry_due_at_ms,resolution_code,output_reservation,resolved_at,tool_set_id,context_window)
+INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,attempt_ordinal,retry_due_at_ms,resolution_code,output_reservation,resolved_at,tool_set_id,context_window)
  SELECT 100+i,100+i,(SELECT target FROM core_command WHERE command_key='template-configure'),1,100+i,4*i-1,1,NULL,'provider_http_422',0,unixepoch(),(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=(SELECT target FROM core_command WHERE command_key='template-configure')),0 FROM n;
 WITH RECURSIVE n(i) AS (SELECT 1 WHERE %[1]d>0 UNION ALL SELECT i+1 FROM n WHERE i<%[1]d)
 INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_revision,source_operation_id,content_id,recorded_at)
@@ -266,12 +266,12 @@ DROP TABLE q; COMMIT;`, p.History, p.Ineligible, p.Eligible)
 	}
 	check, err := sql(deadline, sqliteBinary, store, `SELECT 'foreign-key:'||count(*) FROM pragma_foreign_key_check HAVING count(*)!=0
 UNION ALL SELECT 'unpositioned:'||count(*) FROM (SELECT 1 FROM message_admission WHERE admission_position IS NULL UNION ALL SELECT 1 FROM session_stop WHERE position IS NULL UNION ALL SELECT 1 FROM turn WHERE (outcome_code IS NULL)!=(outcome_position IS NULL)) HAVING count(*)!=0
-UNION ALL SELECT 'history:'||count(*) FROM model_operation WHERE session_ref=(SELECT target FROM core_command WHERE command_key='template-configure') HAVING count(*)!=`+strconv.Itoa(p.History)+`
+UNION ALL SELECT 'history:'||count(*) FROM model_call WHERE session_ref=(SELECT target FROM core_command WHERE command_key='template-configure') HAVING count(*)!=`+strconv.Itoa(p.History)+`
 UNION ALL SELECT 'ineligible:'||count(*) FROM message_admission WHERE session_ref=(SELECT target FROM core_command WHERE command_key='s-config') HAVING count(*)!=`+strconv.Itoa(p.Ineligible)+`
 UNION ALL SELECT 'eligible:'||count(*) FROM message_admission WHERE session_ref IN (SELECT target FROM core_command WHERE kind=1 AND command_key GLOB 'e-config-[0-9]*') HAVING count(*)!=`+strconv.Itoa(p.Eligible)+`
 UNION ALL SELECT 'history-projection:'||count(*) FROM conversation_entry WHERE session_ref=(SELECT target FROM core_command WHERE command_key='template-configure') HAVING count(*)!=`+strconv.Itoa(p.History)+`
 UNION ALL SELECT 'history-position:'||next_position FROM session WHERE session_ref=(SELECT target FROM core_command WHERE command_key='template-configure') AND next_position!=`+strconv.Itoa(4*p.History+1)+`
-UNION ALL SELECT 'history-resolution:'||count(*) FROM model_operation o JOIN turn t ON t.turn_id=o.turn_id WHERE o.session_ref=(SELECT target FROM core_command WHERE command_key='template-configure') AND (o.resolution_code!='provider_http_422' OR t.outcome_code!=o.resolution_code) HAVING count(*)!=0;`)
+UNION ALL SELECT 'history-resolution:'||count(*) FROM model_call o JOIN turn t ON t.turn_id=o.turn_id WHERE o.session_ref=(SELECT target FROM core_command WHERE command_key='template-configure') AND (o.resolution_code!='provider_http_422' OR t.outcome_code!=o.resolution_code) HAVING count(*)!=0;`)
 	if err != nil {
 		return err
 	}

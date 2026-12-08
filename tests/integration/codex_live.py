@@ -72,7 +72,7 @@ def evidence(store):
     with sqlite3.connect(f"file:{store / 'rui.sqlite3'}?mode=ro", uri=True) as db:
         rows = db.execute(
             "SELECT response_id,model_evidence,request_id "
-            "FROM model_operation WHERE response_id IS NOT NULL ORDER BY operation_id"
+            "FROM model_call WHERE response_id IS NOT NULL ORDER BY operation_id"
         ).fetchall()
     return [(response, *decode_model_evidence(certificate), request) for response, certificate, request in rows]
 
@@ -88,7 +88,7 @@ def private_reasoning_count(store, operation):
 
 def output_token_count(store, operation):
     with sqlite3.connect(f"file:{store / 'rui.sqlite3'}?mode=ro", uri=True) as db:
-        row = db.execute("SELECT usage_output_tokens FROM model_operation WHERE operation_id=?", (operation,)).fetchone()
+        row = db.execute("SELECT usage_output_tokens FROM model_call WHERE operation_id=?", (operation,)).fetchone()
         return None if row is None else row[0]
 
 

@@ -206,7 +206,7 @@ fn noRetryStartsWhileImporting(case: *store_testing.Case) !void {
     const failed = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
     const policy: retry_policy.Input = .{ .waits_ms = .{ 1, 1, 1 }, .retry_after_ms = null, .retry_after_deadline_ms = std.math.maxInt(i64) };
     try storage.settleModelAttemptFailure(failed, .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = policy }, .{});
-    try store_testing.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE operation_id=?1", .{failed.operation_id});
+    try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{failed.operation_id});
     try markImporting(&storage, 1, retried.slice());
     try std.testing.expectEqual(null, try fixtures.admitRetryForTesting(&storage));
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(1, 0, .{}));
@@ -424,7 +424,7 @@ fn assistantItemsOpenOneOperation(case: *store_testing.Case) !void {
     // The Operation took the queued Message and offers the imported records; the scheduler leaves it alone.
     try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
     try std.testing.expect((try fixtures.admitRetryForTesting(&storage)) == null);
-    try std.testing.expectEqual(tools, try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE operation_id=?1", .{opened.operation_id}));
+    try std.testing.expectEqual(tools, try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{opened.operation_id}));
     try std.testing.expectEqual(opened.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE session_ref=?1", .{session.slice()}));
     try std.testing.expect(!storage.isFenced());
 }
@@ -436,7 +436,7 @@ test "an imported assistant item opens one Operation over the queued input, only
 /// Stands in for an imported item's settlement: resolves the Operation as `resolution`, marks the
 /// Turn a tool continuation when `continues`, and counts the item.
 fn settleImportedForTesting(storage: *Store, opened: store_core.AttemptBinding, resolution: []const u8, continues: bool, import_id: u64, landed: u64) !void {
-    try store_testing.exec(storage, "UPDATE model_operation SET resolution_code=?2,retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1 WHERE operation_id=?1", .{ opened.operation_id, resolution });
+    try store_testing.exec(storage, "UPDATE model_call SET resolution_code=?2,retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1 WHERE operation_id=?1", .{ opened.operation_id, resolution });
     try store_testing.exec(storage, "UPDATE turn SET continuation_operation_id=CASE WHEN ?2=1 THEN operation_id ELSE NULL END WHERE turn_id=?1", .{ opened.turn_id, @as(u64, @intFromBool(continues)) });
     try store_testing.exec(storage, "UPDATE session SET import_next_ordinal=?2 WHERE import_id=?1", .{ import_id, landed });
 }
@@ -496,7 +496,7 @@ fn assistantItemsContinueOnlyContinuableTurns(case: *store_testing.Case) !void {
     const third = (try storage.openImportedOperation(session.slice(), step(import.import_id, 4), tools, .{})).opened;
     try std.testing.expectEqual(first.turn_id, third.turn_id);
     try std.testing.expectEqual(queued, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM turn WHERE turn_id=?1", .{first.turn_id}));
-    try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE turn_id=?1", .{first.turn_id}));
+    try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE turn_id=?1", .{first.turn_id}));
     try std.testing.expectEqual(queued, try latestAdmission(&storage, session.slice()));
     try std.testing.expect(!storage.isFenced());
 }
@@ -562,7 +562,7 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls", &calls, importedItem(session.slice(), import.import_id, 1, 3));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
     try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT import_dropped_reasoning FROM session WHERE import_id=?1", .{import.import_id}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code IS NULL", .{opened.operation_id}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL AND rejection_code IS NULL", .{opened.operation_id}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND authorized=1", .{opened.operation_id}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE target_ref=?1", .{session.slice()}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM app_call", .{}));
