@@ -180,73 +180,7 @@ pub const Left = struct {
     ended: anyerror!SessionFrontend.Outcome,
 };
 
-pub const Reply = struct {
-    outcome: enum { accepted, failed, unconfirmed } = .failed,
-    session: view.Reference = undefined,
-    archive_pending: bool = false,
-    text: protocol.Bounded(@max(protocol.max_code_bytes, client.Environment.too_large_bytes)) = .{},
-    handle: protocol.Bounded(protocol.max_key_bytes) = .{},
-
-    fn refused(code: []const u8) Reply {
-        var reply: Reply = .{};
-        reply.text.set(code[0..@min(code.len, protocol.max_code_bytes)]) catch {};
-        return reply;
-    }
-
-    fn record(self: *Reply, sent: anytype, handle: []const u8) error{CanonicalStoreFailure}!void {
-        const reply = switch (sent) {
-            .failed => {
-                self.* = unconfirmed(handle);
-                return;
-            },
-            .done => |reply| reply,
-        };
-        const answer = reply.answer catch |err| {
-            self.* = unconfirmed(handle);
-            return switch (err) {
-                error.CanonicalStoreFailure => |fenced| fenced,
-                else => {},
-            };
-        };
-        var result: Reply = switch (answer.result) {
-            .accepted => .{ .outcome = .accepted },
-            .rejected => |code| refused(code.slice()),
-            .conflict => refused("conflict"),
-        };
-        if (result.outcome == .accepted) {
-            const session = reply.context.session.slice();
-            const len = @typeInfo(view.Reference).array.len;
-            if (session.len == len) result.session = session[0..len].*;
-        }
-        if (answer.result == .accepted and answer.result.accepted == .session_archive)
-            result.archive_pending = answer.result.accepted.session_archive.completion == .pending;
-        result.handle.set(handle) catch {};
-        self.* = result;
-    }
-
-    fn unconfirmed(handle: []const u8) Reply {
-        var reply: Reply = .{ .outcome = .unconfirmed };
-        reply.text.set(handle) catch {};
-        reply.handle.set(handle) catch {};
-        return reply;
-    }
-
-    fn archive(self: *const Reply, request: view.ArchiveRequest) view.ArchiveResult {
-        return .{ .request = request, .outcome = switch (self.outcome) {
-            .accepted => .{ .requested = if (self.archive_pending) .pending else .completed },
-            .failed => .{ .failed = self.text.slice() },
-            .unconfirmed => .{ .unconfirmed = self.text.slice() },
-        } };
-    }
-
-    fn stop(self: *const Reply) view.StopOutcome {
-        return switch (self.outcome) {
-            .accepted => .stopped,
-            .failed => .{ .failed = self.text.slice() },
-            .unconfirmed => .{ .unconfirmed = self.text.slice() },
-        };
-    }
-};
+pub const Reply = @import("mutation_reply.zig");
 
 const DefaultsEdit = struct {
     edit: preferences.Edit,
@@ -2216,11 +2150,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .stop_action => |request| {
             return self.event(.{ .stop_action = .{ .request = request, .outcome = answer.reply.stop() } });
         },
-        .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = switch (answer.reply.outcome) {
-            .accepted => .accepted,
-            .failed => .{ .failed = answer.reply.text.slice() },
-            .unconfirmed => .{ .unconfirmed = answer.reply.text.slice() },
-        } } }),
+        .pin => |request| return self.event(.{ .pin = answer.reply.pin(request) }),
         .archive => |request| {
             const result = answer.reply.archive(request);
             if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.archiveAnswered(result);
@@ -3732,42 +3662,6 @@ test "the overview asks for frames only while a spinning mark is on screen" {
     try std.testing.expect(!try Frames.after(rig, 24));
 }
 
-fn recorded(sent: anytype, handle: []const u8) Reply {
-    var reply: Reply = .{};
-    reply.record(sent, handle) catch {};
-    return reply;
-}
-
-test "a captured request is unconfirmed until the Host answers it" {
-    const Sent = client.Stepped(client.MutationSendError, protocol_reply.MutationReply);
-    var context: protocol_reply.MutationIdentity = .{ .kind = .configure };
-    context.session.set("n3w5es") catch unreachable;
-    const target: protocol_reply.MutationTarget = .configure;
-    const accepted: Sent = .{ .done = .{ .status = 200, .context = context, .target = target, .answer = .{ .result = .{ .accepted = .{ .configure = .{ .revision = 1, .created = true } } }, .replayed = false } } };
-    var started: Reply = .{};
-    try started.record(accepted, "h1");
-    try std.testing.expectEqual(.accepted, started.outcome);
-    try std.testing.expectEqualStrings("n3w5es", &started.session);
-    try std.testing.expectEqualStrings("h1", started.handle.slice());
-    var code: protocol.Bounded(protocol.max_code_bytes) = .{};
-    code.set("model_unsupported") catch unreachable;
-    const rejected: Sent = .{ .done = .{ .status = 200, .context = context, .target = target, .answer = .{ .result = .{ .rejected = code }, .replayed = false } } };
-    try std.testing.expectEqualStrings("model_unsupported", recorded(rejected, "h1").text.slice());
-    const unread: Sent = .{ .done = .{ .status = 200, .context = context, .target = target, .answer = error.InvalidResponse } };
-    var lost: Reply = .{};
-    try lost.record(unread, "h1");
-    try std.testing.expectEqualStrings("h1", lost.text.slice());
-    const unsent: Sent = .{ .failed = .{ .step = .connect, .err = error.FileNotFound } };
-    try std.testing.expectEqualStrings("h1", recorded(unsent, "h1").text.slice());
-    const uploaded: Sent = .{ .failed = .{ .step = .upload, .err = error.Cancelled } };
-    try std.testing.expectEqualStrings("h1", recorded(uploaded, "h1").text.slice());
-    try std.testing.expectEqualStrings("h1", recorded(uploaded, "h1").stop().unconfirmed);
-    try std.testing.expect(recorded(accepted, "h1").stop() == .stopped);
-    const fenced: Sent = .{ .done = .{ .status = 500, .context = context, .target = target, .answer = error.CanonicalStoreFailure } };
-    var unknown: Reply = .{};
-    try std.testing.expectError(error.CanonicalStoreFailure, unknown.record(fenced, "h1"));
-    try std.testing.expectEqualStrings("h1", unknown.text.slice());
-}
 
 fn readFailure(code: []const u8) protocol_reply.ReadFailure {
     var failure: protocol_reply.ReadFailure = .{ .status = 500, .diagnostic = .{ .type = .{}, .code = .{} } };
