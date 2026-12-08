@@ -111,7 +111,7 @@ const session_facts = rsql.Read(.{
     .sql = "WITH stopped AS (SELECT session_ref,max(admission_cutoff) AS cutoff FROM command WHERE session_ref" ++ in_batch ++ " GROUP BY session_ref)," ++
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE m.session_ref" ++ in_batch ++ " AND m.turn_id IS NULL AND (stopped.cutoff IS NULL OR m.admission_id>stopped.cutoff) GROUP BY m.session_ref)," ++
-        "owed AS (SELECT child_ref FROM session_stop_owed WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref)," ++
+        "owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref)," ++
         "selecting AS (" ++ openTurnSql("", "JOIN command source_stop ON source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id ") ++ ")," ++
         "responded AS (" ++ openTurnSql("", "JOIN model_call response ON response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0 ") ++ ")," ++
         "proposed AS (" ++ openTurnSql(",count(*) AS proposals,sum(CASE WHEN item.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END) AS unanswered", "JOIN model_output_item item ON item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3 " ++
