@@ -57,6 +57,10 @@ pub fn Core(comptime Loan: type) type {
 
         /// What the send shows and holds right now; `running` says the send worker is still out.
         pub const Facts = struct {
+            /// A submission or resend still runs.
+            running: bool,
+            /// The send's capture reached the Host and no worker is out.
+            published: bool,
             view: ?View,
             /// The send failed in a way `/recover` may retry, under `key`.
             retryable: bool,
@@ -70,10 +74,19 @@ pub fn Core(comptime Loan: type) type {
             admission: ?u64,
             probe: ?Probe,
             message_settled: bool,
+            /// The chat reference the send writes to: empty until a first send creates one.
+            reference: []const u8,
+            recovery: original_state.Recovery,
+            /// What the send knows of the queue, for `queueView`.
+            queue: queue_lifecycle.State,
+
+            /// How the queue line shows this send beside the Host's queue.
+            pub fn queueView(self: Facts, queue: ?queue_lifecycle.Queue, at_latest: bool) queue_lifecycle.Presentation {
+                return queue_lifecycle.view(self.queue, queue, self.held != null, at_latest);
+            }
         };
 
-        /// The chat reference the send writes to: empty until a first send creates one.
-        pub fn reference(self: *const Self) []const u8 {
+        fn reference(self: *const Self) []const u8 {
             return switch (self.destination) {
                 .existing => |session| session,
                 .prospective => "",
@@ -81,7 +94,7 @@ pub fn Core(comptime Loan: type) type {
             };
         }
 
-        pub fn recovery(self: *const Self) original_state.Recovery {
+        fn recovery(self: *const Self) original_state.Recovery {
             const original: ?original_state.Original = if (self.intent) |intent| .{ .kind = intent.kind(), .state = self.progress.state, .publication = self.progress.publication, .key = self.key } else null;
             return original_state.recovery(original, self.accepted);
         }
@@ -91,6 +104,8 @@ pub fn Core(comptime Loan: type) type {
             const message_key: ?[36]u8 = if (intent_loan != null) self.key else if (self.settled_message) |settled| settled.key else null;
             const retryable = self.intent != null and original_state.retries(self.progress.state);
             return .{
+                .running = running,
+                .published = !running and self.progress.publication == .published,
                 .view = if (self.intent) |intent| .{ .kind = intent.kind(), .state = self.progress.state, .key = self.key, .last_error = self.last_error } else null,
                 .retryable = retryable,
                 .unconfirmed = retryable and original_state.retriesAsMessage(self.progress.state, self.intent.? == .message, running),
@@ -107,11 +122,10 @@ pub fn Core(comptime Loan: type) type {
                     break :probe if (settled.store.len == 0) null else .{ .store = settled.store, .key = settled.key };
                 },
                 .message_settled = self.settled_message != null,
+                .reference = self.reference(),
+                .recovery = self.recovery(),
+                .queue = self.queue,
             };
-        }
-
-        pub fn queueView(self: *const Self, queue: ?queue_lifecycle.Queue, at_latest: bool) queue_lifecycle.Presentation {
-            return queue_lifecycle.view(self.queue, queue, self.held() != null, at_latest);
         }
 
         pub const Event = union(enum) {
@@ -358,7 +372,7 @@ test "an intent names its kind and the draft loan it carries" {
 
 test "a send's facts follow its intent, progress and settled message" {
     var core: Core(u64) = .{ .destination = .prospective };
-    try std.testing.expectEqualStrings("", core.reference());
+    try std.testing.expectEqualStrings("", core.facts(false).reference);
     var facts = core.facts(false);
     try std.testing.expect(facts.view == null and !facts.retryable and facts.held == null and facts.message_key == null and facts.probe == null);
     core.intent = .{ .message = 7 };
@@ -378,7 +392,7 @@ test "a send's facts follow its intent, progress and settled message" {
     try core.settled_message.?.store.set("store");
     try std.testing.expectEqualStrings("store", core.facts(false).probe.?.store.slice());
     core.destination = .{ .created = @splat('c') };
-    try std.testing.expectEqual(@as(usize, 6), core.reference().len);
+    try std.testing.expectEqual(@as(usize, 6), core.facts(false).reference.len);
 }
 
 test "a send's steps arm retries by key, discard only what may go, and hand back the draft loan" {
