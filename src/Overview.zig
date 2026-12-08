@@ -65,6 +65,7 @@ const preferences = @import("preferences.zig");
 const marks = @import("marks.zig");
 const handoff = @import("relaunch_handoff.zig");
 const draft_image_store = @import("draft_image_store.zig");
+const feed_window = @import("feed_window.zig");
 
 const Self = @This();
 
@@ -1146,6 +1147,12 @@ fn sweepDroppedImages(self: *Self) void {
     if (count < self.images_held) self.sweepImages();
 }
 
+/// The draft image store for a chat's history reads to write shown images into.
+fn storedImageStore(raw: *anyopaque) ?draft_image_store.Store {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return self.image_store;
+}
+
 fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Image {
     const left = self.app_session orelse return .{ &.{}, &.{} };
     const frontend = left.frontend orelse return .{ &.{}, &.{} };
@@ -1160,6 +1167,10 @@ fn sweepImages(self: *Self) void {
     defer live.deinit(gpa);
     collect: {
         for (self.openHeldImages()) |images| for (images) |image| live.append(gpa, image.digest()) catch break :collect;
+        if (self.app_session) |left| if (left.frontend) |frontend| {
+            var history = frontend.heldHistoryImages();
+            while (history.next()) |digest| live.append(gpa, digest) catch break :collect;
+        };
         var drafts = self.session_drafts.iterator();
         while (drafts.next()) |entry| for (entry.images) |image| live.append(gpa, image.digest()) catch break :collect;
         if (self.prospect) |*retained| for (retained.input.images.slice()) |image| live.append(gpa, image.digest()) catch break :collect;
@@ -1191,7 +1202,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     }
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6] };
     const frontend = try self.init.gpa.create(SessionFrontend);
-    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.image_directory[0..self.image_directory_len], .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
+    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.image_directory[0..self.image_directory_len], .image_store = storedImageStore, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     if (creation) |draft| {
@@ -8249,6 +8260,38 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
     defer drafts.close(io);
     var entries = drafts.iterate();
     try std.testing.expect(try entries.next(io) == null);
+}
+
+test "a sweep keeps the images of held history rows and deletes the rest" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buffer[0..try tmp.dir.realPath(io, &home_buffer)];
+    var cancellation: client.Cancellation = .{};
+    const options: Options = .{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests" };
+    const rig = try Rig.open(options, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.openImageStore();
+    const store = overview.image_store.?;
+    const held: draft_image_store.Digest = @splat(1);
+    const stray: draft_image_store.Digest = @splat(2);
+    try store.put(io, held, "held");
+    try store.put(io, stray, "stray");
+    // A history row on screen holds the image; the frontend is otherwise idle.
+    var frontend: SessionFrontend = undefined;
+    frontend.screen = rig.screen;
+    frontend.input.init();
+    defer frontend.input.deinit();
+    var pictured: feed_window.Entry = .{ .key = .{ .position = 20 }, .text = .{ .bytes = "a" } };
+    pictured.images.add(held);
+    try rig.screen.feed.append(&.{pictured});
+    overview.app_session = .{ .session = @splat(0), .frontend = &frontend, .files = null, .ended = .detached };
+    defer overview.app_session = null;
+    overview.sweepImages();
+    try std.testing.expect(store.has(io, held));
+    try std.testing.expect(!store.has(io, stray));
 }
 
 // A replaced menu rebinds the open picker by entry id, so a focused row that survives is still chosen by Enter.
