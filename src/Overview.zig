@@ -1574,17 +1574,18 @@ const SessionRows = struct {
         return @intCast(view.Lines.sessionsFrom(self.state, first));
     }
 
-    fn edge(raw: *const anyopaque, side: @import("widgets/List.zig").List(view.Target).Edge, range: @import("widgets/List.zig").List(view.Target).Range, counts: @import("widgets/List.zig").List(view.Target).Counts, arena: std.mem.Allocator) std.mem.Allocator.Error!?@import("widgets/List.zig").List(view.Target).Line {
+    fn edge(raw: *const anyopaque, side: @import("widgets/List.zig").List(view.Target).Edge, range: @import("widgets/List.zig").List(view.Target).Range, counts: @import("widgets/List.zig").List(view.Target).Counts, arena: std.mem.Allocator) std.mem.Allocator.Error!?@import("widgets/List.zig").List(view.Target).Marker {
         const self: *const SessionRows = @ptrCast(@alignCast(raw));
         const question_count = view.edgeAttention(self.state, if (side == .above) .above else .below, range.first, range.end);
         const more_count = if (side == .above) counts.above else counts.below;
         if (question_count == 0 and more_count == 0) return null;
         const arrow = if (self.caps.unicode) if (side == .above) "↑" else "↓" else if (side == .above) "^" else "v";
-        const text = if (question_count != 0)
-            try std.fmt.allocPrint(arena, "{s} {d} needs you {s} Alt-?", .{ arrow, question_count, if (self.caps.unicode) "·" else "." })
-        else
-            try std.fmt.allocPrint(arena, "{s} {d} more", .{ arrow, more_count });
-        return try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = if (question_count != 0) .attention else .quiet }) }});
+        if (question_count != 0) {
+            const text = try std.fmt.allocPrint(arena, "{s} {d} needs you", .{ arrow, question_count });
+            return .{ .line = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = .attention }) }}), .target = .next_question };
+        }
+        const text = try std.fmt.allocPrint(arena, "{s} {d} more", .{ arrow, more_count });
+        return .{ .line = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = .quiet }) }}) };
     }
 
     fn row(raw: *const anyopaque, index: usize, arena: std.mem.Allocator) std.mem.Allocator.Error!GroupedList.Row {
@@ -5610,6 +5611,11 @@ fn openListed() !*Rig {
     return rig;
 }
 
+/// Archives a chat the way Chat info and /archive do: the conversation's archive input, with no key left to press.
+fn archiveChat(rig: *Rig, reference: view.Reference) !void {
+    try std.testing.expect(try rig.overview.event(.{ .conversed = .{ .reference = reference, .work = .working, .input = .{ .archive = .active } } }) == null);
+}
+
 fn shownRow(rig: *const Rig, at: usize) view.Reference {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -5895,7 +5901,7 @@ test "overview archive effects preserve server filter, pending visibility, and r
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(protocol.SessionArchiveFilter.active, Seen.now.archive_filter);
     overview.state.cursor.selected = .{ .session = "k7m2qx".* };
-    try std.testing.expect(try rig.press("\x1ba") == null);
+    try archiveChat(rig, "k7m2qx".*);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
     try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
@@ -5931,23 +5937,58 @@ test "overview archive effects preserve server filter, pending visibility, and r
     try std.testing.expectEqual(@as(usize, 1), overview.state.rows.items.len);
 }
 
-test "Alt-A overview archives the selected row in every encoding" {
+test "Option-letter encodings archive nothing in the overview" {
     for ([_][]const u8{ "\x1ba", "\x1b[97;3u", "\x1b[27;3;97~" }) |chord| {
         const rig = try openListed();
         defer rig.close();
-        const target = rig.overview.state.cursor.selected.session;
         try std.testing.expect(try rig.press(chord) == null);
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
-        try std.testing.expectEqualStrings(&target, &Seen.now.archive_session);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
     }
+}
+
+test "the needs-you edge of the session list is a click that opens the next question" {
+    const Listing = struct {
+        fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            const failure = try fake_operations.list(self, requests, cursor, archive, page);
+            const waiting = &page.rows[page.count - 1];
+            waiting.work.state = .{ .approval = .{ .since = test_now_s - 10 } };
+            waiting.work = fixtureSessionWork(waiting.work.core());
+            return failure;
+        }
+    };
+    var ops = fake_operations;
+    ops.list = Listing.list;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    rig.overview.caps = .{ .unicode = true };
+    Seen.now.listed = listed_references.len;
+    try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
+    try std.testing.expect(try rig.settle() == null);
+    const width = 80;
+    const height = 5;
+    var frame = try rig.shown(width, height);
+    defer frame.deinit();
+    var mark: ?struct { row: u16, col: u16 } = null;
+    for (0..height) |row| {
+        const line = try frame.line(@intCast(row));
+        const at = std.mem.indexOf(u8, line, "↓ 1 needs you") orelse continue;
+        mark = .{ .row = @intCast(row), .col = @intCast(try std.unicode.utf8CountCodepoints(line[0..at])) };
+    }
+    const edge = mark orelse return error.TestExpectedRow;
+    try std.testing.expect(try rig.click(edge.col, edge.row, width, height) == null);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqualStrings(listed_references[listed_references.len - 1], &rig.overview.state.cursor.selected.session);
+    try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
 }
 
 test "a stop that ends with no answer reads as failed, whatever the job before it left" {
     const rig = try openListed();
     defer rig.close();
     const overview = rig.overview;
-    try std.testing.expect(try rig.press("\x1ba") == null);
+    try archiveChat(rig, overview.state.cursor.selected.session);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
     overview.ops.stop = struct {
@@ -8358,7 +8399,7 @@ fn sui4ModelKeys() !void {
         try std.testing.expectEqual(action == .exit, ctx.quit);
         try std.testing.expectEqual(selected, overview.state.cursor.selected);
         try std.testing.expect(overview.root.input.layer.settingsOpen());
-        try std.testing.expectEqual(action != .exit and key != .escape and key != .ctrl_g, page.hasChoice());
+        try std.testing.expectEqual(action != .exit and key != .escape, page.hasChoice());
     };
 }
 
@@ -9008,7 +9049,7 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
             "r",
             "\x1b[999~",
             "\x1b[57399u",
-            "\x1b[200~hello\r\n/configure --model other\r\x18\x1ba\x1b[A\x1b[201~",
+            "\x1b[200~hello\r\n/configure --model other\r\x18\x1b[A\x1b[201~",
         }) |bytes| {
             try std.testing.expect(try rig.press(bytes) == null);
             try std.testing.expectEqualDeep(selected, rig.overview.state.cursor.selected);
@@ -9093,15 +9134,12 @@ const key_encodings = std.enums.EnumArray(keymap.Key, []const []const u8).init(.
     .escape = &.{ "\x1b", "\x1b[27u", "\x1b[27;3u", "\x1b[27;1;27~" },
     .ctrl_c = &.{ "\x03", "\x1b[99;5u", "\x1b[27;5;99~" },
     .ctrl_d = &.{ "\x04", "\x1b[100;5u", "\x1b[27;5;100~" },
-    .ctrl_g = &.{ "\x07", "\x1b[103;5u", "\x1b[27;5;103~" },
     .ctrl_n = &.{ "\x0e", "\x1b[110;5u", "\x1b[27;5;110~" },
     .ctrl_o = &.{ "\x0f", "\x1b[111;5u", "\x1b[27;5;111~" },
     .ctrl_p = &.{ "\x10", "\x1b[112;5u", "\x1b[27;5;112~" },
     .ctrl_r = &.{ "\x12", "\x1b[114;5u", "\x1b[27;5;114~" },
     .ctrl_s = &.{ "\x13", "\x1b[115;5u", "\x1b[27;5;115~" },
     .ctrl_x = &.{ "\x18", "\x1b[120;5u", "\x1b[27;5;120~" },
-    .alt_a = &.{ "\x1ba", "\x1b[97;3u", "\x1b[27;3;97~" },
-    .alt_question = &.{ "\x1b?", "\x1b[63;3u", "\x1b[27;3;63~" },
     .alt_up = &.{ "\x1b[1;3A", "\x1b[1;3:1A" },
     .alt_down = &.{ "\x1b[1;3B", "\x1b[1;3:1B" },
     .up = &.{ "\x1b[A", "\x1bOA", "\x1b[1;1A" },
@@ -11526,7 +11564,7 @@ test "Option-S no longer opens search: only the listed Ctrl-S does" {
 }
 
 test "overview search never acts on the hidden roster selection" {
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |archived| for ([_]enum { idle, loading, empty, populated }{ .idle, .loading, .empty, .populated }) |phase| for ([_][]const u8{ "\x1ba", "\x18", "\x1b?", "\x0e", "\x0f", "\x1bb" }) |chord| {
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |archived| for ([_]enum { idle, loading, empty, populated }{ .idle, .loading, .empty, .populated }) |phase| for ([_][]const u8{ "\x18", "\x0e", "\x0f", "\x1bb" }) |chord| {
         const rig = try openListed();
         defer rig.close();
         const overview = rig.overview;
@@ -11681,7 +11719,7 @@ test "Left from a chat archived while open lands on a list row" {
     var shown = try rig.shown(140, 30);
     shown.deinit();
 
-    try std.testing.expect(try rig.press("\x1ba") == null);
+    try archiveChat(rig, open);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqualStrings(&open, &Seen.now.archive_session);
     Files.archived = true;

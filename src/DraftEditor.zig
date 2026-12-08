@@ -276,7 +276,7 @@ fn edit(self: *Editor, key_name: Key) ?KeyOutcome {
         .right => self.act(.right),
         .alt_left => self.act(.word_left),
         .alt_right => self.act(.word_right),
-        .escape, .ctrl_c, .ctrl_g, .ctrl_n, .ctrl_o, .ctrl_p, .ctrl_r, .ctrl_s, .ctrl_x, .alt_a, .alt_question, .alt_up, .alt_down, .tab, .shift_tab, .shift_up, .shift_down, .page_up, .page_down, .ctrl_end => null,
+        .escape, .ctrl_c, .ctrl_n, .ctrl_o, .ctrl_p, .ctrl_r, .ctrl_s, .ctrl_x, .alt_up, .alt_down, .tab, .shift_tab, .shift_up, .shift_down, .page_up, .page_down, .ctrl_end => null,
     };
 }
 
@@ -552,8 +552,7 @@ test "modified kitty text cannot become an ordinary permission choice" {
             var stream: Typing = .{};
             var event: KeyOutcome = .none;
             event = stream.send(&editor, input);
-            const expected: KeyOutcome = if (modifier == 3) .{ .action = .alt_a } else .{ .refused = .unbound };
-            try std.testing.expectEqual(expected, event);
+            try std.testing.expectEqual(KeyOutcome{ .refused = .unbound }, event);
             try std.testing.expectEqual(@as(usize, 0), editor.text().len);
             try std.testing.expectEqual(KeyOutcome.submit, stream.send(&editor, "\r"));
         }
@@ -879,7 +878,7 @@ test "unknown CSI retains following text and malformed UTF-8 still rejects" {
         try std.testing.expectEqualStrings("a", editor.text());
     }
     editor = .init(&storage);
-    try std.testing.expectEqual(KeyOutcome{ .action = .alt_a }, stream.send(&editor, "\x1ba"));
+    try std.testing.expectEqual(KeyOutcome{ .refused = .unbound }, stream.send(&editor, "\x1ba"));
     try std.testing.expectEqual(@as(usize, 0), editor.text().len);
 }
 
@@ -990,7 +989,7 @@ test "Ctrl-B and Ctrl-F move the caret a character, as readline does" {
 test "a key no table binds neither edits nor rejects the line" {
     const nothing = comptime keymap.Keymap(void){ .meanings = .initFill(null) };
     var storage: [16]u8 = undefined;
-    for ([_][]const u8{ "\x1ba", "\x1b[97;3u", "\x1b[27;3;97~", "\x18", "\x1b[120;5u", "\x12", "\x1b[27;5;114~", "\x07", "\x1b[27u", "\x1b[5~", "\x1b[A", "\x1b[1;5F" }) |key_bytes| {
+    for ([_][]const u8{ "\x18", "\x1b[120;5u", "\x12", "\x1b[27;5;114~", "\x1b[27u", "\x1b[5~", "\x1b[A", "\x1b[1;5F" }) |key_bytes| {
         var editor: Editor = .init(&storage);
         var stream: Typing = .{};
         _ = stream.send(&editor, "ok");
