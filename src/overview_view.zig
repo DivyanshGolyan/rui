@@ -998,8 +998,24 @@ const Walk = struct {
     /// The last walk failed or was refused after the Host stopped being trusted, so what the rows show may be out of date.
     stale: bool = false,
     token: ?Token = null,
-    /// Rows of the walk under way, staged until its answer commits them.
+    /// Rows of the walk under way, staged until its answer commits them; at most `max_rows` active ones.
     pending: Vec(Row) = .{},
+    /// How many active chats the walk under way has seen, held or not.
+    seen_active: u32 = 0,
+
+    fn clear(self: *Walk) void {
+        self.pending.items.len = 0;
+        self.seen_active = 0;
+    }
+
+    /// Stages a listed row, keeping the walk within `max_rows` active chats: past the cap the lowest
+    /// ranked chat that `keep` does not hold leaves (`Rank`).
+    fn stage(self: *Walk, row: Row, keep: Kept) void {
+        self.pending.appendAssumeCapacity(row);
+        if (!row.active()) return;
+        self.seen_active += 1;
+        _ = trimActive(&self.pending.items, keep);
+    }
 
     fn apply(self: *Walk, event: WalkEvent) WalkEffect {
         const effect: WalkEffect = switch (event) {
@@ -1010,7 +1026,7 @@ const Walk = struct {
                 break :blk .{ .start = .{ .since = self.token, .archive = .active } };
             },
             .page_rejected => |page| blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.token = null;
                 if (!page.answered) {
                     self.phase.walking.wanted = false;
@@ -1021,26 +1037,26 @@ const Walk = struct {
                 break :blk effect;
             },
             .failed => blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 var effect = self.goStale();
                 effect.ended = self.ended(false);
                 break :blk effect;
             },
             // A dropped answer still owes host_link a read, so it ends as failed and is read again.
             .answered => |since| if (!self.phase.walking.wanted) .{ .ended = self.ended(false) } else blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.token = since;
                 self.listed = true;
                 self.stale = false;
                 break :blk .{ .ended = self.ended(true) };
             },
             .restart => blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.phase.walking.since = false;
                 break :blk .{ .start = .{ .since = null, .archive = .active } };
             },
             .host_changed => blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.token = null;
                 if (self.phase == .walking) self.phase.walking.wanted = false;
                 break :blk .{};
@@ -1479,6 +1495,11 @@ pub const Row = struct {
         if (std.mem.eql(u8, &self.reference, &reference) and std.mem.eql(u8, &read.instance, &version.instance) and read.generation < version.generation) self.membership_superseded = true;
     }
 
+    /// A listed member of the active list, the rows the cap counts.
+    fn active(self: *const Row) bool {
+        return self.hasMembership() and self.archive_state != .archived;
+    }
+
     fn hasMembership(self: *const Row) bool {
         return !self.membership_superseded;
     }
@@ -1514,6 +1535,8 @@ pub const State = struct {
     cursor: Cursor = .{},
 
     conversing: ?Reference = null,
+    /// The Host has active chats the overview does not hold: more than `max_rows` were listed.
+    older: bool = false,
     /// The read host_link owes a chat it watches, until a scan of it starts; only the chat it was
     /// issued for may take it.
     chat_owed: ?struct { chat: Reference, ticket: host_link.Ticket } = null,
@@ -2750,14 +2773,14 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
         rejectPage(state, page, effects);
         return;
     };
-    if (page.restarts) state.walk.pending.items.len = 0;
+    if (page.restarts) state.walk.clear();
     try state.walk.pending.ensure(state.gpa, state.walk.pending.items.len + page.rows.len);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
             rejectPage(state, page, effects);
             return;
         }
-        state.walk.pending.appendAssumeCapacity(try pendingRow(state, listed));
+        state.walk.stage(try pendingRow(state, listed), keptOf(state));
     }
     const answer = page.answer orelse return;
     if (answer.delta == .full and state.walk.asksChangesOnly()) {
@@ -2864,6 +2887,8 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         const after = RowPresentation.of(state, row);
         if (was_visible and classOf(state, row).visible and !before.eql(&after)) state.presentation_revision +%= 1;
     };
+    const capped = capListed(state);
+    state.older = if (answer.delta == .full) state.walk.seen_active > max_rows or capped else state.older or capped;
     for (state.rows.items) |row| if (!row.listed) {
         if (state.entryOf(row.reference)) |entry| {
             state.want(entry, null, false);
@@ -3131,6 +3156,87 @@ fn settleRow(state: *State, row: *Row, read: session_list.Snapshot) void {
     row.operation = read.work.operation;
     row.first_action = read.work.first_action;
     row.actions = read.work.actions;
+}
+
+/// The overview holds at most this many active chats; the Host keeps the rest (#2442).
+pub const max_rows = 1024;
+
+/// Display order as data: a greater rank shows earlier. Pins first, then the latest change in the
+/// chat's tree, then the older chat, then the reference.
+const Rank = struct {
+    pin: u64,
+    at: u64,
+    created: u64,
+    reference: u64,
+
+    fn of(row: *const Row) Rank {
+        return .{ .pin = if (row.pin_order) |order| order +| 1 else 0, .at = row.subtree_state_change_at, .created = std.math.maxInt(u64) - row.created_at, .reference = referenceKey(row.reference) };
+    }
+
+    fn below(self: Rank, other: Rank) bool {
+        inline for (.{ "pin", "at", "created", "reference" }) |field| {
+            if (@field(self, field) != @field(other, field)) return @field(self, field) < @field(other, field);
+        }
+        return false;
+    }
+};
+
+/// Chats the cap never drops: pinned, needing the person, at work or queued, open, or selected.
+const Kept = struct {
+    open: ?Reference,
+    selected: ?Reference,
+
+    fn holds(self: Kept, row: *const Row) bool {
+        if (row.pin_order != null or row.list_needs_you or row.descendant_needs_you_count != 0) return true;
+        switch (session_work.standing(row.state, row.actions.decide != null)) {
+            .needs_you, .working, .queued => return true,
+            .failed, .done => {},
+        }
+        for ([_]?Reference{ self.open, self.selected }) |held| if (held) |reference| if (std.mem.eql(u8, &reference, &row.reference)) return true;
+        return false;
+    }
+};
+
+fn keptOf(state: *const State) Kept {
+    return .{ .open = state.conversing, .selected = if (state.cursor.selected == .session) state.cursor.selected.session else null };
+}
+
+/// Removes the lowest ranked active rows `keep` does not hold until at most `max_rows` stay active.
+/// Returns whether any left.
+fn trimActive(rows: *[]Row, keep: Kept) bool {
+    var active: usize = 0;
+    for (rows.*) |*row| active += @intFromBool(row.active());
+    var trimmed = false;
+    while (active > max_rows) : (active -= 1) {
+        var lowest: ?usize = null;
+        for (rows.*, 0..) |*row, i| {
+            if (!row.active() or keep.holds(row)) continue;
+            if (lowest == null or Rank.of(row).below(Rank.of(&rows.*[lowest.?]))) lowest = i;
+        }
+        const at = lowest orelse break;
+        std.mem.copyForwards(Row, rows.*[at..], rows.*[at + 1 ..]);
+        rows.len -= 1;
+        trimmed = true;
+    }
+    return trimmed;
+}
+
+/// Unlists the lowest ranked held chats past `max_rows`, so `retainRows` lets them go.
+fn capListed(state: *State) bool {
+    var active: usize = 0;
+    for (state.rows.items) |*row| active += @intFromBool(row.listed and row.active());
+    var capped = false;
+    const keep = keptOf(state);
+    while (active > max_rows) : (active -= 1) {
+        var lowest: ?*Row = null;
+        for (state.rows.items) |*row| {
+            if (!row.listed or !row.active() or keep.holds(row)) continue;
+            if (lowest == null or Rank.of(row).below(Rank.of(lowest.?))) lowest = row;
+        }
+        (lowest orelse break).listed = false;
+        capped = true;
+    }
+    return capped;
 }
 
 fn retainRows(state: *State) error{OutOfMemory}!void {
@@ -12459,4 +12565,33 @@ test "a new chat opens on the given defaults, else the first served connection, 
     try std.testing.expect(first.provider.eql(codex) and first.needsModel());
     const given = Default.of("openai", "gpt").?;
     try std.testing.expect(std.meta.eql(given, Default.orFirstServed(given, &served).?));
+}
+
+test "the overview holds the newest 1,024 chats and never drops one that needs the person" {
+    const total = max_rows + 6;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total + 1][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "c{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
+    rows[total - 1] = session(&refs[total - 1], .{ .approval = ago(10 + total) }, .{});
+    rows[total - 2] = session(&refs[total - 2], .{ .finished = ago(10 + total) }, .{ .pin_order = 1 });
+    var state = try opened(rows);
+    defer state.deinit();
+    var active: usize = 0;
+    for (state.rows.items) |*row| active += @intFromBool(row.active());
+    try std.testing.expectEqual(@as(usize, max_rows), active);
+    try std.testing.expect(state.older);
+    try std.testing.expect(state.find(refs[total - 1]) != null);
+    try std.testing.expect(state.find(refs[total - 2]) != null);
+    for (total - 8..total - 2) |dropped| try std.testing.expect(state.find(refs[dropped]) == null);
+    try std.testing.expect(state.find(refs[total - 9]) != null);
+
+    _ = try refresh(&state, .changed, testToken(2), &.{session(&refs[total], .{ .working = ago(1) }, .{})});
+    try std.testing.expect(state.find(refs[total]) != null);
+    try std.testing.expect(state.find(refs[total - 9]) == null);
+    try std.testing.expect(state.older);
+
+    _ = try refresh(&state, .full, testToken(3), rows[0..3]);
+    try std.testing.expect(!state.older);
 }
