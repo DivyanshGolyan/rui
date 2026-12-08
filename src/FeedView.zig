@@ -591,7 +591,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit);
                 return;
             };
-            if (handler.on_click) |click| try click(handler.userdata, ctx, held.anchor.start);
+            if (handler.on_click) |on_click| try on_click(handler.userdata, ctx, held.anchor.start);
         },
         .motion => {},
     }
