@@ -77,7 +77,6 @@ sidebar: SplitView = .{
     .min_width = list_min_width,
     .min_other_width = chat_min_width,
 },
-bottom: @import("draft_layout.zig").FixedBottom = @import("draft_layout.zig").fixedBottom(0, 0, .overview),
 session: ?vxfw.Widget = null,
 session_keys: ?Keys = null,
 settings_page: AppSettings = .{},
@@ -119,6 +118,49 @@ fn deliverClipboard(self: *Self, ctx: *vxfw.EventContext, result: *vxfw.clipboar
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .captureHandler = capture, .eventHandler = event, .drawFn = draw };
 }
+
+/// What a chat screen may ask of the app root: the app_input core the two share, the root's
+/// navigation, and taking over as the root's focus owner. The chat screen holds this, never the
+/// root itself; the only root state it reaches is the shared input core, which it changes through
+/// the core's own steps.
+pub const Link = struct {
+    context: *anyopaque,
+
+    pub fn of(shown: *Self) Link {
+        return .{ .context = shown };
+    }
+
+    fn root(self: Link) *Self {
+        return @ptrCast(@alignCast(self.context));
+    }
+
+    pub fn input(self: Link) *app_input.State {
+        return &self.root().input;
+    }
+
+    /// Whether the chat pane is the one the root shows as main at its current width.
+    pub fn sessionMain(self: Link) bool {
+        const shown = self.root();
+        return app_input.mainPane(shown.input, shown.session != null, shown.size.width >= split_at) == .session;
+    }
+
+    pub fn listVisible(self: Link) bool {
+        return self.root().listVisible();
+    }
+
+    pub fn focusInput(self: Link, ctx: *vxfw.EventContext) !void {
+        return self.root().focusInput(ctx);
+    }
+
+    pub fn focusList(self: Link, ctx: *vxfw.EventContext) !bool {
+        return self.root().focusList(ctx);
+    }
+
+    /// Makes the chat screen the owner the root asks about focus, pointer and clipboard.
+    pub fn ownSessionFocus(self: Link, owner: FocusOwner) void {
+        self.root().session_focus = owner;
+    }
+};
 
 pub fn listVisible(self: *const Self) bool {
     const layout = self.chooseLayout();
@@ -571,7 +613,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     defer if (!session_shown) {
         if (self.session_focus) |owner| if (owner.hidden_frame) |hidden| hidden(owner.context);
     };
-    self.bottom = @import("draft_layout.zig").fixedBottom(size.height, 0, .overview);
     if (self.presentation_hold) |hold| if (hold.held(hold.context, size.width)) {
         return try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     };

@@ -391,6 +391,26 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
 
 /// What an editor action from the chat box means. The chat box is the only owner of this decision:
 /// every route that reaches the editor asks here, and the shell only runs the answer.
+/// Whether the last key was an Escape that asked once to clear the chat box. Every key takes it, so any key
+/// but a second Escape disarms it.
+pub const ClearArm = struct {
+    on: bool = false,
+
+    /// Whether the key before this one armed the clear; the clear stays disarmed until this key's outcome arms it.
+    pub fn take(self: *ClearArm) bool {
+        defer self.on = false;
+        return self.on;
+    }
+
+    pub fn arm(self: *ClearArm) void {
+        self.on = true;
+    }
+
+    pub fn armed(self: ClearArm) bool {
+        return self.on;
+    }
+};
+
 pub const Editing = union(enum) {
     /// Step the recall toward older messages (true) or newer ones (false).
     recall: bool,
