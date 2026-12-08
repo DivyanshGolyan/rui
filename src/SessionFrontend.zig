@@ -722,7 +722,10 @@ pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
     return .{
         .caps = self.viewCaps(),
         .copied = self.notice.showsPanelCopy(now_ms),
-        .draft = if (self.prospective) |*creation| .{ .connection = creation.route.connection, .model = creation.route.model.slice(), .effort = self.footerFacts().?.effort, .served = self.servedConnections() } else null,
+        .draft = if (self.prospective) |*creation| draft: {
+            const known = self.knownServed();
+            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending());
+        } else null,
         .save = self.infoSaveState(),
         .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context) else null,
     };
