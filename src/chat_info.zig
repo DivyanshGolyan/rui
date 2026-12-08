@@ -35,8 +35,8 @@ const rename_row = @backingInt(focus.Focus.rename);
 const archive_row = @backingInt(focus.Focus.archive);
 const copy_row = @backingInt(focus.Focus.copy);
 const context_row = account_row + 1;
-const rows = @import("chat_info_rows.zig");
-const row_count = rows.row_count;
+const info_rows = @import("chat_info_rows.zig");
+const row_count = info_rows.row_count;
 
 pub const SaveState = enum { idle, pending, saved, failed, unconfirmed };
 pub const Edit = @import("pending_command.zig").Edit;
@@ -84,7 +84,7 @@ pub const Row = enum {
     }
 };
 
-rows: rows.State = .{},
+rows: info_rows.State = .{},
 backend: Backend,
 home: []const u8 = "",
 session: status.Session = undefined,
@@ -108,11 +108,11 @@ rename_editor: Editor = .initLocked(&.{}, .line_refusals_release),
 pasting: bool = false,
 
 pub fn clearUnconfirmed(self: *Self, resolved: @import("configure_outcome.zig").Resolved) void {
-    _ = rows.step(&self.rows, .{ .resolved = resolved.original });
+    _ = info_rows.step(&self.rows, .{ .resolved = resolved.original });
 }
 
 fn note(self: *Self, row: usize, text: ?[]const u8) void {
-    _ = rows.step(&self.rows, .{ .noted = .{ .row = row, .note = text } });
+    _ = info_rows.step(&self.rows, .{ .noted = .{ .row = row, .note = text } });
 }
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -129,7 +129,7 @@ pub fn footerWidget(self: *Self) vxfw.Widget {
 
 pub fn openStandaloneChoice(self: *Self, ctx: *vxfw.EventContext, row: Row) !void {
     const index = row.index();
-    if (rows.step(&self.rows, .{ .opened = index }) != .open) return;
+    if (info_rows.step(&self.rows, .{ .opened = index }) != .open) return;
     self.cancelEdit();
     self.bind();
     self.panel.select(index);
@@ -137,7 +137,7 @@ pub fn openStandaloneChoice(self: *Self, ctx: *vxfw.EventContext, row: Row) !voi
 }
 
 pub fn standaloneOpen(self: *const Self) bool {
-    return self.rows.standalone != null and !rows.pending(self.rows);
+    return self.rows.standalone != null and !info_rows.pending(self.rows);
 }
 
 pub fn standaloneField(self: *const Self) ?Row {
@@ -148,7 +148,7 @@ pub fn standaloneField(self: *const Self) ?Row {
 }
 
 pub fn standaloneUnconfirmed(self: *const Self) bool {
-    return rows.standaloneUnconfirmed(self.rows);
+    return info_rows.standaloneUnconfirmed(self.rows);
 }
 
 /// A save, archive or copy from the panel is out.
@@ -157,7 +157,7 @@ pub fn saving(self: *const Self) bool {
 }
 
 pub fn closeStandaloneChoice(self: *Self) void {
-    _ = rows.step(&self.rows, .closed);
+    _ = info_rows.step(&self.rows, .closed);
     self.cancelEdit();
 }
 
@@ -296,7 +296,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
             return;
         }
     }
-    _ = rows.step(&self.rows, .{ .cleared = row });
+    _ = info_rows.step(&self.rows, .{ .cleared = row });
     switch (row) {
         0 => {
             self.effort_labels[0] = setting_words.effort_default;
@@ -337,7 +337,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
                 ctx.redraw = true;
                 return;
             };
-            _ = rows.step(&self.rows, .{ .started = row });
+            _ = info_rows.step(&self.rows, .{ .started = row });
             self.poll();
         },
         else => {},
@@ -397,7 +397,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !vo
 }
 
 fn save(self: *Self, ctx: *vxfw.EventContext, row: usize, edit: Edit) !void {
-    _ = rows.step(&self.rows, .{ .cleared = row });
+    _ = info_rows.step(&self.rows, .{ .cleared = row });
     if (self.draftChoice() != null) return switch (edit) {
         .model => |value| self.saveDraft(ctx, row, .{ .model = value }),
         .effort => |value| self.saveDraft(ctx, row, .{ .effort = value }),
@@ -408,7 +408,7 @@ fn save(self: *Self, ctx: *vxfw.EventContext, row: usize, edit: Edit) !void {
         ctx.redraw = true;
         return;
     };
-    _ = rows.step(&self.rows, .{ .started = row });
+    _ = info_rows.step(&self.rows, .{ .started = row });
     self.poll();
     ctx.redraw = true;
 }
@@ -431,7 +431,7 @@ fn poll(self: *Self) void {
     if (state == .idle or state == .pending) return;
     self.readSession();
     const key = if (state != .unconfirmed) null else if (self.backend.unconfirmed_key) |read| read(self.backend.context) else null;
-    if (rows.step(&self.rows, .{ .settled = .{ .state = state, .read_failed = self.read_failed, .key = key } }) == .cancel_edit) self.cancelEdit();
+    if (info_rows.step(&self.rows, .{ .settled = .{ .state = state, .read_failed = self.read_failed, .key = key } }) == .cancel_edit) self.cancelEdit();
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -508,12 +508,12 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     self.bind();
     if (!self.pasting and !self.model_choice.active and input == .key_press) {
         if (keypress.named(input.key_press)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
-            if (!rows.pending(self.rows))
+            if (!info_rows.pending(self.rows))
                 return self.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
         };
     }
     if (self.rows.standalone) |shown| {
-        if (rows.pending(self.rows)) return;
+        if (info_rows.pending(self.rows)) return;
         try self.panel.choiceEvent(ctx, input, shown.row);
     } else {
         if (!self.hasChoice() and input == .key_press) {
