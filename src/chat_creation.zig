@@ -27,7 +27,7 @@ pub const FirstCreation = struct {
     /// A new chat on `connection` and `model`: the effort the person last used on that same route
     /// in this Store (`store`, null when unknown), else none; their saved effort default applies
     /// only when nothing was remembered, and their saved permission mode always.
-    pub fn first(connection: Connection, model: @FieldType(Choice, "model"), saved: *const @import("preference_document.zig").Values, store: ?[]const u8, workspace: []const u8) error{ValueTooLong, InvalidUtf8}!FirstCreation {
+    pub fn first(connection: Connection, model: @FieldType(Choice, "model"), saved: *const @import("preference_document.zig").Values, store: ?[]const u8, workspace: []const u8) error{ ValueTooLong, InvalidUtf8 }!FirstCreation {
         const last = if (store) |identity| saved.lastChat(identity) else null;
         const remembered = if (last) |chat| (if (chat.connection.eql(connection) and chat.model.eql(model.slice())) chat else null) else null;
         return .{
