@@ -95,7 +95,7 @@ class AssertedTextSelectionTest(unittest.TestCase):
     def test_keys_panel_text_selects_human_cli_integration(self):
         path = "src/keymap.zig"
         text = (Path(__file__).resolve().parents[2] / path).read_text()
-        self.assertIn('"earlier message"', text)
+        self.assertIn('"new chat"', text)
         result = select([path], "review", AVAILABLE, contents={path: (text, text)})
         self.assertIn("human-cli-integration", result["targets"])
         self.assertIn("Asserted text: a fixture waits for text this file draws", result["reasons"])
@@ -2566,7 +2566,7 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             "bash_lifecycle_integration.py release", "bash_recovery_integration.py release",
             "codex_integration.py release", "control_integration.py release",
             "session_list_integration.py release", "conversation_page_integration.py release",
-            "activity_integration.py release",
+            "activity_integration.py release", "history_import_integration.py release",
             "descriptor_capacity_integration.py release", "host_status_integration.py release",
             "host_launch_integration.py release", "host_stop_integration.py release",
             "admission_integration.sh debug", "host_process_test.py ",

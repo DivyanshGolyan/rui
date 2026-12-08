@@ -923,9 +923,9 @@ fn sh105_store_mysql_live_client_found_rows_counts() !void {
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
-    const before = try mt.queryU64(&storage, "SELECT epoch FROM store_owner WHERE owner_key=1", .{});
+    const before = try mt.queryU64(&storage, "SELECT epoch FROM store WHERE slot=1", .{});
     try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
-    try std.testing.expectEqual(before, try mt.queryU64(&storage, "SELECT epoch FROM store_owner WHERE owner_key=1", .{}));
+    try std.testing.expectEqual(before, try mt.queryU64(&storage, "SELECT epoch FROM store WHERE slot=1", .{}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -2039,12 +2039,12 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
         .step = .{ .import_id = step.import_id, .ordinal = 1 },
         .dropped_reasoning = 0,
     });
-    // The common path: the source's text result.
+    // The common path: the source's text result, which lands at its assistant item's step.
     meter.start();
-    try std.testing.expect(try replies.keep(storage.resolveImportedCall(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 2 }, "import-call", .{ .succeeded = .{ .text = "notes" } }, .{})) == .resolved);
+    try std.testing.expect(try replies.keep(storage.resolveImportedCall(imported.accepted.session.slice(), .{ .import_id = step.import_id, .ordinal = 1 }, "import-call", .{ .succeeded = .{ .text = "notes" } }, .{})) == .resolved);
     try meter.stop(.resolveImportedCall);
     meter.start();
-    _ = try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 3, .{}));
+    try std.testing.expectEqual(@import("domain/history_import.zig").SealAnswer.sealed, try replies.keep(storage.sealHistoryImport(begun.begun.import_id, 2, .{})));
     try meter.stop(.sealHistoryImport);
     _ = try replies.keep(storage.settleActionAttempt(binding, .succeeded, "done", .{}));
     try std.testing.expect((try replies.keep(storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true }))) == null);
@@ -2590,7 +2590,7 @@ fn sh2_store_mysql_live_a_commit_and_the() !void {
     try std.testing.expectEqual(queries + 1, state.connection.queries);
     try std.testing.expectEqual(seq + 1, state.commit_seq);
     try std.testing.expect(!mysql.inTransaction());
-    try std.testing.expectEqual(state.commit_seq, try mt.queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{}));
+    try std.testing.expectEqual(state.commit_seq, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
     try mysql.control(.begin);
     try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
     try mysql.control(.commit);
@@ -2619,7 +2619,7 @@ fn sh2_store_mysql_live_a_connection_lost_after() !void {
     try std.testing.expect(!mysql.defersFence());
     try std.testing.expect(!mysql.recover());
     try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000410)}));
-    try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{}));
+    try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
 }
 
 fn sh2_store_mysql_live_a_commit_lost_with() !void {
@@ -2665,7 +2665,7 @@ fn sh2_store_mysql_live_a_commit_lost_with() !void {
             .none, .next_pass => unreachable,
         }
         try std.testing.expectEqual(seq + 1, state.commit_seq);
-        try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{}));
+        try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
         try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
         try std.testing.expect(!mysql.inTransaction());
         try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));

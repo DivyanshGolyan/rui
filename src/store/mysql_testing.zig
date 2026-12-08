@@ -541,17 +541,17 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
     const name_buffer = try acquireDatabase(path[0..try tmp.dir.realPath(io, &path)], io);
     const name = std.mem.sliceTo(&name_buffer, 0);
     try std.testing.expect(!std.mem.eql(u8, name, database(&source)));
-    // The metadata insert succeeds, then the already occupied owner key refuses the copy.
+    // The store row insert succeeds, then the already occupied content keys refuse the copy.
     var sql: [256]u8 = undefined;
     {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
-        try run(try std.fmt.bufPrint(&sql, "INSERT INTO {s}.store_owner SELECT * FROM {s}.store_owner", .{ name, database(&source) }));
+        try run(try std.fmt.bufPrint(&sql, "INSERT INTO {s}.content SELECT * FROM {s}.content", .{ name, database(&source) }));
     }
     try std.testing.expectError(error.MysqlFixtureFailed, forkCurrent(&source, &tmp, io));
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    try root.query(try std.fmt.bufPrint(&sql, "SELECT @@foreign_key_checks=1 AND (SELECT COUNT(*) FROM {s}.store_meta)=0 AND (SELECT COUNT(*) FROM {s}.store_owner)=1", .{ name, name }));
+    try root.query(try std.fmt.bufPrint(&sql, "SELECT @@foreign_key_checks=1 AND (SELECT COUNT(*) FROM {s}.store)=0 AND (SELECT COUNT(*) FROM {s}.content)>0", .{ name, name }));
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
 }
 
@@ -702,6 +702,13 @@ fn refusesMetadata(name: []const u8, selector: []const u8, expected: anyerror) !
     try expectLockFree(name);
 }
 
+/// Sets whether the current database's store row CHECKs are enforced, so a test can write what a plain-form Store takes.
+fn storeChecks(comptime enforced: bool) []const u8 {
+    return "SET @rui_checks=(SELECT CONCAT('ALTER TABLE store ',GROUP_CONCAT(CONCAT('ALTER CHECK `',CONSTRAINT_NAME,'` " ++
+        (if (enforced) "ENFORCED" else "NOT ENFORCED") ++ "'))) FROM information_schema.TABLE_CONSTRAINTS " ++
+        "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='store' AND CONSTRAINT_TYPE='CHECK');PREPARE rui_checks FROM @rui_checks;EXECUTE rui_checks;DEALLOCATE PREPARE rui_checks";
+}
+
 test "store.mysql live metadata validates canonical identity independently of a renamed database" {
     var original_tmp = std.testing.tmpDir(.{});
     defer original_tmp.cleanup();
@@ -724,36 +731,35 @@ test "store.mysql live metadata validates canonical identity independently of a 
     var buffer: [1024]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
     const canonical = "/canonical/'\\é";
-    try run("DELETE FROM store_meta WHERE meta_key='store_selector'");
-    var repaired = try admitMetadata(name, canonical);
-    try std.testing.expectEqualStrings(&id, &repaired.state.store_id);
-    try repaired.close();
+    const save_canonical = "UPDATE store SET store_selector=_utf8mb4 X'2f63616e6f6e6963616c2f275cc3a9' COLLATE utf8mb4_0900_bin";
+    try run(save_canonical);
+    var renamed = try admitMetadata(name, canonical);
+    try std.testing.expectEqualStrings(&id, &renamed.state.store_id);
+    try renamed.close();
     var reopened = try admitMetadata(name, canonical);
     try std.testing.expectEqualStrings(&id, &reopened.state.store_id);
     try reopened.close();
     try refusesMetadata(name, selector.slice(), error.WrongStoreIdentity);
+    try run(comptime storeChecks(false));
     for ([_][]const u8{
-        "UPDATE store_meta SET meta_value='different-database' WHERE meta_key='store_selector'",
-        "UPDATE store_meta SET meta_value=REPEAT('x',600) WHERE meta_key='store_selector'",
+        "UPDATE store SET store_selector='different-database'",
+        "UPDATE store SET store_selector=REPEAT('x',600)",
     }) |change| {
         try run(change);
         try refusesMetadata(name, canonical, error.WrongStoreIdentity);
     }
-    try run("DELETE FROM store_meta WHERE meta_key='store_selector'");
+    try run(save_canonical);
+    try run(comptime storeChecks(true));
     var matching = try admitMetadata(name, canonical);
     try matching.close();
-    try run(try std.fmt.bufPrint(
-        &buffer,
-        "DELETE FROM {s}.store_meta;INSERT INTO {s}.store_meta SELECT * FROM store_meta;DELETE FROM {s}.store_owner;INSERT INTO {s}.store_owner SELECT * FROM store_owner",
-        .{ restored, restored, restored, restored },
-    ));
+    try run(try std.fmt.bufPrint(&buffer, "DELETE FROM {s}.store;INSERT INTO {s}.store SELECT * FROM store", .{ restored, restored }));
     try refusesMetadata(restored, restored, error.WrongStoreIdentity);
     var admitted = try admitMetadata(restored, canonical);
     defer admitted.close() catch unreachable;
     try std.testing.expectEqualStrings(&id, &admitted.state.store_id);
 }
 
-test "store.mysql live metadata failures precede missing-key repair and ownership writes" {
+test "store.mysql live store row failures precede ownership writes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -766,80 +772,71 @@ test "store.mysql live metadata failures precede missing-key repair and ownershi
     defer mutex.unlock(std.testing.io);
     var buffer: [512]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
+    // A plain-form Store, as production creates, has no CHECK to stop these values.
+    try run("CREATE TEMPORARY TABLE store_saved AS SELECT * FROM store;" ++ comptime storeChecks(false));
     const cases = .{
-        .{ "UPDATE store_meta SET meta_value='0' WHERE meta_key='format'", error.StoreSchemaBehind },
-        .{ std.fmt.comptimePrint("UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{schema.schema_version + 1}), error.StoreSchemaAhead },
-        .{ "UPDATE store_meta SET meta_value='not-a-number' WHERE meta_key='format'", error.MalformedStoreFormat },
-        .{ "UPDATE store_meta SET meta_value=REPEAT('9',600) WHERE meta_key='format'", error.MalformedStoreFormat },
-        .{ std.fmt.comptimePrint("UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format';INSERT INTO store_meta VALUES('wire_version','16')", .{schema.schema_version - 1}), error.StoreSchemaBehind },
-        .{ "INSERT INTO store_meta VALUES('wire_version','" ++ @import("../wire_version.zig").wire_version ++ "')", error.WrongStoreSchema },
-        .{ "INSERT INTO store_meta VALUES('wire_version',REPEAT('9',600))", error.WrongStoreSchema },
-        .{ "INSERT INTO store_meta VALUES('store_id','not-an-id')", error.WrongStoreIdentity },
-        .{ "INSERT INTO store_meta VALUES('store_id',REPEAT('a',600))", error.WrongStoreIdentity },
-        .{ "UPDATE store_meta SET meta_value='different' WHERE meta_key='store_selector'", error.WrongStoreIdentity },
-        .{ "UPDATE store_meta SET meta_value=REPEAT('x',600) WHERE meta_key='store_selector'", error.WrongStoreIdentity },
-        .{ "INSERT INTO store_meta VALUES('unexpected','private-value')", error.WrongStoreSchema },
+        .{ "UPDATE store SET format=1", error.StoreSchemaBehind },
+        .{ std.fmt.comptimePrint("UPDATE store SET format={d}", .{schema.schema_version + 1}), error.StoreSchemaAhead },
+        .{ "UPDATE store SET format=4294967296", error.StoreSchemaAhead },
+        .{ "UPDATE store SET format=-1", error.MalformedStoreFormat },
+        .{ "UPDATE store SET store_id='not-an-id'", error.WrongStoreIdentity },
+        .{ "UPDATE store SET store_id=REPEAT('a',600)", error.WrongStoreIdentity },
+        .{ "UPDATE store SET store_selector='different'", error.WrongStoreIdentity },
+        .{ "UPDATE store SET store_selector=REPEAT('x',600)", error.WrongStoreIdentity },
     };
+    const row_digest = "SELECT CRC32(CONCAT_WS(',',format,store_id,store_selector,epoch,commit_seq)) FROM store";
     inline for (cases) |case| {
-        try run("DELETE FROM store_meta WHERE meta_key='store_id' OR meta_key='unexpected' OR meta_key='wire_version';" ++
-            "UPDATE store_meta SET meta_value='" ++ std.fmt.comptimePrint("{d}", .{schema.schema_version}) ++ "' WHERE meta_key='format'");
-        try run("DELETE FROM store_meta WHERE meta_key='store_selector'");
-        var baseline = try admitMetadata(name, selector.slice());
-        try baseline.close();
-        try run("DELETE FROM store_meta WHERE meta_key='store_id'");
-        const unexpected_key = case[1] == error.WrongStoreSchema and std.mem.indexOf(u8, case[0], "'unexpected'") != null;
-        if (unexpected_key) try run("ALTER TABLE store_meta ALTER CHECK store_meta_chk_1 NOT ENFORCED");
-        defer if (unexpected_key) {
-            run("DELETE FROM store_meta WHERE meta_key='unexpected';ALTER TABLE store_meta ALTER CHECK store_meta_chk_1 ENFORCED") catch @panic("cannot restore metadata CHECK enforcement");
-        };
+        try run("DELETE FROM store;INSERT INTO store SELECT * FROM store_saved");
         try run(case[0]);
-        try root.query("SELECT epoch FROM store_owner WHERE owner_key=1");
+        try root.query("SELECT epoch FROM store WHERE slot=1");
         const epoch = try readU64(&root);
-        try root.query("SELECT BIT_XOR(CRC32(CONCAT(meta_key,'=',meta_value))) FROM store_meta");
+        try root.query(row_digest);
         const before = try readU64(&root);
         try refusesMetadata(name, selector.slice(), case[1]);
-        try root.query("SELECT epoch FROM store_owner WHERE owner_key=1");
+        try root.query("SELECT epoch FROM store WHERE slot=1");
         try std.testing.expectEqual(epoch, try readU64(&root));
-        try root.query("SELECT BIT_XOR(CRC32(CONCAT(meta_key,'=',meta_value))) FROM store_meta");
+        try root.query(row_digest);
         try std.testing.expectEqual(before, try readU64(&root));
     }
-    try run("DELETE FROM store_meta WHERE meta_key='unexpected'");
+    try run("DELETE FROM store;INSERT INTO store SELECT * FROM store_saved;DROP TEMPORARY TABLE store_saved;" ++ comptime storeChecks(true));
 }
 
-test "store.mysql live metadata repair rolls back with a refused ownership update" {
+test "store.mysql live store row repair rolls back with a refused ownership update" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     const name_buffer = storage.engine.mysql.state.testing_database;
     const name = std.mem.sliceTo(&name_buffer, 0);
-    const epoch = storage.engine.mysql.state.epoch;
+    const id = storage.engine.mysql.state.store_id;
     try storage.close();
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     var buffer: [128]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
-    try run("DELETE FROM store_meta;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store_owner FOR EACH ROW SIGNAL SQLSTATE '45000'");
+    // A database team deletes the store row (#2371); the next open writes it again.
+    try run("DELETE FROM store;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
     {
         defer run("DROP TRIGGER refuse_owner_update") catch @panic("cannot restore ownership updates");
         try refusesMetadata(name, name, error.StatementFailed);
-        try root.query("SELECT count(*) FROM store_meta");
+        try root.query("SELECT count(*) FROM store");
         try std.testing.expectEqual(@as(u64, 0), try readU64(&root));
-        try root.query("SELECT epoch FROM store_owner WHERE owner_key=1");
-        try std.testing.expectEqual(epoch, try readU64(&root));
     }
     var repaired = try admitMetadata(name, name);
-    const id = repaired.state.store_id;
-    try std.testing.expect(validStoreId(&id));
-    try std.testing.expectEqual(epoch + 1, repaired.state.epoch);
+    const repaired_id = repaired.state.store_id;
+    try std.testing.expect(validStoreId(&repaired_id));
+    try std.testing.expect(!std.mem.eql(u8, &id, &repaired_id));
+    try std.testing.expectEqual(@as(u64, 1), repaired.state.epoch);
     try repaired.close();
-    try root.query("SELECT count(*) FROM store_meta");
-    try std.testing.expectEqual(@as(u64, 3), try readU64(&root));
-    try root.query("SELECT count(*) FROM store_meta WHERE meta_key='wire_version'");
-    try std.testing.expectEqual(@as(u64, 0), try readU64(&root));
+    try root.query("SELECT count(*) FROM store");
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    inline for (schema.issued_identities) |issued| {
+        try root.query("SELECT " ++ comptime issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store");
+        try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    }
     var reopened = try admitMetadata(name, name);
     defer reopened.close() catch unreachable;
-    try std.testing.expectEqualStrings(&id, &reopened.state.store_id);
+    try std.testing.expectEqualStrings(&repaired_id, &reopened.state.store_id);
 }
 
 test "store.mysql live admission checks the index plan domain without pinning generated key names" {
@@ -933,12 +930,12 @@ const TestingAsk = @import("tests.zig").TestingAsk;
 const TestingScript = @import("tests.zig").TestingScript;
 const Mysql = @import("engine/Mysql.zig");
 pub const live_noop = rsql.Write(.{
-    .sql = "UPDATE store_owner SET epoch=epoch WHERE owner_key=1",
+    .sql = "UPDATE store SET epoch=epoch WHERE slot=1",
     .Args = struct {},
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.LiveGuard } },
 });
 pub const live_guard = rsql.Write(.{
-    .sql = "UPDATE store_owner SET commit_seq=commit_seq WHERE owner_key=1",
+    .sql = "UPDATE store SET commit_seq=commit_seq WHERE slot=1",
     .Args = struct {},
     .expect = .{ .exact = .{ .rows = 2, .otherwise = error.LiveGuard } },
 });
@@ -1439,7 +1436,7 @@ test "store.mysql live a lone write sends its transaction, its writes and its CO
     try std.testing.expectEqual(before + 2, state.connection.queries);
     try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(seq, state.commit_seq);
-    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{}));
+    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
     try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
     try storage.queue().write(insertTouching, .{ &storage, 9000402, 9000400 });
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000402", .{}));
@@ -1626,7 +1623,7 @@ test "store.mysql live a lone write whose fence fails saves nothing, though COMM
     defer storage.close() catch |err| {
         std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
     };
-    try exec(&storage, "UPDATE store_owner SET commit_seq=commit_seq+1 WHERE owner_key=1", .{});
+    try exec(&storage, "UPDATE store SET commit_seq=commit_seq+1 WHERE slot=1", .{});
     if (storage.queue().write(insertHeld, .{ &storage, 9000500 })) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expect(storage.isFenced());
     try std.testing.expectEqual(error.OwnershipLost, storage.engine.mysql.state.failure.?);
@@ -1641,7 +1638,7 @@ pub fn liveBackupFence(comptime column: []const u8) !void {
     defer storage.close() catch |err| {
         std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
     };
-    try exec(&storage, "UPDATE store_owner SET " ++ column ++ "=" ++ column ++ "+1 WHERE owner_key=1", .{});
+    try exec(&storage, "UPDATE store SET " ++ column ++ "=" ++ column ++ "+1 WHERE slot=1", .{});
     try storage.engine.mysql.control(.begin);
     try std.testing.expectError(error.OwnershipLost, liveWrite(&storage, live_noop, .{}));
     try std.testing.expectEqual(error.OwnershipLost, storage.engine.mysql.state.failure.?);
@@ -1797,7 +1794,7 @@ const LinuxMemory = struct {
 };
 
 const live_epoch = rsql.Read(.{
-    .sql = "SELECT epoch FROM store_owner WHERE owner_key=1",
+    .sql = "SELECT epoch FROM store WHERE slot=1",
     .Args = struct {},
     .Row = struct { epoch: u64 },
     .cardinality = .one,
@@ -1934,7 +1931,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
 }
 
 const single_owner = rsql.Read(.{
-    .sql = "SELECT commit_seq FROM store_owner WHERE owner_key=1",
+    .sql = "SELECT commit_seq FROM store WHERE slot=1",
     .Args = struct {},
     .Row = struct { commit_seq: u64 },
     .cardinality = .one,
@@ -1993,7 +1990,7 @@ test "store.mysql live single commit writes one fenced domain write" {
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
-    const seq = try queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{});
+    const seq = try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{});
     const entry = try store_core.enter(&storage, .none);
     defer entry.release();
     var single: LiveSingle = .{ .input = .{ .storage = &storage, .write = .{ .insert = .{ .id = 9000400, .text = "single-success" } } } };
@@ -2002,7 +1999,7 @@ test "store.mysql live single commit writes one fenced domain write" {
     try std.testing.expect(single.queued_open);
     try std.testing.expectEqual(before + 2, storage.engine.mysql.state.connection.queries);
     try std.testing.expect(!storage.engine.inTransaction());
-    try std.testing.expectEqual(seq + 1, try queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{}));
+    try std.testing.expectEqual(seq + 1, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000400", .{}));
     try std.testing.expect(!storage.isFenced());
 }
@@ -2013,7 +2010,7 @@ test "store.mysql live single commit's done closes every opening state" {
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
-    const seq = try queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{});
+    const seq = try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{});
     for ([_]enum { lazy, pending, read, queued, stepped }{ .lazy, .pending, .read, .queued, .stepped }) |state| {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
@@ -2035,7 +2032,7 @@ test "store.mysql live single commit's done closes every opening state" {
         }
         try std.testing.expect(!storage.engine.inTransaction());
         try std.testing.expect(storage.engine.mysql.state.connection.isReady());
-        try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{}));
+        try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
         try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
         try std.testing.expect(!storage.isFenced());
     }
@@ -2048,7 +2045,7 @@ test "store.mysql live single commit guard failure rolls back and rollback failu
         var storage: Store = undefined;
         try openLive(&storage, &tmp);
         defer storage.close() catch unreachable;
-        const seq = try queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{});
+        const seq = try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{});
         {
             const entry = try store_core.enter(&storage, .none);
             defer entry.release();
@@ -2063,7 +2060,7 @@ test "store.mysql live single commit guard failure rolls back and rollback failu
                 try std.testing.expectError(error.LiveGuard, result);
                 try std.testing.expect(!storage.isFenced());
                 try std.testing.expect(!storage.engine.inTransaction());
-                try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{}));
+                try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
             }
         }
     }
@@ -2078,7 +2075,7 @@ test "store.mysql live single commit ownership loss refuses its write and fences
         defer storage.close() catch |err| {
             std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
         };
-        try exec(&storage, "UPDATE store_owner SET " ++ column ++ "=" ++ column ++ "+1 WHERE owner_key=1", .{});
+        try exec(&storage, "UPDATE store SET " ++ column ++ "=" ++ column ++ "+1 WHERE slot=1", .{});
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
         var single: LiveSingle = .{ .input = .{ .storage = &storage, .write = .{ .insert = .{ .id = 9000402, .text = "single-lost-owner" } } } };
@@ -2110,7 +2107,7 @@ test "store.mysql live lone single writes guard their shared COMMIT and payload 
     before = state.connection.queries;
     try std.testing.expectError(error.LiveGuard, storage.queue().write(singleTouchHeld, .{ &storage, 9000899 }));
     try std.testing.expectEqual(before + 2, state.connection.queries);
-    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{}));
+    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
     try std.testing.expect(!storage.isFenced());
     try std.testing.expect(!storage.engine.inTransaction());
 

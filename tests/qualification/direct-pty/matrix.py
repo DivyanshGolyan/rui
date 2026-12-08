@@ -76,9 +76,11 @@ def inventory():
             "expected": "one\ntwo"},
         {"name": "mouse-x10-split", "scenario": "editor", "chunks":
             [chunk(b"a\x1b[M"), chunk(b" isZ\r", 0.02)], "expected": "aZ"},
+        # A bare Esc with text asks to clear: the notice proves the Esc expired alone before any other key, since an
+        # Esc joined to a later key reads as Alt+that key and shows no notice. Left at the draft's start then leaves.
         {"name": "bare-esc-expiry", "scenario": "editor", "chunks":
-            [chunk(b"ab\x1b"), chunk(b"", 0.15)],
-            "reopen_draft": "ab", "submit_chunks": [chunk(b"Z\r")], "expected": "abZ"},
+            [chunk(b"ab\x1b"), chunk(b"", 0.15)], "esc_notice": "esc again to clear",
+            "leave_chunks": [chunk(b"\x1b[D\x1b[D\x1b[D")], "reopen_draft": "ab", "reopen_caret": 0, "submit_chunks": [chunk(b"Z\r")], "expected": "Zab"},
         {"name": "resize", "scenario": "editor", "chunks":
             [chunk("A中bc\x1b[D".encode()), {"resize": [32, 12]}, chunk(b"Z\r", 0.1)], "expected": "A中bZc"},
     ]
@@ -86,18 +88,19 @@ def inventory():
                        ("malformed-utf8", b"bad\xc3(\r")):
         rows.append({"name": name, "scenario": "rejection", "chunks": [chunk(data)]})
     rows.append({"name": "recovery-raw", "scenario": "recovery", "chunks": [chunk(b"\x12")]})
+    for name, enter in (("key-up-csi", b"\x1b[A"), ("key-up-ss3", b"\x1bOA")):
+        # Arrow Up recalls the sent message, so it does not scroll; ↓ past the newest message empties the box.
+        rows.append({"name": name, "scenario": "navigation", "chunks": [chunk(enter)],
+                     "return_chunks": [chunk(b"\x1b[B")], "chat_info": False, "recall": "seed history"})
     for name, enter, leave, pages, lines in (
         ("key-pgup", b"\x1b[5~", b"\x1b", 1, 0),
         ("key-pgdn", b"\x1b[5~" * 2, b"\x1b[6~", 2, 0),
         ("key-shift-pgup", b"\x1b[5;2~", b"\x1b", 1, 0),
         ("key-shift-up", b"\x1b[1;2A", b"\x1b", 1, 0),
-        ("key-up-csi", b"\x1b[A", b"\x1b", 0, 1),
-        ("key-up-ss3", b"\x1bOA", b"\x1b", 0, 1),
         ("key-end-csi-f", b"\x1b[5~", b"\x1b[F", 1, 0),
         ("key-end-ss3-f", b"\x1b[5~", b"\x1bOF", 1, 0),
         ("key-end-csi-4", b"\x1b[5~", b"\x1b[4~", 1, 0),
         ("key-esc", b"\x1b[5~", b"\x1b", 1, 0),
-        ("wheel-alt-scroll", b"\x1b[A" * 3, b"\x1b[B", 0, 3),
         ("chat-info", b"", b"\x1b", 0, 0),  # opened by a click on the footer, sent by the scenario
     ):
         vector = {"name": name, "scenario": "navigation", "chunks": [chunk(enter)],
@@ -105,8 +108,6 @@ def inventory():
                   "back": {"pages": pages, "lines": lines}}
         if name == "key-pgdn":
             vector["middle"] = [{"chunks": [chunk(b"\x1b[6~")], "back": {"pages": 1, "lines": 0}}]
-        elif name == "wheel-alt-scroll":
-            vector["middle"] = [{"chunks": [chunk(b"\x1b[B")], "back": {"pages": 0, "lines": lines}} for lines in (2, 1)]
         rows.append(vector)
     return rows
 

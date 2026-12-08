@@ -276,6 +276,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/history-import-begin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Binds a fresh Session to one foreign conversation, or answers the import already bound to it. Send items from `next_ordinal` on; `transcript_version` is the hub version their reader writes, and only 1 is read. */
+        post: operations["historyImportBegin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/history-import-item": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Lands one `transcript/1` item of an open import at `ordinal`. A 200 means it landed; an item re-sent after a crash lands what is still missing. Every rule the item breaks and every Store refusal answers 409 with that rule's own name. */
+        post: operations["historyImportItem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/history-import-seal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ends an import once `item_count` items have landed. `sealed` is false when another count landed, and the import stays open. */
+        post: operations["historyImportSeal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/read-action": {
         parameters: {
             query?: never;
@@ -1355,6 +1406,50 @@ export interface components {
             admitted_at: components["schemas"]["Decimal"];
             sender: components["schemas"]["Peer"] | null;
             content: components["schemas"]["AvailableContent"];
+        };
+        HistoryImportBeginReply: {
+            import_id: components["schemas"]["Decimal"];
+            next_ordinal: components["schemas"]["Decimal"];
+            sealed: boolean;
+        };
+        HistoryImportBeginRequest: {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "history_import_begin";
+            store: string;
+            session: string;
+            source: {
+                system: string;
+                version: string;
+                id: string;
+            };
+            transcript_version: components["schemas"]["Decimal"];
+        };
+        HistoryImportItemReply: {
+            landed: boolean;
+            dropped_reasoning: components["schemas"]["Decimal"];
+        };
+        HistoryImportItemRequest: {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "history_import_item";
+            store: string;
+            session: string;
+            import_id: components["schemas"]["Decimal"];
+            ordinal: components["schemas"]["Decimal"];
+            value: string;
+        };
+        HistoryImportSealReply: {
+            sealed: boolean;
+            landed: components["schemas"]["Decimal"];
+        };
+        HistoryImportSealRequest: {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "history_import_seal";
+            store: string;
+            import_id: components["schemas"]["Decimal"];
+            item_count: components["schemas"]["Decimal"];
         };
         HostInfoReply: {
             version: components["schemas"]["WireVersion"];
@@ -4771,6 +4866,120 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AppCallResultReply"];
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    historyImportBegin: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The Host's wire version. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HistoryImportBeginRequest"];
+            };
+        };
+        responses: {
+            /** @description The reply. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryImportBeginReply"];
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    historyImportItem: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The Host's wire version. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HistoryImportItemRequest"];
+            };
+        };
+        responses: {
+            /** @description The reply. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryImportItemReply"];
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    historyImportSeal: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The Host's wire version. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HistoryImportSealRequest"];
+            };
+        };
+        responses: {
+            /** @description The reply. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryImportSealReply"];
                 };
             };
             /** @description A refusal or failure. */

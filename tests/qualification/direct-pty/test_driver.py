@@ -124,22 +124,26 @@ class NavigationTests(unittest.TestCase):
 
     def test_all_navigation_vectors_keep_their_input_intent(self):
         rows = inventory()
-        self.assertEqual(len(rows), 51)
+        self.assertEqual(len(rows), 50)
         navigation = {row["name"]: row for row in rows if row["scenario"] == "navigation"}
         self.assertEqual(set(navigation), {
             "key-pgup", "key-pgdn", "key-shift-pgup", "key-shift-up",
             "key-up-csi", "key-up-ss3", "key-end-csi-f", "key-end-ss3-f",
-            "key-end-csi-4", "key-esc", "wheel-alt-scroll", "chat-info"})
+            "key-end-csi-4", "key-esc", "chat-info"})
         self.assertTrue(navigation["chat-info"]["chat_info"])
         self.assertEqual(navigation["chat-info"]["chunks"][0]["hex"], "")
         self.assertEqual(navigation["chat-info"]["return_chunks"][0]["hex"], b"\x1b".hex())
+        for name, encoded in (("key-up-csi", b"\x1b[A"), ("key-up-ss3", b"\x1bOA")):
+            self.assertEqual(navigation[name]["recall"], "seed history")
+            self.assertNotIn("back", navigation[name])
+            self.assertEqual(navigation[name]["chunks"][0]["hex"], encoded.hex())
+            self.assertEqual(navigation[name]["return_chunks"][0]["hex"], b"\x1b[B".hex())
         for name, encoded in (("key-end-csi-f", b"\x1b[F"),
                               ("key-end-ss3-f", b"\x1bOF"),
                               ("key-end-csi-4", b"\x1b[4~")):
             self.assertEqual(navigation[name]["return_chunks"][0]["hex"], encoded.hex())
         self.assertEqual([step["back"] for step in navigation["key-pgdn"]["middle"]], [{"pages": 1, "lines": 0}])
-        self.assertEqual([step["back"] for step in navigation["wheel-alt-scroll"]["middle"]],
-                         [{"pages": 0, "lines": 2}, {"pages": 0, "lines": 1}])
+        self.assertEqual(navigation["key-shift-up"]["back"], {"pages": 1, "lines": 0})
 
 
 class OverviewTests(unittest.TestCase):
@@ -183,19 +187,27 @@ class OverviewTests(unittest.TestCase):
         fixture = SimpleNamespace(answer=Mock(), terminal=lambda: tty, session="a1b2c3",
                                   endpoint=SimpleNamespace(requests=[]))
         row = next(row for row in inventory() if row["name"] == "bare-esc-expiry")
-        self.assertEqual((row["reopen_draft"], row["expected"]), ("ab", "abZ"))
-        with patch.object(scenarios, "chunks"), patch.object(scenarios, "escaped_overview") as overview, \
+        self.assertEqual((row["reopen_draft"], row["reopen_caret"], row["expected"]), ("ab", 0, "Zab"))
+        with patch.object(scenarios, "chunks") as chunked, patch.object(scenarios, "escaped_overview") as overview, \
                 patch.object(scenarios, "assert_submitted") as submitted, patch.object(scenarios, "leave"):
+            order = Mock()
+            order.attach_mock(chunked, "chunks")
+            order.attach_mock(tty.marker, "marker")
             scenarios.editor(fixture, row)
+        # The notice proves the Esc arrived alone, so it must be seen before any Left is sent.
+        esc_steps = [step for step in order.mock_calls if step != call.marker("TD4 saved conversation answer")][:3]
+        self.assertEqual(esc_steps, [call.chunks(tty, row["chunks"]), call.marker("esc again to clear"),
+                                     call.chunks(tty, row["leave_chunks"])])
         fixture.answer.assert_has_calls([call("TD4 saved conversation answer"), call("TD4 exact answer")])
         overview.assert_called_once_with(tty, "TD4 saved conversation")
         self.assertEqual(tty.send.call_args_list, [call(b"TD4 saved conversation\r"), call(b"\x1b[H\x1b[B\x1b[B\r")])
-        self.assertEqual(tty.draft.call_args_list, [call("", 0), call("ab", 2), call("", 0)])
-        self.assertEqual(tty.marker.call_args_list, [call("TD4 saved conversation answer"), call("TD4 exact answer")])
+        self.assertEqual(tty.draft.call_args_list, [call("", 0), call("ab", 0), call("", 0)])
+        self.assertEqual(tty.marker.call_args_list, [call("TD4 saved conversation answer"), call("esc again to clear"),
+                                                     call("TD4 exact answer")])
         self.assertEqual(submitted.call_args_list, [
             call(fixture.endpoint.requests, ["TD4 saved conversation"]),
-            call(fixture.endpoint.requests, ["TD4 saved conversation", "abZ"]),
-            call(fixture.endpoint.requests, ["TD4 saved conversation", "abZ"]),
+            call(fixture.endpoint.requests, ["TD4 saved conversation", "Zab"]),
+            call(fixture.endpoint.requests, ["TD4 saved conversation", "Zab"]),
         ])
 
 
