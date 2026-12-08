@@ -324,6 +324,19 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
         } else try checkStore(init, parsed.get("store")),
         .host_start, .host_pause, .host_status => try host(init, command, parsed),
         .mcp_sign_in, .mcp_sign_out => try mcpSignIn(init, command, parsed),
+        .mcp_add, .mcp_remove => {
+            var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const selected = try selectedStore(init, parsed.get("store"), &fallback);
+            var failure: start_report.Failure = undefined;
+            mcp_commands.edit(init, if (command == .mcp_add) .add else .remove, selected, parsed.positional.?, parsed.positional_tail, parsed.all("arg"), &failure) catch |err| {
+                if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, .save, &failure, caller_exit.knownError(err));
+                return err;
+            };
+            switch (client.hostStatus(init.io, selected)) {
+                .ready => |ready| diagnoseRetainedHost(selected, savedRetention(ready.settings_digest != null)),
+                else => {},
+            }
+        },
         .mcp_list => {
             var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const selected = try selectedStore(init, parsed.get("store"), &fallback);

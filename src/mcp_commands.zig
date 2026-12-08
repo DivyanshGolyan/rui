@@ -22,12 +22,16 @@ pub const wait_minutes = 30;
 
 pub const Command = enum {
     list,
+    add,
+    remove,
     sign_in,
     sign_out,
 
     fn words(self: Command) []const u8 {
         return switch (self) {
             .list => "rui mcp list",
+            .add => "rui mcp add",
+            .remove => "rui mcp remove",
             .sign_in => "rui mcp sign-in",
             .sign_out => "rui mcp sign-out",
         };
@@ -211,6 +215,41 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
     target.path_len = (try auth_file.path(directory, url, &target.path)).len;
 }
 
+/// The saved value of a new server reached at `target`: an http(s) URL, or else a local command run with `args`.
+pub fn serverValue(writer: *std.Io.Writer, target: []const u8, args: []const []const u8) !void {
+    if (std.mem.startsWith(u8, target, "https://") or std.mem.startsWith(u8, target, "http://")) {
+        if (args.len != 0) return error.ArgumentsNeedCommand;
+        try writer.writeAll("{\"url\":");
+        try std.json.Stringify.value(target, .{}, writer);
+        return writer.writeAll("}");
+    }
+    try writer.writeAll("{\"stdio\":{\"command\":");
+    try std.json.Stringify.value(target, .{}, writer);
+    try writer.writeAll(",\"args\":");
+    try std.json.Stringify.value(args, .{}, writer);
+    try writer.writeAll("}}");
+}
+
+/// `rui mcp add` and `rui mcp remove`: one saved server's whole setting, refused
+/// when adding a name already saved or removing one that is not.
+pub fn edit(init: std.process.Init, command: Command, store: []const u8, name: []const u8, target: ?[]const u8, args: []const []const u8, failure: *start_report.Failure) !void {
+    var path_buffer: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}", .{name}) catch return refuse(command, "{s} is too long for an MCP server name. Nothing was changed.", .{name});
+    var value: std.Io.Writer.Allocating = .init(init.gpa);
+    defer value.deinit();
+    if (target) |given| serverValue(&value.writer, given, args) catch |err| switch (err) {
+        error.ArgumentsNeedCommand => return refuse(command, "--arg passes arguments to a local command; a URL takes none. Nothing was changed.", .{}),
+        else => return err,
+    };
+    host_start.savedEditExpecting(init, store, path, if (target != null) value.written() else null, if (command == .add) .absent else .present, failure) catch |err| switch (err) {
+        error.SavedPresence => return switch (command) {
+            .add => refuse(command, "MCP server {s} is already saved; run rui mcp remove {s} first to replace it. Nothing was changed.", .{ name, name }),
+            else => refuse(command, "no MCP server named {s} is saved in this Store's Host settings. Nothing was changed.", .{name}),
+        },
+        else => return err,
+    };
+}
+
 /// The saved Host settings of `store`; the caller deinits, wipes and frees them.
 fn readSettings(init: std.process.Init, command: Command, store: []const u8) !*hs.Settings {
     const settings = try init.gpa.create(hs.Settings);
@@ -295,4 +334,16 @@ test "rui mcp list says how each HTTP server authenticates, from its token setti
     http_server.bearer_token.source = .literal;
     try std.testing.expectEqual(Auth.bearer_token, authOf(&http_server, &record));
     try std.testing.expectEqual(Auth.bearer_token, authOf(&http_server, null));
+}
+
+test "rui mcp add saves a URL as an HTTP server and anything else as a local command with its arguments" {
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try serverValue(&writer, "https://mcp.example.test/mcp", &.{});
+    try std.testing.expectEqualStrings("{\"url\":\"https://mcp.example.test/mcp\"}", writer.buffered());
+    writer = .fixed(&buffer);
+    try serverValue(&writer, "mcp-agent", &.{ "--flag", "a \"quoted\" arg" });
+    try std.testing.expectEqualStrings("{\"stdio\":{\"command\":\"mcp-agent\",\"args\":[\"--flag\",\"a \\\"quoted\\\" arg\"]}}", writer.buffered());
+    writer = .fixed(&buffer);
+    try std.testing.expectError(error.ArgumentsNeedCommand, serverValue(&writer, "http://127.0.0.1:8765/mcp", &.{"x"}));
 }
