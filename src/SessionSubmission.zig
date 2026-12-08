@@ -10,11 +10,12 @@ const queue_lifecycle = @import("queue_lifecycle.zig");
 const ConfigureInput = @import("configure_input.zig").ConfigureInput;
 const Connection = @import("connection.zig").Name;
 const session_id = @import("session_id.zig");
+const submission_core = @import("submission_core.zig");
 const Self = @This();
 
 pub const Choice = @import("chat_choice.zig").Choice;
 
-pub const FirstCreation = @import("chat_creation.zig").FirstCreation;
+pub const FirstCreation = submission_core.FirstCreation;
 
 pub const Created = struct {
     reference: [session_id.bytes]u8,
@@ -23,35 +24,14 @@ pub const Created = struct {
     defaults_revision: ?u64 = null,
 };
 
-pub const Intent = union(enum) {
-    session_retry: u64,
-    message: Input.Ticket,
-    first_message: struct { ticket: Input.Ticket, creation: FirstCreation },
-    message_then_deny: struct { ticket: Input.Ticket, action: u64 },
-    decision: @import("session_consent.zig").Decision,
-
-    pub fn kind(self: Intent) Kind {
-        return switch (self) {
-            .message, .first_message, .message_then_deny => .message,
-            .decision => .decision,
-            .session_retry => .session_retry,
-        };
-    }
-
-    pub fn ticket(self: Intent) ?Input.Ticket {
-        return switch (self) {
-            .message => |message| message,
-            .first_message => |first| first.ticket,
-            .message_then_deny => |reason| reason.ticket,
-            .decision, .session_retry => null,
-        };
-    }
-};
+pub const Intent = submission_core.Intent(Input.Ticket);
+/// The send's state and its rules; this file runs its I/O.
+pub const Core = submission_core.Core(Input.Ticket);
 pub const Kind = original_state.Kind;
 pub const State = original_state.State;
 pub const Publication = original_state.Publication;
 pub const Accepted = original_state.Accepted;
-pub const View = struct { kind: Kind, state: State, key: [36]u8, last_error: ?anyerror };
+pub const View = submission_core.View;
 pub const Recovery = original_state.Recovery;
 pub const End = union(enum) {
     absent,
@@ -64,44 +44,34 @@ pub const End = union(enum) {
     }
 };
 
-pub const Destination = union(enum) { existing: []const u8, prospective, created: [session_id.bytes]u8 };
+pub const Destination = submission_core.Destination;
 
 io: std.Io,
 store: []const u8,
-destination: Destination,
+core: Core,
 directory: []const u8,
 input: *Input,
 /// The folder holding each held image's bytes in a file named by its digest.
 image_directory: []const u8 = "",
 environment: client.Environment,
-intent: ?Intent = null,
-progress: original_state.Progress = .{},
 task: Task = .{},
-key: [36]u8 = @splat(0),
 path: [std.Io.Dir.max_path_bytes]u8 = undefined,
 target: client.CaptureTarget = undefined,
 captured: ?client.CapturedRecord = null,
 creation_seal: ?client.CaptureSeal = null,
 reply_buffer: client.ReplyBuffer = .{},
 reply: ?protocol_reply.MutationReply = null,
-last_error: ?anyerror = null,
-accepted: ?Accepted = null,
-retry: ?[36]u8 = null,
-retain_message: bool = false,
-queue: queue_lifecycle.State = .{},
-settled_message: ?struct { ticket: Input.Ticket, key: [36]u8, store: protocol.Bounded(protocol.max_store_bytes) = .{} } = null,
 
 pub fn sessionReference(self: *const Self) []const u8 {
-    return switch (self.destination) {
-        .existing => |session| session,
-        .prospective => "",
-        .created => |*session| session,
-    };
+    return self.core.reference();
 }
 
 pub fn view(self: *const Self) ?View {
-    const intent = self.intent orelse return null;
-    return .{ .kind = intent.kind(), .state = self.progress.state, .key = self.key, .last_error = self.last_error };
+    return self.facts().view;
+}
+
+fn facts(self: *const Self) Core.Facts {
+    return self.core.facts(self.task.thread != null);
 }
 
 /// Whether the send worker is out: a submission or resend still runs.
@@ -110,38 +80,37 @@ pub fn running(self: *const Self) bool {
 }
 
 pub fn published(self: *const Self) bool {
-    return self.task.thread == null and self.progress.publication == .published;
+    return self.task.thread == null and self.core.progress.publication == .published;
 }
 
 pub fn recovery(self: *const Self) Recovery {
     std.debug.assert(self.task.thread == null);
-    const original: ?original_state.Original = if (self.intent) |intent| .{ .kind = intent.kind(), .state = self.progress.state, .publication = self.progress.publication, .key = self.key } else null;
-    return original_state.recovery(original, self.accepted);
+    return self.core.recovery();
 }
 
 pub fn begin(self: *Self, intent: Intent, before: ?queue_lifecycle.Queue) !void {
-    std.debug.assert(self.intent == null and self.task.thread == null);
-    std.debug.assert(intent.ticket() == null or self.settled_message == null);
-    self.intent = intent;
+    std.debug.assert(self.core.intent == null and self.task.thread == null);
+    std.debug.assert(intent.ticket() == null or self.core.settled_message == null);
+    self.core.intent = intent;
     const first = intent == .first_message;
-    std.debug.assert(first == (self.destination == .prospective));
+    std.debug.assert(first == (self.core.destination == .prospective));
     errdefer if (first) self.restoreFirst();
-    self.progress.update(.begin);
+    self.core.progress.update(.begin);
     self.reply = null;
-    self.key = @splat(0);
-    if (intent.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .begin = .{ .key = self.key, .before = before } }).state;
+    self.core.key = @splat(0);
+    if (intent.ticket() != null) self.core.queue = queue_lifecycle.step(self.core.queue, .{ .begin = .{ .key = self.core.key, .before = before } }).state;
     const target: client.CaptureTarget = .{ .generated = self.directory };
-    self.target = .{ .reserved = try target.resolve(self.io, &self.path, &self.key) };
+    self.target = .{ .reserved = try target.resolve(self.io, &self.path, &self.core.key) };
     if (first) self.target.reserved.seal = &self.creation_seal;
-    if (intent.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .reserved = .{ .before = @splat(0), .key = self.key } }).state;
+    if (intent.ticket() != null) self.core.queue = queue_lifecycle.step(self.core.queue, .{ .reserved = .{ .before = @splat(0), .key = self.core.key } }).state;
     try self.startWorker(submit);
-    self.progress.update(.launched);
+    self.core.progress.update(.launched);
 }
 
 pub fn requestRecovery(self: *Self, key: ?[]const u8) !void {
-    if (self.intent == null) return;
-    if (key) |requested| if (!std.mem.eql(u8, requested, &self.key)) return error.OriginalBindingMismatch;
-    self.retry = if (self.canRetry(self.key)) self.key else null;
+    if (self.core.intent == null) return;
+    if (key) |requested| if (!std.mem.eql(u8, requested, &self.core.key)) return error.OriginalBindingMismatch;
+    self.core.retry = if (self.canRetry(self.core.key)) self.core.key else null;
 }
 
 pub fn advance(self: *Self) !End {
@@ -150,8 +119,8 @@ pub fn advance(self: *Self) !End {
 
 fn advanceWithLaunch(self: *Self, launch: *const fn (*Self) anyerror!void) !End {
     if (self.task.thread != null and self.task.completed()) return self.join();
-    if (self.task.thread == null) if (self.retry) |requested| {
-        self.retry = null;
+    if (self.task.thread == null) if (self.core.retry) |requested| {
+        self.core.retry = null;
         if (self.canRetry(requested)) try launch(self);
     };
     return .absent;
@@ -163,12 +132,11 @@ fn canRetry(self: *const Self, requested: [36]u8) bool {
 }
 
 fn retryable(self: *const Self) ?*const [36]u8 {
-    return if (self.intent != null and original_state.retries(self.progress.state)) &self.key else null;
+    return if (self.facts().retryable) &self.core.key else null;
 }
 
 pub fn unconfirmedMessage(self: *const Self) ?*const [36]u8 {
-    const key = self.retryable() orelse return null;
-    return if (original_state.retriesAsMessage(self.progress.state, self.intent.? == .message, self.task.thread != null)) key else null;
+    return if (self.facts().unconfirmed) &self.core.key else null;
 }
 
 fn launchRetry(self: *Self) !void {
@@ -204,26 +172,26 @@ test "submission bounded gestures consume only the original and do not requeue f
             errdefer std.debug.print("submission gestures: kind={d}, gestures={d}\n", .{ kind, gestures });
             var input: Input = undefined;
             input.init();
-            var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty };
+            var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
             try self.requestRecovery(null);
-            self.intent = if (kind == 0) .{ .message = input.submitText("B") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
-            self.key = @splat('B');
-            self.progress.state = .unconfirmed;
-            self.progress.publication = .published;
-            self.accepted = .{ .kind = .message, .key = @splat('A') };
+            self.core.intent = if (kind == 0) .{ .message = input.submitText("B") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
+            self.core.key = @splat('B');
+            self.core.progress.state = .unconfirmed;
+            self.core.progress.publication = .published;
+            self.core.accepted = .{ .kind = .message, .key = @splat('A') };
             try std.testing.expect(try self.advanceWithLaunch(Launch.fail) == .absent);
             try std.testing.expectEqualSlices(u8, &@as([36]u8, @splat('B')), &self.recovery().saved.original.key);
             for (0..gestures) |_| try self.requestRecovery(null);
-            try std.testing.expectError(error.OriginalBindingMismatch, self.requestRecovery(&self.accepted.?.key));
+            try std.testing.expectError(error.OriginalBindingMismatch, self.requestRecovery(&self.core.accepted.?.key));
             try std.testing.expectError(error.LaunchFailed, self.advanceWithLaunch(Launch.fail));
             try std.testing.expect(try self.advanceWithLaunch(Launch.fail) == .absent);
             try std.testing.expectEqual(State.unconfirmed, self.view().?.state);
             try self.requestRecovery(null);
-            self.key = @splat('C');
+            self.core.key = @splat('C');
             try std.testing.expect(try self.advanceWithLaunch(Launch.fail) == .absent);
-            try self.requestRecovery(&self.key);
+            try self.requestRecovery(&self.core.key);
             try std.testing.expectError(error.LaunchFailed, self.advanceWithLaunch(Launch.fail));
-            self.progress.state = .rejected;
+            self.core.progress.state = .rejected;
             try self.discardRejected();
         }
     }
@@ -254,8 +222,8 @@ test "submission bounded joined outcomes precede retry and retire original autho
                 errdefer std.debug.print("submission join: kind={d}, outcome={s}, gestures={d}\n", .{ kind, @tagName(outcome), gestures });
                 var input: Input = undefined;
                 input.init();
-                var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = .published } };
-                self.intent = if (kind == 0) .{ .message = input.submitText("original B") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
+                var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = .published } } };
+                self.core.intent = if (kind == 0) .{ .message = input.submitText("original B") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
                 self.reply = .{ .status = 200, .context = .{ .kind = if (kind == 0) .message else .permission_decision }, .target = if (kind == 0) .{ .message = .{ .bytes = 10, .digest = protocol.contentDigest("original B") } } else .{ .permission_decision = .{ .action = 19, .decision = if (kind == 1) .allow_once else .deny } }, .answer = .{ .replayed = false, .result = switch (outcome) {
                     .accepted => .{ .accepted = if (kind == 0) .{ .message = .{ .admission = 37 } } else .permission_decision },
                     .rejected => .{ .rejected = .{} },
@@ -274,7 +242,7 @@ test "submission bounded joined outcomes precede retry and retire original autho
                 for (0..gestures) |_| try self.requestRecovery(null);
                 if (outcome == .cancelled) {
                     try std.testing.expect(try self.advanceWithLaunch(Worker.forbidden) == .absent);
-                    try std.testing.expect(self.retry != null);
+                    try std.testing.expect(self.core.retry != null);
                 }
                 self.cancel();
                 const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + 6_000_000_000;
@@ -289,7 +257,7 @@ test "submission bounded joined outcomes precede retry and retire original autho
                     .accepted => {
                         try std.testing.expect(end.accepted.confirmed);
                         try std.testing.expect(self.view() == null);
-                        try std.testing.expect(self.retry == null);
+                        try std.testing.expect(self.core.retry == null);
                         try std.testing.expectEqualSlices(u8, &@as([36]u8, @splat('B')), &self.recovery().accepted.key);
                     },
                     .rejected, .conflict => {
@@ -299,28 +267,28 @@ test "submission bounded joined outcomes precede retry and retire original autho
                         try self.requestRecovery(null);
                         try std.testing.expect(try self.advanceWithLaunch(Worker.forbidden) == .absent);
                         try self.discardRejected();
-                        try std.testing.expect(self.retry == null);
+                        try std.testing.expect(self.core.retry == null);
                     },
                     .lost, .cancelled => {
                         try std.testing.expectEqual(if (outcome == .lost) error.ConnectionResetByPeer else error.Cancelled, end.failed.err);
                         try std.testing.expectEqual(State.unconfirmed, self.view().?.state);
-                        try std.testing.expect(self.retry != null);
+                        try std.testing.expect(self.core.retry != null);
                         try std.testing.expectError(error.SubmissionUnresolved, self.discardRejected());
                         try std.testing.expectError(error.UnexpectedRetry, self.advanceWithLaunch(Worker.forbidden));
-                        self.progress.state = .rejected;
+                        self.core.progress.state = .rejected;
                         try self.discardRejected();
                     },
                 }
-                self.intent = if (kind == 0) .{ .message = input.submitText("replacement C") } else .{ .decision = .{ .action = 20, .choice = if (kind == 1) .allow_once else .deny } };
-                self.key = @splat('C');
-                self.progress.state = .unconfirmed;
-                self.progress.publication = .published;
+                self.core.intent = if (kind == 0) .{ .message = input.submitText("replacement C") } else .{ .decision = .{ .action = 20, .choice = if (kind == 1) .allow_once else .deny } };
+                self.core.key = @splat('C');
+                self.core.progress.state = .unconfirmed;
+                self.core.progress.publication = .published;
                 try std.testing.expect(try self.advanceWithLaunch(Worker.forbidden) == .absent);
                 try std.testing.expectEqualSlices(u8, &@as([36]u8, @splat('C')), &self.recovery().saved.original.key);
                 try std.testing.expectError(error.OriginalBindingMismatch, self.requestRecovery(&@as([36]u8, @splat('B'))));
                 try self.requestRecovery(null);
                 try std.testing.expectError(error.UnexpectedRetry, self.advanceWithLaunch(Worker.forbidden));
-                self.progress.state = .rejected;
+                self.core.progress.state = .rejected;
                 try self.discardRejected();
             }
         }
@@ -332,7 +300,7 @@ pub fn cancel(self: *Self) void {
 }
 
 pub fn quiesce(self: *Self) void {
-    self.retry = null;
+    self.core.retry = null;
     self.cancel();
 }
 
@@ -344,12 +312,12 @@ pub fn join(self: *Self) End {
     if (self.task.thread == null) return .absent;
     const result = self.task.join();
     return self.apply(result) catch |err| {
-        if (self.intent.? == .first_message and self.creation_seal == null) {
+        if (self.core.intent.? == .first_message and self.creation_seal == null) {
             self.restoreFirst();
             return .{ .failed = .{ .err = err, .first_not_sent = true } };
         }
-        self.last_error = err;
-        self.progress.update(.failed);
+        self.core.last_error = err;
+        self.core.progress.update(.failed);
         return .{ .failed = .{ .err = err } };
     };
 }
@@ -357,8 +325,8 @@ pub fn join(self: *Self) End {
 fn apply(self: *Self, result: anyerror!void) !End {
     try result;
     const answer = try self.reply.?.answer;
-    self.last_error = null;
-    const intent = self.intent.?;
+    self.core.last_error = null;
+    const intent = self.core.intent.?;
     const kind = intent.kind();
     if (answer.result == .accepted) {
         const created: ?Created = if (intent == .first_message) blk: {
@@ -375,33 +343,32 @@ fn apply(self: *Self, result: anyerror!void) !End {
             } };
         } else null;
         if (created) |receipt| {
-            std.debug.assert(self.destination == .prospective);
-            self.destination = .{ .created = receipt.reference };
+            std.debug.assert(self.core.destination == .prospective);
+            self.core.destination = .{ .created = receipt.reference };
         }
-        const confirmed = self.progress.state == .unconfirmed;
-        self.accepted = .{ .kind = kind, .key = self.key };
+        const confirmed = self.core.progress.state == .unconfirmed;
+        self.core.accepted = .{ .kind = kind, .key = self.core.key };
         const admission: ?u64 = switch (answer.result.accepted) {
             .message => |message| message.admission,
             else => null,
         };
         const denies: ?u64 = if (intent == .message_then_deny) intent.message_then_deny.action else null;
-        if (intent.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .receipt = .{ .key = self.key, .admission = admission } }).state;
-        if (self.retain_message and intent.ticket() != null and !queue_lifecycle.accounted(self.queue, self.key)) {
-            self.holdAccepted(intent.ticket().?, self.key, self.reply.?.context.store);
+        if (intent.ticket() != null) self.core.queue = queue_lifecycle.step(self.core.queue, .{ .receipt = .{ .key = self.core.key, .admission = admission } }).state;
+        if (self.core.retain_message and intent.ticket() != null and !queue_lifecycle.accounted(self.core.queue, self.core.key)) {
+            self.holdAccepted(intent.ticket().?, self.core.key, self.reply.?.context.store);
         } else self.release();
         return .{ .accepted = .{ .kind = kind, .confirmed = confirmed, .admission = admission, .denies = denies, .created = created } };
     }
-    self.progress.update(.rejected);
+    self.core.progress.update(.rejected);
     var code: protocol.Bounded(protocol.max_code_bytes) = .{};
     if (answer.result == .rejected) code = answer.result.rejected else try code.set("request conflict");
-    const first_key = if (intent == .first_message) self.key else null;
+    const first_key = if (intent == .first_message) self.core.key else null;
     if (first_key != null) self.restoreFirst();
     return .{ .rejected = .{ .kind = kind, .code = code, .first_key = first_key } };
 }
 
 fn heldTicket(self: *const Self) ?Input.Ticket {
-    const ticket = if (self.intent) |intent| intent.ticket() else null;
-    return ticket orelse if (self.settled_message) |settled| settled.ticket else null;
+    return self.facts().held;
 }
 
 pub fn messageText(self: *const Self) ?[]const u8 {
@@ -415,8 +382,8 @@ pub fn messageHasImage(self: *const Self) bool {
 }
 
 pub fn holdAccepted(self: *Self, ticket: Input.Ticket, key: [36]u8, store: protocol.Bounded(protocol.max_store_bytes)) void {
-    std.debug.assert(self.settled_message == null);
-    self.settled_message = .{ .ticket = ticket, .key = key, .store = store };
+    std.debug.assert(self.core.settled_message == null);
+    self.core.settled_message = .{ .ticket = ticket, .key = key, .store = store };
     self.retire();
 }
 
@@ -428,11 +395,10 @@ pub const Verdict = enum {
     elsewhere,
 };
 
-pub const Probe = struct { store: protocol.Bounded(protocol.max_store_bytes), key: [36]u8 };
+pub const Probe = submission_core.Probe;
 
 pub fn acceptedProbe(self: *const Self) ?Probe {
-    const held = self.settled_message orelse return null;
-    return if (held.store.len == 0) null else .{ .store = held.store, .key = held.key };
+    return self.facts().probe;
 }
 
 pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
@@ -446,7 +412,7 @@ pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
 }
 
 pub fn settleAccepted(self: *Self, key: [36]u8, answer: Verdict) bool {
-    const held = self.settled_message orelse return false;
+    const held = self.core.settled_message orelse return false;
     if (!std.mem.eql(u8, &held.key, &key)) return false;
     switch (answer) {
         .taken => _ = self.observe(.{ .applied = key }),
@@ -458,73 +424,70 @@ pub fn settleAccepted(self: *Self, key: [36]u8, answer: Verdict) bool {
 
 pub fn observe(self: *Self, event: queue_lifecycle.Event) struct { await_adoption: bool, stopped: bool } {
     const held = self.messageKey();
-    const next = queue_lifecycle.step(self.queue, event);
-    self.queue = next.state;
-    if (next.accounted) if (self.settled_message) |settled| {
-        if (self.queue.message) |message| if (std.mem.eql(u8, &message.key, &settled.key)) {
+    const next = queue_lifecycle.step(self.core.queue, event);
+    self.core.queue = next.state;
+    if (next.accounted) if (self.core.settled_message) |settled| {
+        if (self.core.queue.message) |message| if (std.mem.eql(u8, &message.key, &settled.key)) {
             self.input.release(settled.ticket) catch unreachable;
-            self.settled_message = null;
+            self.core.settled_message = null;
         };
     };
-    return .{ .await_adoption = next.await_adoption, .stopped = next.stopped and held != null and self.queue.message != null and std.mem.eql(u8, &held.?, &self.queue.message.?.key) };
+    return .{ .await_adoption = next.await_adoption, .stopped = next.stopped and held != null and self.core.queue.message != null and std.mem.eql(u8, &held.?, &self.core.queue.message.?.key) };
 }
 
 pub fn messageKey(self: *const Self) ?[36]u8 {
-    if (self.intent) |intent| if (intent.ticket() != null) return self.key;
-    return if (self.settled_message) |settled| settled.key else null;
+    return self.facts().message_key;
 }
 
 pub fn queueView(self: *const Self, queue: ?queue_lifecycle.Queue, at_latest: bool) queue_lifecycle.Presentation {
-    return queue_lifecycle.view(self.queue, queue, self.heldTicket() != null, at_latest);
+    return self.core.queueView(queue, at_latest);
 }
 
 pub fn lastMessageKey(self: *const Self) ?[36]u8 {
-    return queue_lifecycle.lastKey(self.queue);
+    return self.facts().last_key;
 }
 
 pub fn messageAdmission(self: *const Self) ?u64 {
-    const key = self.messageKey() orelse return null;
-    const message = self.queue.message orelse return null;
-    return if (std.mem.eql(u8, &key, &message.key)) message.admission else null;
+    return self.facts().admission;
 }
 
 pub fn messageHeld(self: *const Self) bool {
-    return self.settled_message != null;
+    return self.facts().message_settled;
 }
 
 pub fn disposeMessage(self: *Self) void {
     std.debug.assert(self.task.thread == null);
-    const settled = self.settled_message orelse return;
+    const settled = self.core.settled_message orelse return;
     self.input.release(settled.ticket) catch unreachable;
-    self.settled_message = null;
+    self.core.settled_message = null;
 }
 
 pub fn discardRejected(self: *Self) !void {
-    if (self.intent == null) return;
-    if (!original_state.discardable(self.progress.state, self.task.thread != null)) return error.SubmissionUnresolved;
-    if (self.intent.?.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .discard = self.key }).state;
+    if (self.core.intent == null) return;
+    if (!original_state.discardable(self.core.progress.state, self.task.thread != null)) return error.SubmissionUnresolved;
+    if (self.core.intent.?.ticket() != null) self.core.queue = queue_lifecycle.step(self.core.queue, .{ .discard = self.core.key }).state;
     self.release();
 }
 
 fn release(self: *Self) void {
     std.debug.assert(self.task.thread == null);
-    if (self.intent.?.ticket()) |ticket| self.input.release(ticket) catch unreachable;
+    if (self.core.intent.?.ticket()) |ticket| self.input.release(ticket) catch unreachable;
     self.retire();
 }
 
 fn restoreFirst(self: *Self) void {
-    self.input.restoreSubmitted(self.intent.?.first_message.ticket) catch unreachable;
-    self.queue = queue_lifecycle.step(self.queue, .{ .discard = self.key }).state;
+    self.input.restoreSubmitted(self.core.intent.?.first_message.ticket) catch unreachable;
+    self.core.queue = queue_lifecycle.step(self.core.queue, .{ .discard = self.core.key }).state;
     self.retire();
 }
 
 fn retire(self: *Self) void {
     self.close();
     self.creation_seal = null;
-    self.intent = null;
-    self.progress.update(.retired);
-    self.last_error = null;
-    self.retry = null;
+    self.core.intent = null;
+    self.core.progress.update(.retired);
+    self.core.last_error = null;
+    self.core.retry = null;
 }
 
 pub fn close(self: *Self) void {
@@ -540,8 +503,8 @@ fn closeCapture(self: *Self, io: std.Io) void {
 fn submit(raw: *anyopaque, task: *Task) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     try task.requests().check();
-    self.progress.update(.capturing);
-    const intent = &self.intent.?;
+    self.core.progress.update(.capturing);
+    const intent = &self.core.intent.?;
     self.captured = switch (intent.*) {
         .message, .message_then_deny => try self.captureDraft(task.io, intent.ticket().?, null),
         .first_message => |*first| try self.captureDraft(task.io, first.ticket, first.creation.configuration(self.store)),
@@ -553,7 +516,7 @@ fn submit(raw: *anyopaque, task: *Task) !void {
 }
 
 pub fn markPublished(self: *Self) void {
-    self.progress.update(.published);
+    self.core.progress.update(.published);
 }
 
 fn captureDraft(self: *Self, io: std.Io, ticket: Input.Ticket, configuration: ?ConfigureInput) !client.CapturedRecord {
@@ -615,7 +578,7 @@ test "submission reservation failure retains unsent intent ahead of accepted his
     for (0..3) |kind| {
         var input: Input = undefined;
         input.init();
-        var self: Self = .{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .key = @splat('A'), .queue = .{ .message = .{ .key = @splat('A'), .before_newest = null, .phase = .represented } }, .accepted = .{ .kind = .message, .key = @splat('A') } };
+        var self: Self = .{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .key = @splat('A'), .queue = .{ .message = .{ .key = @splat('A'), .before_newest = null, .phase = .represented } }, .accepted = .{ .kind = .message, .key = @splat('A') } } };
         const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 9, .choice = if (kind == 1) .allow_once else .deny } };
         _ = input.typed("next té!\x1b[D");
         try std.testing.expectError(error.EntropyUnavailable, self.begin(intent, null));
@@ -623,7 +586,7 @@ test "submission reservation failure retains unsent intent ahead of accepted his
         try std.testing.expectEqual(@as([36]u8, @splat(0)), self.view().?.key);
         _ = self.observe(.{ .applied = @splat('A') });
         try std.testing.expectEqual(kind == 0, self.queueView(null, true).held);
-        try std.testing.expectEqual(@as([36]u8, @splat('A')), self.accepted.?.key);
+        try std.testing.expectEqual(@as([36]u8, @splat('A')), self.core.accepted.?.key);
         try std.testing.expectEqual(intent.kind(), self.recovery().not_sent);
         try std.testing.expect(self.join() == .absent);
         try std.testing.expectError(error.SubmissionUnresolved, self.discardRejected());
@@ -666,8 +629,8 @@ test "an accepted reason names its Action's denial; a rejected one denies nothin
         errdefer std.debug.print("reason outcome={s}\n", .{@tagName(outcome)});
         var input: Input = undefined;
         input.init();
-        var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = directory, .input = &input, .environment = .empty, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = .published } };
-        self.intent = .{ .message_then_deny = .{ .ticket = input.submitText("skip"), .action = 19 } };
+        var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = directory, .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = .published } } };
+        self.core.intent = .{ .message_then_deny = .{ .ticket = input.submitText("skip"), .action = 19 } };
         self.reply = Worker.reply(outcome == .accepted);
         try self.task.start(self.io, &self, if (outcome == .lost) Worker.lost else Worker.done);
         defer {
@@ -690,7 +653,7 @@ test "an accepted reason names its Action's denial; a rejected one denies nothin
             .lost => {
                 try std.testing.expectEqual(error.ConnectionResetByPeer, end.failed.err);
                 try std.testing.expectEqual(State.unconfirmed, self.view().?.state);
-                try std.testing.expectEqual(@as(u64, 19), self.intent.?.message_then_deny.action);
+                try std.testing.expectEqual(@as(u64, 19), self.core.intent.?.message_then_deny.action);
                 try self.requestRecovery(null);
                 try std.testing.expect(try self.advanceWithLaunch(Worker.accept) == .absent);
                 end = try Worker.settle(&self, Worker.forbidden);
@@ -722,8 +685,8 @@ test "submission cancelled and failed joins preserve independent publication fac
             for ([_]Task.Run{ Worker.initial, Worker.cancelled, Worker.failed }) |run| {
                 var input: Input = undefined;
                 input.init();
-                var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .accepted = .{ .kind = .message, .key = @splat('A') }, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = publication } };
-                self.intent = if (kind == 0) .{ .message = input.submitText("original B café!") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
+                var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .accepted = .{ .kind = .message, .key = @splat('A') }, .key = @splat('B'), .progress = .{ .state = .unconfirmed, .publication = publication } } };
+                self.core.intent = if (kind == 0) .{ .message = input.submitText("original B café!") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
                 _ = input.typed("newer té!\x1b[D");
                 try self.task.start(self.io, &self, run);
                 const end = self.join();
@@ -732,8 +695,8 @@ test "submission cancelled and failed joins preserve independent publication fac
                 const recovery_view = self.recovery();
                 switch (publication) {
                     .not_sent => try std.testing.expect(recovery_view == .not_sent),
-                    .unknown => try std.testing.expectEqualSlices(u8, &self.key, &recovery_view.uncertain),
-                    .published => try std.testing.expectEqualSlices(u8, &self.key, &recovery_view.saved.original.key),
+                    .unknown => try std.testing.expectEqualSlices(u8, &self.core.key, &recovery_view.uncertain),
+                    .published => try std.testing.expectEqualSlices(u8, &self.core.key, &recovery_view.saved.original.key),
                 }
                 try std.testing.expectError(error.SubmissionUnresolved, self.discardRejected());
                 try std.testing.expectEqualStrings("newer té!", input.composition().bytes);
@@ -753,7 +716,7 @@ test "a chat Message captures require_model so the Host refuses a Session whose 
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     var input: Input = undefined;
     input.init();
-    var self: Self = .{ .io = io, .store = root, .destination = .{ .existing = "k7m2qx" }, .directory = root, .input = &input, .environment = .empty };
+    var self: Self = .{ .io = io, .store = root, .directory = root, .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
     defer self.close();
     try self.begin(.{ .message = input.submitText("hello") }, null);
     _ = self.join();
@@ -790,7 +753,7 @@ test "first Message recovers only the sealed creation and settles its draft once
         _ = input.typed("first draft\x1b[D");
         const original = input.composition();
         const ticket = input.typed("\r").message;
-        var self: Self = .{ .io = io, .store = root, .destination = .prospective, .directory = root, .input = &input, .image_directory = root, .environment = .empty };
+        var self: Self = .{ .io = io, .store = root, .directory = root, .input = &input, .image_directory = root, .environment = .empty, .core = .{ .destination = .prospective } };
         defer {
             self.cancel();
             _ = self.join();
@@ -809,7 +772,7 @@ test "first Message recovers only the sealed creation and settles its draft once
         try std.testing.expectEqual(State.unconfirmed, self.view().?.state);
         try std.testing.expectEqualStrings("first draft", try input.message(ticket));
         if (image) |part| try std.testing.expectEqual(part.digest(), (try input.messageImages(ticket))[0].digest());
-        const key = self.key;
+        const key = self.core.key;
         const identity = (try self.draftTarget(ticket)).message;
         const record = self.target.reserved.record;
         var buffer: [4096]u8 = undefined;
@@ -897,7 +860,7 @@ test "first Message recovers only the sealed creation and settles its draft once
             (try listener.accept(io)).close(io);
             try std.testing.expect(self.join() == .failed);
             const target = try self.draftTarget(next);
-            try std.testing.expect(self.captured.?.matchesBinding(.{ .store = root, .session = "k7m2qx", .key = &self.key, .target = target }));
+            try std.testing.expect(self.captured.?.matchesBinding(.{ .store = root, .session = "k7m2qx", .key = &self.core.key, .target = target }));
         } else try std.testing.expectEqualStrings("", self.sessionReference());
     };
 }
@@ -925,14 +888,14 @@ test "SUI-114 clipboard image submission recovers the original multipart identit
         for (0..count) |_| try input.addImage(attachment);
         _ = input.append(caption);
         const ticket = input.typed("\r").message;
-        var self: Self = .{ .io = io, .store = root, .destination = .{ .existing = "k7m2qx" }, .directory = root, .input = &input, .image_directory = root, .environment = .empty };
+        var self: Self = .{ .io = io, .store = root, .directory = root, .input = &input, .image_directory = root, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
         defer self.close();
         try self.begin(.{ .message = ticket }, null);
         _ = self.join();
         const capture = self.captured orelse return error.TestExpectedCapture;
         try std.testing.expectEqual(.parts, capture.target.message.form);
         try std.testing.expectEqualDeep(try self.draftTarget(ticket), capture.target);
-        const key = self.key;
+        const key = self.core.key;
         self.close();
         _ = input.append("next draft");
         try self.requestRecovery(&key);
@@ -940,7 +903,7 @@ test "SUI-114 clipboard image submission recovers the original multipart identit
         _ = self.join();
         const recovered = self.captured orelse return error.TestExpectedCapture;
         try std.testing.expectEqualDeep(capture.target, recovered.target);
-        try std.testing.expectEqualSlices(u8, &key, &self.key);
+        try std.testing.expectEqualSlices(u8, &key, &self.core.key);
         try std.testing.expectEqualStrings("next draft", input.composition().bytes);
         try std.testing.expectEqual(count, (try input.messageImages(ticket)).len);
         for (try input.messageImages(ticket)) |held| try std.testing.expectEqual(attachment.digest(), held.digest());
@@ -956,11 +919,11 @@ test "an unconfirmed Session retry recovers the original key, Session and offer"
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     var input: Input = undefined;
     input.init();
-    var self: Self = .{ .io = io, .store = root, .destination = .{ .existing = "k7m2qx" }, .directory = root, .input = &input, .environment = .empty };
+    var self: Self = .{ .io = io, .store = root, .directory = root, .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
     defer self.close();
     try self.begin(.{ .session_retry = 91 }, null);
     try std.testing.expectEqual(error.FileNotFound, self.join().failed.err);
-    const key = self.key;
+    const key = self.core.key;
     self.close();
     _ = input.append("next draft");
     try self.requestRecovery(&key);
@@ -995,7 +958,7 @@ test "submission recovery validates reopened originals and pins the saved reader
             input.init();
             var vtable = io.vtable.*;
             vtable.fileSync = Failure.sync;
-            var self: Self = .{ .io = .{ .userdata = io.userdata, .vtable = &vtable }, .store = root, .destination = .{ .existing = "k7m2qx" }, .directory = root, .input = &input, .environment = .empty };
+            var self: Self = .{ .io = .{ .userdata = io.userdata, .vtable = &vtable }, .store = root, .directory = root, .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
             defer self.close();
             const intent: Intent = if (kind == 0) .{ .message = input.submitText("original café!") } else .{ .decision = .{ .action = 19, .choice = if (kind == 1) .allow_once else .deny } };
             try self.begin(intent, null);
@@ -1047,14 +1010,14 @@ test "submission recovery validates reopened originals and pins the saved reader
 fn resend(raw: *anyopaque, task: *Task) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     try task.requests().check();
-    if (self.intent.? == .first_message) {
+    if (self.core.intent.? == .first_message) {
         const seal = &(self.creation_seal orelse return error.OriginalBindingMismatch);
-        if (self.captured == null) self.captured = try client.openCaptured(task.io, .{ .generated = .{ .directory = self.directory, .handle = &self.key } });
+        if (self.captured == null) self.captured = try client.openCaptured(task.io, .{ .generated = .{ .directory = self.directory, .handle = &self.core.key } });
         errdefer self.closeCapture(task.io);
         if (!try seal.matches(task.io, &self.captured.?)) return error.OriginalBindingMismatch;
         self.markPublished();
     } else if (self.captured == null) {
-        self.captured = client.openCaptured(task.io, .{ .generated = .{ .directory = self.directory, .handle = &self.key } }) catch |err| switch (err) {
+        self.captured = client.openCaptured(task.io, .{ .generated = .{ .directory = self.directory, .handle = &self.core.key } }) catch |err| switch (err) {
             error.FileNotFound => return submit(raw, task),
             else => return err,
         };
@@ -1062,13 +1025,13 @@ fn resend(raw: *anyopaque, task: *Task) !void {
             self.captured.?.close(task.io);
             self.captured = null;
         }
-        const original: protocol_reply.MutationTarget = switch (self.intent.?) {
-            .message, .message_then_deny => try self.draftTarget(self.intent.?.ticket().?),
+        const original: protocol_reply.MutationTarget = switch (self.core.intent.?) {
+            .message, .message_then_deny => try self.draftTarget(self.core.intent.?.ticket().?),
             .first_message => unreachable,
             .session_retry => |offer| .{ .session_retry = .{ .retry_offer = offer } },
             .decision => |decision| .{ .permission_decision = .{ .action = decision.action, .decision = decision.choice } },
         };
-        const expected: client.Binding = .{ .store = self.store, .session = self.sessionReference(), .key = &self.key, .target = original };
+        const expected: client.Binding = .{ .store = self.store, .session = self.sessionReference(), .key = &self.core.key, .target = original };
         if (!self.captured.?.matchesBinding(expected)) return error.OriginalBindingMismatch;
         self.markPublished();
     }
@@ -1114,7 +1077,7 @@ test "submission settles wire Admission only after join and releases only accept
             const response = try std.fmt.bufPrint(&response_buffer, "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n{s}", .{ if (conflict) "409 Conflict" else "200 OK", body.buffered().len, body.buffered() });
             var input: Input = undefined;
             input.init();
-            var self: Self = .{ .io = io, .store = root, .destination = .{ .existing = "k7m2qx" }, .directory = root, .input = &input, .environment = .empty };
+            var self: Self = .{ .io = io, .store = root, .directory = root, .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
             defer {
                 self.cancel();
                 _ = self.join();
@@ -1161,12 +1124,12 @@ test "accepted native Message keeps its exact input loan until canonical inserti
     var input: Input = undefined;
     input.init();
     const ticket = input.submitText("same text\nsecond line");
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .intent = .{ .message = ticket }, .key = @splat('A'), .retain_message = true, .progress = .{ .state = .submitting } };
-    self.queue = queue_lifecycle.step(.{}, .{ .begin = .{ .key = @splat('A'), .before = null } }).state;
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .message = ticket }, .key = @splat('A'), .retain_message = true, .progress = .{ .state = .submitting } } };
+    self.core.queue = queue_lifecycle.step(.{}, .{ .begin = .{ .key = @splat('A'), .before = null } }).state;
     self.reply = .{ .status = 200, .context = .{ .kind = .message }, .target = .{ .message = .{ .bytes = 21, .digest = protocol.contentDigest("same text\nsecond line") } }, .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } } };
     const end = try self.apply({});
     try std.testing.expect(end == .accepted);
-    try std.testing.expect(self.intent == null and self.view() == null);
+    try std.testing.expect(self.core.intent == null and self.view() == null);
     try std.testing.expect(self.messageHeld());
     try std.testing.expectEqualStrings("same text\nsecond line", self.messageText().?);
     try std.testing.expectEqual(@as([36]u8, @splat('A')), self.messageKey().?);
@@ -1174,7 +1137,7 @@ test "accepted native Message keeps its exact input loan until canonical inserti
     try std.testing.expect(input.typed("\r") == .busy);
     try std.testing.expectEqualStrings("next draft", input.composition().bytes);
     try self.requestRecovery(null);
-    try std.testing.expect(self.retry == null);
+    try std.testing.expect(self.core.retry == null);
     try std.testing.expect(self.recovery() == .accepted);
     _ = self.observe(.{ .applied = @splat('B') });
     try std.testing.expect(self.messageHeld());
@@ -1184,13 +1147,13 @@ test "accepted native Message keeps its exact input loan until canonical inserti
     _ = self.observe(.{ .applied = @splat('A') });
     const next = input.typed("\r");
     try std.testing.expect(next == .message);
-    self.intent = .{ .message = next.message };
-    self.key = @splat('B');
-    self.queue = queue_lifecycle.step(self.queue, .{ .begin = .{ .key = self.key, .before = null } }).state;
+    self.core.intent = .{ .message = next.message };
+    self.core.key = @splat('B');
+    self.core.queue = queue_lifecycle.step(self.core.queue, .{ .begin = .{ .key = self.core.key, .before = null } }).state;
     _ = self.observe(.{ .applied = @splat('A') });
     try std.testing.expect(self.queueView(null, true).held);
     try std.testing.expectEqualStrings("next draft", self.messageText().?);
-    self.progress.state = .rejected;
+    self.core.progress.state = .rejected;
     try self.discardRejected();
 }
 
@@ -1226,8 +1189,8 @@ test "SUI-163 the Host's answer for an accepted key settles its loan only throug
         input.init();
         defer input.deinit();
         const ticket = input.submitText("original text");
-        var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty };
-        self.queue = queue_lifecycle.step(self.queue, .{ .begin = .{ .key = key, .before = null } }).state;
+        var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
+        self.core.queue = queue_lifecycle.step(self.core.queue, .{ .begin = .{ .key = key, .before = null } }).state;
         self.holdAccepted(ticket, key, try .from("/canonical-store"));
         _ = input.append("next draft");
         defer self.disposeMessage();
@@ -1243,7 +1206,7 @@ test "SUI-163 the Host's answer for an accepted key settles its loan only throug
     var input: Input = undefined;
     input.init();
     defer input.deinit();
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty };
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
     self.holdAccepted(input.submitText("no receipt Store"), key, .{});
     defer self.disposeMessage();
     try std.testing.expect(self.acceptedProbe() == null);
@@ -1253,8 +1216,8 @@ test "uncertain canonical observation hides only the echo and retains original r
     var input: Input = undefined;
     input.init();
     const ticket = input.submitText("same text");
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .intent = .{ .message = ticket }, .key = @splat('A'), .retain_message = true, .progress = .{ .state = .unconfirmed, .publication = .published } };
-    self.queue = queue_lifecycle.step(.{}, .{ .begin = .{ .key = @splat('A'), .before = null } }).state;
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .message = ticket }, .key = @splat('A'), .retain_message = true, .progress = .{ .state = .unconfirmed, .publication = .published } } };
+    self.core.queue = queue_lifecycle.step(.{}, .{ .begin = .{ .key = @splat('A'), .before = null } }).state;
     _ = self.observe(.{ .applied = @splat('B') });
     try std.testing.expect(self.queueView(null, true).held);
     _ = self.observe(.{ .applied = @splat('A') });
@@ -1262,14 +1225,14 @@ test "uncertain canonical observation hides only the echo and retains original r
     try std.testing.expectEqual(State.unconfirmed, self.view().?.state);
     try std.testing.expectEqualStrings("same text", try input.message(ticket));
     try self.requestRecovery(null);
-    try std.testing.expectEqual(@as([36]u8, @splat('A')), self.retry.?);
+    try std.testing.expectEqual(@as([36]u8, @splat('A')), self.core.retry.?);
     try std.testing.expect(self.recovery() == .saved);
     self.reply = .{ .status = 200, .context = .{ .kind = .message }, .target = .{ .message = .{ .bytes = 9, .digest = protocol.contentDigest("same text") } }, .answer = .{ .replayed = true, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } } };
     const end = try self.apply({});
     try std.testing.expect(end.accepted.confirmed);
-    try std.testing.expect(self.intent == null and !self.messageHeld());
+    try std.testing.expect(self.core.intent == null and !self.messageHeld());
     try std.testing.expectError(error.NoSubmission, input.message(ticket));
-    try std.testing.expect(self.retry == null);
+    try std.testing.expect(self.core.retry == null);
 }
 
 test "accepted reason presentation loan never delays or borrows the denial authority" {
@@ -1279,27 +1242,27 @@ test "accepted reason presentation loan never delays or borrows the denial autho
     var input: Input = undefined;
     input.init();
     const ticket = input.submitText("reason");
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .intent = .{ .message_then_deny = .{ .ticket = ticket, .action = 19 } }, .key = @splat('A'), .retain_message = true, .progress = .{ .state = .submitting } };
-    self.queue = queue_lifecycle.step(.{}, .{ .begin = .{ .key = @splat('A'), .before = null } }).state;
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .message_then_deny = .{ .ticket = ticket, .action = 19 } }, .key = @splat('A'), .retain_message = true, .progress = .{ .state = .submitting } } };
+    self.core.queue = queue_lifecycle.step(.{}, .{ .begin = .{ .key = @splat('A'), .before = null } }).state;
     self.reply = .{ .status = 200, .context = .{ .kind = .message }, .target = .{ .message = .{ .bytes = 6, .digest = protocol.contentDigest("reason") } }, .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } } };
     const end = try self.apply({});
     try std.testing.expectEqual(@as(?u64, 19), end.accepted.denies);
-    try std.testing.expect(self.intent == null and self.messageHeld());
-    self.intent = .{ .decision = .{ .action = 19, .choice = .deny } };
-    self.key = @splat('B');
-    self.progress.state = .submitting;
+    try std.testing.expect(self.core.intent == null and self.messageHeld());
+    self.core.intent = .{ .decision = .{ .action = 19, .choice = .deny } };
+    self.core.key = @splat('B');
+    self.core.progress.state = .submitting;
     self.reply = .{ .status = 200, .context = .{ .kind = .permission_decision }, .target = .{ .permission_decision = .{ .action = 19, .decision = .deny } }, .answer = .{ .replayed = false, .result = .{ .accepted = .permission_decision } } };
     try self.task.start(self.io, &self, Worker.done);
     try std.testing.expectEqual(@as([36]u8, @splat('A')), self.messageKey().?);
     try std.testing.expectEqualStrings("reason", self.messageText().?);
     _ = self.observe(.{ .applied = @splat('A') });
     try std.testing.expect(!self.messageHeld());
-    try std.testing.expect(self.task.thread != null and self.intent.? == .decision);
+    try std.testing.expect(self.task.thread != null and self.core.intent.? == .decision);
     try std.testing.expectError(error.NoSubmission, input.message(ticket));
     const decision = self.join();
     try std.testing.expectEqual(Kind.decision, decision.accepted.kind);
-    try std.testing.expect(self.intent == null and self.messageText() == null);
-    try std.testing.expectEqual(@as([36]u8, @splat('B')), self.accepted.?.key);
+    try std.testing.expect(self.core.intent == null and self.messageText() == null);
+    try std.testing.expectEqual(@as([36]u8, @splat('B')), self.core.accepted.?.key);
     self.disposeMessage();
 }
 
@@ -1307,7 +1270,7 @@ test "leaving disposes accepted presentation custody without changing current or
     var input: Input = undefined;
     input.init();
     const ticket = input.submitText("accepted reason");
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "k7m2qx" }, .directory = "unused", .input = &input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .choice = .deny } }, .key = @splat('B'), .settled_message = .{ .ticket = ticket, .key = @splat('A') }, .progress = .{ .state = .unconfirmed, .publication = .published } };
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .decision = .{ .action = 19, .choice = .deny } }, .key = @splat('B'), .settled_message = .{ .ticket = ticket, .key = @splat('A') }, .progress = .{ .state = .unconfirmed, .publication = .published } } };
     self.disposeMessage();
     self.disposeMessage();
     try std.testing.expect(input.submitted == null);
