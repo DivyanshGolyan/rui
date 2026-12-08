@@ -884,7 +884,7 @@ test "the plain reads and the admission rule select what the scoped selection st
         fn running(storage: *Store, tmp: *std.testing.TmpDir, session: Session, key: []const u8) !AttemptBinding {
             try submitTestMessage(storage, tmp, key, key, session.slice(), "start");
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
             return binding;
         }
 
