@@ -1795,7 +1795,7 @@ pub const steps = [_]Step{
             "DROP TABLE session_metadata",
         },
         .mysql = &.{
-            "ALTER TABLE session ADD COLUMN pin_command_key VARCHAR(128), ADD COLUMN compaction_default_derived TINYINT, ADD COLUMN import_id BIGINT, ADD COLUMN import_source_system VARCHAR(64), ADD COLUMN import_source_version TEXT, ADD COLUMN import_source_id VARCHAR(256), ADD COLUMN import_transcript_version BIGINT, ADD COLUMN import_next_ordinal BIGINT, ADD COLUMN import_lost_calls BIGINT, ADD COLUMN import_dropped_reasoning BIGINT, ADD COLUMN import_begun_at BIGINT, ADD COLUMN import_sealed_at BIGINT",
+            "ALTER TABLE session ADD COLUMN pin_command_key VARCHAR(128) AFTER app_lane, ADD COLUMN compaction_default_derived TINYINT AFTER pin_command_key, ADD COLUMN import_id BIGINT AFTER compaction_default_derived, ADD COLUMN import_source_system VARCHAR(64) AFTER import_id, ADD COLUMN import_source_version TEXT AFTER import_source_system, ADD COLUMN import_source_id VARCHAR(256) AFTER import_source_version, ADD COLUMN import_transcript_version BIGINT AFTER import_source_id, ADD COLUMN import_next_ordinal BIGINT AFTER import_transcript_version, ADD COLUMN import_lost_calls BIGINT AFTER import_next_ordinal, ADD COLUMN import_dropped_reasoning BIGINT AFTER import_lost_calls, ADD COLUMN import_begun_at BIGINT AFTER import_dropped_reasoning, ADD COLUMN import_sealed_at BIGINT AFTER import_begun_at",
             "CREATE UNIQUE INDEX import_id ON session(import_id)",
             "CREATE UNIQUE INDEX import_source_system ON session(import_source_system,import_source_id)",
             "CREATE INDEX pin_command_key ON session(pin_command_key)",
