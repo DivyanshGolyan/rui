@@ -11,8 +11,8 @@
 //! Every refusal answers under the name of the rule that refused it: the hub's own reasons
 //! (`import_transcript.Refusal`), the Store's (`history_import`, `import_open`, `import_result`,
 //! `protocol.MessageRejection`), or `Refusal` below for what this importer does not land yet.
-//! An item re-sent after a crash finds each commit that already landed answering so, and lands
-//! what is left: an opening answering `nothing_to_answer` means the settlement landed, and the
+//! A reader resumes through begin, at `next_ordinal`; the item there, re-sent after a crash, finds
+//! each commit that already landed answering so, and lands what is left: an opening answering `nothing_to_answer` means the settlement landed, and the
 //! results are what remains; a result answering `unknown_call` already landed, and is skipped.
 
 const std = @import("std");
@@ -201,7 +201,10 @@ pub const Importer = struct {
             switch (try self.store.resolveImportedCall(session, step, reply.call.call_id, recorded, self.faults)) {
                 .resolved => resolved = true,
                 // Its result already landed, or the settlement left nothing waiting on it.
-                .refused => {},
+                .refused => |reason| switch (reason) {
+                    .unknown_call => {},
+                    .not_next => return .{ .refused = @tagName(reason) },
+                },
             }
         }
         if (!settled and !resolved) return .{ .refused = @tagName(store_module.ImportOpen.Refusal.nothing_to_answer) };
