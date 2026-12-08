@@ -1013,7 +1013,7 @@ pub const Preparation = struct {
                             self.state.stage = .input_open;
                             return .pending;
                         }
-                        if (entry.kind == .user and entry.content == null) return error.CorruptStore;
+                        if (entry.kind == .user and entry.content == null) return error.SessionDamaged;
                         var handles: u8 = 0;
                         if (entry.content) |content| {
                             self.handles[0] = .{ .content = content };
@@ -1039,7 +1039,7 @@ pub const Preparation = struct {
                     .tool_results => self.state.stage = if (covered) .covered_tool_results else .tool_results,
                     .operation => if (!covered) {
                         if (entry.declares and codecs.declaresTools(self.settings.codec)) self.declare(.{ .tool_set_id = entry.tool_set_id, .position = entry.position }, .history);
-                        const producer = entry.producerBinding() orelse return error.CorruptStore;
+                        const producer = entry.producerBinding() orelse return error.SessionDamaged;
                         if (producer.eql(store.historicalRequestBinding(&self.settings)))
                             return self.loadItemHeader(.{ .operation = effortOf(entry.effort) }, 0);
                     },
@@ -1131,7 +1131,7 @@ pub const Preparation = struct {
                     self.state.stage = .input_parts;
                     return self.loadItemHeader(.image_tool_open, 0b1);
                 }
-                self.handles[1] = .{ .content = result.output orelse return error.CorruptStore };
+                self.handles[1] = .{ .content = result.output orelse return error.SessionDamaged };
                 return self.loadItemHeader(.tool_result, 0b11);
             },
             .covered_tool_results => {
@@ -1141,7 +1141,7 @@ pub const Preparation = struct {
                 self.state.stage = .compaction_trigger;
                 if (codecs.declaresTools(self.settings.codec)) self.declare(self.page.currentDeclaration(), .compaction_trigger);
                 return self.loadItemHeader(if (self.settings.effort_update)
-                    .{ .effort_update = effortOf(self.settings.reasoning_effort) orelse return error.CorruptStore }
+                    .{ .effort_update = effortOf(self.settings.reasoning_effort) orelse return error.SessionDamaged }
                 else
                     .{ .operation = effortOf(self.settings.reasoning_effort) }, 0);
             },
@@ -1227,7 +1227,7 @@ pub const Preparation = struct {
     }
 
     fn loadProviderTool(self: *Preparation) !Next {
-        if (!self.tool.name.eql(tools.web_search_record.name)) return error.CorruptStore;
+        if (!self.tool.name.eql(tools.web_search_record.name)) return error.SessionDamaged;
         return self.loadItemHeader(.web_search, 0);
     }
 
