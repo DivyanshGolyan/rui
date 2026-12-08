@@ -7401,7 +7401,7 @@ const ArchiveOverview = struct {
     requested: bool = true,
 
     fn init(self: *ArchiveOverview) !void {
-        try self.state.init(std.testing.allocator, .{ .cwd = "/work", .home = "/home" });
+        try self.state.init(std.testing.allocator, .{ .home = "/home" });
     }
 
     fn deinit(self: *ArchiveOverview) void {
@@ -11610,7 +11610,7 @@ test "confirmed model edits are remembered before any status frame with the effo
         }
         pub fn run(fixture: *@This(), _: *Host, dir: std.Io.Dir, store: []const u8) !void {
             inline for (cases) |case| for ([_]bool{ true, false }) |departing| {
-                try fixture.overview.init(std.testing.allocator, .{ .cwd = "/work", .home = "/home" });
+                try fixture.overview.init(std.testing.allocator, .{ .home = "/home" });
                 defer fixture.overview.deinit();
                 const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
                 defer held.destroy();

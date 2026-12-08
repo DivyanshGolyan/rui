@@ -466,7 +466,7 @@ test "list rows share chat heading marks except unmarked finished Sessions" {
         seen.insert(case.mark);
         const shared = marks.marks.get(case.mark);
         var state: overview.State = undefined;
-        try state.init(std.testing.allocator, .{ .cwd = "/work", .home = "/home" });
+        try state.init(std.testing.allocator, .{ .home = "/home" });
         defer state.deinit();
         try overview.testPolling(&state, 100_000, .{ .instance = @splat(7), .started_at = 1, .slots = 1, .slots_in_use = 0 });
         _ = try overview.step(&state, .{ .list = .{ .page = .{

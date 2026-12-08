@@ -589,7 +589,7 @@ test "the overview core reads session list pages as the client decodes them" {
     try std.testing.expectEqual(@as(?u64, null), delegated.from_person_at);
 
     var state: overview_view.State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
+    try state.init(std.testing.allocator, .{ .home = "/home/d" });
     defer state.deinit();
     try overview_view.testPolling(&state, 1_792_925_500_000, .{ .instance = page.since.instance, .started_at = 1_792_925_000, .slots = 2, .slots_in_use = 0 });
     _ = try overview_view.step(&state, .{ .list = .{ .page = read } });
@@ -722,7 +722,7 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             var list: GroupedList = .{};
             var counting: CountingAllocator = .{ .child = std.heap.smp_allocator };
             var state: overview_view.State = undefined;
-            try state.init(counting.allocator(), .{ .cwd = "/home/d/code/project-0", .home = "/home/d" });
+            try state.init(counting.allocator(), .{ .home = "/home/d" });
             defer state.deinit();
             try overview_view.testPolling(&state, now_s * 1000, .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 });
             benchmarkRows(rows, now_s, 0);

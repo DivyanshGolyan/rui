@@ -1430,7 +1430,6 @@ pub const Row = struct {
     born_held: bool = false,
     flash_until_ms: u64 = 0,
 
-    workspace: u32,
     provider: ?Provider = null,
     model: Bounded(model_capability.max_model_bytes) = .{},
     label: ?Bounded(max_label_bytes),
@@ -1496,7 +1495,6 @@ pub const State = struct {
     gpa: Allocator,
     home: []const u8,
 
-    cwd: u32,
     now_ms: u64 = 0,
 
     login_at: ?u64 = null,
@@ -1514,8 +1512,6 @@ pub const State = struct {
 
     summary: Summary = .{},
 
-    workspaces: Vec([]const u8) = .{},
-    workspace_order: Vec(Keyed) = .{},
 
     lines: Vec(Bounded(max_line_bytes)) = .{},
 
@@ -1590,7 +1586,6 @@ pub const State = struct {
     releasing: bool = false,
 
     pub const Options = struct {
-        cwd: []const u8,
         home: []const u8,
         login_at: ?u64 = null,
         default: ?Default = null,
@@ -1604,9 +1599,7 @@ pub const State = struct {
     }
 
     pub fn init(self: *State, gpa: Allocator, options: Options) error{OutOfMemory}!void {
-        self.* = .{ .gpa = gpa, .home = options.home, .cwd = 0, .login_at = options.login_at, .default = options.default };
-        errdefer self.deinit();
-        self.cwd = try self.intern(options.cwd);
+        self.* = .{ .gpa = gpa, .home = options.home, .login_at = options.login_at, .default = options.default };
     }
 
     pub fn nextBinding(self: *const State) Binding {
@@ -1673,8 +1666,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State) void {
         self.models.menu.deinit(self.gpa);
-        for (self.workspaces.items) |bytes| self.gpa.free(bytes);
-        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.workspaces, &self.workspace_order, &self.lines, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
+        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.lines, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
     }
 
     pub fn find(self: *const State, ref: Reference) ?*const Row {
@@ -1968,7 +1960,6 @@ pub const State = struct {
                 try self.rows.append(self.gpa, .{
                     .reference = read.reference,
                     .listed = false,
-                    .workspace = self.cwd,
                     .label = null,
                     .state = .{ .idle = .{ .since = 0 } },
                     .turn = null,
@@ -2141,26 +2132,6 @@ pub const State = struct {
         }
     }
 
-    fn intern(self: *State, bytes: []const u8) error{OutOfMemory}!u32 {
-        const key = workspaceKey(bytes);
-        const order = self.workspace_order.items;
-        var low: usize = 0;
-        var high = order.len;
-        while (low < high) {
-            const middle = low + (high - low) / 2;
-            if (order[middle].key < key) low = middle + 1 else high = middle;
-        }
-        while (low < order.len and order[low].key == key) : (low += 1) {
-            if (std.mem.eql(u8, self.workspaces.items[order[low].index], bytes)) return order[low].index;
-        }
-        try self.workspaces.ensure(self.gpa, self.workspaces.items.len + 1);
-        try self.workspace_order.ensure(self.gpa, self.workspace_order.items.len + 1);
-        const added: u32 = @intCast(self.workspaces.items.len);
-        self.workspaces.appendAssumeCapacity(try self.gpa.dupe(u8, bytes));
-        self.workspace_order.insertAssumeCapacity(low, .{ .key = key, .index = added });
-        return added;
-    }
-
     fn say(self: *State, colour: Colour, comptime format: []const u8, args: anytype) void {
         var notice: Notice = .{ .colour = colour };
         var writer = std.Io.Writer.fixed(&notice.bytes);
@@ -2264,12 +2235,6 @@ fn Vec(comptime T: type) type {
             self.* = .{};
         }
     };
-}
-
-fn workspaceKey(bytes: []const u8) u64 {
-    var hash: u64 = 0xcbf29ce484222325;
-    for (bytes) |byte| hash = (hash ^ byte) *% 0x100000001b3;
-    return hash;
 }
 
 fn referenceKey(ref: Reference) u64 {
@@ -2891,7 +2856,6 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
             row.list_needs_you = incoming.list_needs_you;
             row.clock_version = incoming.read_version;
         }
-        row.workspace = incoming.workspace;
         row.provider = incoming.provider;
         row.model = incoming.model;
         row.label = incoming.label;
@@ -3263,7 +3227,6 @@ fn pendingRow(state: *State, input: Listed) error{OutOfMemory}!Row {
         .descendant_count = listed.descendant_count,
         .descendant_needs_you_count = listed.descendant_needs_you_count,
         .list_needs_you = session_work.standing(listed.state, listed.actions.decide != null) == .needs_you,
-        .workspace = try state.intern(listed.workspace),
         .provider = listed.provider,
         .model = bounded(model_capability.max_model_bytes, listed.model),
         .label = if (listed.label) |text| labelOf(text) else null,
@@ -4826,7 +4789,7 @@ const test_now_s = 1_792_937_000;
 /// makes it: the first walk has started, and each later one is due a poll interval apart.
 fn testState() error{OutOfMemory}!State {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
+    try state.init(std.testing.allocator, .{ .home = "/home/d" });
     errdefer state.deinit();
     try testPolling(&state, test_now_s * 1000, .{ .instance = testToken(0).instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 });
     return state;
@@ -7074,7 +7037,7 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
     {
         // A link that cannot read yet leaves the chat to poll on its own.
         var idle: State = undefined;
-        try idle.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
+        try idle.init(std.testing.allocator, .{ .home = "/home/d" });
         defer idle.deinit();
         _ = try step(&idle, .{ .conversation = ref });
         _ = try step(&idle, .{ .tick = test_now_s * 1000 });
@@ -9020,7 +8983,7 @@ test "a model list Rui cannot read says so; any other failure is no answer" {
 
 test "an Upgrade's end lists again at once, whatever it leaves Host intents" {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     for ([_]session_upgrade.Outcome{ .unchanged, .incompatible, .unchanged, .compatible }, [_]session_upgrade.After{ .reobserving, .blocked, .blocked, .reobserving }) |outcome, after| {
         _ = try step(&state, .start_upgrade);
@@ -9799,12 +9762,10 @@ test "empty Session projection retains full and delta metadata until any sender'
         try std.testing.expectEqual(@as(usize, 0), state.order.items.len);
         try std.testing.expect(state.cursor.selected == .new_session);
         empty.label = "Renamed";
-        empty.workspace = "/another/workspace";
         empty.provider = pn(.openai);
         _ = try refresh(&state, .changed, testToken(2), &.{empty});
         const row = state.find(empty.reference).?;
         try std.testing.expectEqualStrings("Renamed", row.label.?.slice());
-        try std.testing.expectEqualStrings("/another/workspace", state.workspaces.items[row.workspace]);
         try std.testing.expectEqual(@as(usize, 0), state.order.items.len);
         _ = try refresh(&state, .not_modified, testToken(2), &.{});
         try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
@@ -10852,7 +10813,7 @@ test "sidebar update admission binds drawn availability run and frontend readine
     const failed: upgrade_status.Run = .{ .ended = .{ .how = .{ .failed = .download }, .outcome = .unchanged } };
     for (versions) |drawn| for (versions) |current| for ([_]?upgrade_status.Run{ null, failed, .checking }) |drawn_run| for ([_]?upgrade_status.Run{ null, failed, .checking }) |current_run| for ([_]bool{ false, true }) |admitted| {
         var state: State = undefined;
-        try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+        try state.init(std.testing.allocator, .{ .home = "/h" });
         defer state.deinit();
         _ = try step(&state, .{ .available_upgrade = current });
         state.upgrade.run = current_run;
@@ -12450,7 +12411,7 @@ test "overview redraw ignores roster animation while search results are visible"
 
 test "overview search renders result lines and search control" {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

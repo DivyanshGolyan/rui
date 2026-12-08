@@ -120,7 +120,7 @@ const Clicks = struct {
 
 test "overview header draws no counts view name or Host-stopped band" {
     var state: overview_view.State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     var header: Header = .{ .state = &state };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -250,7 +250,7 @@ pub const Settings = struct {
 
 fn sui45TabsGeometry() !void {
     var state: overview_view.State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     for ([_]bool{ false, true }) |sidebar| for ([_]bool{ false, true }) |unicode| for ([_]overview_view.ArchiveFilter{ .active, .archived }) |filter| for (0..29) |raw_width| for ([_]u16{ 0, 1, 2, 3, 4 }) |height| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -408,7 +408,7 @@ pub fn sui4WordBounds() !void {
 
 test "Session pin alternate gestures never activate New Session or Settings" {
     var state: overview_view.State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     var clicks: Clicks = .{};
     var new_session: SessionControls = .{ .state = &state, .userdata = &clicks, .on_click = Clicks.take };
@@ -438,7 +438,7 @@ test "Session pin alternate gestures never activate New Session or Settings" {
 
 fn sui45TabsTint() !void {
     var state: overview_view.State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
