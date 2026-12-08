@@ -1,0 +1,167 @@
+//! A chat read as the task runs it: the handles it reads through, the request frozen when it
+//! starts, and the slot its result lands in. Shells hold a Job only while its read runs.
+
+const std = @import("std");
+const reads = @import("session_reads.zig");
+const client = @import("client.zig");
+const status_page = @import("status_page.zig");
+const draft_image_store = @import("draft_image_store.zig");
+const Viewport = @import("ConversationViewport.zig");
+const protocol = @import("protocol.zig");
+const protocol_reply = @import("protocol_reply.zig");
+const feed_reads = @import("feed_reads.zig");
+const feed_window = @import("feed_window.zig");
+const Input = @import("SessionInput.zig");
+const Submission = @import("SessionSubmission.zig");
+const ChatInfo = @import("chat_info.zig");
+const background_list = @import("background_list.zig");
+const session_line = @import("session_line.zig");
+const queued_line = @import("queued_line.zig");
+const ReadPhase = @import("session_departure.zig").ReadPhase;
+const Key = feed_window.Key;
+const FeedPolicy = feed_reads.Policy(Key);
+const Files = reads.Files;
+const Command = reads.Command;
+const Configure = reads.Configure;
+const Requests = reads.Requests;
+const Status = reads.Status;
+const Line = reads.Line;
+const Moment = reads.Moment;
+const Inspection = reads.Inspection;
+const RenderedRow = reads.RenderedRow;
+const Copied = reads.Copied;
+const SavedRequests = reads.SavedRequests;
+const Target = reads.Target;
+
+/// The handles a read runs with: where it reads and writes, never what it decides to read.
+pub const Env = struct {
+    init: std.process.Init = undefined,
+    home: []const u8 = "",
+    store: []const u8 = "",
+    session: []const u8 = "",
+    files: Files = undefined,
+    command: Command = undefined,
+    configure: ?Configure = null,
+    requests: Requests = undefined,
+    status: Status = undefined,
+    interrupted: *client.Cancellation = undefined,
+    status_shown: ?*const status_page.Session = null,
+    status_taken: ?*status_page.Session = null,
+    status_actions: std.Io.File = undefined,
+    /// Where shown images' bytes are put when `Request.tiles` is on; null leaves the bytes unread.
+    images: ?draft_image_store.Store = null,
+};
+
+/// What a read is asked to do, as plain values frozen when it starts.
+pub const Request = struct {
+    colour: bool = false,
+    unicode_script: bool = true,
+    width_method: Viewport.Method = .wcwidth,
+    /// A chat-info edit to save; label and model text live in `command_text`, so a copied Request still reads its own text.
+    info: ?Info = null,
+    info_slash: bool = false,
+    configure_keys: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Original = undefined,
+    configure_count: usize = 0,
+    phase: ReadPhase = .activity,
+    cursor: protocol_reply.ActivityCursor = .{},
+    opening: bool = false,
+    /// Which feed read this job makes, when its phase reads the feed.
+    feed_read: feed_reads.Read = .opening,
+    feed_page: ?FeedPolicy.Page = null,
+    reveal: ?Key = null,
+    target: ?Target = null,
+    opened: feed_window.Opened = .{},
+    recall: ?Input.Step = null,
+    queued_line: u64 = 0,
+    local_message_key: ?[36]u8 = null,
+    accepted: ?Submission.Probe = null,
+    inspection_kind: Inspection = .requests,
+    command_text: [@import("pending_command.zig").command_capacity]u8 = undefined,
+    command_text_length: usize = 0,
+    inspection_submission: ?Submission.View = null,
+    open_status: bool = false,
+    watch_status: bool = false,
+    /// The composer's background list is open, so each read takes the running tools' rows, not only reads after a change.
+    read_tools: bool = false,
+    line_read: ?Moment = null,
+    hint_first: ?Line.First = null,
+    provider: ?@import("connection.zig").Name = null,
+    /// Whether the read carries sent messages' images and puts the shown ones' bytes in the draft store.
+    tiles: bool = false,
+
+    const Info = union(enum) {
+        value: ChatInfo.Edit,
+        text: struct { kind: enum { model, label }, length: usize },
+    };
+
+    pub fn setInfoEdit(self: *Request, edit: ChatInfo.Edit) !void {
+        self.info = switch (try edit.copiedInto(&self.command_text)) {
+            .model => |text| .{ .text = .{ .kind = .model, .length = text.len } },
+            .label => |text| .{ .text = .{ .kind = .label, .length = text.len } },
+            else => |value| .{ .value = value },
+        };
+    }
+
+    pub fn infoEdit(self: *const Request) ?ChatInfo.Edit {
+        return switch (self.info orelse return null) {
+            .value => |value| value,
+            .text => |text| switch (text.kind) {
+                .model => .{ .model = self.command_text[0..text.length] },
+                .label => .{ .label = self.command_text[0..text.length] },
+            },
+        };
+    }
+};
+
+pub const Job = struct {
+    env: Env = .{},
+    request: Request = .{},
+    result: Result = .{},
+
+    pub const Result = struct {
+        work: protocol.PageWork = .{},
+        line: ?Line = null,
+        hint: ?session_line.Hint.Found = null,
+        status: bool = false,
+        tools: ?background_list.Rows = null,
+        rows: [16]RenderedRow = undefined,
+        row_count: usize = 0,
+        low: ?Key = null,
+        high: ?Key = null,
+        at_start: bool = false,
+        at_end: bool = false,
+        new_rows: usize = 0,
+        queued: protocol.Queued = .{},
+        queue_cutoff: ?u64 = null,
+        queued_line: ?queued_line.Shown = null,
+        accepted: ?Submission.Verdict = null,
+        calls: protocol.CallActivity = .{},
+        cursor: protocol_reply.ActivityCursor = .{},
+        rendering: bool = false,
+        reveal_detail: bool = false,
+        command_stderr_restored: bool = false,
+        configure: @import("configure_outcome.zig").Completion = .{},
+        configure_resolved: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Resolved = undefined,
+        configure_resolved_count: usize = 0,
+        action: ?u64 = null,
+        output_length: u64 = 0,
+        copied: Copied = .no_answer,
+        requests: SavedRequests = .{},
+        recalled: ?Input.Found = null,
+        recall_passed: bool = false,
+
+        /// The rows this read staged, in page order.
+        pub fn shownRows(self: *const Result) []const RenderedRow {
+            return self.rows[0..self.row_count];
+        }
+
+        /// The configure receipts this read found settled.
+        pub fn resolvedConfigures(self: *const Result) []const @import("configure_outcome.zig").Resolved {
+            return self.configure_resolved[0..self.configure_resolved_count];
+        }
+    };
+
+    pub fn sessionProvider(self: *const Job) ?@import("connection.zig").Name {
+        return if (self.result.line) |line| line.provider else self.request.provider;
+    }
+};
