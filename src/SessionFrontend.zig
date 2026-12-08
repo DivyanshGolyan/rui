@@ -542,7 +542,7 @@ fn footerClick(self: *Self, ctx: *vxfw.EventContext, field: ?session_chrome.Foot
 }
 
 fn footerKeyFacts(self: *const Self) session_keys.FooterFacts {
-    return .{ .has_effort = self.hasEffort(), .opens = !self.panel.shown() and self.app_info.pending == null and !self.firstPending() };
+    return .{ .has_effort = self.hasEffort(), .opens = !self.panel.shown() and !self.app_info.saving() and !self.firstPending() };
 }
 
 fn hasEffort(self: *const Self) bool {
@@ -1143,7 +1143,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .info_choice = self.app_info.hasChoice(),
         .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
         .has_effort = self.hasEffort(),
-        .saving = self.app_info.pending != null,
+        .saving = self.app_info.saving(),
         .draft_empty = self.input.draftEmpty(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
@@ -5315,7 +5315,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
                 held.self.app_input.permission = &held.self.app_card;
             },
             .info => held.self.panel.open = true,
-            .standalone => held.self.app_info.standalone = .{ .row = .effort },
+            .standalone => held.self.app_info.rows.standalone = .{ .row = ChatInfo.Row.effort.index() },
             .settings => held.root.input.layer = .settings,
             .message => held.screen.view = .message,
             .paste => held.root.input.pasting = true,
@@ -7026,7 +7026,7 @@ test "chat info saves typed edits without touching the draft and reports refusal
     try captureInfo(held, "Renamed");
     var ctx = held.context();
     try held.self.app_info.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(held.self.app_info.pending == null);
+    try std.testing.expect(held.self.app_info.rows.saving == null);
     try held.clickStatus();
     held.self.inspection.update(.launched);
     try held.keys("\r\r");
@@ -11044,7 +11044,7 @@ test "chat info Archive delegates once and settles only its exact Session answer
         held.self.app_info.panel.selected = 8;
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
-        try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.pending);
+        try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
         const result: overview_view.ArchiveResult = .{ .request = .{ .reference = "k7m2qx".* }, .outcome = switch (ending) {
             0 => .{ .requested = .pending },
             1 => .{ .failed = "refused" },
@@ -11057,8 +11057,8 @@ test "chat info Archive delegates once and settles only its exact Session answer
         held.self.archiveAnswered(result);
         var ctx = held.context();
         try held.self.app_info.widget().handleEvent(&ctx, .tick);
-        try std.testing.expect(held.self.app_info.pending == null);
-        try std.testing.expectEqual(ending != 0, held.self.app_info.failures[8] != null);
+        try std.testing.expect(held.self.app_info.rows.saving == null);
+        try std.testing.expectEqual(ending != 0, held.self.app_info.rows.notes[8] != null);
         try std.testing.expectEqualStrings("draft", held.self.input.composition().bytes);
         try std.testing.expect(held.self.pending.command() == null);
     }
@@ -11099,8 +11099,8 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, @intFromBool(!refused)), overview.archives);
         try std.testing.expectEqual(before + @intFromBool(!refused), overview.state.request_count);
-        try std.testing.expectEqual(@as(?usize, if (refused) null else 8), held.self.app_info.pending);
-        try std.testing.expectEqual(refused, held.self.app_info.failures[8] != null);
+        try std.testing.expectEqual(@as(?usize, if (refused) null else 8), held.self.app_info.rows.saving);
+        try std.testing.expectEqual(refused, held.self.app_info.rows.notes[8] != null);
         try std.testing.expectEqual(@as(@TypeOf(held.self.panel.saveEffect()), if (refused) .idle else .archive), held.self.panel.saveEffect());
         try held.keys("\x1b");
         try held.clickStatus();
@@ -11114,7 +11114,7 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
             held.self.app_info.panel.selected = 8;
             try held.keys("\r");
             try std.testing.expectEqual(@as(usize, 1), overview.archives);
-            try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.pending);
+            try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
         }
         try held.keys("\x1b");
         const result: overview_view.ArchiveResult = .{ .request = .{ .reference = "k7m2qx".* }, .outcome = .{ .requested = .completed } };
@@ -11123,11 +11123,11 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         held.self.archiveAnswered(other);
         var ctx = held.context();
         try held.self.app_info.widget().handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.pending);
+        try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
         held.self.archiveAnswered(result);
         try held.self.app_info.widget().handleEvent(&ctx, .tick);
-        try std.testing.expect(held.self.app_info.pending == null);
-        try std.testing.expect(held.self.app_info.failures[8] == null);
+        try std.testing.expect(held.self.app_info.rows.saving == null);
+        try std.testing.expect(held.self.app_info.rows.notes[8] == null);
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
     };
 }
@@ -11147,8 +11147,8 @@ test "chat info archive owner errors propagate instead of becoming ordinary admi
     held.self.lender.step = Failed.step;
     held.self.app_info.panel.selected = 8;
     try std.testing.expectError(error.TestArchiveDispatchFailed, held.keys("\r"));
-    try std.testing.expect(held.self.app_info.pending == null);
-    try std.testing.expect(held.self.app_info.failures[8] == null);
+    try std.testing.expect(held.self.app_info.rows.saving == null);
+    try std.testing.expect(held.self.app_info.rows.notes[8] == null);
     try std.testing.expectEqual(.idle, held.self.panel.saveEffect());
     try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
 }
@@ -11261,7 +11261,7 @@ test "chat info Configure and Copy admission either owns work or refuses before 
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
         try std.testing.expect(self.reader.thread == null);
-        try std.testing.expect(self.app_info.pending == null);
+        try std.testing.expect(self.app_info.rows.saving == null);
     };
 }
 
@@ -12245,7 +12245,7 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         self.panel.save = .failed;
         try self.app_info.widget().handleEvent(&ctx, .tick);
         try std.testing.expect(self.app_info.standaloneOpen());
-        try std.testing.expect(self.app_info.failures[if (field == .model) @as(usize, 4) else 0] != null);
+        try std.testing.expect(self.app_info.rows.notes[if (field == .model) @as(usize, 4) else 0] != null);
         try held.keys("\x1b");
         try std.testing.expect(!self.app_info.standaloneOpen());
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
@@ -12286,18 +12286,18 @@ test "chat footer pending save retains the original choice owner when another wo
     try chromeClick(.{ .footer = .effort })(self, &ctx);
     try std.testing.expect(self.app_info.standaloneOpen());
     try held.keys("\x1b[B\r");
-    try std.testing.expectEqual(@as(?usize, 0), self.app_info.pending);
+    try std.testing.expectEqual(@as(?usize, 0), self.app_info.rows.saving);
     try std.testing.expectEqual(@as(?ChatInfo.Row, .effort), self.app_info.standaloneField());
     const edit = self.pending.edit().?;
     try chromeClick(.{ .footer = .model })(self, &ctx);
-    try std.testing.expectEqual(@as(?usize, 0), self.app_info.pending);
+    try std.testing.expectEqual(@as(?usize, 0), self.app_info.rows.saving);
     try std.testing.expectEqual(@as(?ChatInfo.Row, .effort), self.app_info.standaloneField());
     try std.testing.expectEqualDeep(edit, self.pending.edit().?);
     self.panel.save = .failed;
     try self.app_info.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(self.app_info.standaloneOpen());
-    try std.testing.expect(self.app_info.failures[0] != null);
-    try std.testing.expect(self.app_info.failures[4] == null);
+    try std.testing.expect(self.app_info.rows.notes[0] != null);
+    try std.testing.expect(self.app_info.rows.notes[4] == null);
 }
 
 test "a deferred footer choice opens when the footer settles it, and Escape cancels it without touching the draft" {
@@ -12590,11 +12590,11 @@ test "chat standalone footer close clicks match Escape preserve paste and preser
         } else return error.TestExpectedPickTarget;
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, stale_footer, .{ .row = 0, .col = @intCast(pick.origin.col), .button = .left, .mods = .{}, .type = kind });
         try std.testing.expect(!self.app_info.standaloneOpen());
-        const pending = self.app_info.pending;
+        const pending = self.app_info.rows.saving;
         try std.testing.expect(pending != null);
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, stale_footer, .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind });
         try std.testing.expect(self.app_info.standaloneField() == null);
-        try std.testing.expectEqual(pending, self.app_info.pending);
+        try std.testing.expectEqual(pending, self.app_info.rows.saving);
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
     };
@@ -12636,7 +12636,7 @@ test "chat standalone lifetime shared domain closes every phase through real scr
         } else return error.TestExpectedCloseTarget;
         if (case.phase == .pending or case.phase == .save_failed) try self.app_info.standaloneWidget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expectEqual(@as(?ChatInfo.Row, row), self.app_info.standaloneField());
-        try std.testing.expectEqual(case.phase == .pending, self.app_info.pending != null);
+        try std.testing.expectEqual(case.phase == .pending, self.app_info.rows.saving != null);
         try std.testing.expectEqual(case.phase != .pending, self.app_info.standaloneOpen());
         switch (case.ending) {
             .escape => try held.keys("\x1b"),
@@ -12653,10 +12653,10 @@ test "chat standalone lifetime shared domain closes every phase through real scr
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
         if (case.phase == .pending) {
-            try std.testing.expect(self.app_info.pending != null);
+            try std.testing.expect(self.app_info.rows.saving != null);
             self.panel.save = .failed;
             try self.app_info.widget().handleEvent(&ctx, .tick);
-            try std.testing.expect(self.app_info.pending == null);
+            try std.testing.expect(self.app_info.rows.saving == null);
             try std.testing.expect(!self.app_info.standaloneOpen() and self.app_info.standaloneField() == null);
         }
         try held.keys("!");
@@ -12677,11 +12677,11 @@ test "chat standalone accepted departure ends presentation before handing back a
         var ctx = held.context();
         try self.app_info.openStandaloneChoice(&ctx, row);
         if (pending) try self.app_info.standaloneWidget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        const admitted = self.app_info.pending;
+        const admitted = self.app_info.rows.saving;
         try held.keys("\x03");
         try std.testing.expectEqual(@as(?Outcome, .detached), held.left);
         try std.testing.expect(self.app_info.standaloneField() == null);
-        try std.testing.expectEqual(admitted, self.app_info.pending);
+        try std.testing.expectEqual(admitted, self.app_info.rows.saving);
         try std.testing.expect(self.footer.pending == null);
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         const saved = drafts.take(std.testing.allocator, "aaaaaa").?;
