@@ -21,7 +21,6 @@ browsing: Document = .{},
 staging: Document = .{},
 view: ViewKind = .feed,
 preview_complete: bool = true,
-action_seen: Position = .{},
 action_view: ?Source = null,
 consent: ?ConsentPolicy.Pending = null,
 drawn: struct { first: Position = .{}, rows: u16 = 0 } = .{},
@@ -46,7 +45,6 @@ pub fn textLayout(self: *const Self) Viewport.Layout {
 
 pub fn setWidth(self: *Self, method: vaxis.gwidth.Method) void {
     if (self.vx.caps.unicode == method) return;
-    self.invalidateLayout();
     self.vx.caps.unicode = method;
     self.vx.screen.width_method = method;
     inline for (.{ &self.browsing, &self.staging }) |document| {
@@ -59,16 +57,8 @@ pub fn actionVisible(self: *const Self) bool {
     return self.view == .action;
 }
 
-pub fn actionRead(self: *const Self) bool {
-    return self.action_seen.order(.end) == .eq;
-}
-
-fn invalidateLayout(self: *Self) void {
-    self.action_seen = .{};
-}
-
 fn shownAction(self: *const Self) ConsentPolicy.Shown {
-    return .{ .action_page = self.actionVisible(), .read = self.actionRead() };
+    return .{ .action_page = self.actionVisible() };
 }
 
 pub fn adopt(self: *Self, io: std.Io, file: std.Io.File, action: u64, draft_empty: bool) !void {
@@ -166,11 +156,7 @@ fn step(self: *Self, event: ViewEvent, source: ?Source) !void {
     switch (nextView(self.viewState(), event)) {
         .view => |view| self.view = view,
         .open => |view| try self.open(source.?, view),
-        .reopen_action => {
-            const seen = self.action_seen;
-            try self.open(self.action_view.?, .action);
-            self.action_seen = seen;
-        },
+        .reopen_action => try self.open(self.action_view.?, .action),
     }
 }
 
@@ -209,7 +195,6 @@ fn open(self: *Self, source: Source, view: FileView) !void {
     self.browsing.top = .{};
     self.preview_complete = whole;
     if (action) {
-        self.action_seen = .{};
         self.action_view = .{ .io = io, .file = file };
         if (self.consent) |*pending| pending.presentation = if (whole) .complete else .preview;
     }
@@ -228,7 +213,6 @@ pub fn refreshFile(self: *Self, io: std.Io, file: std.Io.File) !void {
 }
 
 fn prepareAction(self: *Self, io: std.Io, file: std.Io.File) !void {
-    self.invalidateLayout();
     self.action_view = .{ .io = io, .file = file };
     try self.step(.adopt_action, .{ .io = io, .file = file });
 }
@@ -242,7 +226,6 @@ pub fn withdrawAction(self: *Self) void {
     self.consent = null;
     self.view = nextView(self.viewState(), .withdraw_action).view;
     self.action_view = null;
-    self.invalidateLayout();
 }
 
 /// The one record of a frame's size; `first` is the drawn document's top and is only read off the feed.
@@ -395,7 +378,6 @@ test "every screen verb moves the view as the view table says, reopening a held 
         try screen.init(std.testing.io, &environ, false);
         defer screen.deinit();
         (try reach(screen, file, view, held)) orelse continue;
-        screen.action_seen = .{ .offset = 3 };
         const want = nextView(.{ .view = view, .held = held }, event);
         try fire(screen, file, event);
         const to: ViewKind = switch (want) {
@@ -415,9 +397,6 @@ test "every screen verb moves the view as the view table says, reopening a held 
         screen.continuePreview(.{ .offset = 4 });
         try std.testing.expectEqual(@as(usize, 4), screen.frame().preview.top.?.offset);
         try std.testing.expectEqual(pages.page, screen.frame().page);
-        // Reopening the held Action keeps how far it was read; opening an Action starts it unread.
-        if (want == .reopen_action) try std.testing.expectEqual(@as(usize, 3), screen.action_seen.offset);
-        if (want == .open and want.open == .action) try std.testing.expectEqual(@as(usize, 0), screen.action_seen.offset);
     };
     try std.testing.expect(covered.eql(.full));
 }
