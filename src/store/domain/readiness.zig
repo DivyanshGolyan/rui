@@ -76,7 +76,6 @@ fn readOpen(reader: anytype, visitor: anytype) void {
 }
 
 /// How many Sessions one set of plain reads names: a commit's touched Sessions are read this many at a time.
-
 /// The highest action cutoff of each named Session's stops.
 const action_cutoffs_sql = "stopped AS (SELECT session_ref,max(action_cutoff) AS cutoff FROM command WHERE session_ref" ++ in_batch ++ " GROUP BY session_ref)";
 const action_stops_selected = "stopped.cutoff,selecting.command_key IS NOT NULL AS selected," ++ rules.render(action_domain.directStop("action")) ++ " AS direct";
@@ -157,7 +156,6 @@ const Found = struct {
         session.provider = bucketOf(served, found.provider.slice());
         return readiness_rule.readiness(session, found.work);
     }
-
 };
 
 /// One batch's Sessions and where their rows land.
