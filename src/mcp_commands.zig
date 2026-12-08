@@ -1,7 +1,8 @@
-//! `rui mcp sign-in NAME` and `rui mcp sign-out NAME`: the
-//! person's own sign-in to one saved HTTP MCP server. The sign-in lives in a
-//! private file beside the Host, keyed by the server's URL, where a running
-//! Host reads it on its next request to that server.
+//! The `rui mcp` commands that read saved settings directly: `list`, and
+//! `sign-in NAME` and `sign-out NAME`, the person's own sign-in to one saved
+//! HTTP MCP server. A sign-in lives in a private file beside the Host, keyed by
+//! the server's URL, where a running Host reads it on its next request to that
+//! server.
 const std = @import("std");
 const http = @import("http");
 const os = @import("os");
@@ -10,6 +11,8 @@ const host_start = @import("host_start.zig");
 const start_report = @import("start_report.zig");
 const stderr = @import("stderr.zig");
 const auth_file = @import("mcp/auth_file.zig");
+const auth_record = @import("mcp/auth_record.zig");
+const protocol = @import("protocol.zig");
 const flow = @import("mcp/sign_in_flow.zig");
 const loopback = @import("oauth/loopback.zig");
 const grant = @import("oauth/grant.zig");
@@ -18,16 +21,68 @@ const secret_value = @import("secret_value.zig");
 pub const wait_minutes = 30;
 
 pub const Command = enum {
+    list,
     sign_in,
     sign_out,
 
     fn words(self: Command) []const u8 {
         return switch (self) {
+            .list => "rui mcp list",
             .sign_in => "rui mcp sign-in",
             .sign_out => "rui mcp sign-out",
         };
     }
 };
+
+/// How one saved HTTP server authenticates, as `rui mcp list` shows it.
+pub const Auth = enum { none, bearer_token, signed_in, renewing, signed_out, unreadable };
+
+/// A server with a token source never signs in; otherwise its sign-in record decides.
+pub fn authOf(server: *const hs.McpServer, record: anyerror!?*const auth_record.Record) Auth {
+    if (server.bearer_token.source != .default) return .bearer_token;
+    const kept = (record catch return .unreadable) orelse return .none;
+    return switch (kept.state) {
+        .ready => .signed_in,
+        .refresh_pending => .renewing,
+        .signed_out => .signed_out,
+    };
+}
+
+/// Writes every saved MCP server of `store`, how it is reached and how it signs in, as one JSON line.
+pub fn list(init: std.process.Init, store: []const u8, directory: []const u8, writer: *std.Io.Writer) !void {
+    const settings = try readSettings(init, .list, store);
+    defer init.gpa.destroy(settings);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(settings));
+    defer settings.deinit();
+    const scratch = try init.gpa.create(auth_file.Scratch);
+    defer init.gpa.destroy(scratch);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(scratch));
+    try writer.print("{{\"version\":\"{s}\",\"type\":\"mcp_list\",\"servers\":[", .{protocol.wire_version});
+    const servers = &settings.tools.mcp;
+    for (servers.names[0..servers.len], servers.values[0..servers.len], 0..) |*name, *server, index| {
+        if (index != 0) try writer.writeAll(",");
+        try writer.writeAll("{\"name\":");
+        try std.json.Stringify.value(name.slice(), .{}, writer);
+        if (server.stdio) |stdio| {
+            try writer.writeAll(",\"command\":");
+            try std.json.Stringify.value(stdio.command.slice(), .{}, writer);
+        } else {
+            try writer.writeAll(",\"url\":");
+            try std.json.Stringify.value(server.url.slice(), .{}, writer);
+            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const record: anyerror!?*const auth_record.Record = if (server.bearer_token.source != .default) null else auth_file.read(try auth_file.path(directory, server.url.slice(), &path_buffer), scratch);
+            const auth = authOf(server, record);
+            try writer.print(",\"auth\":\"{s}\"", .{@tagName(auth)});
+            if (auth == .signed_in or auth == .renewing) {
+                const kept = (record catch unreachable).?;
+                if (kept.expires_at != 0) try writer.print(",\"expires_at\":{d}", .{kept.expires_at});
+            }
+            if (server.oauth_client != null) try writer.writeAll(",\"oauth_client\":true");
+        }
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("]}\n");
+}
 
 /// Where one server's sign-in is kept, and how to reach its sign-in server.
 const Target = struct {
@@ -115,16 +170,11 @@ fn display(shown: flow.Shown) !void {
 
 /// Finds the saved HTTP server `name` and where its sign-in is kept.
 fn find(init: std.process.Init, command: Command, store: []const u8, name: []const u8, directory: []const u8, target: *Target) !void {
-    const settings = try init.gpa.create(hs.Settings);
+    const settings = try readSettings(init, command, store);
     defer init.gpa.destroy(settings);
-    settings.* = .{};
     defer std.crypto.secureZero(u8, std.mem.asBytes(settings));
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
-    host_start.readSaved(init, store, settings, &failure) catch |err| {
-        if (err != error.SettingsInvalid) return err;
-        return refuse(command, "the saved Host settings are invalid; run rui host settings --check to see why. Nothing was changed.", .{});
-    };
     const servers = &settings.tools.mcp;
     const server = for (servers.names[0..servers.len], servers.values[0..servers.len]) |*saved_name, *server| {
         if (std.mem.eql(u8, saved_name.slice(), name)) break server;
@@ -159,6 +209,21 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
     var private = try std.Io.Dir.cwd().createDirPathOpen(init.io, directory, .{ .permissions = .fromMode(0o700) });
     private.close(init.io);
     target.path_len = (try auth_file.path(directory, url, &target.path)).len;
+}
+
+/// The saved Host settings of `store`; the caller deinits, wipes and frees them.
+fn readSettings(init: std.process.Init, command: Command, store: []const u8) !*hs.Settings {
+    const settings = try init.gpa.create(hs.Settings);
+    errdefer init.gpa.destroy(settings);
+    settings.* = .{};
+    var failure: start_report.Failure = undefined;
+    host_start.readSaved(init, store, settings, &failure) catch |err| {
+        settings.deinit();
+        std.crypto.secureZero(u8, std.mem.asBytes(settings));
+        if (err != error.SettingsInvalid) return err;
+        return refuse(command, "the saved Host settings are invalid; run rui host settings --check to see why. Nothing was changed.", .{});
+    };
+    return settings;
 }
 
 fn refuse(command: Command, comptime format: []const u8, args: anytype) error{Reported} {
@@ -215,4 +280,19 @@ test "each sign-in failure names its cause in the words the person reads" {
         .{ .absent, "Rui: no sign-in to MCP server docs is kept here. Nothing was changed.\n" },
         .{ .revoked, "Rui: Signed out of MCP server docs; its sign-in server revoked the token.\n" },
     }) |case| try std.testing.expectEqualStrings(case[1], try signedOutText(&buffer, "docs", case[0]));
+}
+
+test "rui mcp list says how each HTTP server authenticates, from its token setting and its sign-in record" {
+    var http_server: hs.McpServer = .{};
+    var record: auth_record.Record = .{ .generation = 1 };
+    try std.testing.expectEqual(Auth.none, authOf(&http_server, null));
+    try std.testing.expectEqual(Auth.unreadable, authOf(&http_server, error.InvalidRecord));
+    for ([_]struct { auth_record.State, Auth }{ .{ .ready, .signed_in }, .{ .refresh_pending, .renewing }, .{ .signed_out, .signed_out } }) |case| {
+        record.state = case[0];
+        try std.testing.expectEqual(case[1], authOf(&http_server, &record));
+    }
+    // A token source wins over any sign-in record kept for the same URL.
+    http_server.bearer_token.source = .literal;
+    try std.testing.expectEqual(Auth.bearer_token, authOf(&http_server, &record));
+    try std.testing.expectEqual(Auth.bearer_token, authOf(&http_server, null));
 }
