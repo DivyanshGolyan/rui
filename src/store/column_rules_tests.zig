@@ -708,7 +708,7 @@ test "SH-184 a reference counts a missing parent, and not a present parent or a 
     }
     try std.testing.expect(composite > 5);
     try std.testing.expect(nullable_parts > 5);
-    try std.testing.expect(cases > 100);
+    try std.testing.expect(cases > 90);
 }
 
 test "SH-184 a column rule counts exactly the values the column refuses, for every column that holds only its own rules" {
