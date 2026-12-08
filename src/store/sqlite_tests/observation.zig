@@ -86,18 +86,19 @@ test "TPR-3 a saved tool label reads as one tidy line in a Message's recovered A
 
 test "SH-68 compound observations project identity and parts listing certifies content" {
     const sqlite = @import("../sqlite.zig");
-    const cases = [_]struct { mutation: [:0]const u8, listing_error: ?anyerror = null }{
+    const cases = [_]struct { mutation: [:0]const u8, listing_error: ?anyerror = null, fences: bool = false }{
         .{
             .mutation = "UPDATE content SET digest=zeroblob(32) WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')",
-            .listing_error = error.CorruptStore,
+            .listing_error = error.SessionDamaged,
         },
         .{
             .mutation = "UPDATE content SET byte_length=byte_length+1 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')",
             .listing_error = error.ContentReadFailed,
+            .fences = true,
         },
         .{
             .mutation = "UPDATE content_part SET part_content_id=(SELECT second.part_content_id FROM content_part second WHERE second.content_id=content_part.content_id AND second.ordinal=1) WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts') AND ordinal=0",
-            .listing_error = error.CorruptStore,
+            .listing_error = error.SessionDamaged,
         },
         .{ .mutation = "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')" },
         .{ .mutation = "UPDATE content SET form=255 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')" },
@@ -112,25 +113,31 @@ test "SH-68 compound observations project identity and parts listing certifies c
         const session = try configureTestSession(&storage, "observe-parts-config");
         try store_testing.submitTestMessageParts(&storage, &tmp, "observe-parts", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
         const before = (try store_testing.observeCommandForTesting(&storage, "observe-parts")).kind.message.?;
-        try std.testing.expect(before.content == .parts);
-        try std.testing.expectEqualDeep(@import("../../content_value.zig").Owner{ .message = before.queue.?.admission_id }, before.content.parts.owner);
+        try std.testing.expect(before.content.value == .parts);
+        try std.testing.expectEqualDeep(@import("../../content_value.zig").Owner{ .message = before.queue.?.admission_id }, before.content.value.parts.owner);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
         try sqlite.exec(storage.sqliteDatabase(), case.mutation);
         if (case.listing_error) |expected| {
             const observation = try store_testing.observeCommandForTesting(&storage, "observe-parts");
             try std.testing.expectEqual(.accepted, observation.status);
-            const content = observation.kind.message.?.content;
+            const content = observation.kind.message.?.content.value;
             try std.testing.expect(content == .parts);
-            try std.testing.expectEqualDeep(before.content.parts.owner, content.parts.owner);
+            try std.testing.expectEqualDeep(before.content.value.parts.owner, content.parts.owner);
             try std.testing.expect(!storage.isFenced());
 
             var reader = try public_parts.Reader.init(session, content.parts.owner);
             defer reader.deinit();
             try std.testing.expectError(expected, finishPartsCertification(&storage, &reader));
+            if (case.fences) {
+                try std.testing.expectError(error.StoreFenced, store_testing.observeCommandForTesting(&storage, "observe-parts"));
+            } else {
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expectEqual(.accepted, (try store_testing.observeCommandForTesting(&storage, "observe-parts")).status);
+            }
         } else {
-            try std.testing.expectError(error.CorruptStore, store_testing.observeCommandForTesting(&storage, "observe-parts"));
+            try std.testing.expectError(error.SessionDamaged, store_testing.observeCommandForTesting(&storage, "observe-parts"));
+            try std.testing.expect(!storage.isFenced());
         }
-        try std.testing.expectError(error.StoreFenced, store_testing.observeCommandForTesting(&storage, "observe-parts"));
     }
 }
 

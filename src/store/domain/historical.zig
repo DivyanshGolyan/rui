@@ -728,7 +728,7 @@ fn readToolsHeld(self: *Store, view: *RequestPage, walk: Page.ToolWalk, ordinal:
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, toolsFrom(&access, view, walk, ordinal));
+    return entry.finishSessionRead(Ordinary.none, toolsFrom(&access, view, walk, ordinal));
 }
 
 fn toolsFrom(a: *ReadAccess, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
@@ -759,7 +759,7 @@ fn readProviderToolHeld(self: *Store, view: *RequestPage, out: *HistoricalTool) 
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, providerToolOf(&access, view, out));
+    return entry.finishSessionRead(Ordinary.none, providerToolOf(&access, view, out));
 }
 
 fn providerToolOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalTool) !void {
@@ -786,7 +786,7 @@ fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *Historical
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.attempt_binding, settingsOf(&access, view, out));
+    return entry.finishSessionRead(Ordinary.attempt_binding, settingsOf(&access, view, out));
 }
 
 const historical_settings = rsql.Read(.{
@@ -1067,7 +1067,8 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             break :answer .record_seal;
         },
         .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
-        .corrupt => return store_core.fence(self, error.CorruptStore),
+        // One Session's damaged history fails its Turn, not the Store (#3221).
+        .corrupt => return error.SessionDamaged,
     };
 }
 
@@ -1080,7 +1081,7 @@ fn readHistoricalEntryHeld(self: *Store, view: *RequestPage, after_position: u64
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return .{ .ready = try entry.finish(Ordinary.historical_entry, entryAfter(&access, view, after_position)) };
+    return .{ .ready = try entry.finishSessionRead(Ordinary.historical_entry, entryAfter(&access, view, after_position)) };
 }
 
 fn validateHistoricalOutputsStep(self: *Store, view: *RequestPage) !bool {
@@ -1092,7 +1093,7 @@ fn validateHistoricalOutputsStepHeld(self: *Store, view: *RequestPage) !bool {
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, checkOutputsStep(&access, view));
+    return entry.finishSessionRead(Ordinary.none, checkOutputsStep(&access, view));
 }
 
 fn readPrefixSeal(self: *Store, binding: AttemptBinding) !?PrefixSeal {
@@ -1104,7 +1105,7 @@ fn readPrefixSealHeld(self: *Store, binding: AttemptBinding) !?PrefixSeal {
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, prefixSealOf(&access, binding));
+    return entry.finishSessionRead(Ordinary.none, prefixSealOf(&access, binding));
 }
 
 const session_prefix_seal = rsql.Read(.{
@@ -1202,17 +1203,16 @@ const output_boundary = rsql.Read(.{
         "current.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWrittenSql("base") ++ " AS base_host,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
         "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchors," ++
         "(SELECT min(anchor.session_position) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchor_position," ++
-        "(SELECT count(*) " ++ base_anchors_from ++ "JOIN content bag ON bag.content_id=coalesce(anchor.extras_content_id,anchor.message_content_id) " ++ base_anchors_where ++ ") AS anchor_bags," ++
+        "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ " AND " ++ content_domain.Field.stored("coalesce(anchor.extras_content_id,anchor.message_content_id)") ++ ") AS anchor_bags," ++
         first_message_sql ++ " AS first_message," ++
-        "EXISTS(SELECT 1 FROM conversation_entry message JOIN content input ON input.content_id=message.content_id " ++
+        "EXISTS(SELECT 1 FROM conversation_entry message " ++
         "WHERE message.session_ref=current.session_ref AND message.entry_kind=1 AND message.session_position<current.admission_position " ++
-        "AND input.form<>0 AND (message.session_position>" ++ selected_floor_sql ++ " OR message.session_position=(" ++ first_message_sql ++ "))) OR " ++
+        "AND " ++ content_domain.Field.isParts("message.content_id") ++ " AND (message.session_position>" ++ selected_floor_sql ++ " OR message.session_position=(" ++ first_message_sql ++ "))) OR " ++
         "EXISTS(SELECT 1 FROM model_operation source JOIN model_tool_call called ON called.operation_id=source.operation_id " ++
         "LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
-        "JOIN content input ON input.content_id=" ++ rules.render(tool_fulfillment.content("called", "action")) ++ " " ++
         "WHERE source.session_ref=current.session_ref AND source.admission_position>" ++ selected_floor_sql ++ " " ++
         "AND source.admission_position<current.admission_position AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
-        "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<current.admission_position AND input.form<>0) AS compound_inputs " ++
+        "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<current.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ ") AS compound_inputs " ++
         "FROM model_operation current LEFT JOIN model_operation base ON base.operation_id=" ++ selected_base_sql ++ " " ++
         "JOIN session_revision current_revision ON current_revision.session_ref=current.session_ref AND current_revision.revision=current.settings_revision " ++
         "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
@@ -1637,7 +1637,7 @@ const group_batch = 16;
 const result_batch = 16;
 
 fn pageBytesSql(comptime table: []const u8, comptime name: []const u8) []const u8 {
-    return "CASE WHEN " ++ table ++ ".byte_length BETWEEN 1 AND " ++ std.fmt.comptimePrint("{d}", .{page_inline_bytes}) ++ " THEN @payload(" ++ table ++ ") END AS " ++ name;
+    return "CASE WHEN " ++ table ++ ".byte_length BETWEEN 1 AND " ++ std.fmt.comptimePrint("{d}", .{page_inline_bytes}) ++ " THEN " ++ content_domain.Field.bytes(table) ++ " END AS " ++ name;
 }
 
 fn servedItemSql(comptime floor: []const u8, comptime base: []const u8) []const u8 {
@@ -2149,7 +2149,7 @@ const group_calls = rsql.Read(.{
         "FROM sources JOIN model_tool_call proposed ON proposed.operation_id=sources.operation_id " ++
         "LEFT JOIN model_output_item item ON item.operation_id=proposed.operation_id AND item.item_ordinal=proposed.item_ordinal " ++
         reads_domain.proposal_joins ++
-        "LEFT JOIN content result ON result.content_id=" ++ rules.render(tool_fulfillment.content("tool_call", "action")) ++ " " ++
+        content_domain.Field.join("result", rules.render(tool_fulfillment.content("tool_call", "action"))) ++
         "WHERE sources.operation_id>?2 OR proposed.call_ordinal>=?4 " ++
         // Ordered by the page's sources, so MySQL reads the calls from
         // them and never walks every Session's calls in key order.
@@ -2419,7 +2419,7 @@ fn readHistoricalPartsHeld(self: *Store, view: *RequestPage) !void {
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, partsFrom(&access, view));
+    return entry.finishSessionRead(Ordinary.none, partsFrom(&access, view));
 }
 
 fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
@@ -2506,7 +2506,7 @@ fn readHistoricalToolResultHeld(
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, nextGroupResult(&access, view));
+    return entry.finishSessionRead(Ordinary.none, nextGroupResult(&access, view));
 }
 
 const output_reference = rules.render(tool_fulfillment.content("tool_call", "action"));

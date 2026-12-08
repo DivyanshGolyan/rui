@@ -171,7 +171,8 @@ pub const PermissionDecisionReply = union(enum) {
 };
 
 pub const MessageObservation = struct {
-    content: content_value.Value,
+    /// The Message's input, or `.unavailable` when a database team deleted it (#2371).
+    content: content_value.Available,
     queue: ?AcceptedMessageQueue = null,
     admitted_at: u64 = 0,
     work: ?session_work.Work = null,
@@ -197,7 +198,8 @@ pub const AcceptedMessageQueue = struct {
         processing: AttemptBinding,
         completed: struct {
             binding: AttemptBinding,
-            answer: ContentReference,
+            /// Null when a database team deleted the answer (#2371).
+            answer: ?ContentReference,
         },
         cancelled: struct {
             binding: AttemptBinding,

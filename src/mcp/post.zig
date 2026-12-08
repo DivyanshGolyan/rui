@@ -63,7 +63,10 @@ fn writeHead(writer: *std.Io.Writer, bearer_token: []const u8, method: []const u
     return head;
 }
 
+/// An empty token sends no Authorization: the server needs none, or its 401 says
+/// how to sign in.
 fn writeBearer(head: *Head, writer: *std.Io.Writer, token: []const u8) Error!void {
+    if (token.len == 0) return;
     var value: [7 + headers.max_value_bytes]u8 = undefined;
     if (token.len > headers.max_value_bytes) return error.HeaderValueTooLong;
     @memcpy(value[0..7], "Bearer ");
@@ -98,6 +101,16 @@ test "a tools/list request carries the version in a header and in _meta" {
     const paged = try writeList(&writer, test_token, test_client, 2, "page\\u0032");
     try std.testing.expect(std.mem.endsWith(u8, paged.body, "}},\"cursor\":\"page\\u0032\"}}"));
     try document.check(paged.body);
+}
+
+test "a server configured without a token is asked without Authorization" {
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    const request = try writeList(&writer, "", test_client, 1, null);
+    var rendered: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings("accept: application/json, text/event-stream\r\ncontent-type: application/json\r\n" ++
+        "mcp-protocol-version: 2026-07-28\r\nmcp-method: tools/list\r\n", try headers.render(&request.head, &rendered));
+    for (request.head.slice()) |field| try std.testing.expect(!field.sensitive);
 }
 
 test "a tools/call request names the tool and its caller, and mirrors its fields" {

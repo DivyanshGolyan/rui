@@ -145,8 +145,8 @@ pub const Relist = struct {
             var polled: usize = 0;
             // HTTP listings move on the MCP client's own sockets, which this poll does not see.
             var http_client: ?*Transport = null;
-            for (self.pending[0..self.servers.len], held[0..self.servers.len], self.servers) |slot_pending, waiting, *server| if (slot_pending) |pending| if (!waiting and pending.overHttp()) {
-                http_client = server.httpTarget().?.transport;
+            for (self.pending[0..self.servers.len], held[0..self.servers.len]) |slot_pending, waiting| if (slot_pending) |pending| if (!waiting) {
+                if (pending.httpClient()) |client| http_client = client;
             };
             for (self.servers) |*server| {
                 const child_fds = server.pollfds();
@@ -270,7 +270,7 @@ pub const Relist = struct {
     fn startList(self: *Relist, index: usize, now_ms: u64) ?*offered.Pending {
         const server = &self.servers[index];
         const target: Listing.Target = switch (server.link()) {
-            .http => .{ .http = server.httpTarget() orelse return null },
+            .http => .{ .http = server.sendable() orelse return null },
             .connected => |connection| .{ .stdio = connection },
             .probing, .unavailable => return null,
         };
@@ -603,7 +603,7 @@ fn serviceUntilFinished(owner: *Relist, storage: *store_module.Store, generation
     var attempts: usize = 0;
     while (owner.status(0).finished < generation or owner.listing()) : (attempts += 1) {
         if (attempts == 1000) return error.ListDidNotFinish;
-        if (owner.pending[0]) |pending| if (pending.overHttp()) owner.servers[0].httpTarget().?.transport.wait(100);
+        if (owner.pending[0]) |pending| if (pending.httpClient()) |client| client.wait(100);
         _ = owner.service(storage, 0, &failure);
     }
     try std.testing.expectEqual(@as(?anyerror, null), failure);
@@ -770,7 +770,7 @@ test "EXR-70 a publish that fails leaves the retry to backoff" {
     var attempts: usize = 0;
     while (failure == null) : (attempts += 1) {
         if (attempts == 1000) return error.ListDidNotFinish;
-        if (owner.pending[0]) |pending| if (pending.overHttp()) owner.servers[0].httpTarget().?.transport.wait(100);
+        if (owner.pending[0]) |pending| if (pending.httpClient()) |client| client.wait(100);
         _ = owner.service(&storage, deadline, &failure);
     }
     owner.allocator = std.testing.allocator;

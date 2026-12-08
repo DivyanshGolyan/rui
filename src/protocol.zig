@@ -445,35 +445,23 @@ pub const ToolPresentationJson = struct {
     }
 };
 
-pub const ContentTextJson = struct {
-    reference: content_value.Reference,
-
-    pub const openapi_name = "ContentText";
-    pub const openapi_shape = content_reference_shape;
-    pub const max_json_bytes = shapeBytes(content_reference_shape);
-
-    pub fn writeJson(self: *const ContentTextJson, out: *std.Io.Writer) !void {
-        try writeShape(out, content_reference_shape, .{ self.reference.length, self.reference.digest });
-    }
-};
-
 pub const HostedActionJson = struct {
     value: activity_facts.Item.HostedAction,
 
     pub const openapi_name = "HostedAction";
     pub const head = .{ "{\"kind\":\"", Hole{ .tag = @import("hosted_action.zig").HostedAction }, "\",\"targets\":[" };
-    pub const tail = .{ "],\"targets_total\":\"", Hole.decimal, "\",\"pattern\":", Hole{ .optional_json = ContentTextJson }, "}" };
+    pub const tail = .{ "],\"targets_total\":\"", Hole.decimal, "\",\"pattern\":", Hole{ .optional_json = AvailableTextJson }, "}" };
     pub const max_served = activity_facts.Item.HostedAction.Targets.max_served;
-    pub const max_json_bytes = shapeBytes(head) + jsonListBytes(max_served, ContentTextJson.max_json_bytes) + shapeBytes(tail);
+    pub const max_json_bytes = shapeBytes(head) + jsonListBytes(max_served, AvailableTextJson.max_json_bytes) + shapeBytes(tail);
 
     pub fn writeJson(self: *const HostedActionJson, out: *std.Io.Writer) !void {
         const action = &self.value;
         try writeShape(out, head, .{action.kind});
-        for (action.targets.served(), 0..) |reference, index| {
+        for (action.targets.served(), 0..) |target, index| {
             if (index != 0) try out.writeByte(',');
-            try (ContentTextJson{ .reference = reference }).writeJson(out);
+            try (AvailableTextJson{ .value = target.reference() }).writeJson(out);
         }
-        try writeShape(out, tail, .{ action.targets_total, if (action.pattern) |reference| ContentTextJson{ .reference = reference } else null });
+        try writeShape(out, tail, .{ action.targets_total, if (action.pattern) |pattern| AvailableTextJson{ .value = pattern.reference() } else null });
     }
 };
 
@@ -2689,6 +2677,36 @@ pub const MessageInputJson = struct {
     }
 };
 
+/// A Message's input a database team may have deleted (#2371): a MessageInput, or `{"type":"unavailable"}`.
+/// Text a database team may have deleted (#2371), such as a Message's answer: text, or `{"type":"unavailable"}`.
+pub const AvailableTextJson = struct {
+    value: ?content_value.Reference,
+
+    pub const openapi_name = "AvailableText";
+    pub const openapi_shapes = .{ ContentValueJson.text_shape, AvailableContentJson.unavailable_shape };
+    pub const max_json_bytes = maxShapeBytes(openapi_shapes);
+
+    pub fn writeJson(self: *const AvailableTextJson, out: *std.Io.Writer) !void {
+        if (self.value) |reference| return writeShape(out, ContentValueJson.text_shape, .{ reference.length, reference.digest });
+        try writeShape(out, AvailableContentJson.unavailable_shape, .{});
+    }
+};
+
+pub const AvailableMessageInputJson = struct {
+    value: content_value.Available,
+
+    pub const openapi_name = "AvailableMessageInput";
+    pub const openapi_shapes = MessageInputJson.openapi_shapes ++ .{AvailableContentJson.unavailable_shape};
+    pub const max_json_bytes = maxShapeBytes(openapi_shapes);
+
+    pub fn writeJson(self: *const AvailableMessageInputJson, out: *std.Io.Writer) !void {
+        switch (self.value) {
+            .value => |value| try (MessageInputJson{ .value = value }).writeJson(out),
+            .unavailable => try writeShape(out, AvailableContentJson.unavailable_shape, .{}),
+        }
+    }
+};
+
 pub const public_parts_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"public_parts\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"owner\":", Hole{ .json = OwnerJson }, "}" };
 pub const public_part_content_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"public_part_content\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"owner\":", Hole{ .json = OwnerJson }, ",\"part\":\"", Hole.decimal, "\",\"start\":\"", Hole.decimal, "\"" };
@@ -2994,11 +3012,11 @@ pub const command_observation_reply = struct {
     const revision_head = .{ ",\"revision\":\"", Hole.decimal };
     pub const revision = revision_head ++ .{ "\",\"created\":", Hole.boolean };
     pub const revision_with_choice = revision_head ++ .{"\",\"created\":false"} ++ ChatChoiceJson.member;
-    pub const input = .{ ",\"input\":", Hole{ .json = MessageInputJson } };
+    pub const input = .{ ",\"input\":", Hole{ .json = AvailableMessageInputJson } };
     pub const state = .{ ",\"state\":\"", Hole{ .tag = MessageRequestState }, "\"" };
     pub const queue = .{ ",\"queue\":{\"admission\":\"", Hole.decimal, "\",\"admitted_at\":\"", Hole.decimal, "\"}" };
     pub const binding = .{ ",\"binding\":{\"turn\":\"", Hole.decimal, "\",\"operation\":\"", Hole.decimal, "\",\"attempt\":\"", Hole.decimal, "\"}" };
-    pub const completed = .{",\"result\":{\"status\":\"completed\",\"text\":"} ++ content_reference_shape ++ .{"}"};
+    pub const completed = .{ ",\"result\":{\"status\":\"completed\",\"text\":", Hole{ .json = AvailableTextJson }, "}" };
     pub const cancelled = .{ ",\"result\":{\"status\":\"cancelled\",\"code\":", Hole{ .string = max_code_bytes }, "}" };
     pub const failed = .{ ",\"result\":{\"status\":\"failed\",\"code\":", Hole{ .string = max_code_bytes }, "}" };
     pub const work_base = .{ ",\"work\":{\"state\":", Hole{ .json = WorkStateJson }, ",\"first_action\":", Hole.optional_id };

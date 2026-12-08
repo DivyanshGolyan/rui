@@ -278,8 +278,8 @@ test "historical preparation rejects missing extra and reordered sibling classif
             view.open(&storage, next);
             defer view.close();
             while (!(view.validateOutputsStep() catch |err| {
-                try std.testing.expectEqual(error.CorruptStore, err);
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectEqual(error.SessionDamaged, err);
+                try std.testing.expect(!storage.isFenced());
                 continue :cases;
             })) {}
             const bytes_fault = fault.corrupts_bytes;
@@ -288,7 +288,7 @@ test "historical preparation rejects missing extra and reordered sibling classif
                 var bytes: usize = 1;
                 var items: usize = 1;
                 const progress = view.nextEntryStep(if (served) |entry| entry.position else 0, &bytes, &items) catch |err| {
-                    try std.testing.expectEqual(error.CorruptStore, err);
+                    try std.testing.expectEqual(error.SessionDamaged, err);
                     try std.testing.expect(!bytes_fault);
                     break;
                 };
@@ -311,7 +311,8 @@ test "historical preparation rejects missing extra and reordered sibling classif
                     },
                 }
             }
-            try std.testing.expect(storage.isFenced());
+            // Only a content-bytes read fences (its own read owner); history-preparation damage does not.
+            try std.testing.expectEqual(bytes_fault, storage.isFenced());
         }
     }
 }
@@ -361,7 +362,7 @@ test "historical accepted output selection work excludes failed Operation popula
     try std.testing.expect(large <= small + 100);
 }
 
-test "replay fences part damage that keeps every digest" {
+test "replay answers part damage as a damaged Session and fences only content damage" {
     for ([_][:0]const u8{
         "DELETE FROM model_output_part WHERE part_ordinal=1",
         "UPDATE model_output_item SET part_count=part_count+1 WHERE item_kind=2",
@@ -388,14 +389,22 @@ test "replay fences part damage that keeps every digest" {
         var bytes: [512]u8 = undefined;
         while (try cursor.next(&view)) |entry| {
             if (entry.kind != .provider_output) continue;
-            try std.testing.expectError(error.CorruptStore, renderTestingEntry(&view, entry, &bytes));
+            const result = renderTestingEntry(&view, entry, &bytes);
+            if (std.mem.indexOf(u8, fault, "content SET payload") != null) {
+                // Content bytes are read through the content domain, which still fences the Store.
+                try std.testing.expectError(error.CorruptStore, result);
+                try std.testing.expect(storage.isFenced());
+            } else {
+                // History reads answer part damage with SessionDamaged and leave the Store open.
+                try std.testing.expectError(error.SessionDamaged, result);
+                try std.testing.expect(!storage.isFenced());
+            }
             break;
         } else return error.MissingCorruptionFailure;
-        try std.testing.expect(storage.isFenced());
     }
 }
 
-test "canonical historical read failure fences dispatch without a fabricated outcome" {
+test "canonical historical read damage settles the attempt without fencing the Store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -422,15 +431,12 @@ test "canonical historical read failure fences dispatch without a fabricated out
     var view: TestingPage = undefined;
     view.open(&storage, binding);
     defer view.close();
-    try std.testing.expectError(error.CorruptStore, testSettings(&view));
-    try std.testing.expect(storage.isFenced());
-    try std.testing.expectError(
-        error.StoreFenced,
-        storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "request_preparation_failed" }, .ordinary, .{}),
-    );
+    try std.testing.expectError(error.SessionDamaged, testSettings(&view));
+    try std.testing.expect(!storage.isFenced());
+    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "session_damaged" }, .ordinary, .{});
 }
 
-test "historical accepted output completeness and provenance fence both read paths" {
+test "historical accepted output damage reads as a damaged Session on both read paths" {
     for ([_]enum { no_base, base, suffix, tied_base, tied_suffix }{ .no_base, .base, .suffix, .tied_base, .tied_suffix }) |scenario| {
         for ([_][:0]const u8{
             "DELETE FROM model_output_item WHERE operation_id=?1",
@@ -490,13 +496,15 @@ test "historical accepted output completeness and provenance fence both read pat
                 var view: TestingPage = undefined;
                 view.open(&storage, next);
                 defer view.close();
+                // History reads answer damage with SessionDamaged, so the Store stays open for later reads.
                 if (context_read) {
-                    try std.testing.expectError(error.CorruptStore, view.coverage());
+                    try std.testing.expectError(error.SessionDamaged, view.coverage());
                 } else {
-                    try std.testing.expectError(error.CorruptStore, view.nextEntry(0));
+                    try std.testing.expectError(error.SessionDamaged, view.nextEntry(0));
                 }
-                try std.testing.expect(storage.isFenced());
-                try std.testing.expectError(error.StoreFenced, testSettings(&view));
+                try std.testing.expect(!storage.isFenced());
+                // The Store stays open, so the Session's settings still read.
+                _ = try testSettings(&view);
             }
         }
     }
@@ -557,7 +565,7 @@ test "historical context selection work excludes nonmatching Operation populatio
     }
 }
 
-test "a failed context read answers its reader's name and fences" {
+test "a failed context read answers its reader's name and fences only Turn reads" {
     const Read = enum { context, bytes, compound_bytes };
     for ([_]struct { report: bool, read: Read, compound: enum { none, text, image } = .none }{
         .{ .report = false, .read = .context },
@@ -604,11 +612,12 @@ test "a failed context read answers its reader's name and fences" {
         fault.arm(storage.sqliteDatabase());
         defer fault.disarm(storage.sqliteDatabase());
         if (report)
-            try std.testing.expectError(error.CorruptStore, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024))
+            try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024))
         else
             try std.testing.expectError(if (case.read == .bytes) error.StatementFailed else error.SessionReadFailed, storage.admitNextModelAttempt(.{}));
         try std.testing.expect(fault.failed > 0);
-        try std.testing.expect(storage.isFenced());
+        // A Session report's damage is that Session's; the Turn read still fences (#3221).
+        try std.testing.expectEqual(!report, storage.isFenced());
     }
 }
 
@@ -631,7 +640,7 @@ test "Attempt checks keep main cost and prefix seals include one frontier reconc
         work[1] = statementWorkSince(storage.sqliteDatabase());
         _ = try storage.modelOperationKind(attempt.binding);
         work[2] = statementWorkSince(storage.sqliteDatabase());
-        try storage.withDispatchHandoff(attempt.binding, {}, TestingAttempt.handoff);
+        try storage.withDispatchHandoff(attempt.binding, try storage.durableTicket(), {}, TestingAttempt.handoff);
         work[3] = statementWorkSince(storage.sqliteDatabase());
         _ = try storage.openContent(attempt.content);
         work[4] = statementWorkSince(storage.sqliteDatabase());

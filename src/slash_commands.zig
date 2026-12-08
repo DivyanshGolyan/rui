@@ -376,6 +376,14 @@ pub const List = struct {
         return self.entries[0..self.count];
     }
 
+    /// Which words the list offers, as one number: a list that offers the same words in the same
+    /// order has the same identity, so a menu over it keeps its place.
+    pub fn identity(self: *const List) u64 {
+        var identity_hash: u64 = 0;
+        for (self.shown()) |entry| identity_hash = std.hash.Wyhash.hash(identity_hash, entry.word);
+        return identity_hash;
+    }
+
     pub fn completion(self: *const List, highlight: usize) []const u8 {
         std.debug.assert(std.mem.startsWith(u8, self.entries[highlight].word, self.typed));
         return self.entries[highlight].word[self.typed.len..];
@@ -556,6 +564,19 @@ test "a /requests list keeps the newest saved Messages, after the original's /re
     try std.testing.expectEqual(Saved.capacity, without.count);
     try std.testing.expectEqualStrings("/result " ++ key, without.entries[0].word);
     try std.testing.expectEqualStrings("read this Message's saved answer", without.entries[0].description);
+}
+
+test "a list's identity follows the words it offers and their order, not their descriptions" {
+    var a: List = .{ .typed = "" };
+    a.add(.{ .word = "/result one", .shown = "/result one", .description = "x" });
+    a.add(.{ .word = "/result two", .shown = "/result two" });
+    var same = a;
+    same.entries[0].description = "other";
+    var swapped: List = .{ .typed = "" };
+    swapped.add(a.entries[1]);
+    swapped.add(a.entries[0]);
+    try std.testing.expectEqual(a.identity(), same.identity());
+    try std.testing.expect(a.identity() != swapped.identity());
 }
 
 test "a /requests list takes only keys the parser reads back as one word the list can draw" {

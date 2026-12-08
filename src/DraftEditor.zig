@@ -51,6 +51,11 @@ pub fn cursor(self: *const Editor) usize {
     return self.area.byteOffsetToCursor();
 }
 
+/// Whether the caret is on the draft's first line, where a plain up arrow has no line above to move to.
+pub fn onFirstLine(self: *const Editor) bool {
+    return std.mem.lastIndexOfScalar(u8, self.text()[0..self.cursor()], '\n') == null;
+}
+
 pub fn setCursor(self: *Editor, at: usize) void {
     std.debug.assert(self.area.setCursor(at).failure == null);
 }
@@ -262,7 +267,7 @@ fn edit(self: *Editor, key_name: Key) ?KeyOutcome {
     const bytes = self.text();
     const at = self.cursor();
     return switch (key_name) {
-        .up => if (std.mem.lastIndexOfScalar(u8, bytes[0..at], '\n') == null) null else self.act(.up),
+        .up => if (self.onFirstLine()) null else self.act(.up),
         .down => if (std.mem.indexOfScalarPos(u8, bytes, at, '\n') == null) null else self.act(.down),
         .home => if (bytes.len == 0) null else self.act(.line_start),
         .end => if (bytes.len == 0) null else self.act(.line_end),
@@ -271,7 +276,7 @@ fn edit(self: *Editor, key_name: Key) ?KeyOutcome {
         .right => self.act(.right),
         .alt_left => self.act(.word_left),
         .alt_right => self.act(.word_right),
-        .escape, .ctrl_c, .ctrl_g, .ctrl_n, .ctrl_o, .ctrl_p, .ctrl_r, .ctrl_s, .ctrl_x, .alt_a, .alt_question, .alt_up, .alt_down, .tab, .shift_tab, .shift_up, .shift_down, .page_up, .page_down, .ctrl_end => null,
+        .escape, .ctrl_c, .ctrl_n, .ctrl_o, .ctrl_p, .ctrl_r, .ctrl_s, .ctrl_x, .alt_up, .alt_down, .tab, .shift_tab, .shift_up, .shift_down, .page_up, .page_down, .ctrl_end => null,
     };
 }
 
@@ -547,8 +552,7 @@ test "modified kitty text cannot become an ordinary permission choice" {
             var stream: Typing = .{};
             var event: KeyOutcome = .none;
             event = stream.send(&editor, input);
-            const expected: KeyOutcome = if (modifier == 3) .{ .action = .alt_a } else .{ .refused = .unbound };
-            try std.testing.expectEqual(expected, event);
+            try std.testing.expectEqual(KeyOutcome{ .refused = .unbound }, event);
             try std.testing.expectEqual(@as(usize, 0), editor.text().len);
             try std.testing.expectEqual(KeyOutcome.submit, stream.send(&editor, "\r"));
         }
@@ -874,7 +878,7 @@ test "unknown CSI retains following text and malformed UTF-8 still rejects" {
         try std.testing.expectEqualStrings("a", editor.text());
     }
     editor = .init(&storage);
-    try std.testing.expectEqual(KeyOutcome{ .action = .alt_a }, stream.send(&editor, "\x1ba"));
+    try std.testing.expectEqual(KeyOutcome{ .refused = .unbound }, stream.send(&editor, "\x1ba"));
     try std.testing.expectEqual(@as(usize, 0), editor.text().len);
 }
 
@@ -901,6 +905,19 @@ test "deleting a separator does not leave the caret inside a joined grapheme" {
     try std.testing.expectEqual(editor.text().len, editor.cursor());
     try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, &.{0x7f}));
     try std.testing.expectEqual(@as(usize, 0), editor.text().len);
+}
+
+test "the caret is on the first line until a newline precedes it" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .init(&storage);
+    var stream: Typing = .{};
+    try std.testing.expect(editor.onFirstLine());
+    _ = stream.send(&editor, "\x1b[200~one\ntwo\x1b[201~");
+    try std.testing.expect(!editor.onFirstLine());
+    _ = stream.send(&editor, "\x1b[A");
+    try std.testing.expect(editor.onFirstLine());
+    _ = stream.send(&editor, "\x1b[B");
+    try std.testing.expect(!editor.onFirstLine());
 }
 
 test "arrows beyond the draft's lines are the screen's keys, not caret moves" {
@@ -972,7 +989,7 @@ test "Ctrl-B and Ctrl-F move the caret a character, as readline does" {
 test "a key no table binds neither edits nor rejects the line" {
     const nothing = comptime keymap.Keymap(void){ .meanings = .initFill(null) };
     var storage: [16]u8 = undefined;
-    for ([_][]const u8{ "\x1ba", "\x1b[97;3u", "\x1b[27;3;97~", "\x18", "\x1b[120;5u", "\x12", "\x1b[27;5;114~", "\x07", "\x1b[27u", "\x1b[5~", "\x1b[A", "\x1b[1;5F" }) |key_bytes| {
+    for ([_][]const u8{ "\x18", "\x1b[120;5u", "\x12", "\x1b[27;5;114~", "\x1b[27u", "\x1b[5~", "\x1b[A", "\x1b[1;5F" }) |key_bytes| {
         var editor: Editor = .init(&storage);
         var stream: Typing = .{};
         _ = stream.send(&editor, "ok");

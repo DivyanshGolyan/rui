@@ -227,7 +227,7 @@ test "a Session saved with a retired built-in is offered, listed and resaved wit
     try store_testing.settleItemsForTesting(&storage, &tmp, binding, &.{answer}, "hello");
 }
 
-test "persisted settings survive reopen and corrupt canonical provider fences current and historical reads" {
+test "persisted settings survive reopen and a corrupt canonical provider damages its Session, not the Store" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
@@ -262,7 +262,7 @@ test "persisted settings survive reopen and corrupt canonical provider fences cu
     try store_testing.sqlite_only.exec(&storage, "UPDATE session_revision SET provider='x_y' WHERE session_ref=?1", .{created_session_0.slice()});
     var view: TestingPage = undefined;
     view.open(&storage, binding);
-    try std.testing.expectError(error.CorruptStore, testSettings(&view));
+    try std.testing.expectError(error.SessionDamaged, testSettings(&view));
     view.close();
     try store_testing.sqlite_only.exec(&storage, "UPDATE session_revision SET provider='codex' WHERE session_ref=?1", .{created_session_0.slice()});
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT codec='openai-responses/2' AND codec_options IS NULL FROM session_revision WHERE session_ref=?1 AND revision=1", .{created_session_0.slice()}));
@@ -279,10 +279,11 @@ test "persisted settings survive reopen and corrupt canonical provider fences cu
     try testingStore(&storage, &tmp, std.testing.io);
 
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET provider='x_y' WHERE session_ref=?1", .{created_session_0.slice()});
-    try std.testing.expectError(error.CorruptStore, storage.inspectSessionForTesting(created_session_0.slice()));
+    try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(created_session_0.slice()));
+    try std.testing.expect(!storage.isFenced());
 }
 
-test "a Session pinned to a codec this Host cannot build fences its settings" {
+test "a Session pinned to a codec this Host cannot build reads as a damaged Session" {
     for ([_]?[:0]const u8{
         null,
         "UPDATE session_revision SET codec='unknown-codec/1' WHERE session_ref=?1",
@@ -301,7 +302,8 @@ test "a Session pinned to a codec this Host cannot build fences its settings" {
         var view: TestingPage = undefined;
         view.open(&storage, binding);
         defer view.close();
-        if (fault == null) _ = try testSettings(&view) else try std.testing.expectError(error.CorruptStore, testSettings(&view));
+        if (fault == null) _ = try testSettings(&view) else try std.testing.expectError(error.SessionDamaged, testSettings(&view));
+        if (fault != null) try std.testing.expect(!storage.isFenced());
     }
 }
 

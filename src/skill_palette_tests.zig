@@ -26,8 +26,8 @@ test "the Palette draws a /word's skill rows with their descriptions" {
         .{ .name = "rewrite", .description = "Rewrite a file" },
     };
     var reads: skill_completion.Reads = .{};
-    _ = reads.next("re", false).?;
-    _ = reads.end(1, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "rev");
+    const asked = reads.next("re", false).?;
+    _ = reads.end(asked, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "rev");
     const draft = "please /rev this";
     var menu: slash_menu.Menu = .{};
     const shown = menu.frame(.{ .draft = .{ .bytes = draft, .caret = "please /rev".len, .revision = 1, .skills = &reads } }).?.ranked;
@@ -59,7 +59,7 @@ test "the Palette bolds each row's match, in both its name and its description, 
         for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
             const caps: Caps = .{ .background = terminal, .depth = depth };
             var reads: skill_completion.Reads = .{};
-            _ = reads.end(reads.next("", false).?.read, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "");
+            _ = reads.end(reads.next("", false).?, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "");
             var menu: slash_menu.Menu = .{};
             const shown = menu.frame(.{ .draft = .{ .bytes = "/help", .caret = 5, .revision = 1, .skills = &reads } }).?.ranked;
             var palette: Palette = .{ .menu = &menu, .frame = .{ .ranked = shown } };
@@ -125,7 +125,7 @@ test "the Palette maps description matches through normalization and clipping wi
                         .{ .name = "gamma", .description = case.source },
                     };
                     var reads: skill_completion.Reads = .{};
-                    _ = reads.end(reads.next("verify", false).?.read, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "verify");
+                    _ = reads.end(reads.next("verify", false).?, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "verify");
                     const draft = "use /verify";
                     var menu: slash_menu.Menu = .{};
                     const shown = menu.frame(.{ .draft = .{ .bytes = draft, .caret = draft.len, .revision = 1, .skills = &reads } }).?.ranked;
@@ -172,7 +172,7 @@ test "SUI-192 Palette keeps readable descriptions beside full names" {
         .{ .name = "craft-alone", .description = "" },
     };
     var reads: skill_completion.Reads = .{};
-    _ = reads.end(reads.next("craft", false).?.read, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "craft");
+    _ = reads.end(reads.next("craft", false).?, .{ .answered = .{ .entries = &entries, .total = entries.len } }, "craft");
     const cases = [_]struct { width: u16, long: []const u8, help: []const u8, tips: []const u8 }{
         .{ .width = 19, .long = "/interface-craf", .help = "Craft h…", .tips = "Craft t…" },
         .{ .width = 20, .long = "/interface-craft", .help = "Craft he…", .tips = "Craft ti…" },
@@ -210,7 +210,7 @@ test "SUI-192 Palette keeps readable descriptions beside full names" {
         .{ .name = "help", .description = "Craft help" },
     };
     var narrow_reads: skill_completion.Reads = .{};
-    _ = narrow_reads.end(narrow_reads.next("craft", false).?.read, .{ .answered = .{ .entries = &staggered, .total = staggered.len } }, "craft");
+    _ = narrow_reads.end(narrow_reads.next("craft", false).?, .{ .answered = .{ .entries = &staggered, .total = staggered.len } }, "craft");
     var narrow_menu: slash_menu.Menu = .{};
     const narrow_draft = "use /craft";
     const narrow_shown = narrow_menu.frame(.{ .draft = .{ .bytes = narrow_draft, .caret = narrow_draft.len, .revision = 1, .skills = &narrow_reads } }).?.ranked;

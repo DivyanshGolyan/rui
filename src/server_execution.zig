@@ -65,6 +65,8 @@ const agents_md = @import("agents_md.zig");
 const bash_paths = @import("bash_paths.zig");
 const bash_group_scan = @import("bash_group_scan.zig");
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
+const auth_refresh = @import("mcp/auth_refresh.zig");
+const auth_machine = @import("mcp/auth_machine.zig");
 const AuthWorker = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
@@ -73,6 +75,46 @@ const AuthWorker = struct {
     credential: providers.Lease = undefined,
     work: providers.Work = undefined,
     stopping: bool = false,
+    /// MCP sign-in refreshes, in their own lane on this one thread (the Host adds
+    /// no threads): a provider's credential job requested while a refresh runs
+    /// waits for it, at most the refresh's 60 s timeout; a pending provider job
+    /// goes first.
+    mcp: McpLane = .idle,
+    /// Present when some MCP server signs in.
+    mcp_room: ?*auth_refresh.Room = null,
+
+    const McpLane = union(enum) {
+        idle,
+        requested: server_mcp_settings.Connections.Refresh,
+        running,
+        ended: McpEnded,
+
+        const Event = union(enum) { request: server_mcp_settings.Connections.Refresh, start, end: McpEnded, taken };
+
+        /// The lane's one decision table: the loop requests and takes, the worker
+        /// starts and ends.
+        fn next(self: McpLane, event: Event) McpLane {
+            return switch (event) {
+                .request => |refresh| request: {
+                    std.debug.assert(self == .idle);
+                    break :request .{ .requested = refresh };
+                },
+                .start => start: {
+                    std.debug.assert(self == .requested);
+                    break :start .running;
+                },
+                .end => |ended| end: {
+                    std.debug.assert(self == .running);
+                    break :end .{ .ended = ended };
+                },
+                .taken => taken: {
+                    std.debug.assert(self == .ended);
+                    break :taken .idle;
+                },
+            };
+        }
+    };
+    const McpEnded = struct { server: usize, ended: auth_machine.Ended };
 
     const Job = union(enum) { acquire: providers.Authentication, refresh: providers.Credential.Refresh };
     const State = union(enum) { idle, requested: Job, ready, in_use, refreshed: bool, failed: anyerror };
@@ -98,6 +140,28 @@ const AuthWorker = struct {
         std.debug.assert(self.state == .idle);
         self.state = .{ .requested = job };
         self.condition.broadcast(self.io);
+    }
+
+    /// Hands `refresh` to the worker; its MCP lane must be idle.
+    pub fn requestMcp(self: *AuthWorker, refresh: server_mcp_settings.Connections.Refresh) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.mcp = self.mcp.next(.{ .request = refresh });
+        self.condition.broadcast(self.io);
+    }
+
+    pub fn mcpIdle(self: *AuthWorker) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.mcp == .idle;
+    }
+
+    pub fn takeMcp(self: *AuthWorker) ?McpEnded {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const ended = if (self.mcp == .ended) self.mcp.ended else return null;
+        self.mcp = self.mcp.next(.taken);
+        return ended;
     }
 
     pub fn take(self: *AuthWorker) ?Result {
@@ -134,11 +198,23 @@ const AuthWorker = struct {
     pub fn run(self: *AuthWorker) void {
         while (true) {
             self.mutex.lockUncancelable(self.io);
-            while (!self.stopping and self.state != .requested)
+            while (!self.stopping and self.state != .requested and self.mcp != .requested)
                 self.condition.waitUncancelable(self.io, &self.mutex);
             if (self.stopping) {
                 self.mutex.unlock(self.io);
                 return;
+            }
+            if (self.state != .requested) {
+                const refresh = self.mcp.requested;
+                self.mcp = self.mcp.next(.start);
+                self.mutex.unlock(self.io);
+                const now_seconds: i64 = @intCast(@divTrunc(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
+                const ended = auth_refresh.refresh(self.io, refresh.path, refresh.generation, self.mcp_room.?, refresh.trust, refresh.proxy, .{}, now_seconds);
+                self.mutex.lockUncancelable(self.io);
+                self.mcp = self.mcp.next(.{ .end = .{ .server = refresh.server, .ended = ended } });
+                self.condition.broadcast(self.io);
+                self.mutex.unlock(self.io);
+                continue;
             }
             const job = self.state.requested;
             self.mutex.unlock(self.io);
@@ -165,6 +241,8 @@ const Run = struct {
     execution: *execution_owner.Execution,
     custody: *execution.CustodyPool,
     auth_worker: ?*AuthWorker = null,
+    /// The same worker when MCP servers sign in; provider work never sees it.
+    sign_in_worker: ?*AuthWorker = null,
     scratch_budget: ?provider.ScratchBudget = null,
     credentials: provider.Credentials = undefined,
     turn_states: turn_states_module.PerConnection = undefined,
@@ -404,6 +482,8 @@ const ProviderSlot = struct {
     /// The connection's own rules for reading a refused request; they live as long as the run's settings.
     refusals: []const connection.RefusalRule = &.{},
     transfer: provider.Transfer = undefined,
+    /// Nonzero while the request waits for this ticket's sync before it is handed to the transport.
+    awaiting_sync: store_module.Ticket = 0,
 };
 
 fn transferFailureCode(rejection: providers.Credential.Rejection, failure: execution.TransferFailure, buffer: *[96]u8) []const u8 {
@@ -440,7 +520,14 @@ const BashPreparedCleanupSlot = struct {
 
 const BashPreparingSlot = struct {
     attempt: action_attempt.Attempt,
+    /// Nonzero once the Bash is prepared and waits for this ticket's sync before it starts.
+    awaiting_sync: store_module.Ticket = 0,
 };
+
+/// What a preparing Bash holds: its preparation, or once prepared and waiting for its sync, the prepared Bash.
+fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.PreparedCleanup {
+    return if (slot.bash_preparing.awaiting_sync != 0) workspace.bash_prepared.takeCleanup() else workspace.bash_preparation.cancel();
+}
 
 const bash_labels: action_attempt.Labels = .{
     .admission = "Bash Attempt admission",
@@ -770,6 +857,7 @@ const Workspace = struct {
     model_admission: store_module.ModelAdmissionPreparation,
     bash_window: [bash.copy_window_bytes]u8,
     auth_worker: AuthWorker,
+    mcp_refresh_room: auth_refresh.Room,
     bash_input: store_module.ActionExecutionInput,
     bash_preparation: bash.Preparation,
     bash_prepared: bash.Prepared,
@@ -855,8 +943,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     const workspace = mapped_workspace.value;
     workspace.model_admission.init();
     defer workspace.model_admission.deinit();
-    const auth_worker: ?*AuthWorker = if (run.settings.providers.anySignIn()) worker: {
-        workspace.auth_worker = .{ .io = run.shared.io };
+    const mcp_sign_ins = run.settings.mcp_servers.scratch != null;
+    const provider_sign_ins = run.settings.providers.anySignIn();
+    const auth_worker: ?*AuthWorker = if (provider_sign_ins or mcp_sign_ins) worker: {
+        workspace.auth_worker = .{ .io = run.shared.io, .mcp_room = if (mcp_sign_ins) &workspace.mcp_refresh_room else null };
         break :worker &workspace.auth_worker;
     } else null;
     const auth_thread: ?std.Thread = if (auth_worker) |worker|
@@ -866,9 +956,11 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         }
     else
         null;
-    run.auth_worker = auth_worker;
+    run.auth_worker = if (provider_sign_ins) auth_worker else null;
+    run.sign_in_worker = if (mcp_sign_ins) auth_worker else null;
     defer if (auth_thread) |thread| {
         run.auth_worker = null;
+        run.sign_in_worker = null;
         auth_worker.?.stop(thread);
     };
     const served_names = run.settings.providers.table.names[0..run.settings.providers.table.len];
@@ -1040,7 +1132,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| {
-                run.shared.store.settleForLines() catch |err| {
+                run.shared.store.requestSyncForLines() catch |err| {
                     run.shared.lifecycle.fenceDispatch("live line settlement", err);
                     break;
                 };
@@ -1192,7 +1284,11 @@ const NativeTurn = struct {
     pub noinline fn reconcileControls(self: *NativeTurn) void {
         self.workspace.model_admission.deinit();
         cancelSupersededTransfers(self.run, self.workspace);
-        stopSupersededBash(self.run, &self.workspace.bash_preparation);
+        stopSupersededBash(self.run, self.workspace);
+    }
+
+    pub noinline fn advanceDurableLaunches(self: *NativeTurn) bool {
+        return callAdvanceDurableLaunches(self.run, self.reactor);
     }
 
     pub noinline fn advanceBashPreparation(self: *NativeTurn) bool {
@@ -1225,12 +1321,13 @@ const NativeTurn = struct {
                 break;
             }
         }
+        const sign_in_progress = serviceSignIns(self.run);
         const relist_progress = serviceRelist(self.run);
         const mcp_progress = self.mcp.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers);
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
-        return advanceBash(self.run, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress or timer_progress;
+        return advanceBash(self.run, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress or timer_progress or sign_in_progress;
     }
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
@@ -1682,6 +1779,7 @@ fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingS
 const callServiceOneCompletion = serviceOneCompletion;
 const callAdvanceBashPreparation = advanceBashPreparation;
 const callAdvanceModelPreparation = advanceModelPreparation;
+const callAdvanceDurableLaunches = advanceDurableLaunches;
 const callAdvanceRetainedCleanup = advanceRetainedCleanup;
 
 fn serviceOneCompletion(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace) bool {
@@ -1808,8 +1906,86 @@ fn awaitDispatchWake(run: *Run, timeout_ms: u32) void {
     run.shared.lifecycle.awaitDispatchWake(timeout_ms);
 }
 
+/// Hands MCP sign-in refreshes to the auth worker one at a time and brings
+/// their answers back to the sign-ins.
+fn serviceSignIns(run: *Run) bool {
+    const worker = run.sign_in_worker orelse return false;
+    var progress = false;
+    if (worker.takeMcp()) |done| {
+        run.settings.mcp_servers.refreshEnded(done.server, done.ended);
+        progress = true;
+    }
+    if (worker.mcpIdle()) if (run.settings.mcp_servers.nextRefresh()) |refresh| {
+        worker.requestMcp(refresh);
+        progress = true;
+    };
+    return progress;
+}
+
 fn transportWaitMs(slots: *const SlotTable) u32 {
     return if (runsBash(slots)) 25 else 100;
+}
+
+test "a refused MCP sign-in is refreshed on the auth worker and the next request carries the new token" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const auth_file = @import("mcp/auth_file.zig");
+    const auth_record = @import("mcp/auth_record.zig");
+    const Script = @import("mcp/test_server.zig");
+    const poll = @import("test_poll");
+    // http.exchange first tries HTTP/2 prior knowledge, which the HTTP/1.1 answer turns down.
+    const answer = Script.jsonReply("{\"access_token\":\"access.two\",\"token_type\":\"Bearer\",\"expires_in\":600}");
+    const again = [_][]const u8{answer};
+    var token_server: Script = .{ .reply = answer, .more = &again };
+    try token_server.start();
+    defer token_server.stop();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(io, "mcp", .{ .permissions = .fromMode(0o700) });
+    private.close(io);
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root);
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+
+    var transport: @import("mcp/Transport.zig") = undefined;
+    try transport.init(gpa, io, .{});
+    defer transport.deinit();
+    var servers = [_]server_mcp_settings.Server{try .testingHttp(&transport, "docs", "https://mcp.example.test/mcp", "", 1_000)};
+    const scratch = try gpa.create(auth_file.Scratch);
+    defer gpa.destroy(scratch);
+    var signed: server_mcp_settings.Server.SignedIn = .{ .state = undefined, .scratch = scratch, .io = io };
+    try signed.state.init(try std.fmt.bufPrint(&directory, "{s}/mcp", .{root[0..root_len]}), "https://mcp.example.test/mcp");
+    defer signed.state.deinit();
+    servers[0].transport.http.sign_in = &signed;
+
+    var endpoint: [64]u8 = undefined;
+    var record = try auth_record.testing("access.one", "refresh-one", 0, try std.fmt.bufPrint(&endpoint, "http://127.0.0.1:{d}/token", .{token_server.port}));
+    _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
+    const first = servers[0].httpTarget().?.ready;
+    // The server refuses a token from a sign-in, not a refresh: one refresh is due.
+    signed.refused(first.generation.?, .unauthorized);
+    try std.testing.expectEqual(server_mcp_settings.Server.HttpTarget.hold, servers[0].httpTarget().?);
+
+    const room = try gpa.create(@import("mcp/auth_refresh.zig").Room);
+    defer gpa.destroy(room);
+    var worker: AuthWorker = .{ .io = io, .mcp_room = room };
+    const thread = try std.Thread.spawn(.{}, AuthWorker.run, .{&worker});
+    defer worker.stop(thread);
+    var run: Run = undefined;
+    run.sign_in_worker = &worker;
+    run.settings.mcp_servers = .{ .servers = &servers, .scratch = scratch };
+    const Drive = struct {
+        run: *Run,
+        fn step(self: *@This()) !bool {
+            _ = serviceSignIns(self.run);
+            const target = self.run.settings.mcp_servers.servers[0].httpTarget().?;
+            return target == .ready and std.mem.eql(u8, target.ready.server.bearer_token, "access.two");
+        }
+    };
+    var drive: Drive = .{ .run = &run };
+    try poll.waitUntil(io, poll.after(io, .fromSeconds(10)), &drive, Drive.step);
+    try std.testing.expect(std.mem.indexOf(u8, token_server.seen[0..token_server.seen_len], "refresh_token=refresh-one") != null);
 }
 
 test "transport waits at the idle cadence unless Bash runs" {
@@ -2450,7 +2626,16 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
     const slot = run.slots.first(.bash_preparing) orelse return false;
     const preparation = &workspace.bash_preparation;
     if (!run.shared.lifecycle.launchAllowed()) {
-        discardBashResources(run, slot, preparation.cancel());
+        discardBashResources(run, slot, takeBashPreparing(slot, workspace));
+        return true;
+    }
+    const ticket = slot.bash_preparing.awaiting_sync;
+    if (ticket != 0) {
+        switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+            .wait => return false,
+            .launch => startDurableBash(run, slot, &workspace.bash_prepared, ticket),
+            .discard => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
+        }
         return true;
     }
     var progress = preparation.advance(&workspace.bash_prepared);
@@ -2502,7 +2687,6 @@ fn discardBashResources(
 }
 
 fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared) void {
-    const token = slot.bash_preparing.attempt.token;
     const action_binding = slot.bash_preparing.attempt.binding;
     if (comptime test_pause.enabled) reachAction(run, .action_before_handoff, action_binding);
     run.shared.probes.holdAt(.{ .action_launch = action_binding });
@@ -2515,9 +2699,62 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
+    const ticket = launchTicket(run, "Bash dispatch handoff") orelse {
+        discardBashResources(run, slot, prepared.takeCleanup());
+        return;
+    };
+    switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+        .wait => slot.bash_preparing.awaiting_sync = ticket,
+        .launch => startDurableBash(run, slot, prepared, ticket),
+        .discard => discardBashResources(run, slot, prepared.takeCleanup()),
+    }
+}
+
+/// Asks for the commits a launch depends on to become durable; null once dispatch is fenced.
+fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
+    return run.shared.store.durableTicket() catch |err| {
+        run.shared.lifecycle.fenceDispatch(phase, err);
+        return null;
+    };
+}
+
+const ParkedStep = enum { launch, wait, discard };
+
+/// What a launch waiting on `ticket` does now. A ticket that will never land fences dispatch.
+fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8) ParkedStep {
+    const allowed = run.shared.lifecycle.launchAllowed();
+    const state = run.shared.store.ticketState(ticket);
+    if (allowed and state == .lost) run.shared.lifecycle.fenceDispatch(phase, error.StoreFenced);
+    return parkedStep(allowed, state);
+}
+
+fn parkedStep(allowed: bool, state: store_module.TicketState) ParkedStep {
+    if (!allowed) return .discard;
+    return switch (state) {
+        .durable => .launch,
+        .pending => .wait,
+        .lost => .discard,
+    };
+}
+
+test "a parked launch starts only while launching is allowed and its ticket is durable" {
+    const cases = .{
+        .{ true, .durable, .launch },
+        .{ true, .pending, .wait },
+        .{ true, .lost, .discard },
+        .{ false, .durable, .discard },
+        .{ false, .pending, .discard },
+        .{ false, .lost, .discard },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(@as(ParkedStep, case[2]), parkedStep(case[0], case[1]));
+}
+
+fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
+    const token = slot.bash_preparing.attempt.token;
+    const action_binding = slot.bash_preparing.attempt.binding;
     const work = &run.bash_work[token.index];
     var refused: bash.ArgumentSizes = .{};
-    switch (slot.bash_preparing.attempt.launch(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), .{
+    switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, .{
         .shared = run.shared,
         .bash_facts = run.settings.bash_facts,
         .prepared = prepared,
@@ -2560,7 +2797,7 @@ fn startBash(context: anytype) !void {
     context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
 }
 
-fn stopSupersededBash(run: *Run, preparation: *bash.Preparation) void {
+fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
     inline for (.{ .bash_preparing, .bash }) |kind| {
         var walk = run.slots.each(kind);
         while (walk.next()) |slot| switch (slot.*) {
@@ -2571,7 +2808,7 @@ fn stopSupersededBash(run: *Run, preparation: *bash.Preparation) void {
                     .stopped => |control| control,
                 };
                 run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
-                var cleanup = preparation.cancel();
+                var cleanup = takeBashPreparing(slot, workspace);
                 settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
                 cleanup.cleanup(bashScratch(run)) catch |cleanup_err| {
                     retainBashPreparedCleanup(run, slot, cleanup, cleanup_err);
@@ -3097,8 +3334,48 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
+    const ticket = launchTicket(run, "dispatch handoff") orelse {
+        active.transfer.deinit();
+        finishCustodyNow(run, slot);
+        return;
+    };
+    switch (parkedLaunch(run, ticket, "dispatch handoff")) {
+        .wait => active.awaiting_sync = ticket,
+        .launch => handOffRequest(run, reactor, slot, ticket),
+        .discard => {
+            active.transfer.deinit();
+            finishCustodyNow(run, slot);
+        },
+    }
+}
+
+/// Launches each request whose commits are now durable; the rest keep waiting while the loop serves others.
+fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
+    var moved = false;
+    var walk = run.slots.each(.provider);
+    while (walk.next()) |slot| {
+        const ticket = slot.provider.awaiting_sync;
+        if (ticket == 0) continue;
+        const next = parkedLaunch(run, ticket, "dispatch handoff");
+        if (next == .wait) continue;
+        slot.provider.awaiting_sync = 0;
+        moved = true;
+        if (next == .launch) {
+            handOffRequest(run, reactor.?, slot, ticket);
+        } else {
+            slot.provider.transfer.deinit();
+            finishCustodyNow(run, slot);
+        }
+    }
+    return moved;
+}
+
+fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) void {
+    const active = &slot.provider;
+    const binding = active.owner.binding;
     run.shared.store.withDispatchHandoff(
         binding,
+        ticket,
         .{ .shared = run.shared, .reactor = reactor, .transfer = &active.transfer },
         struct {
             fn handoff(context: anytype) !void {
@@ -3526,7 +3803,7 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
                 active.deinit();
                 finishCustodyNow(run, slot);
             },
-            .bash_preparing => discardBashResources(run, slot, workspace.bash_preparation.cancel()),
+            .bash_preparing => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
             .bash => |*active| active.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
             .bash_prepared_cleanup, .named_scratch => {},
             .provider => |*active| {
@@ -5651,7 +5928,7 @@ test "Host fences dispose admitted preparation without touching canonical state"
     }
 }
 
-test "an encode failure settles unanswered and releases request scratch" {
+test "an encode failure or a damaged Session history settles unanswered and releases request scratch" {
     const CountedEndpoint = struct {
         peer: *http.testing.Peer,
         reactor: provider.Reactor,
@@ -5742,7 +6019,10 @@ test "an encode failure settles unanswered and releases request scratch" {
             try std.testing.expect(retained == null);
         }
     };
-    for ([_]bool{ false, true }) |ordered_limit| {
+    for ([_]enum { codec_declined, ordered_limit, damaged }{ .codec_declined, .ordered_limit, .damaged }) |case| {
+        const ordered_limit = case == .ordered_limit;
+        // Damaged history fails this Turn as session_damaged and leaves the Store open (#3221).
+        const damaged = case == .damaged;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -5818,6 +6098,11 @@ test "an encode failure settles unanswered and releases request scratch" {
             }
         } else try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
         var admitted = (try storage.admitNextModelAttempt(.{})).?;
+        if (damaged) try store_module.testing.exec(
+            &storage,
+            "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)",
+            .{configured.accepted.session.slice()},
+        );
 
         var paths: platform.Paths = .{};
         try paths.scratch.set(root);
@@ -5866,7 +6151,7 @@ test "an encode failure settles unanswered and releases request scratch" {
             .{ .used = &host.scratch_used, .limit = if (ordered_limit) 2 * 1024 * 1024 else 1024 * 1024 },
             protocol.servedBuiltIns(.endpoint),
             null,
-            if (ordered_limit) .{} else .{ .codec_declines = .request_end },
+            if (case == .codec_declined) .{ .codec_declines = .request_end } else .{},
             &retained,
         );
         defer if (preparation.state.active) preparation.cancel();
@@ -5882,7 +6167,7 @@ test "an encode failure settles unanswered and releases request scratch" {
             try std.testing.expect(advanceModelPreparation(&run, if (ordered_limit) &counted.reactor else null, &preparation, &listings, 64, 4));
             scratch_written = scratch_written or host.scratch_used.load(.acquire) != 0;
         }
-        try std.testing.expect(advances > 1 and scratch_written);
+        if (!damaged) try std.testing.expect(advances > 1 and scratch_written);
         try std.testing.expect(retained == null);
         try std.testing.expect(!preparation.state.active and !preparation.page.active);
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
@@ -5912,7 +6197,7 @@ test "an encode failure settles unanswered and releases request scratch" {
         }
         try storage.observeCommand("encode-failure-key", null, &observed);
         const failed = observed.full.observation.kind.message.?.queue.?.state.failed;
-        try std.testing.expectEqualStrings("provider_codec_failed", failed.code.slice());
+        try std.testing.expectEqualStrings(if (damaged) "session_damaged" else "provider_codec_failed", failed.code.slice());
         try std.testing.expectEqual(binding.attempt_ordinal, failed.binding.attempt_ordinal);
     }
 }

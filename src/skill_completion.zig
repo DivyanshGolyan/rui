@@ -63,7 +63,8 @@ pub fn order(left_rank: Rank, left_name: []const u8, right_rank: Rank, right_nam
 
 pub const max_prefix_bytes = 64;
 
-const Prefix = struct {
+/// A typed skill name prefix, copied so a read on another thread keeps it while the draft changes.
+pub const Prefix = struct {
     bytes: [max_prefix_bytes]u8 = undefined,
     len: u8 = 0,
 
@@ -73,20 +74,28 @@ const Prefix = struct {
         return prefix;
     }
 
-    fn slice(self: *const Prefix) []const u8 {
+    pub fn slice(self: *const Prefix) []const u8 {
         return self.bytes[0..self.len];
     }
 };
 
-pub const Ask = struct { read: u64, prefix: []const u8 };
+/// One skill read to start: its number and the prefix it asks about, owned by the value.
+pub const Ask = struct {
+    read: u64,
+    prefix: Prefix,
+
+    /// The typed name the read asks the Host about.
+    pub fn name(self: *const Ask) []const u8 {
+        return self.prefix.slice();
+    }
+};
 
 pub const Reads = struct {
     last: u64 = 0,
-    pending: ?Numbered = null,
+    pending: ?Ask = null,
     failed: ?Prefix = null,
     held: ?Held = null,
 
-    const Numbered = struct { read: u64, prefix: Prefix };
     pub const Held = struct {
         read: u64,
         prefix: Prefix,
@@ -139,8 +148,9 @@ pub const Reads = struct {
         host_lost,
     };
 
-    /// How read `read` ended, with the caret's word as it is now.
-    pub fn end(self: *Reads, read: u64, ended: Ended, typed: ?[]const u8) Settled {
+    /// How the read `asked` started ended, with the caret's word as it is now.
+    pub fn end(self: *Reads, asked: Ask, ended: Ended, typed: ?[]const u8) Settled {
+        const read = asked.read;
         switch (ended) {
             .answered => |page| return if (self.answer(read, page, typed)) |unheld| .{ .free = unheld } else .none,
             .failed => |failed| {
@@ -159,7 +169,7 @@ pub const Reads = struct {
         if (self.failedFor(typed) or self.covering(typed) != null) return null;
         self.last += 1;
         self.pending = .{ .read = self.last, .prefix = .of(typed) };
-        return .{ .read = self.last, .prefix = self.pending.?.prefix.slice() };
+        return self.pending;
     }
 
     fn answer(self: *Reads, read: u64, page: skill_suggestions.Page, typed: ?[]const u8) ?skill_suggestions.Page {
@@ -862,7 +872,7 @@ test "skill reads ask once per name, one at a time, and not while the held page 
     var reads: Reads = .{};
     const first = reads.ask("re").?;
     try std.testing.expectEqual(@as(u64, 1), first.read);
-    try std.testing.expectEqualStrings("re", first.prefix);
+    try std.testing.expectEqualStrings("re", first.prefix.slice());
     try std.testing.expectEqual(@as(?Ask, null), reads.ask("rev"));
     try std.testing.expectEqual(@as(?skill_suggestions.Page, null), reads.answer(1, testPage(&entries), "rev"));
     try std.testing.expectEqual(@as(?Ask, null), reads.ask("rev"));
@@ -953,7 +963,7 @@ test "a skill read that ends retries only when the Host's line dropped under it,
         var reads: Reads = .{};
         const first = reads.next("re", false).?;
         const lost = !cancelled and transport and host_linked;
-        const settled = reads.end(first.read, .{ .failed = .{ .cancelled = cancelled, .transport = transport, .host_linked = host_linked } }, "re");
+        const settled = reads.end(first, .{ .failed = .{ .cancelled = cancelled, .transport = transport, .host_linked = host_linked } }, "re");
         try std.testing.expectEqual(lost, settled == .host_lost);
         try std.testing.expectEqual(!lost, settled == .none);
         try std.testing.expectEqual(lost, reads.next("re", false) != null);
@@ -963,7 +973,7 @@ test "a skill read that ends retries only when the Host's line dropped under it,
     try std.testing.expectEqual(@as(?Ask, null), reads.next("re", true));
     try std.testing.expectEqual(@as(?Ask, null), reads.next(null, false));
     const asked = reads.next("re", false).?;
-    try std.testing.expect(reads.end(asked.read, .{ .answered = .{} }, "re") == .none);
+    try std.testing.expect(reads.end(asked, .{ .answered = .{} }, "re") == .none);
     const broader = reads.next("r", false).?;
-    try std.testing.expect(reads.end(broader.read, .{ .answered = .{} }, "r") == .free);
+    try std.testing.expect(reads.end(broader, .{ .answered = .{} }, "r") == .free);
 }

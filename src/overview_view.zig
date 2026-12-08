@@ -46,6 +46,8 @@ pub const max_label_bytes = @import("tool_presentation.zig").max_label_bytes;
 
 pub const max_page_rows = 8;
 
+/// The tab row's New button icon on a Unicode terminal; terminal tests read it from here to find the button.
+pub const new_icon = "✚";
 pub const max_first_line_reads = 8;
 
 pub const max_line_bytes = session_line.max_line_bytes;
@@ -123,7 +125,6 @@ pub const Action = enum {
     clear,
     exit,
     stop,
-    archive,
     open_session,
     collapse_tree,
     expand_tree,
@@ -133,7 +134,6 @@ pub const Action = enum {
 
 pub const keys: keymap.Keymap(Action) = .init(.{
     .escape = .clear,
-    .ctrl_g = .clear,
     .ctrl_c = .exit,
     .ctrl_d = .exit,
     .ctrl_n = null,
@@ -142,8 +142,6 @@ pub const keys: keymap.Keymap(Action) = .init(.{
     .ctrl_r = null,
     .ctrl_s = .search,
     .ctrl_x = .stop,
-    .alt_a = .archive,
-    .alt_question = .next_question,
     .alt_up = .previous_session,
     .alt_down = .next_session,
     .up = .previous,
@@ -486,6 +484,8 @@ pub const Click = union(enum) {
     archived,
     settings,
     update: upgrade_status.Target,
+    /// The needs-you edge of the session list: runs the next_question action.
+    next_question,
 };
 
 pub const Unconfirmed = struct { reference: Reference, recovery: submission.Recovery };
@@ -2355,6 +2355,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 .archived => try selectView(state, .archived, &effects),
                 .update => |target| if (input.upgrade_admitted and std.meta.eql(target, upgrade_status.Target{ .available = state.upgrade.available, .run = state.upgrade.run }) and !state.upgrading()) startUpgrade(state),
                 .settings => effects.add(.open_settings),
+                .next_question => try nextQuestion(state, &effects),
             }
         },
         .unconfirmed => |left| {
@@ -3609,7 +3610,6 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
                 if (state.archive == .archived) try changeArchiveView(state, .active, effects);
             },
             .stop => stopKey(state, null, effects),
-            .archive => archiveIntent(state, .selected_archive, effects),
             .next_question => try nextQuestion(state, effects),
             .select_previous => select(state, .previous),
             .select_next => select(state, .next),
@@ -3703,7 +3703,6 @@ fn offerModelChoice(binding: ?Default, effects: *Effects) bool {
 }
 
 const ArchiveIntent = union(enum) {
-    selected_archive,
     selected_restore,
     ask: struct { reference: Reference, work: Kind, archive: ArchiveState },
     restore: Reference,
@@ -3713,13 +3712,6 @@ fn archiveIntent(state: *State, intent: ArchiveIntent, effects: *Effects) void {
     if (!admitHostRequest(state)) return;
     state.notice = null;
     effects.intent_admission = switch (intent) {
-        .selected_archive => blk: {
-            const row = state.selectedRow() orelse {
-                state.say(.attention, no_selection, .{});
-                break :blk .refused;
-            };
-            break :blk askArchive(state, row.reference, (&row.state).asOf(state.now_ms), row.archive_state, effects);
-        },
         .selected_restore => blk: {
             const row = state.selectedRow() orelse {
                 state.say(.attention, no_selection, .{});
@@ -3838,7 +3830,9 @@ fn move(state: *State, action: Action) void {
 
 pub const Band = session_class.Band;
 
+/// The provider trouble the band shows; none while search takes the list's place, so the search box sits directly above its results.
 pub fn band(state: *const State) ?Band {
+    if (state.search) |search| if (search.presentation() != null) return null;
     const Reader = struct {
         fn at(context: *const anyopaque, index: usize) session_class.Facts {
             const owner: *const State = @ptrCast(@alignCast(context));
@@ -4604,24 +4598,45 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     if (drop != null) {
         taken = hint_at + try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
-    const new_at = width -| 2;
-    const search_at = new_at -| 3;
-    if (search_at >= taken + gap and search_at + 1 < new_at) {
-        try built.pad(search_at, .{});
-        const open = searchPresentation(state) != null;
-        _ = try built.put(search_at, if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", 1, .{ .colour = .ink });
-        regions[region_count] = .{ .start = @intCast(search_at), .end = @intCast(search_at + 1), .target = .search };
+    // Each button is a bold icon, then its word one cell later.
+    const open = searchPresentation(state) != null;
+    // Search keeps one width open or closed, so its icon does not move under the pointer.
+    const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
+    const new: Button = .{ .icon = if (caps.unicode) new_icon else "+", .word = "New", .room = "New".len };
+    // The sidebar beside a chat keeps the icons alone; the full list says the words when they fit.
+    const worded = state.conversing == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
+    const new_at = width -| 1 -| new.cells(worded);
+    const search_at = new_at -| @as(usize, if (worded) 3 else 2) -| search.cells(worded);
+    const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
+    if (search_at >= taken + gap and search_at + search.cells(worded) < new_at) {
+        regions[region_count] = try search.put(&built, search_at, worded, false, .search);
         region_count += 1;
     }
     if (new_at >= taken + gap) {
-        try built.pad(new_at, .{});
-        const plus = lit.control(.{ .cursor = state.cursor.selected == .new_session });
-        _ = try built.put(new_at, "+", 1, .{ .colour = .ink, .underline = plus.underline });
-        regions[region_count] = .{ .start = @intCast(new_at), .end = @intCast(new_at + 1), .target = .new_session };
+        regions[region_count] = try new.put(&built, new_at, worded, plus.underline, .new_session);
         region_count += 1;
     }
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, regions[0..region_count]) };
 }
+
+/// A tab-row button: a bold icon, and while the row is wide its word one cell later.
+const Button = struct {
+    icon: []const u8,
+    word: []const u8,
+    /// Cells kept for the word, at least its length.
+    room: usize,
+
+    fn cells(self: Button, worded: bool) usize {
+        return if (worded) 2 + self.room else 1;
+    }
+
+    fn put(self: Button, built: *Spans, at: usize, worded: bool, underline: bool, target: Target) error{OutOfMemory}!Region {
+        try built.pad(at, .{});
+        _ = try built.put(at, self.icon, 1, .{ .colour = .ink, .bold = true, .underline = underline });
+        if (worded) _ = try built.put(at + 2, self.word, self.word.len, .{ .colour = .ink, .underline = underline });
+        return .{ .start = @intCast(at), .end = @intCast(at + self.cells(worded)), .target = target };
+    }
+};
 
 pub const LaunchChoice = union(enum) { reopen: Reference, compose, wait };
 
@@ -6394,8 +6409,8 @@ fn expectLines(text: []const u8, first: usize, expected: []const []const u8) !vo
 }
 
 /// The tab row of an 80-column list: the tabs on the names' edge, the new-chat mark ending on the ages' edge.
-const tab_row_80 = "   Chats  Archived                                                         ⌕  +";
-const tab_row_80_ascii = "   Chats  Archived                                                         S  +";
+const tab_row_80 = "   Chats  Archived                                             ⌕ Search   ✚ New";
+const tab_row_80_ascii = "   Chats  Archived                                             S Search   + New";
 
 fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
     const text = try screenText(state, 80, 24, .{});
@@ -7495,9 +7510,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
         try std.testing.expectEqual(@as(usize, 0), effects.len);
         effects = try press(&state, .open_session);
         try std.testing.expectEqual(@as(usize, 0), effects.len);
-        effects = try press(&state, .archive);
-        try std.testing.expectEqual(@as(usize, 0), effects.len);
-        try expectNotice(&state, state_marks.attention_sign ++ no_selection);
         _ = try step(&state, .{ .input = .{ .wide = wide, .key = .{ .action = direction } } });
         if (direction == .previous) {
             try std.testing.expect(state.cursor.selected == .sessions);
@@ -7594,8 +7606,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try std.testing.expectEqualStrings("aaaaaa", &views.conversing.?);
     try expectEffects(&.{}, try submit(&views));
     try expectEffects(&.{}, try press(&views, .open_session));
-    try expectEffects(&.{}, try press(&views, .archive));
-    try expectNotice(&views, state_marks.attention_sign ++ no_selection);
 
     var above = try opened(&.{});
     defer above.deinit();
@@ -7651,7 +7661,7 @@ test "a pressed chat dropped on the other tab archives or restores it, and no ot
     };
 }
 
-test "a chat already being archived takes no drop, as Alt-A refuses it" {
+test "a chat already being archived takes no drop, as the archive action refuses it" {
     var archiving = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
     archiving.archive_state = .archiving;
     const b = session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" });
@@ -7737,7 +7747,7 @@ test "the tab row marks the keyboard cursor with an underline, never a shade, ov
         for (tabs) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
         const chats = try styleOf(tabs, "Chats");
         const archived = try styleOf(tabs, "Archived");
-        const plus = try styleOf(tabs, "+");
+        const plus = try styleOf(tabs, "✚");
         try std.testing.expectEqual(filter == .active, chats.bold);
         try std.testing.expectEqual(filter == .archived, archived.bold);
         try std.testing.expectEqual(cursor == .sessions, chats.underline);
@@ -7746,7 +7756,8 @@ test "the tab row marks the keyboard cursor with an underline, never a shade, ov
         try std.testing.expectEqual(if (filter == .active) Colour.strong else Colour.quiet, chats.colour);
         try std.testing.expectEqual(if (filter == .archived) Colour.strong else Colour.quiet, archived.colour);
         try std.testing.expectEqual(Colour.ink, plus.colour);
-        try std.testing.expect(!plus.bold);
+        try std.testing.expect(plus.bold);
+        try std.testing.expectEqual(cursor == .new_session, (try styleOf(tabs, "New")).underline);
     };
 }
 
@@ -8801,19 +8812,17 @@ test "archive failure and unconfirmed requests stay visible and surface recovera
     const row = session("aaaaaa", .{ .idle = ago(1) }, .{ .label = "kept" });
     var state = try opened(&.{row});
     defer state.deinit();
-    var effects: Effects = .{};
-    archiveIntent(&state, .selected_archive, &effects);
+    const archive: Event = .{ .conversed = .{ .reference = row.reference, .work = .idle, .input = .{ .archive = .active } } };
+    var effects = try step(&state, archive);
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .failed = "archive_pending" } } });
     try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "not archived: archive_pending") != null);
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
-    effects = .{};
-    archiveIntent(&state, .selected_archive, &effects);
+    effects = try step(&state, archive);
     _ = try step(&state, .{ .archive = .{ .request = .{ .reference = row.reference }, .outcome = .{ .unconfirmed = "saved-handle" } } });
     try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "recover saved-handle") != null);
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
-    effects = .{};
-    archiveIntent(&state, .selected_archive, &effects);
+    effects = try step(&state, archive);
     for (effects.slice()) |effect| try std.testing.expect(effect != .archive);
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
@@ -8855,7 +8864,7 @@ test "archive tab switches keep an unanswered not_modified roster walk" {
     try std.testing.expectEqual(testToken(2), state.walk.token.?);
 }
 
-test "Alt-A conversation archive uses exact unlisted Session at once and shares guards and ledger" {
+test "conversation archive uses exact unlisted Session at once and shares guards and ledger" {
     const ref = "k7m2qx".*;
     for ([_]Kind{ .idle, .working, .approval }) |work| {
         var state = try testState();
@@ -9417,8 +9426,7 @@ test "a busy Session archives at once, asking nothing, and never hides before se
     var row = session("aaaaaa", .{ .working = ago(1) }, .{ .label = "busy" });
     var state = try opened(&.{row});
     defer state.deinit();
-    var effects: Effects = .{};
-    archiveIntent(&state, .selected_archive, &effects);
+    const effects = try step(&state, .{ .conversed = .{ .reference = row.reference, .work = .working, .input = .{ .archive = .active } } });
     try expectEffects(&.{.{ .archive = .{ .reference = row.reference } }}, effects);
     const asked = try screenText(&state, 100, 24, .{});
     defer std.testing.allocator.free(asked);
@@ -9440,14 +9448,15 @@ test "a busy Session archives at once, asking nothing, and never hides before se
     try std.testing.expect(state.notice == null);
 }
 
-test "Alt-A archives the selected row at once, busy or not, without a composer" {
+test "a chat's archive input archives its row at once, busy or not, without a composer" {
     const a = session("aaaaaa", .{ .working = ago(1) }, .{});
     const b = session("bbbbbb", .{ .idle = ago(2) }, .{});
-    for ([_]Reference{ a.reference, b.reference }) |ref| {
+    for ([_]struct { ref: Reference, work: Kind }{ .{ .ref = a.reference, .work = .working }, .{ .ref = b.reference, .work = .idle } }) |case| {
+        const ref = case.ref;
         var state = try opened(&.{ a, b });
         defer state.deinit();
         state.cursor.selected = .{ .session = ref };
-        try expectEffects(&.{.{ .archive = .{ .reference = ref } }}, try step(&state, .{ .input = .{ .key = .{ .action = .archive } } }));
+        try expectEffects(&.{.{ .archive = .{ .reference = ref } }}, try step(&state, .{ .conversed = .{ .reference = ref, .work = case.work, .input = .{ .archive = .active } } }));
         try std.testing.expectEqual(ArchiveState.active, state.find(ref).?.archive_state);
         _ = try step(&state, .{ .archive = .{ .request = .{ .reference = ref }, .outcome = .{ .failed = "archive_pending" } } });
         try std.testing.expect(state.find(ref) != null);
@@ -9481,7 +9490,6 @@ test "archive admission reports only a new ledger request across every surface c
     for ([_]bool{ false, true }) |full| for (std.enums.values(Held)) |held| for (std.enums.values(Hold)) |hold| for ([_]ArchiveState{ .active, .archiving, .archived }) |archive| {
         const cases = [_]struct { event: Event, restore: bool = false }{
             .{ .event = .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .archive = archive } } } },
-            .{ .event = .{ .input = .{ .key = .{ .action = .archive } } } },
             .{ .event = .{ .conversed = .{ .reference = ref, .work = .working, .input = .unarchive } }, .restore = true },
         };
         for (cases) |case| {
@@ -9541,11 +9549,6 @@ test "archive admission reports only a new ledger request across every surface c
             try std.testing.expectEqual(IntentAdmission.refused, (try step(&state, .{ .layout = .{ .size = .{ .width = 46, .height = 18 } } })).intent_admission);
         }
     };
-    var empty = try opened(&.{});
-    defer empty.deinit();
-    const refused = try press(&empty, .archive);
-    try std.testing.expectEqual(IntentAdmission.refused, refused.intent_admission);
-    try std.testing.expectEqual(@as(usize, 0), empty.request_count);
 }
 
 test "Upgrade runs inline: Esc cancels it before the draft, checking or preparing, and its end sets the Host hold" {
@@ -9960,7 +9963,7 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
                         try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
                     },
                     .clear => try expectNotice(&state, null),
-                    .stop, .archive => try expectNotice(&state, if (phase.held) state_marks.attention_sign ++ upgrade_recovery else state_marks.attention_sign ++ no_selection),
+                    .stop => try expectNotice(&state, if (phase.held) state_marks.attention_sign ++ upgrade_recovery else state_marks.attention_sign ++ no_selection),
                     .previous, .next, .first, .last, .select_previous, .select_next => {
                         const expected: Selection = if (action == .last) .settings else if (action == .next or action == .select_next) .sessions else .new_session;
                         try std.testing.expectEqual(expected, state.cursor.selected);
@@ -10079,8 +10082,6 @@ test "Overview browse explicit Enter and Right share activation and focus depart
     none.cursor.selected = .none;
     try expectEffects(&.{}, try submit(&none));
     try expectEffects(&.{}, try press(&none, .open_session));
-    try expectEffects(&.{}, try press(&none, .archive));
-    try expectNotice(&none, state_marks.attention_sign ++ no_selection);
     try std.testing.expect(none.cursor.selected == .none);
 
     var state = try opened(&mixed);
@@ -10660,7 +10661,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, text));
         const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, width, caps)).segments);
         try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, tabs, "Chats").?);
-        try std.testing.expect(std.mem.endsWith(u8, tabs, "+ "));
+        try std.testing.expect(std.mem.endsWith(u8, tabs, if (!sidebar and width >= 37) (if (caps.unicode) "✚ New " else "+ New ") else if (caps.unicode) "✚ " else "+ "));
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, tabs));
         try std.testing.expect(std.mem.indexOf(u8, tabs, "New chat") == null);
     };
@@ -12318,6 +12319,25 @@ test "refresh completion retains the last menu for stale host, a newer check, an
         try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);
         if (scenario == .timeout) try std.testing.expect(state.modelRefreshOpportunity(21 * 1_000_000_000, false) == null);
     }
+}
+
+test "an open search hides the provider band, so its box sits directly above its results" {
+    var state = try opened(&.{failedRow("aaaaaa", 60, "provider_quota", test_now_s + 600)});
+    defer state.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
+    state.size = .{ .width = 80, .height = 24 };
+    var search: @import("overview_search.zig").Search = .{};
+    state.search = &search;
+    const shut = layout(&state);
+    _ = search.step(.{ .open = false });
+    try std.testing.expectEqual(@as(usize, 0), (try headerSegments(arena.allocator(), &state, 80, .{})).len);
+    // The list starts where the band was, not one row lower.
+    try std.testing.expectEqual(shut.top - 1, layout(&state).top);
+    _ = search.step(.close);
+    try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
+    try std.testing.expectEqual(shut.top, layout(&state).top);
 }
 
 test "overview redraw ignores roster animation while search results are visible" {

@@ -67,7 +67,9 @@ pub fn List(comptime Target: type) type {
         pub const Scroll = struct { top: u32, height: u32, pointer_row: i16 };
         pub const Edge = enum { above, below };
         pub const Counts = struct { above: u32, below: u32 };
-        pub const Edges = struct { userdata: *const anyopaque, lineFn: *const fn (*const anyopaque, Edge, Range, Counts, std.mem.Allocator) std.mem.Allocator.Error!?Line };
+        /// An edge's line and the press it makes. A marker with no target stays inert, as a heading or the count-only line does.
+        pub const Marker = struct { line: Line, target: ?Target = null };
+        pub const Edges = struct { userdata: *const anyopaque, lineFn: *const fn (*const anyopaque, Edge, Range, Counts, std.mem.Allocator) std.mem.Allocator.Error!?Marker };
         /// The tint each `lit.Look` lays over a row's cells; a plain row keeps its own styles. Only the background,
         /// reverse and an underline come from a tint, so a lit row keeps its text, weight and ink (lit SUI-246).
         pub const Looks = struct {
@@ -108,6 +110,8 @@ pub fn List(comptime Target: type) type {
         list: vxfw.ListView = .{ .children = .{ .slice = &.{} }, .draw_cursor = false },
         shown: Range = .{},
         shown_at: []const Span = &.{},
+        /// The above and below edge markers as drawn, indexed by `Edge`, when a marker carries a target.
+        edge_spans: [2]?Span = .{ null, null },
         last_size: ?vxfw.Size = null,
         hover: Hover = .{},
         content_row: u16 = 0,
@@ -139,7 +143,7 @@ pub fn List(comptime Target: type) type {
             const mouse = input.mouse;
             if ((mouse.button == .left or mouse.button == .right) and mouse.type == .press) {
                 const press = self.on_press orelse return;
-                const span = self.spanAt(mouse) orelse return;
+                const span = self.spanAt(mouse) orelse self.edgeAt(mouse) orelse return;
                 const alternate = mouse.button == .right or mouse.mods.alt;
                 const target = if (alternate) span.alternate_target orelse return else targetIn(span, mouse.col) orelse return;
                 ctx.consume_event = true;
@@ -171,6 +175,13 @@ pub fn List(comptime Target: type) type {
             return null;
         }
 
+        fn edgeAt(self: *const Self, mouse: vaxis.Mouse) ?Span {
+            const size = self.last_size orelse return null;
+            if (mouse.col < 0 or mouse.col >= size.width) return null;
+            for (self.edge_spans) |maybe| if (maybe) |span| if (mouse.row == span.row) return span;
+            return null;
+        }
+
         fn targetIn(span: Span, col: i16) ?Target {
             for (span.regions) |region| if (col >= region.start and col < region.end) return region.target;
             return span.target;
@@ -183,12 +194,14 @@ pub fn List(comptime Target: type) type {
             return .{ .top = self.list.scroll.top, .height = self.shown.end -| self.shown.first, .pointer_row = self.wheel_row };
         }
 
+        const Cells = struct { start: u16, end: u16 };
+
         const Lazy = struct {
             owner: *const Self,
             index: u32,
             row: ?Row = null,
             base_style: vaxis.Style = .{},
-            hovered: ?struct { start: u16, end: u16 } = null,
+            hovered: ?Cells = null,
 
             fn widget(self: *Lazy) vxfw.Widget {
                 return .{ .userdata = self, .drawFn = drawRow };
@@ -236,12 +249,7 @@ pub fn List(comptime Target: type) type {
                     }
                 }
                 const pointed = self.look(true);
-                if (self.hovered) |range| if (pointed != self.look(false)) for (0..surface.size.height) |y| {
-                    for (range.start..range.end) |x| {
-                        const cell = &surface.buffer[y * surface.size.width + x];
-                        cell.style = tinted(cell.style, self.owner.looks.of(pointed));
-                    }
-                };
+                if (self.hovered) |range| if (pointed != self.look(false)) self.owner.tintCells(surface, range, pointed);
                 return surface;
             }
         };
@@ -296,7 +304,7 @@ pub fn List(comptime Target: type) type {
             below: u16 = 0,
         };
 
-        fn edgeLine(self: *const Self, side: Edge, range: Range, arena: std.mem.Allocator) std.mem.Allocator.Error!?Line {
+        fn edgeLine(self: *const Self, side: Edge, range: Range, arena: std.mem.Allocator) std.mem.Allocator.Error!?Marker {
             const edges = self.edges orelse {
                 const count_from = self.rows.countFromFn orelse return null;
                 const count = switch (side) {
@@ -308,7 +316,7 @@ pub fn List(comptime Target: type) type {
                     .above => self.aboveFn,
                     .below => self.belowFn,
                 } orelse return null;
-                return try words(count, arena);
+                return .{ .line = try words(count, arena) };
             };
             const count_from = self.rows.countFromFn orelse return edges.lineFn(edges.userdata, side, range, .{ .above = range.first, .below = self.rows.count -| range.end }, arena);
             const counts: Counts = .{
@@ -354,6 +362,7 @@ pub fn List(comptime Target: type) type {
             const previously_shown = self.shown;
             self.shown = .{};
             self.shown_at = &.{};
+            self.edge_spans = .{ null, null };
             self.hover.targets = &.{};
             if (size.width == 0 or size.height == 0 or self.rows.count == 0) {
                 self.last_size = null;
@@ -460,17 +469,39 @@ pub fn List(comptime Target: type) type {
             self.content_row = above_rows;
             var surface: vxfw.Surface = .{ .widget = self.contentWidget(), .size = .{ .width = size.width, .height = window.height }, .buffer = &.{}, .children = content };
             self.shown_at = spans;
-            self.hover.targets = hover_targets.items;
             if (above_rows + below_rows > 0) {
                 const children = try ctx.arena.alloc(vxfw.SubSurface, 1 + above_rows + below_rows);
                 children[0] = .{ .origin = .{ .row = above_rows, .col = 0 }, .surface = surface };
-                if (above_rows > 0) children[1] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = try self.indicator(ctx, (try self.edgeLine(.above, self.shown, ctx.arena)) orelse &.{}) };
-                if (below_rows > 0) children[children.len - 1] = .{ .origin = .{ .row = above_rows + window.height, .col = 0 }, .surface = try self.indicator(ctx, (try self.edgeLine(.below, self.shown, ctx.arena)) orelse &.{}) };
+                if (above_rows > 0) children[1] = try self.edgeChild(ctx, .above, 0, &hover_targets);
+                if (below_rows > 0) children[children.len - 1] = try self.edgeChild(ctx, .below, above_rows + window.height, &hover_targets);
                 surface = .{ .widget = self.widget(), .size = size, .buffer = &.{}, .children = children };
             }
+            self.hover.targets = hover_targets.items;
             surface.size = size;
             surface.widget = self.widget();
             return surface;
+        }
+
+        fn edgeChild(self: *Self, ctx: vxfw.DrawContext, side: Edge, row: u16, hover_targets: *std.ArrayList(Hover.Rect)) std.mem.Allocator.Error!vxfw.SubSurface {
+            const marker = (try self.edgeLine(side, self.shown, ctx.arena)) orelse Marker{ .line = &.{} };
+            if (marker.target) |target| self.edge_spans[@backingInt(side)] = .{ .row = row, .height = 1, .target = target };
+            const surface = try self.indicator(ctx, marker.line);
+            if (marker.target != null and self.on_press != null) {
+                const rect: Hover.Rect = .{ .row = row, .width = surface.size.width };
+                try hover_targets.append(ctx.arena, rect);
+                if (self.hover.contains(rect)) self.tintCells(surface, .{ .start = 0, .end = surface.size.width }, lit.row(.{ .live = .{ .hovered = true } }));
+            }
+            return .{ .origin = .{ .row = row, .col = 0 }, .surface = surface };
+        }
+
+        /// Lays the tint of `pointed` over the cells `range` of every row of `surface`. Rows and edge markers share this path.
+        fn tintCells(self: *const Self, surface: vxfw.Surface, range: Cells, pointed: lit.Look) void {
+            for (0..surface.size.height) |y| {
+                for (range.start..range.end) |x| {
+                    const cell = &surface.buffer[y * surface.size.width + x];
+                    cell.style = tinted(cell.style, self.looks.of(pointed));
+                }
+            }
         }
 
         fn indicator(self: *const Self, ctx: vxfw.DrawContext, words: Line) std.mem.Allocator.Error!vxfw.Surface {
@@ -653,6 +684,57 @@ test "List presses use drawn targets on either line but never headings or the be
     try list.widget().handleEvent(&events, .{ .mouse = .{ .col = 1, .row = 1, .button = .right, .type = .press, .mods = .{} } });
     try list.widget().handleEvent(&events, .{ .mouse = .{ .col = 1, .row = 1, .button = .left, .type = .release, .mods = .{} } });
     try std.testing.expectEqual(@as(?u32, null), pressed.target);
+}
+
+test "List edge marker presses its own target, and a marker without one stays inert" {
+    var rows_data = Testing.mixed;
+    const rows: []const TestRow = &rows_data;
+    var pressed: Testing.Pressed = .{};
+    const Marked = struct {
+        fn edge(_: *const anyopaque, side: TestList.Edge, _: TestList.Range, counts: TestList.Counts, _: std.mem.Allocator) std.mem.Allocator.Error!?TestList.Marker {
+            if (side == .above and counts.above > 0) return TestList.Marker{ .line = &.{.{ .text = "above" }} };
+            if (side == .below and counts.below > 0) return TestList.Marker{ .line = &.{.{ .text = "below" }}, .target = 42 };
+            return null;
+        }
+    };
+    var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .edges = .{ .userdata = &pressed, .lineFn = Marked.edge }, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try list.widget().draw(Testing.context(arena.allocator(), 5));
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const below = list.edge_spans[@backingInt(TestList.Edge.below)] orelse return error.TestExpectedBelowEdgeSpan;
+    try std.testing.expectEqual(@as(?u32, 42), below.target);
+    try std.testing.expectEqual(@as(?TestList.Span, null), list.edge_spans[@backingInt(TestList.Edge.above)]);
+    try list.widget().handleEvent(&events, Testing.left(@intCast(below.row)));
+    try std.testing.expectEqual(@as(?u32, 42), pressed.target);
+    try std.testing.expect(events.consume_event);
+    try list.widget().handleEvent(&events, .mouse_enter);
+    try list.widget().handleEvent(&events, .{ .mouse = .{ .col = 1, .row = @intCast(below.row), .button = .none, .type = .motion, .mods = .{} } });
+    const hovered = try list.widget().draw(Testing.context(arena.allocator(), 5));
+    const want: Hover.Rect = .{ .row = below.row, .width = 20 };
+    var edge_targeted = false;
+    for (list.hover.targets) |rect| edge_targeted = edge_targeted or std.meta.eql(rect, want);
+    try std.testing.expect(edge_targeted);
+    try std.testing.expect(list.hover.pointing);
+    const below_surface = hovered.children[hovered.children.len - 1].surface;
+    for (below_surface.buffer) |cell| {
+        try std.testing.expectEqual(list.looks.hover.bg, cell.style.bg);
+        try std.testing.expectEqual(list.looks.hover.ul_style, cell.style.ul_style);
+    }
+    pressed.target = null;
+    events.consume_event = false;
+    const Inert = struct {
+        fn edge(_: *const anyopaque, side: TestList.Edge, _: TestList.Range, counts: TestList.Counts, _: std.mem.Allocator) std.mem.Allocator.Error!?TestList.Marker {
+            if (side == .below and counts.below > 0) return TestList.Marker{ .line = &.{.{ .text = "below" }} };
+            return null;
+        }
+    };
+    var inert: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .edges = .{ .userdata = &pressed, .lineFn = Inert.edge }, .on_press = .{ .userdata = &pressed, .pressed = Testing.Pressed.pressed } };
+    _ = try inert.widget().draw(Testing.context(arena.allocator(), 5));
+    try std.testing.expect(inert.edge_spans[@backingInt(TestList.Edge.below)] == null);
+    try inert.widget().handleEvent(&events, Testing.left(4));
+    try std.testing.expectEqual(@as(?u32, null), pressed.target);
+    try std.testing.expect(!events.consume_event);
 }
 
 test "List zero and tiny sizes retain selection and clear stale press spans" {

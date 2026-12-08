@@ -10,15 +10,12 @@ const chords = std.enums.EnumArray(Key, []const Chord).init(.{
     .escape = &.{ .{ .code = vaxis.Key.escape }, .{ .code = vaxis.Key.escape, .mods = .{ .alt = true } } },
     .ctrl_c = &.{.{ .code = 'c', .mods = .{ .ctrl = true } }},
     .ctrl_d = &.{.{ .code = 'd', .mods = .{ .ctrl = true } }},
-    .ctrl_g = &.{.{ .code = 'g', .mods = .{ .ctrl = true } }},
     .ctrl_n = &.{.{ .code = 'n', .mods = .{ .ctrl = true } }},
     .ctrl_o = &.{.{ .code = 'o', .mods = .{ .ctrl = true } }},
     .ctrl_p = &.{.{ .code = 'p', .mods = .{ .ctrl = true } }},
     .ctrl_r = &.{.{ .code = 'r', .mods = .{ .ctrl = true } }},
     .ctrl_s = &.{.{ .code = 's', .mods = .{ .ctrl = true } }},
     .ctrl_x = &.{.{ .code = 'x', .mods = .{ .ctrl = true } }},
-    .alt_a = &.{.{ .code = 'a', .mods = .{ .alt = true } }},
-    .alt_question = &.{ .{ .code = '?', .mods = .{ .alt = true } }, .{ .code = '/', .mods = .{ .alt = true, .shift = true } } },
     .alt_up = &.{.{ .code = vaxis.Key.up, .mods = .{ .alt = true } }},
     .alt_down = &.{.{ .code = vaxis.Key.down, .mods = .{ .alt = true } }},
     // Terminals in the alternate screen also deliver mouse wheel and
@@ -50,6 +47,10 @@ pub fn named(value: vaxis.Key) ?Key {
 
 pub fn isEnter(value: vaxis.Key) bool {
     return value.matchExact(vaxis.Key.enter, .{});
+}
+
+pub fn isDelete(value: vaxis.Key) bool {
+    return value.matchExact(vaxis.Key.delete, .{});
 }
 
 pub fn classify(value: vaxis.Key) Press {
@@ -123,15 +124,15 @@ test "a choice takes its arrows and Enter, the screen's keys and typing, and ref
         .{ .bytes = "\r", .expected = .enter },
         .{ .bytes = "\x1b[A", .expected = .{ .action = .up } },
         .{ .bytes = "\x1b[6~", .expected = .{ .action = .page_down } },
-        .{ .bytes = "\x07", .expected = .{ .action = .ctrl_g } },
+        .{ .bytes = "\x07", .expected = .refused },
         .{ .bytes = "\x12", .expected = .{ .action = .ctrl_r } },
         .{ .bytes = "a", .expected = .text },
         .{ .bytes = "/", .expected = .text },
         .{ .bytes = "\xc3\xa9", .expected = .text },
         .{ .bytes = "\x1b[200~", .expected = .text },
-        .{ .bytes = "\x1ba", .expected = .{ .action = .alt_a } },
-        .{ .bytes = "\x1b[97;3u", .expected = .{ .action = .alt_a } },
-        .{ .bytes = "\x1b[27;3;97~", .expected = .{ .action = .alt_a } },
+        .{ .bytes = "\x1ba", .expected = .refused },
+        .{ .bytes = "\x1b[97;3u", .expected = .refused },
+        .{ .bytes = "\x1b[27;3;97~", .expected = .refused },
         .{ .bytes = "\x1bu", .expected = .refused },
         .{ .bytes = "\x1c", .expected = .refused },
         .{ .bytes = "\x1b[113;5u", .expected = .refused },
@@ -179,17 +180,15 @@ test "Option session navigation decodes exact Alt arrows without losing modifier
     }
 }
 
-test "SUI-109 Option question decodes legacy and extended terminal reports" {
+test "Option question is no longer a key and reaches no action" {
     const Events = @import("testing/app_events.zig").Events;
     for ([_][]const u8{ "\x1b?", "\x1b[63;3u", "\x1b[27;3;63~", "\x1b[47;4u" }) |bytes| {
         var events: Events = .init(bytes);
         const event = events.next().?;
         try std.testing.expect(event == .key_press);
-        try std.testing.expectEqual(Key.alt_question, named(event.key_press).?);
+        try std.testing.expect(named(event.key_press) == null);
+        try std.testing.expect(classify(event.key_press) == .chord);
         try std.testing.expect(events.next() == null);
-    }
-    for ([_]vaxis.Key.Modifiers{ .{ .alt = true, .ctrl = true }, .{ .alt = true, .super = true }, .{ .alt = true, .meta = true }, .{ .alt = true, .hyper = true } }) |mods| {
-        try std.testing.expect(named(.{ .codepoint = '?', .mods = mods }) == null);
     }
 }
 
@@ -207,6 +206,14 @@ test "Option session navigation rejects additional chord modifiers" {
             try std.testing.expect(classify(key) == .chord);
         }
     }
+}
+
+test "Delete is read exactly and keeps its forward edit in the draft" {
+    const delete: vaxis.Key = .{ .codepoint = vaxis.Key.delete };
+    try std.testing.expect(isDelete(delete));
+    try std.testing.expectEqual(Press{ .edit = .delete_next }, classify(delete));
+    try std.testing.expect(!isDelete(.{ .codepoint = vaxis.Key.delete, .mods = .{ .shift = true } }));
+    try std.testing.expect(!isDelete(.{ .codepoint = vaxis.Key.backspace }));
 }
 
 test "Tab names are central while the draft retains its Tab edit" {
