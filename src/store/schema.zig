@@ -1194,8 +1194,16 @@ fn copyMigrationBackup(database: *c.sqlite3, stage_path: [:0]const u8) !void {
     if (c.sqlite3_close(target) != c.SQLITE_OK) return error.MigrationBackupFailed;
 }
 
+/// Admits a Store by the structure of its objects, not their CREATE text (#2368): columns by name with type, nullability,
+/// default and key position; keys and foreign keys; indexes by table, uniqueness and key columns; and the set of CHECK
+/// clauses. The expected objects are created in a private in-memory database, so one set of queries reads both sides.
 fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !void {
     const expected = comptime objectsIn(.sqlite, form);
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    if (c.sqlite3_open_v2(":memory:", &raw, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_MEMORY, null) != c.SQLITE_OK) return error.StatementFailed;
+    const reference = raw orelse return error.StatementFailed;
+    try sqlite.exec(reference, comptime createScript(expected));
     const statement = try sqlite.prepare(database, "SELECT type,name,tbl_name,sql FROM sqlite_schema");
     defer _ = c.sqlite3_finalize(statement);
     var matched: usize = 0;
@@ -1224,8 +1232,15 @@ fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !voi
         }
         for (expected) |object| {
             if (!std.mem.eql(u8, object.name, name)) continue;
-            if (!std.mem.eql(u8, @tagName(object.kind), kind) or !std.mem.eql(u8, object.sql, try columnText(statement, 3))) {
-                if (report and @import("builtin").is_test) std.debug.print("SQLite canonical object mismatch {s}\nexpected: {s}\nfound: {s}\n", .{ name, object.sql, try columnText(statement, 3) });
+            const found = try columnText(statement, 3);
+            const same = std.mem.eql(u8, @tagName(object.kind), kind) and switch (object.kind) {
+                // A virtual table's options live only in its text.
+                .table => if (std.mem.startsWith(u8, object.sql, "CREATE VIRTUAL TABLE")) std.mem.eql(u8, object.sql, found) else try sameShape(database, reference, table_shape, name, report) and sameChecks(object.sql, found),
+                .index => try sameShape(database, reference, index_shape, name, report),
+                .foreign_key => false,
+            };
+            if (!same) {
+                if (report and @import("builtin").is_test) std.debug.print("SQLite object differs in structure {s}\nexpected: {s}\nfound: {s}\n", .{ name, object.sql, found });
                 return error.WrongStoreSchema;
             }
             matched += 1;
@@ -1235,6 +1250,87 @@ fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !voi
     }
     if (matched != expected.len or shadow_matched != corpus.shadow.len) return error.WrongStoreSchema;
 }
+
+fn createScript(comptime expected: []const Object) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(objects_quota);
+        var script: []const u8 = "";
+        for (expected) |object| script = script ++ object.sql ++ ";";
+        return std.fmt.comptimePrint("{s}", .{script});
+    }
+}
+
+/// One table's structure as text: STRICT and WITHOUT ROWID, columns by name, foreign keys, and the indexes its keys create.
+const table_shape =
+    "SELECT (SELECT strict||wr FROM pragma_table_list(?1) WHERE schema='main')||'|'||" ++
+    "(SELECT group_concat(name||' '||type||' '||\"notnull\"||' '||ifnull(dflt_value,'-')||' '||pk||' '||hidden,',' ORDER BY name) FROM pragma_table_xinfo(?1))||'|'||" ++
+    "ifnull((SELECT group_concat(k,';' ORDER BY k) FROM (SELECT \"table\"||'('||group_concat(\"from\"||'>'||ifnull(\"to\",'-'),',' ORDER BY seq)||')' AS k FROM pragma_foreign_key_list(?1) GROUP BY id)),'')||'|'||" ++
+    "ifnull((SELECT group_concat(k,';' ORDER BY k) FROM (SELECT l.\"unique\"||l.origin||':'||(SELECT group_concat(x.name||x.\"desc\"||x.coll,',' ORDER BY x.seqno) FROM pragma_index_xinfo(l.name) x WHERE x.key) AS k " ++
+    "FROM pragma_index_list(?1) l WHERE l.origin<>'c')),'')";
+
+/// One index's structure as text: its table, uniqueness, key columns in order, and a partial index's predicate.
+const index_shape =
+    "SELECT tbl_name||'|'||(SELECT l.\"unique\"||l.partial FROM pragma_index_list(s.tbl_name) l WHERE l.name=?1)||'|'||" ++
+    "(SELECT group_concat(x.name||x.\"desc\"||x.coll,',' ORDER BY x.seqno) FROM pragma_index_xinfo(?1) x WHERE x.key)||'|'||" ++
+    "CASE WHEN instr(sql,' WHERE ')>0 THEN substr(sql,instr(sql,' WHERE ')) ELSE '' END FROM sqlite_schema s WHERE type='index' AND name=?1";
+
+fn sameShape(found: *c.sqlite3, reference: *c.sqlite3, comptime query: [:0]const u8, name: []const u8, report: bool) !bool {
+    const left = try sqlite.prepare(found, query);
+    defer _ = c.sqlite3_finalize(left);
+    const right = try sqlite.prepare(reference, query);
+    defer _ = c.sqlite3_finalize(right);
+    try sqlite.bindText(left, 1, name);
+    try sqlite.bindText(right, 1, name);
+    if (c.sqlite3_step(left) != c.SQLITE_ROW or c.sqlite3_step(right) != c.SQLITE_ROW) return error.StatementFailed;
+    const same = std.mem.eql(u8, sqlite.columnBytes(left, 0), sqlite.columnBytes(right, 0));
+    if (!same and report and @import("builtin").is_test) std.debug.print("expected shape: {s}\nfound shape: {s}\n", .{ sqlite.columnBytes(right, 0), sqlite.columnBytes(left, 0) });
+    return same;
+}
+
+/// Whether two CREATE TABLE texts hold the same CHECK clauses, in any order.
+fn sameChecks(expected: []const u8, found: []const u8) bool {
+    var clauses: CheckClauses = .{ .text = expected };
+    var count: usize = 0;
+    while (clauses.next()) |clause| : (count += 1) {
+        if (checkCount(expected, clause) != checkCount(found, clause)) return false;
+    }
+    return checkCount(found, null) == count;
+}
+
+/// Counts the CHECK clauses in a CREATE TABLE text, or only those equal to one clause.
+fn checkCount(text: []const u8, clause: ?[]const u8) usize {
+    var clauses: CheckClauses = .{ .text = text };
+    var count: usize = 0;
+    while (clauses.next()) |found| {
+        if (clause == null or std.mem.eql(u8, found, clause.?)) count += 1;
+    }
+    return count;
+}
+
+/// Walks the `CHECK(...)` clauses of a CREATE TABLE text, skipping parentheses inside quoted strings.
+const CheckClauses = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(self: *CheckClauses) ?[]const u8 {
+        const start = std.mem.indexOfPos(u8, self.text, self.at, "CHECK(") orelse return null;
+        var depth: usize = 0;
+        var quoted = false;
+        var end = start + "CHECK".len;
+        while (end < self.text.len) : (end += 1) {
+            const byte = self.text[end];
+            if (byte == '\'') quoted = !quoted;
+            if (quoted) continue;
+            if (byte == '(') depth += 1;
+            if (byte == ')') {
+                depth -= 1;
+                if (depth == 0) break;
+            }
+        }
+        self.at = @min(end + 1, self.text.len);
+        return self.text[start..self.at];
+    }
+};
 
 fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {
     validateObjects(database, created_form, false) catch |first| {
