@@ -47,6 +47,21 @@ def seed_future_retries(store, sessions):
         database.close()
 
 
+def report_retry_rows(store, endpoint):
+    """Prints the Store's retry rows beside the requests seen, so a missed retry shows whether it was due."""
+    print(f"now_ms={int(time.time() * 1000)} monotonic={time.monotonic():.3f} request_times={endpoint.request_times}", file=sys.stderr)
+    database = sqlite3.connect(f"file:{store / 'rui.sqlite3'}?mode=ro", uri=True)
+    try:
+        for row in database.execute(
+            "SELECT o.operation_id,o.session_ref,o.attempt_ordinal,o.retry_due_at_ms,o.resolution_code,o.attempt_at,"
+            "t.operation_id=o.operation_id AS current,t.outcome_code FROM model_operation o LEFT JOIN turn t ON t.turn_id=o.turn_id "
+            "WHERE o.retry_due_at_ms IS NOT NULL AND o.retry_due_at_ms<9000000000000000000"
+        ):
+            print(f"retry row: {row}", file=sys.stderr)
+    finally:
+        database.close()
+
+
 def request_history(items):
     if items and items[0].get("role") == "developer" and items[0].get("content", [{}])[0].get("text", "").startswith(MODEL_CONTEXT_PARTS[0]):
         return items[1:]
@@ -4459,11 +4474,15 @@ def main(mode="all", correlation_case="all"):
             "occupy-one-slot",
         )
         wait_for(lambda: len(backlog_endpoint.requests) >= 2, "stalled live backlog request")
-        wait_for(
-            lambda: len(backlog_endpoint.requests) >= 3,
-            "due retry behind future history",
-            timeout=5,
-        )
+        try:
+            wait_for(
+                lambda: len(backlog_endpoint.requests) >= 3,
+                "due retry behind future history",
+                timeout=5,
+            )
+        except host_process.WaitTimeout:
+            report_retry_rows(backlog_store, backlog_endpoint)
+            raise
         discovery_upper_bound = (
             backlog_endpoint.request_times[2] - backlog_endpoint.request_times[0] - 2.0
         )
