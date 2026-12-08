@@ -78,7 +78,7 @@ pub const Handler = struct {
     } = null,
 };
 pub const Openable = union(enum) { message: View.Collapsed, session: [6]u8, tool: resident.Key, fold: resident.FoldHit };
-const Cell = struct { row: i32, col: i32 };
+const Cell = text_drag.Cell;
 const Spot = struct { start: resident.Point, end: resident.Point };
 const QuoteFrame = struct {
     revision: u64 = 0,
