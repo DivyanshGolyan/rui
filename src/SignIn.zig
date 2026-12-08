@@ -37,57 +37,7 @@ const browser_entry = @import("sign_in_browser.zig");
 pub const Edit = browser_entry.Edit;
 pub const Browser = browser_entry.Browser;
 
-const Form = struct {
-    base_bank: [@import("endpoint_value.zig").max_endpoint_bytes]u8,
-    key_bank: [api_key.max_key_bytes]u8,
-    model_bank: [protocol.max_model_bytes]u8,
-    base: Editor,
-    key: Editor,
-    model: Editor,
-    original: host_start.ConnectionInfo,
-    initial_base: protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
-
-    fn init(self: *Form, original: host_start.ConnectionInfo, model: ?[]const u8) void {
-        self.original = original;
-        self.base = .initLocked(&self.base_bank, .pastes_only);
-        self.key = .initLocked(&self.key_bank, .pastes_only);
-        self.model = .initLocked(&self.model_bank, .pastes_only);
-        self.initial_base = .{};
-        const endpoint = original.endpoint.slice();
-        const base = if (std.mem.endsWith(u8, endpoint, "/responses")) endpoint[0 .. endpoint.len - "/responses".len] else endpoint;
-        self.initial_base.set(base) catch unreachable;
-        _ = self.base.set(base, base.len);
-        if (model) |chosen| _ = self.model.set(chosen, chosen.len);
-    }
-    fn editor(self: *Form, field: core.Field) *Editor {
-        return switch (field) {
-            .base => &self.base,
-            .key => &self.key,
-            .model => &self.model,
-        };
-    }
-    fn refusedField(self: *Form) ?core.Field {
-        for (std.enums.values(core.Field)) |field| if (self.editor(field).rejected != null) return field;
-        return null;
-    }
-    fn label(self: *Form, field: core.Field) []const u8 {
-        return switch (field) {
-            .base => if (self.endpointEdit() == .unchanged and !std.mem.endsWith(u8, self.original.endpoint.slice(), "/responses")) "Endpoint (kept)" else "Base URL",
-            .key => "API key",
-            .model => "Model ID",
-        };
-    }
-    fn wipeKey(self: *Form) void {
-        std.crypto.secureZero(u8, &self.key_bank);
-        self.key = .initLocked(&self.key_bank, .pastes_only);
-    }
-    fn endpointEdit(self: *Form) host_start.EndpointEdit {
-        return if (std.mem.eql(u8, self.initial_base.slice(), self.base.text()))
-            .{ .unchanged = self.original.endpoint.slice() }
-        else
-            .{ .base = self.base.text() };
-    }
-};
+const Form = @import("sign_in_form.zig").Form;
 const Paste = core.Paste;
 const Layout = @import("sign_in_layout.zig");
 const Hit = Layout.Hit;
@@ -552,12 +502,11 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
             },
         };
         defer if (endpoint_edit == .base) self.initAllocator().free(endpoint);
-        const using_saved = form.key.text().len == 0 and endpoint_edit == .unchanged and form.original.reusable();
-        if (!using_saved and !api_key.valid(form.key.text())) {
+        const key = form.submittedKey() orelse {
             self.issue = "Enter one API key without spaces. Pasted keys stay masked.";
             _ = self.state.step(.{ .invalid = .key });
             return false;
-        }
+        };
         const custom = !std.mem.eql(u8, endpoint, host_start.openai_endpoint);
         const model = if (form.model.text().len != 0) form.model.text() else if (!custom) @import("product_defaults.zig").recommended_model else "";
         if (!@import("model_capability.zig").validModelSyntax(model)) {
@@ -568,7 +517,7 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
         if (self.target.slice().len != 0) intent.store = self.target.slice();
         intent.provider = "openai";
         intent.model = model;
-        self.run.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = if (using_saved) .{ .existing = &form.original } else .{ .provided = form.key.text() }, .endpoint = endpoint_edit };
+        self.run.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = key, .endpoint = endpoint_edit };
     } else {
         intent.provider = intent.provider orelse @tagName(provider);
         self.run.frozen = .{ .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };

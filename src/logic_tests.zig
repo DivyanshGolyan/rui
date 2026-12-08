@@ -33,6 +33,7 @@ const per_client = .{
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
     .{ "DocumentView.zig", @import("DocumentView.zig") },
     .{ "DraftEditor.zig", @import("DraftEditor.zig") },
+    .{ "sign_in_form.zig", @import("sign_in_form.zig") },
     .{ "feed_window.zig", @import("feed_window.zig") },
     .{ "FeedView.zig", @import("FeedView.zig") },
     .{ "focus_place.zig", @import("focus_place.zig") },
