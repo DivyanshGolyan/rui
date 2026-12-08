@@ -54,6 +54,8 @@ tickets: ticket_ledger.Ledger = .{},
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
 pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
+/// Hears each frame the root draws, so widgets retired before it may be freed.
+frame_drawn: ?struct { context: *anyopaque, drawn: *const fn (*anyopaque) void } = null,
 /// Hears every move of the keyboard into the list, so the list can give it a row.
 list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque) anyerror!void } = null,
 /// Set only in test runs: fence keys are taken here and each settled fence is reported.
@@ -82,7 +84,6 @@ session_keys: ?Keys = null,
 settings_page: AppSettings = .{},
 sign_in: ?vxfw.Widget = null,
 input: app_input.State = .{},
-drawn_frames: u64 = 0,
 size: vxfw.Size = .{},
 
 fn clipboardTarget(self: *const Self) ?Input.PasteTarget {
@@ -108,11 +109,6 @@ fn deliverClipboard(self: *Self, ctx: *vxfw.EventContext, result: *vxfw.clipboar
         self.tickets.admit(.{ .slot = .clipboard_paste, .epoch = result.generation }, .read) != .apply) return;
     const owner = self.session_focus.?;
     try owner.clipboard.?.paste(owner.context, ctx, result);
-}
-
-/// How many frames the root has drawn: a widget retired before frame N may be freed once N is drawn.
-pub fn framesDrawn(self: *const Self) u64 {
-    return self.drawn_frames;
 }
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -627,7 +623,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const chat_cover: ?vxfw.Widget = if (covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
     session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
-    self.drawn_frames += 1;
+    if (self.frame_drawn) |hook| hook.drawn(hook.context);
     // The list has no widget of its own to focus, so Root holds focus for it and shows the caret a list field drew.
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret };
