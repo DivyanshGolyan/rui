@@ -64,6 +64,12 @@ on:
       # Promote passes it so promotion can route to rui-mac; without it routing stays hosted.
       MAC_RUNNER_STATUS_TOKEN:
         required: false
+      R2_ACCOUNT_ID:
+        required: false
+      R2_READ_ACCESS_KEY_ID:
+        required: false
+      R2_READ_SECRET_ACCESS_KEY:
+        required: false
 
 permissions:
   contents: read
