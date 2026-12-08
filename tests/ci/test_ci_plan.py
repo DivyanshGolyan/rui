@@ -138,7 +138,7 @@ class PlanTest(unittest.TestCase):
                 linux, mac = expected_targets[name, documentation]
                 expected = dict(
                     change_kind='documentation' if documentation and event == 'pull_request' else 'normal',
-                    draft_run=draft, targets=linux, linux_compile_targets=linux, native_targets=mac,
+                    draft_run=draft, targets=linux, carried=[], linux_compile_targets=linux, native_targets=mac,
                     linux_matrix=(pair_promotion_processes(pack_promotion_callers(shards(linux, mysql_suites=original['mysql_suites'])))
                                   if promotion else shards([] if pr_job else linux, mysql_suites=original['mysql_suites'])),
                     macos_matrix=shards(mac, 'macos', mysql_suites=original['mysql_suites'],
