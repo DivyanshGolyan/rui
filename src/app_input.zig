@@ -1160,8 +1160,7 @@ test "app_input root layout follows a dialog's pane for focus and keeps the pane
 }
 
 test "app_input keys go to the chat side from its input or buttons, and the list shows its own caret" {
-    const Area = @FieldType(State, "area");
-    const Case = struct { area: Area, chat: bool, caret: bool };
+    const Case = struct { area: @FieldType(State, "area"), chat: bool, caret: bool };
     for ([_]Case{
         .{ .area = .main, .chat = true, .caret = false },
         .{ .area = .{ .button = .model }, .chat = true, .caret = false },
