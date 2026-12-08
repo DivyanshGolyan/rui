@@ -1,5 +1,6 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
+const terminal = @import("terminal.zig");
 const alert = @import("attention.zig");
 const session_id = @import("session_id.zig");
 const stop_signals = @import("stop_signals.zig");
@@ -111,9 +112,11 @@ pub const Attention = struct {
         }
     }
 
-    /// The width method the terminal measures graphemes with.
-    pub fn widthMethod(self: *const Attention) vaxis.gwidth.Method {
-        return self.vx.caps.unicode;
+    /// Copies what the terminal answered into `caps`: the width method it measures graphemes with, and whether it
+    /// places images at a known cell size.
+    pub fn readCaps(self: *const Attention, caps: *terminal.Caps) void {
+        caps.width = self.vx.caps.unicode;
+        caps.images = placesImagesOn(self.vx);
     }
 };
 
@@ -311,5 +314,33 @@ test "TerminalApp Attention paints, queries and copies through the terminal's by
     try attention.paint(.ground, .{ 0x12, 0x34, 0x56 });
     try std.testing.expectEqualStrings("\x1b]11;rgb:1212/3434/5656\x1b\\", out.buffered());
     vx.caps.unicode = .unicode;
-    try std.testing.expectEqual(vaxis.gwidth.Method.unicode, attention.widthMethod());
+    var read: terminal.Caps = .{};
+    attention.readCaps(&read);
+    try std.testing.expectEqual(vaxis.gwidth.Method.unicode, read.width);
+    try std.testing.expect(!read.images);
+}
+
+/// Whether `vx` places images at a known cell size: kitty graphics answered, and a nonzero cell size in pixels.
+fn placesImagesOn(vx: *const vaxis.Vaxis) bool {
+    if (!vx.caps.kitty_graphics) return false;
+    if (vx.screen.width == 0 or vx.screen.height == 0) return false;
+    return vx.screen.width_pix / vx.screen.width != 0 and vx.screen.height_pix / vx.screen.height != 0;
+}
+
+test "a terminal places images only with kitty graphics and a known cell size" {
+    var vx: vaxis.Vaxis = undefined;
+    vx.caps = .{};
+    vx.screen = .{};
+    vx.screen.width = 80;
+    vx.screen.height = 24;
+    vx.screen.width_pix = 800;
+    vx.screen.height_pix = 480;
+    try std.testing.expect(!placesImagesOn(&vx));
+    vx.caps.kitty_graphics = true;
+    try std.testing.expect(placesImagesOn(&vx));
+    vx.screen.width_pix = 79;
+    try std.testing.expect(!placesImagesOn(&vx));
+    vx.screen.width_pix = 800;
+    vx.screen.height = 0;
+    try std.testing.expect(!placesImagesOn(&vx));
 }

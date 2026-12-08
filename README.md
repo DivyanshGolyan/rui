@@ -1,6 +1,6 @@
 # Rui
 
-Run 1,000 agents from your app in 8 MB.
+Run 1,000 agents from your app in 8.5 MB.
 Work picks up where it left off when Rui restarts after a crash.
 
 [What that number measures](docs/memory.md).

@@ -4,35 +4,10 @@ const viewport = @import("ConversationViewport.zig");
 const Hover = @import("widgets/Hover.zig");
 const TerminalText = @import("TerminalText.zig");
 const Document = viewport.Document;
+const drag = @import("text_drag.zig");
 
-pub const edge_scroll_ms = 50;
-
-pub fn nextEdgeScroll(due: u64, now_ms: u64) u64 {
-    // Keep the cadence through ordinary wake jitter, then reset it after a missed interval.
-    return if (now_ms - due < edge_scroll_ms) due + edge_scroll_ms else now_ms + edge_scroll_ms;
-}
-
-pub const Spot = struct {
-    start: u64,
-    end: u64,
-
-    pub fn point(at: u64) Spot {
-        return .{ .start = at, .end = at };
-    }
-};
-
-pub const Range = struct {
-    from: u64,
-    to: u64,
-
-    pub fn of(anchor: Spot, head: Spot) Range {
-        return .{ .from = @min(anchor.start, head.start), .to = @max(anchor.end, head.end) };
-    }
-
-    fn covers(self: Range, spot: Spot) bool {
-        return if (spot.start == spot.end) self.from < spot.start and spot.start < self.to else spot.start < self.to and spot.end > self.from;
-    }
-};
+const Spot = drag.Spot;
+const Range = drag.Range;
 
 pub const Row = RowFor(Document);
 

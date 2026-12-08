@@ -1041,7 +1041,7 @@ test "admission fails before COMMIT when a counted write changes other than its 
     }
 }
 
-test "an admission that selects nothing answers main's names for its idle checks' failed steps" {
+test "the dispatch work read answers main's names for its idle checks' failed steps" {
     const statements = model_admission_domain.idle_statements;
     inline for (.{
         .{ statements[0].sql, error.TurnReadFailed },
@@ -1060,7 +1060,7 @@ test "an admission that selects nothing answers main's names for its idle checks
         var fault: TestingStatementFault = .{ .sql = case[0] };
         fault.arm(storage.sqliteDatabase());
         defer fault.disarm(storage.sqliteDatabase());
-        try std.testing.expectError(case[1], storage.admitModelAttempt(.message, .{}));
+        try std.testing.expectError(case[1], storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
         try std.testing.expect(fault.failed > 0);
         try std.testing.expect(storage.isFenced());
     }
