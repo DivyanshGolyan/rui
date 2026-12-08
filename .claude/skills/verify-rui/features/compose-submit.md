@@ -11,9 +11,9 @@ The frame states and the journey below own each sub-feature.
 
 ## Driving it with verify-rui
 
-Frame states: `chat-draft-kept`, `chat-draft-recall`, `chat-draft-multiline`, `chat-draft-row-up`, `chat-draft-row-erase`, `chat-draft-images`, `chat-image-viewer`, `chat-image-tiles-keys`, `chat-history-images`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
+Frame states: `chat-draft-kept`, `chat-draft-recall`, `chat-draft-esc-clear`, `chat-draft-multiline`, `chat-draft-row-up`, `chat-draft-row-erase`, `chat-draft-images`, `chat-image-viewer`, `chat-image-tiles-keys`, `chat-history-images`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
 
-Run `$V frames FULLSHA --only chat-draft-kept,chat-draft-multiline` to check a draft and caret after leaving and reopening, and a wrapped multiline draft. `chat-draft-recall` presses Up in the empty box and shows the last sent message brought back into it.
+Run `$V frames FULLSHA --only chat-draft-kept,chat-draft-multiline` to check a draft and caret after leaving and reopening, and a wrapped multiline draft. `chat-draft-recall` presses Up in the empty box and shows the last sent message brought back into it. `chat-draft-esc-clear` presses Esc once with text in the box and shows the "esc again to clear" notice.
 
 `chat-draft-row-up` and `chat-draft-row-erase` run at 46x30 only, so the draft wraps from the first step: Up moves one row on screen, and Ctrl-U (Cmd-Delete in Ghostty) erases to the start of the row, not the line.
 
