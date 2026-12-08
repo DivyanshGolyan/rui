@@ -984,10 +984,10 @@ test "the plain reads and the admission rule select what the scoped selection st
             // A retry is not on offer while input waits, so a hand edit moves the retry behind a Message.
             try retry(&storage, retry_later, "retry-later-retry");
             try submitTestMessage(&storage, &tmp, "retry-later-message", "retry-later-message", retry_later.session.slice(), "before the retry");
-            const retried = try store_testing.queryU64(&storage, "SELECT min(admission_id) FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
-            const behind = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
-            try store_testing.exec(&storage, "UPDATE session_admission SET retry_turn_id=NULL WHERE admission_id=?1", .{retried});
-            try store_testing.exec(&storage, "UPDATE session_admission SET retry_turn_id=?1 WHERE admission_id=?2", .{ retry_later.turn, behind });
+            const retried = try store_testing.queryU64(&storage, "SELECT min(admission_id) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
+            const behind = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
+            try store_testing.exec(&storage, "UPDATE admission SET retry_turn_id=NULL WHERE admission_id=?1", .{retried});
+            try store_testing.exec(&storage, "UPDATE admission SET retry_turn_id=?1 WHERE admission_id=?2", .{ retry_later.turn, behind });
 
             // A child owed its parent's stop, whose queued Message waits for it.
             const parent = try configureTestSession(&storage, "parent");
