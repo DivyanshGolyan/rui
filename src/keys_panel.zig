@@ -141,7 +141,7 @@ test "SUI-206 the keys panel takes the dialog palette at every colour depth, and
         try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
         try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .none, .type = .motion, .mods = .{}, .row = 0, .col = 5 } });
         const surface = try list.widget().draw(context);
-        try std.testing.expectEqual(@as(usize, 1), list.selected);
+        try std.testing.expectEqual(@as(usize, 1), list.at.selected);
 
         const selected = surface.readCell(0, 1).style;
         try std.testing.expect(std.meta.eql(look.selection.bg, selected.bg));
