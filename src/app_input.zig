@@ -59,6 +59,16 @@ pub const Frame = struct {
     pub fn slice(self: *const Frame) []const Target {
         return self.items[0..self.len];
     }
+    pub fn count(self: *const Frame) usize {
+        return self.len;
+    }
+    /// A modal candidate holds the keyboard: Tab and the root's own keys stay inside it.
+    pub fn isModal(self: *const Frame) bool {
+        return self.modal;
+    }
+    pub fn markModal(self: *Frame, modal: bool) void {
+        self.modal = modal;
+    }
 };
 
 pub const Move = enum { next, previous };
@@ -141,6 +151,28 @@ pub const State = struct {
     /// A bracketed paste is arriving: its keys are text, not commands.
     pub fn inPaste(self: State) bool {
         return self.pasting;
+    }
+
+    pub fn signInOpen(self: State) bool {
+        return self.layer.signInOpen();
+    }
+
+    /// No dialog covers the panes.
+    pub fn onMain(self: State) bool {
+        return self.layer == .main;
+    }
+
+    /// Whether keys go to the chat side (its input or a chat button) rather than the list side.
+    pub fn chatKeys(self: State) bool {
+        return switch (self.area) {
+            .main, .button => true,
+            .list, .settings_row => false,
+        };
+    }
+
+    /// The list itself has the keyboard, so the root shows the caret a list field drew.
+    pub fn listCaret(self: State) bool {
+        return self.area == .list;
     }
 
     pub fn clipboardDestination(self: State) ?u64 {
@@ -259,6 +291,28 @@ pub fn mainPane(state: State, session_open: bool, wide: bool) Pane {
         .sign_in => .sign_in,
     };
 }
+
+/// How the root lays its panes out: the pane in the main column, and whether the list sits beside it.
+pub const Layout = struct {
+    split: bool,
+    pane: Pane,
+};
+
+/// The layout the root's focus and clicks follow: a dialog's own pane when one is open.
+pub fn layout(state: State, session_open: bool, wide: bool) Layout {
+    const pane = mainPane(state, session_open, wide);
+    return .{ .split = wide and pane != .overview, .pane = pane };
+}
+
+/// The layout the root draws: a covering dialog keeps the panes behind it as they were.
+pub fn drawnLayout(state: State, session_open: bool, wide: bool) Layout {
+    if (state.onMain()) return layout(state, session_open, wide);
+    const pane = backgroundPane(state, session_open, wide);
+    return .{ .split = wide and pane != .overview, .pane = pane };
+}
+
+/// What a focus owner projects for one frame: how many candidates it wrote, and whether one is modal.
+pub const Projection = struct { len: usize, modal: bool = false };
 
 /// The main column's pane, which a covering layer draws over without changing.
 pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
