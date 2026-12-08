@@ -148,6 +148,7 @@ const cores = .{
     .{ "github_workflow_requests.zig", @import("github_workflow_requests.zig") },
     .{ "held_failure.zig", @import("held_failure.zig") },
     .{ "hex_value.zig", @import("hex_value.zig") },
+    .{ "history_import_limits.zig", @import("history_import_limits.zig") },
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
     .{ "host_drain.zig", @import("host_drain.zig") },
