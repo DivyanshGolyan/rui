@@ -1,8 +1,11 @@
 from pathlib import Path
+import os
 import re
 import subprocess
+import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 from release_numbers import (BASELINE, STEPS, STEPS_OWNER, check_clause_lint, check_clause_message, format_source, git,
                              main_base, migration_steps, stack_bases, quoted_check_needles, released_tag, schema_version,
@@ -169,6 +172,33 @@ class StoreSchemaVersionTest(unittest.TestCase):
         self.assertIsNotNone(schema_bump_error(56, 54))
         self.assertEqual(edited_shipped_steps({53: "changed", 54: "new"}, {53: "original"}, 54), [53])
         self.assertEqual(edited_shipped_steps({53: "original", 54: "new"}, {53: "original"}, 54), [])
+
+    def test_a_stacked_pr_counts_from_the_branch_it_names_and_otherwise_from_main(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def run(*args):
+                return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            def commit(name):
+                (root / name).write_text(name)
+                run("add", name)
+                run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", name)
+                return run("rev-parse", "HEAD")
+
+            run("init", "-q", "-b", "main")
+            main = commit("main")
+            run("update-ref", "refs/remotes/origin/main", main)
+            parent = commit("parent")
+            run("update-ref", "refs/remotes/origin/parent", parent)
+            run("update-ref", "refs/remotes/origin/copy", parent)
+            commit("child")
+            with mock.patch.dict(os.environ, {"GITHUB_BASE_REF": "parent"}):
+                self.assertEqual(stack_bases(root), [parent])
+            for unstacked in ({"GITHUB_BASE_REF": "main"}, {"GITHUB_BASE_REF": ""}):
+                with self.subTest(env=unstacked), mock.patch.dict(os.environ, unstacked):
+                    self.assertEqual(stack_bases(root), [main], "a commit another branch holds is not a base")
 
     def test_schema_version_appends_without_rewriting_main_or_releases(self):
         base_commit = main_base(ROOT)
