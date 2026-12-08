@@ -1192,21 +1192,21 @@ test "App root routes typed and pasted settings text only to the Model filter wi
             .none => .notifications,
         });
         if (choice != .none) try app_events.send(&ctx, "\r", root.widget(), page.widget());
-        const row = page.panel.selected;
+        const row = page.panel.cursor.selected;
         try app_events.send(&ctx, if (pasted) "\x1b[200~" ++ text ++ "\x1b[201~" else text, root.widget(), page.widget());
         try std.testing.expectEqualStrings(if (choice == .model) text else "", page.model_choice.editor.text());
         try std.testing.expectEqual(@as(usize, if (choice == .model or pasted) 0 else text.len), fixture.overview_keys);
         try std.testing.expectEqual(choice != .none, page.hasChoice());
-        try std.testing.expectEqual(row, page.panel.selected);
+        try std.testing.expectEqual(row, page.panel.cursor.selected);
         try std.testing.expect(!root.input.pasting and !page.model_choice.pasting);
         try std.testing.expectEqual(@as(usize, 0), fixture.saves);
         const overview_keys = fixture.overview_keys;
-        const selected = if (page.panel.choice) |open| open.selected else null;
+        const selected = if (page.panel.cursor.choice) |open| open.selected else null;
         try app_events.send(&ctx, "\x1b[200~\r\x1b[201~", root.widget(), page.widget());
         try std.testing.expectEqual(@as(usize, 0), fixture.saves);
         try std.testing.expectEqual(overview_keys, fixture.overview_keys);
         try std.testing.expectEqual(choice != .none, page.hasChoice());
-        try std.testing.expectEqual(selected, if (page.panel.choice) |open| open.selected else null);
+        try std.testing.expectEqual(selected, if (page.panel.cursor.choice) |open| open.selected else null);
         try std.testing.expect(root.input.layer.settingsOpen() and !ctx.quit and !root.input.pasting);
         try app_events.send(&ctx, "\r", root.widget(), page.widget());
         try std.testing.expectEqual(@as(usize, 1), fixture.saves);
@@ -1517,11 +1517,11 @@ test "Root navigation closes the composed main presentation before focusing anot
     var effort_props = root.settings_page.panel.props;
     effort_props.fields = &.{.{ .label = "Effort", .value = "high" }};
     root.settings_page.panel.present(effort_props);
-    root.settings_page.panel.selected = 0;
+    root.settings_page.panel.cursor.selected = 0;
     root.settings_page.panel.openChoice(&.{ "low", "high" }, 1);
     try root.closeSession(&ctx);
     try std.testing.expect(root.input.layer.settingsOpen());
-    try std.testing.expect(root.settings_page.panel.choice != null);
+    try std.testing.expect(root.settings_page.panel.cursor.choice != null);
     try std.testing.expectEqual(@as(usize, 7), owner.closes);
 }
 

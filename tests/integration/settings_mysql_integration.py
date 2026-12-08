@@ -107,38 +107,35 @@ def main():
         assert frame_host.refusal(missing)["code"] == "store_schema_missing"
         released()
         ddl = subprocess.run([rui, "store", "schema", "--engine", "mysql"], check=True, capture_output=True, text=True).stdout
-        assert "CREATE TABLE store_meta" in ddl
+        assert "CREATE TABLE store(" in ddl
         sql(f"USE {database};" + ddl)
-        sql(f"INSERT INTO {database}.store_owner VALUES(1,7,9)")
+        marks = ("turn_id", "operation_id", "action_id", "content_id", "created_seq", "command_seq",
+                 "admission_id", "tool_record_id", "tool_set_id", "forward_id")
+        saved_id = secrets.token_hex(16)
+        sql(f"INSERT INTO {database}.store(slot,format,store_id,store_selector,epoch,commit_seq,"
+            + ",".join(f"{mark}_mark" for mark in marks)
+            + f") VALUES(1,{host_process.STORE_SCHEMA},'{saved_id}','{database}',7,9" + ",0" * len(marks) + ")")
 
         def admission_snapshot():
-            return sql(f"SELECT meta_key,meta_value FROM {database}.store_meta ORDER BY meta_key;"
-                       f"SELECT owner_key,epoch,commit_seq FROM {database}.store_owner;"
+            return sql(f"SELECT * FROM {database}.store;"
                        f"SELECT * FROM {database}.action_operation")
 
         cases = (
-            ("format", "0", "the MySQL Store format is older than this build; apply its forward migrations"),
-            ("format", "4294967295", "the MySQL Store format is newer than this build; use a compatible build"),
-            ("format", "not-a-number", "the MySQL Store format metadata is not a valid number"),
-            ("wire_version", "retired-wire", "the MySQL Store metadata contains an unexpected key"),
-            ("unexpected", "unexpected-value", "the MySQL Store metadata contains an unexpected key"),
-            ("store_id", "not-an-id", "the MySQL Store identity metadata or connection target is invalid"),
-            (None, None, "the MySQL Store catalog does not match this build"),
+            ("format=1", "the MySQL Store format is older than this build; apply its forward migrations"),
+            ("format=4294967295", "the MySQL Store format is newer than this build; use a compatible build"),
+            ("store_id='not-an-id'", "the MySQL Store identity metadata or connection target is invalid"),
+            (None, "the MySQL Store catalog does not match this build"),
         )
-        for key, value, message in cases:
-            if key is None:
-                sql(f"ALTER TABLE {database}.store_owner ADD COLUMN admission_probe BIGINT")
-            else:
-                sql(f"INSERT INTO {database}.store_meta VALUES('{key}','{value}')")
+        for change, message in cases:
+            sql(f"ALTER TABLE {database}.store ADD COLUMN admission_probe BIGINT" if change is None
+                else f"UPDATE {database}.store SET {change}")
             before = admission_snapshot()
             refusal = frame_host.refusal(launch(good))
             assert refusal == {"code": "store_schema_behind", "message": message}, refusal
             released()
-            assert admission_snapshot() == before, f"admission wrote durable state for {key or 'catalog'}"
-            if key is None:
-                sql(f"ALTER TABLE {database}.store_owner DROP COLUMN admission_probe")
-            else:
-                sql(f"DELETE FROM {database}.store_meta")
+            assert admission_snapshot() == before, f"admission wrote durable state for {change or 'catalog'}"
+            sql(f"ALTER TABLE {database}.store DROP COLUMN admission_probe" if change is None
+                else f"UPDATE {database}.store SET format={host_process.STORE_SCHEMA},store_id='{saved_id}'")
         host = launch(good)
         store_id = ready(host)
         discovered = frame_host.host_info(sock, "")
@@ -148,7 +145,7 @@ def main():
             wrong_info = frame_host.post(sock, "host-info", {"version": frame_host.WIRE, "kind": "host_info", "store": wrong_id}, expected_status=409)
             assert wrong_info["code"] == "wrong_store_identity", wrong_info
         assert "kind" not in exact and "engine" not in exact, exact
-        assert store_id == sql(f"SELECT meta_value FROM {database}.store_meta WHERE meta_key='store_id'")
+        assert store_id == saved_id == sql(f"SELECT store_id FROM {database}.store")
         other = root / "other"
         other.mkdir(mode=0o700)
         locked = launch(dict(good, interface=dict(good["interface"], dir=str(other))))
@@ -255,16 +252,12 @@ def main():
             assert limited_url.encode() not in out + err and limited_password.encode() not in out + err
             released()
             assert admission_snapshot() == before, f"limited login {privileges} changed durable state"
-        for selector in (None, database):
-            sql(f"DELETE FROM {database}.store_meta WHERE meta_key='store_selector'")
-            if selector is not None:
-                sql(f"INSERT INTO {database}.store_meta VALUES('store_selector','{selector}')")
-            host = launch(good)
-            assert ready(host) == store_id, "selector admission changed the durable Store id"
-            close(host)
-            released()
-            assert sql(f"SELECT meta_value FROM {database}.store_meta WHERE meta_key='store_selector'") == database
-        sql(f"UPDATE {database}.store_meta SET meta_value='legacy-other-database' WHERE meta_key='store_selector'")
+        host = launch(good)
+        assert ready(host) == store_id, "a Host restart changed the durable Store id"
+        close(host)
+        released()
+        assert sql(f"SELECT store_selector FROM {database}.store") == database
+        sql(f"UPDATE {database}.store SET store_selector='legacy-other-database'")
         before = admission_snapshot()
         refusal = frame_host.refusal(launch(good))
         assert refusal == {"code": "store_schema_behind",
@@ -272,7 +265,7 @@ def main():
         released()
         assert admission_snapshot() == before, "mismatched selector admission wrote durable state"
         assert not sock.exists(), "the refused Host retained its socket"
-        sql(f"UPDATE {database}.store_meta SET meta_value='{database}' WHERE meta_key='store_selector'")
+        sql(f"UPDATE {database}.store SET store_selector='{database}'")
         host = launch(good)
         assert ready(host) == store_id, "the Store id changed across a Host restart"
         assert frame_host.post(sock, "inspect-session", request)["session"]["reference"] == session

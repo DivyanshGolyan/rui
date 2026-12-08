@@ -110,7 +110,7 @@ pub fn create(gpa: std.mem.Allocator, screen: Screen, backend: Backend, look: Lo
     self.url = .initLocked(&self.url_bank, .pastes_only);
     self.wipeSource();
     if (self.screen.target()) |target| {
-        self.panel.selected = if (screen == .remove) self.fields.len else @backingInt(Field.label);
+        self.panel.place(if (screen == .remove) self.fields.len else @backingInt(Field.label));
         if (screen == .edit) {
             const label = target.label.slice();
             self.label_kept_outside_editor = self.label.set(label, label.len) != null;
@@ -177,7 +177,7 @@ fn editor(self: *Self, field: Field) ?*Editor {
 
 fn activeEditor(self: *Self) ?Field {
     const selected = self.panel.selectedIndex();
-    if (self.panel.choice != null or selected >= self.fields.len) return null;
+    if (self.panel.choosing() or selected >= self.fields.len) return null;
     const field: Field = @fromBackingInt(@intCast(selected));
     return if (self.editor(field) != null) field else null;
 }
@@ -226,7 +226,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .key_press) {
         const key = input.key_press;
         if (key.matchExact(vaxis.Key.escape, .{}) or key.matchExact('g', .{ .ctrl = true })) {
-            if (self.panel.choice != null) self.panel.closeChoice() else self.cancel();
+            if (self.panel.choosing()) self.panel.closeChoice() else self.cancel();
             return ctx.consumeAndRedraw();
         }
         if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
@@ -244,10 +244,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         }
         // Enter acts on a control from the currently drawn frame, including its exact removal target.
         if (key.matchExact(vaxis.Key.enter, .{})) {
-            const choice = self.panel.choice;
-            const index = if (choice) |open| open.selected else self.panel.selectedIndex();
+            const choosing = self.panel.choosing();
+            const index = self.panel.cursorRow();
             for (self.panel.targets) |target| {
-                if (target.index == index and target.choice == (choice != null)) break;
+                if (target.index == index and target.choice == choosing) break;
             } else return ctx.consumeEvent();
         }
     }

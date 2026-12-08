@@ -141,6 +141,21 @@ pub const Caps = struct {
 
     pub const Depth = enum { none, indexed, direct };
 
+    /// How the terminal measures a character's width, which every text measure must match.
+    pub fn measure(self: Caps) gwidth.Method {
+        return self.width;
+    }
+
+    /// Whether the terminal places images at a known cell size, so history can draw image tiles.
+    pub fn placesImages(self: Caps) bool {
+        return self.images;
+    }
+
+    /// Whether the terminal draws Unicode marks; when not, drawing falls back to ASCII.
+    pub fn drawsUnicode(self: Caps) bool {
+        return self.unicode;
+    }
+
     pub fn skin(self: Caps) Skin {
         const rgb = self.background orelse return .night;
         const luminance = 2126 * @as(u32, rgb[0]) + 7152 * @as(u32, rgb[1]) + 722 * @as(u32, rgb[2]);

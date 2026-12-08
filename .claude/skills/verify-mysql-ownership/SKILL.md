@@ -1,6 +1,6 @@
 ---
 name: verify-mysql-ownership
-description: Model-check who may write a MySQL Store and what a Host concludes after losing its connection around a COMMIT (fence, reconnect, lock reclaim, rerun). Use when a change touches mysql_open.zig open/reclaim, Mysql.zig's fence, lost/settleLostCommit/recover/reconnect, Store.zig's recoverRerun/fence, or the store_owner epoch and commit_seq rules in docs/contracts/host.md.
+description: Model-check who may write a MySQL Store and what a Host concludes after losing its connection around a COMMIT (fence, reconnect, lock reclaim, rerun). Use when a change touches mysql_open.zig open/reclaim, Mysql.zig's fence, lost/settleLostCommit/recover/reconnect, Store.zig's recoverRerun/fence, or the store row's epoch and commit_seq rules in docs/contracts/host.md.
 ---
 
 # Verify MySQL Store ownership
@@ -37,7 +37,7 @@ The model describes these, at the sync commit below:
 
 | Model action | Code |
 | --- | --- |
-| `HostOpens`, `HostRefused` | `src/store/engine/mysql_open.zig` `open`: `GET_LOCK(db,0)`, then one transaction raising `store_owner.epoch` and reading `commit_seq` |
+| `HostOpens`, `HostRefused` | `src/store/engine/mysql_open.zig` `open`: `GET_LOCK(db,0)`, then one transaction raising `store.epoch` and reading `commit_seq` |
 | `HostSendsBatch`, `ServerRuns` | `src/store/engine/Mysql.zig` `appendControls` (fence `UPDATE ... WHERE epoch=? AND commit_seq=?` plus guard) and `appendCommit` |
 | `HostCommitted`, `HostFenceFailed` | `Mysql.zig` `committed`, the `fence and changed != 1` check in `sendPass` |
 | `HostLosesConnection` | `Mysql.zig` `lost`, which takes its failure and rerunnable from `mysql_commit.lost` (`committing` picks CommitOutcomeUnknown, `armed` picks rerunnable); `Mysql.zig` `defersFence` (`mysql_commit.defers`); `Store.zig` `armRerun`, `recoverRerun`, `fence` |

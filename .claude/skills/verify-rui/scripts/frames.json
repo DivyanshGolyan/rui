@@ -3965,6 +3965,27 @@
       ]
     },
     {
+      "name": "chat-draft-recall",
+      "note": "Up in an empty chat box brings back the last message sent in this chat",
+      "open": "Fix retry deadline",
+      "steps": [{"wait": "Give me a tool demonstration"}, {"keys": ["Up"]}, {"sleep": 1.5}],
+      "expect": ["Give me a tool demonstration"],
+      "expect_regex": ["(?m)│ Give me a tool demonstration"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-draft-esc-clear",
+      "note": "Esc with text in the chat box asks for a second Esc to clear it instead of leaving",
+      "open": "Fix retry deadline",
+      "steps": [{"text": "half a thought"}, {"keys": ["Esc"]}, {"wait": "esc again to clear"}],
+      "expect": ["half a thought", "esc again to clear"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "chat-draft-multiline",
       "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
       "open": "Fix retry deadline",
@@ -4120,6 +4141,33 @@
         {"sleep": 2}
       ],
       "expect": ["Compare these history screenshots"],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-tool-image",
+      "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+      "open": "Checkout image",
+      "cast": [
+        {
+          "label": "Checkout image",
+          "workspace": "code/shop",
+          "image": "design/checkout.png",
+          "mode": "bypass",
+          "messages": ["Review the checkout design with an image consent check."],
+          "settle": "answered"
+        }
+      ],
+      "steps": [
+        {"wait": "Read an image"},
+        {"mouse": {"at": "Read an image", "do": "click"}},
+        {"sleep": 1.5},
+        {"gone": "Opening tool output"},
+        {"sleep": 2}
+      ],
+      "expect": ["Read an image"],
+      "absent": ["[image 1", "[Image 1]"],
       "absent_sidebar_regex": [
         "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
@@ -5060,7 +5108,7 @@
           ]
         },
         {
-          "wait": "earlier message"
+          "wait": "ctrl+n   new chat"
         }
       ],
       "expect": [
@@ -5068,9 +5116,10 @@
         "esc      back",
         "⇧enter   new line",
         "ctrl+x   stop",
-        "↑↓       scroll",
+        "↑↓       earlier/later message",
+        "⇧↑↓      scroll",
         "ctrl+o   tool output",
-        "ctrl+p   earlier message",
+        "ctrl+n   new chat",
         "ctrl+r   retry",
         "/        skills",
         "ctrl+c   leave",
@@ -5092,7 +5141,6 @@
         "‹ Rui · settings",
         "ctrl+g",
         "ctrl+d",
-        "ctrl+n",
         "ctrl+end",
         "ctrl+c/d",
         "pgup/pgdn",
@@ -5159,7 +5207,7 @@
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
@@ -5335,7 +5383,7 @@
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
@@ -5398,7 +5446,7 @@
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
@@ -5461,7 +5509,7 @@
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
@@ -5524,7 +5572,7 @@
       ],
       "absent": [
         "Browsing",
-        "earlier message",
+        "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]

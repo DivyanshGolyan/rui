@@ -61,45 +61,25 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     conn.limitBatch(facts.max_allowed_packet);
     if (refusal(&facts)) |failure| return failure;
 
-    try conn.query("SELECT meta_key,meta_value FROM store_meta;" ++ comptime schema.catalogSql("DATABASE()"));
-    const Meta = struct { key: Bounded(32), value: Bounded(store_path.max_bytes) };
-    var meta_columns = try columns(Meta, conn);
+    // The format arrives as text: a row decode reads integers as counts, and a negative format must still name itself.
+    try conn.query("SELECT CAST(format AS CHAR),store_id,store_selector FROM store WHERE slot=1;" ++ comptime schema.catalogSql("DATABASE()"));
+    const StoreRow = struct { format: Bounded(20), store_id: Bounded(store_path.max_bytes), store_selector: Bounded(store_path.max_bytes) };
+    var store_columns = columns(StoreRow, conn) catch |err| return if (err == error.StoreSchemaMissing) olderFormat(conn, options) else err;
     var store_id: [2 * schema.store_id_bytes]u8 = undefined;
-    var seen: schema.MetaPresence = .empty;
-    var unexpected_key = false;
+    var found_row = false;
     while (try nextRow(conn)) {
-        var meta: Meta = undefined;
-        meta.key.len = 0;
-        rows.decodeRow(Meta, &meta_columns, conn, &meta) catch |err| switch (err) {
-            error.CorruptStore => return switch (std.meta.stringToEnum(schema.MetaKey, meta.key.slice()) orelse return error.WrongStoreSchema) {
-                .format => error.MalformedStoreFormat,
-                .store_id => error.WrongStoreIdentity,
-                .store_selector => error.WrongStoreIdentity,
-            },
-            else => return err,
-        };
-        const key = meta.key.slice();
-        const value = meta.value.slice();
-        const meta_key = std.meta.stringToEnum(schema.MetaKey, key) orelse {
-            unexpected_key = true;
-            continue;
-        };
-        switch (meta_key) {
-            .format => {
-                const found = std.fmt.parseInt(u32, value, 10) catch return error.MalformedStoreFormat;
-                if (options.found_schema_version) |out| out.* = found;
-                if (found < schema.schema_version) return error.StoreSchemaBehind;
-                if (found > schema.schema_version) return error.StoreSchemaAhead;
-            },
-            .store_selector => if (!std.mem.eql(u8, value, selector)) return error.WrongStoreIdentity,
-            .store_id => {
-                if (!validStoreId(value)) return error.WrongStoreIdentity;
-                store_id = value[0..store_id.len].*;
-            },
-        }
-        seen.insert(meta_key);
+        var row: StoreRow = undefined;
+        rows.decodeRow(StoreRow, &store_columns, conn, &row) catch |err| return if (err == error.CorruptStore) error.WrongStoreIdentity else err;
+        const format = std.fmt.parseInt(i64, row.format.slice(), 10) catch return error.MalformedStoreFormat;
+        const found = std.math.cast(u32, format) orelse return if (format < 0) error.MalformedStoreFormat else error.StoreSchemaAhead;
+        if (options.found_schema_version) |out| out.* = found;
+        if (found < schema.schema_version) return error.StoreSchemaBehind;
+        if (found > schema.schema_version) return error.StoreSchemaAhead;
+        if (!row.store_selector.eql(selector)) return error.WrongStoreIdentity;
+        if (!validStoreId(row.store_id.slice())) return error.WrongStoreIdentity;
+        store_id = row.store_id.slice()[0..store_id.len].*;
+        found_row = true;
     }
-    if (unexpected_key) return error.WrongStoreSchema;
     const Catalog = struct { line: Bounded(2048) };
     var catalog_columns = try columns(Catalog, conn);
     var digest: u64 = 0;
@@ -112,17 +92,14 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
 
     const batch = conn.batch();
     try batch.writeAll("START TRANSACTION;");
-    if (!seen.contains(.store_id)) store_id = schema.drawStoreId(io);
-    try schema.writeMissingMeta(batch, seen, &store_id, selector);
-    try batch.writeAll(comptime schema.identity_mark_seed ++ ";");
-    try batch.writeAll("INSERT INTO store_owner(owner_key,epoch,commit_seq) SELECT 1,0,0 WHERE NOT EXISTS(SELECT 1 FROM store_owner WHERE owner_key=1);UPDATE store_owner SET epoch=epoch+1 WHERE owner_key=1;UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL;SELECT epoch,commit_seq FROM store_owner WHERE owner_key=1;COMMIT");
+    if (!found_row) {
+        store_id = schema.drawStoreId(io);
+        try schema.writeStoreRow(batch, &store_id, selector);
+    }
+    try batch.writeAll("UPDATE store SET epoch=epoch+1 WHERE slot=1;UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL;SELECT epoch,commit_seq FROM store WHERE slot=1;COMMIT");
     try conn.sendBatch();
     try expectOk(conn);
-    for (comptime schema.metaSeed(.mysql)) |entry| {
-        if (!seen.contains(entry.key)) try expectOk(conn);
-    }
-    try expectOk(conn);
-    try expectOk(conn);
+    if (!found_row) try expectOk(conn);
     const updated = try expectOkCount(conn);
     if (updated != 1) return error.OwnershipLost;
     try expectOk(conn);
@@ -131,6 +108,15 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     expectOk(conn) catch return error.CommitOutcomeUnknown;
     if (!conn.isReady()) return error.ProtocolViolation;
     return .{ .epoch = owner.epoch, .commit_seq = owner.commit_seq, .connection_id = facts.connection_id, .doublewrite = facts.doublewrite, .store_id = store_id };
+}
+
+/// A Store from before the store row keeps its format in store_meta: read it so the refusal names the format to migrate from.
+fn olderFormat(conn: *wire.Connection, options: Options) anyerror {
+    try conn.query("SELECT meta_value FROM store_meta WHERE meta_key='format'");
+    const row = one(struct { value: Bounded(32) }, conn) catch |err| return if (err == error.CorruptStore) error.StoreSchemaMissing else err;
+    const found = std.fmt.parseInt(u32, row.value.slice(), 10) catch return error.MalformedStoreFormat;
+    if (options.found_schema_version) |out| out.* = found;
+    return if (found < schema.schema_version) error.StoreSchemaBehind else error.StoreSchemaMissing;
 }
 
 const facts_sql = "SELECT @@version,@@version_comment,@@global.read_only,@@global.super_read_only,@@global.innodb_flush_log_at_trx_commit,@@global.sync_binlog,@@global.log_bin,@@global.binlog_format,@@global.innodb_doublewrite,@@max_allowed_packet,DATABASE(),CONNECTION_ID()";
@@ -173,13 +159,12 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
     var w = conn.batch();
     try w.writeAll(facts_sql ++ ";SELECT IS_USED_LOCK(");
     try text(w, database);
-    try w.writeAll(");SELECT epoch FROM store_owner WHERE owner_key=1;SELECT meta_value FROM store_meta WHERE meta_key='store_id'");
+    try w.writeAll(");SELECT epoch,store_id FROM store WHERE slot=1");
     try conn.sendBatch();
     const facts = try one(FactsRow, conn);
     const holder = try one(struct { id: ?u64 }, conn);
-    const before = try one(struct { epoch: u64 }, conn);
-    const id = try one(struct { value: Bounded(2 * schema.store_id_bytes) }, conn);
-    if (!facts.database.eql(database) or !std.mem.eql(u8, id.value.slice(), store_id)) return error.WrongStoreIdentity;
+    const before = try one(struct { epoch: u64, store_id: Bounded(2 * schema.store_id_bytes) }, conn);
+    if (!facts.database.eql(database) or !std.mem.eql(u8, before.store_id.slice(), store_id)) return error.WrongStoreIdentity;
     if (refusal(&facts)) |failure| return failure;
     if (before.epoch != epoch) return error.OwnershipLost;
     if (holder.id) |session| {
@@ -194,7 +179,7 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
     w = conn.batch();
     try w.writeAll("SELECT @@max_allowed_packet,CONNECTION_ID(),GET_LOCK(");
     try text(w, database);
-    try w.print(",{d});SELECT epoch,commit_seq FROM store_owner WHERE owner_key=1", .{reclaim_lock_wait_s});
+    try w.print(",{d});SELECT epoch,commit_seq FROM store WHERE slot=1", .{reclaim_lock_wait_s});
     try conn.sendBatch();
     const lock = try one(struct { max_allowed_packet: u64, connection_id: u64, acquired: ?u64 }, conn);
     const owner = try one(struct { epoch: u64, commit_seq: u64 }, conn);

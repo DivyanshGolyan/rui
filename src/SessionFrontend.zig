@@ -174,6 +174,8 @@ open_group: @import("activity_group.zig").OpenGroup = .{},
 asks: Asks = .{},
 presence: departure.Presence = .here,
 notice: session_chrome.Board(notice_capacity) = .{},
+/// The last key was an Escape that asked once to clear the chat box; any other key disarms it.
+clear_armed: bool = false,
 failures: held_failure.Hold(failure_capacity) = .{},
 chrome: SessionChrome = undefined,
 line: reads.Line = .{},
@@ -214,7 +216,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
-        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .tiles = self.tilesAllowed(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.tilesAllowed(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openRows() },
     };
 
     const job = &self.job;
@@ -452,7 +454,7 @@ fn viewCaps(self: *const Self) Caps {
 
 /// Whether reads ask for history tiles: the terminal places images at a known cell size, as its owner reads it into the caps.
 fn tilesAllowed(self: *const Self) bool {
-    return self.viewCaps().images;
+    return self.viewCaps().placesImages();
 }
 
 /// Drops any pointer selection; true when one was dropped.
@@ -524,7 +526,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
         defer self.init.gpa.free(draft.snapshot.bytes);
         self.input.restoreWithImages(draft.snapshot, draft.images);
     };
-    self.screen.setWidth(self.viewCaps().width);
+    self.screen.setWidth(self.viewCaps().measure());
     self.app_preview = .{ .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
@@ -1119,6 +1121,8 @@ pub fn keyOwner(self: *Self) Root.Keys {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const clear_armed = self.clear_armed;
+    self.clear_armed = false;
     if (self.presence != .here) return;
     if (self.keptViewing()) |viewing| return self.viewerKey(ctx, event, viewing);
     const quote_held = self.app_content.cancelQuote();
@@ -1142,7 +1146,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const previous = self.app_consent.focus();
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const tiles_shown = self.app_input.composer.tilesDrawn();
-    const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
+    const facts: session_keys.Facts = .{
         .quote_held = quote_held,
         .tools_open = self.tools.shown(),
         .info_open = self.panel.shown(),
@@ -1151,6 +1155,12 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .has_effort = self.hasEffort(),
         .saving = self.app_info.saving(),
         .draft_empty = self.input.draftEmpty(),
+        .recalled = self.input.recalled(),
+        .browsing = self.input.browsing(),
+        .settled = self.settledView(),
+        .clear_armed = clear_armed,
+        .menu_open = self.menu.drawnPick() != null,
+        .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
         .first_pending = self.firstPending(),
@@ -1164,7 +1174,8 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             .first_line = self.input.editor().onFirstLine(),
             .menu_pick = self.menu.drawnPick() != null,
         },
-    }, input);
+    };
+    const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, facts, input);
     switch (take) {
         .tile_enter => {
             self.tiles.enter(tiles_shown);
@@ -1227,13 +1238,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .needs_decision => self.notice.update(.{ .post = Say.quiet("Not sent: this Action needs a decision") }),
         .consent_draft => switch (self.input.appEvent(conversation_keys, event, delivery.pasted, self.admits(false))) {
             .busy => self.notice.update(.{ .post = Say.quiet("Not sent: this Action needs a decision") }),
-            .editor => |outcome| switch (outcome) {
-                .action => |action| try self.perform(action),
-                .refused => |why| if (why != .unbound) {
-                    self.notice.update(.{ .post = refusedNotice(why) });
-                },
-                .none, .append, .redraw, .submit => {},
-            },
+            .editor => |outcome| try self.editorOutcome(outcome, facts),
             .message, .command => unreachable,
         },
         .paste_image => {
@@ -1254,13 +1259,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
                 .message => |ticket| try self.beginMessage(.{ .message = ticket }),
                 .command => try self.runLine(),
                 .busy => self.sayBusy(null, false),
-                .editor => |outcome| switch (outcome) {
-                    .action => |action| try self.perform(action),
-                    .refused => |why| if (why != .unbound) {
-                        self.notice.update(.{ .post = refusedNotice(why) });
-                    },
-                    .none, .append, .redraw, .submit => {},
-                },
+                .editor => |outcome| try self.editorOutcome(outcome, facts),
             }
         },
     }
@@ -1645,7 +1644,7 @@ fn surfaceOrigin(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32)
 fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const caps = self.viewCaps();
-    self.screen.setWidth(caps.width);
+    self.screen.setWidth(caps.measure());
     const screen = self.screen;
     if (!self.selectionContextActive()) _ = self.app_content.cancelInteraction();
     if (!self.quoteReady()) _ = self.app_content.cancelQuote();
@@ -1730,7 +1729,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .queued_note = if (local_preview) message_note else null,
             .open_group = self.open_group,
             .on_group = .{ .userdata = self, .on_group = appGroup },
-            .method = caps.width,
+            .method = caps.measure(),
             .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.screen.colour, .colours = style.colours(caps) },
         },
         .list_visible = list_visible,
@@ -2042,7 +2041,15 @@ test "App Session approval routing gives the draft editor first refusal for sing
         _ = try held.draw();
         const before = self.app_preview.first;
         try held.keys(case.bytes);
-        if (row == .draft) {
+        if (row == .draft and case.key == .up and !draft.multiline) {
+            // Up on the first drawn row browses to an older sent message: the typed draft is stashed
+            // and stays in the box until the recall lands, so a pending recall never empties the box.
+            try std.testing.expect(self.input.stashed());
+            try std.testing.expectEqualStrings(draft.text, self.input.composition().bytes);
+            try std.testing.expectEqual(draft.cursor, self.input.composition().cursor);
+            try std.testing.expectEqual(ConsentPolicy.Row.draft, self.app_consent.row);
+            try std.testing.expectEqual(ConsentPolicy.Choice.allow_once, self.app_consent.highlight);
+        } else if (row == .draft) {
             try std.testing.expectEqualStrings(normal.composition().bytes, self.input.composition().bytes);
             try std.testing.expectEqual(normal.composition().cursor, self.input.composition().cursor);
             try std.testing.expectEqual(ConsentPolicy.Row.draft, self.app_consent.row);
@@ -2060,12 +2067,33 @@ test "App Session approval routing gives the draft editor first refusal for sing
         }
         _ = try held.draw();
         const latest = row == .selector and case.key == .end;
-        const scroll_order: std.math.Order = if (latest) .lt else if (vertical and (row == .selector or falls_through)) if (case.key == .up) .lt else .gt else .eq;
+        // Arrows scroll only where the consent selector has the key; on the draft row they edit or browse.
+        const scroll_order: std.math.Order = if (latest) .lt else if (vertical and row == .selector) if (case.key == .up) .lt else .gt else .eq;
         try std.testing.expectEqual(scroll_order, self.app_preview.first.order(before));
         if (latest) try std.testing.expectEqualDeep(@as(viewport.Position, .{}), self.app_preview.first);
         try std.testing.expect(self.submission.core.intent == null);
         try std.testing.expectEqual(@as(?u64, 0xa), self.app_consent.request);
     };
+}
+
+test "App Session Up on a waiting Action's draft asks for a recall from an empty or recalled draft" {
+    const Draft = enum { empty, recalled };
+    for (std.enums.values(Draft)) |draft| {
+        errdefer std.debug.print("draft={s}\n", .{@tagName(draft)});
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        const file = try held.adopt(3);
+        defer file.close(std.testing.io);
+        try held.keys("x\x7f");
+        try std.testing.expectEqual(ConsentPolicy.Row.draft, self.app_consent.row);
+        if (draft == .recalled) self.input.restore(.{ .bytes = "original", .cursor = 4, .anchor = .{ .position = 7, .end = 9 } });
+        try std.testing.expectEqual(draft == .recalled, self.input.recalled());
+        try std.testing.expectEqual(draft == .empty, self.input.draftEmpty());
+        try held.keys("\x1b[A");
+        try std.testing.expect(self.input.nextStep() != null);
+        try std.testing.expect(self.submission.facts().view == null);
+    }
 }
 
 test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps the hidden draft" {
@@ -2582,7 +2610,7 @@ test "Root paste delivery keeps a pending recall from replacing the pasted draft
         defer if (action_file) |file| file.close(std.testing.io);
         const input = &held.self.input;
         input.restore(.{ .bytes = "original", .cursor = 4, .anchor = found.at });
-        try std.testing.expectEqual(.queued, input.press(true));
+        input.press(true);
         const loading = input.nextStep().?;
         switch (route) {
             .composer, .approval => {
@@ -3621,6 +3649,26 @@ fn commandActive(self: *const Self) bool {
 const ConversationAction = session_keys.Action;
 const conversation_keys = session_keys.keys;
 
+/// Runs what the session core decided for an editor outcome: a recall step, or the action itself.
+fn editorOutcome(self: *Self, outcome: keymap.Outcome(ConversationAction), facts: session_keys.Facts) !void {
+    switch (outcome) {
+        .action => |action| switch (session_keys.editorAction(action, facts)) {
+            .recall => |older| self.input.press(older),
+            .perform => |kept| try self.perform(kept),
+            .ignore => {},
+            .arm_clear => {
+                self.clear_armed = true;
+                self.notice.update(.{ .post = Say.quiet("esc again to clear") });
+            },
+            .clear => self.input.discardDraft(),
+        },
+        .refused => |why| if (why != .unbound) {
+            self.notice.update(.{ .post = refusedNotice(why) });
+        },
+        .none, .append, .redraw, .submit => {},
+    }
+}
+
 fn perform(self: *Self, action: ConversationAction) !void {
     if (self.upgradeHeld() and (action == .recover or action == .expand)) {
         self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
@@ -3635,9 +3683,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
             shown.move(action == .scroll_down);
         } else try self.scroll(action == .scroll_down, session_chrome.halfScreen(screen.height)),
         .page_up, .page_down => try self.scroll(action == .page_down, session_chrome.halfScreen(screen.height)),
-        .older, .newer => if (self.input.press(action == .older) == .typed) {
-            self.notice.update(.{ .post = Say.quiet("Draft is not empty.") });
-        },
+        .new_chat => try self.newChat(),
         .latest, .close => {
             if (action == .close and self.lender.upgrade(self.lender.context).takesEscape()) {
                 try self.converse(.cancel_upgrade);
@@ -4192,9 +4238,7 @@ fn showStaged(self: *Self) !?Attached {
                 target_count += 1;
             }
         }
-        var images: feed_window.Images = .{ .total = row.images.total };
-        for (row.images.slice()) |image| images.add(.{ .digest = image.reference.digest, .media = image.media });
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = images };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident() };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;
@@ -4256,9 +4300,10 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
     const window = &self.screen.feed;
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
-    try self.stagedRow(&self.job.result.shownRows()[0], document);
+    const row = &self.job.result.shownRows()[0];
+    try self.stagedRow(row, document);
     while (true) {
-        if (window.showTool(key, open, feed_window.Text.fromDocument(document))) |shown| {
+        if (window.showTool(key, open, feed_window.Text.fromDocument(document), row.images.resident())) |shown| {
             const index = shown orelse return;
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;
@@ -5514,7 +5559,7 @@ test "Session deadlines advance only the live document surface and expire hidden
         var ctx = held.context();
         try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 1, .button = .left, .type = .press, .mods = .{} } });
         try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .type = .drag, .mods = .{} } });
-        const due = view.selection.?.scroll_at.?;
+        const due = view.selection.?.edge_scroll.scroll_at.?;
         self.app_content.reveal = .{ .mark = .{ .copied = .{ .key = .{ .position = 1 }, .until_ms = due } } };
         switch (case) {
             .document, .preview => {},
@@ -5554,6 +5599,13 @@ fn barShows(held: *HeldFrontend) ![]const u8 {
 fn sendKeys(frontend: *Self, bytes: []const u8) !void {
     const held: *HeldFrontend = @fieldParentPtr("self", frontend);
     try held.keys(bytes);
+}
+
+/// Leaves the session the way Esc from an empty box does, keeping the typed draft for the next visit.
+fn departHeld(held: *HeldFrontend) !void {
+    held.self.presence = .{ .leaving = .returned };
+    var ctx = held.context();
+    try held.self.depart(&ctx);
 }
 
 const RowWorkers = struct {
@@ -5817,7 +5869,7 @@ test "App Session draft save failure retains the active text and does not leave"
     var failing: std.heap.FixedBufferAllocator = .init(&space);
     a.self.init.gpa = failing.allocator();
     defer a.self.init.gpa = std.testing.allocator;
-    try std.testing.expectError(error.OutOfMemory, a.keys("\x1b"));
+    try std.testing.expectError(error.OutOfMemory, departHeld(a));
     try std.testing.expect(a.left == null);
     try std.testing.expectEqualStrings("kept", a.self.input.composition().bytes);
     try std.testing.expectEqual(@as(usize, 3), a.self.input.composition().cursor);
@@ -5853,7 +5905,7 @@ test "App Session draft handoff preserves valid overflow-rejected and malformed-
                 try std.testing.expectEqual(cursor, a.self.input.composition().cursor);
                 try std.testing.expectEqual(case.rejected, a.self.input.snapshot().rejected);
                 switch (path) {
-                    .back => try a.keys("\x1b"),
+                    .back => try departHeld(a),
                     .peer => {
                         a.self.app_hooks.on_open = Open.peer;
                         var ctx = a.context();
@@ -5867,7 +5919,8 @@ test "App Session draft handoff preserves valid overflow-rejected and malformed-
                 const b = try HeldFrontend.createWithDrafts("bbbbbb", &drafts);
                 defer b.destroy();
                 try std.testing.expectEqualStrings("", b.self.input.composition().bytes);
-                try b.keys("other\x1b[D\x1b");
+                try b.keys("other\x1b[D");
+                try departHeld(b);
             }
             {
                 const a = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
@@ -5903,7 +5956,7 @@ test "App Session drafts survive switching chats with their caret and sending re
             try std.testing.expectEqualStrings("first\nαbeta", a.self.input.composition().bytes);
             try std.testing.expectEqual(@as(usize, "first\nαbe".len), a.self.input.composition().cursor);
             switch (path) {
-                .back => try a.keys("\x1b"),
+                .back => try departHeld(a),
                 .peer => {
                     a.self.app_hooks.on_open = Open.peer;
                     var ctx = a.context();
@@ -5917,7 +5970,8 @@ test "App Session drafts survive switching chats with their caret and sending re
             const b = try HeldFrontend.createWithDrafts("bbbbbb", &drafts);
             defer b.destroy();
             try std.testing.expectEqualStrings("", b.self.input.composition().bytes);
-            try b.keys("second\x1b[D\x1b");
+            try b.keys("second\x1b[D");
+            try departHeld(b);
             try std.testing.expectEqual(Outcome.returned, b.left.?);
         }
         {
@@ -6043,7 +6097,7 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     const self = &held.self;
     try sendKeys(self, "draft\x1b");
     try std.testing.expect(self.presence == .here);
-    try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", try barShows(held));
+    try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
     try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
     self.input.clear();
     self.submission.core.intent = .{ .decision = .{ .action = 1, .choice = .deny } };
@@ -6090,6 +6144,7 @@ test "Up, Down and Enter take a row only from a list the latest frame drew" {
     defer held.destroy();
     try held.settle();
     try stepKeys(held, "/\x1b[B");
+    try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
     try std.testing.expectEqual(@as(usize, 0), held.self.menu.shown.?.highlight);
     try stepKeys(held, "\x15/un\r");
     try std.testing.expect(held.self.submission.core.intent.? == .message);
@@ -6379,6 +6434,33 @@ test "a fresh Session draws its own command list after the first frame" {
     try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
 }
 
+test "Esc twice in a row clears a typed draft, and any other key in between disarms the clear" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try sendKeys(self, "draft\x1b");
+    try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
+    try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
+    try sendKeys(self, "\x1b");
+    try std.testing.expectEqualStrings("", self.input.composition().bytes);
+    try std.testing.expect(self.presence == .here);
+    try sendKeys(self, "draft\x1b");
+    try sendKeys(self, "x");
+    try sendKeys(self, "\x1b");
+    try std.testing.expectEqualStrings("draftx", self.input.composition().bytes);
+    try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
+    try std.testing.expect(self.presence == .here);
+}
+
+test "Esc in an empty box leaves at once" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try std.testing.expectEqualStrings("", self.input.composition().bytes);
+    try sendKeys(self, "\x1b");
+    try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
+}
+
 test "Esc closes the command list first only when the latest frame drew it" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -6396,7 +6478,7 @@ test "Esc closes the command list first only when the latest frame drew it" {
     try std.testing.expect(held.self.menu.shown == null);
     try stepKeys(held, "/st\x1b");
     try std.testing.expectEqualStrings("/st", held.self.input.composition().bytes);
-    try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", try barShows(held));
+    try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
 }
 
 test "the /requests page lists its rows over an empty draft, Enter takes a row and Tab focuses the footer" {
@@ -6937,7 +7019,7 @@ test "chat footer background click and the status click share natural panel open
         const footer_row: i16 = @intCast(draft.origin.row + draft.surface.children[1].origin.row);
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, clicked, .{ .row = footer_row, .col = col, .button = .left, .mods = .{}, .type = kind });
         try std.testing.expect(held.self.panel.open and !held.self.app_info.hasChoice());
-        try std.testing.expectEqual(@as(usize, 0), held.self.app_info.panel.selected);
+        try std.testing.expectEqual(@as(usize, 0), held.self.app_info.panel.cursor.selected);
         try held.keys("\x1b");
         try std.testing.expect(!held.self.panel.open and held.left == null);
         try held.clickStatus();
@@ -6946,7 +7028,7 @@ test "chat footer background click and the status click share natural panel open
         const keyed_panel = try held.drawnPanel(keyed.children[0].surface);
         try std.testing.expectEqual(panel.origin, keyed_panel.origin);
         try std.testing.expectEqual(panel.surface.size, keyed_panel.surface.size);
-        held.self.app_info.panel.selected = 4;
+        held.self.app_info.panel.cursor.selected = 4;
         held.self.app_info.model_choice.open(&menu, provider_route.nameOf(.codex), "model-2");
         const expanded_frame = try held.draw();
         const expanded_input = try held.drawnInput(expanded_frame.children[0].surface);
@@ -7007,7 +7089,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
         defer held.self.app_hooks.host = null;
         try held.clickStatus();
         const page = &held.self.app_info;
-        page.panel.selected = switch (mode) {
+        page.panel.cursor.selected = switch (mode) {
             .rows, .effort => 0,
             .permissions => 1,
             .tools => 2,
@@ -7015,14 +7097,14 @@ test "chat info owns typed keys before Host restart across every modal editor an
             .rename => 7,
         };
         if (mode != .rows) try held.keys("\r");
-        const selected = page.panel.selected;
+        const selected = page.panel.cursor.selected;
         for ("rra") |key| {
             try held.keys(&.{key});
             try std.testing.expectEqual(@as(usize, 0), host.starts);
             try std.testing.expectEqual(stopped, host.stopped);
             try std.testing.expect(held.self.panel.open and held.left == null);
             try std.testing.expect(held.self.submission.core.intent == null and held.self.pending.edit() == null);
-            try std.testing.expectEqual(selected, page.panel.selected);
+            try std.testing.expectEqual(selected, page.panel.cursor.selected);
             try std.testing.expectEqualStrings(if (draft) "kept draft" else "", held.self.input.composition().bytes);
         }
         switch (mode) {
@@ -7035,7 +7117,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
                 try std.testing.expectEqualStrings("rra", page.model_choice.editor.text());
             },
             .rows => try std.testing.expect(!page.hasChoice()),
-            .effort, .permissions, .tools => try std.testing.expect(page.panel.choice != null),
+            .effort, .permissions, .tools => try std.testing.expect(page.panel.cursor.choice != null),
         }
         page.cancelChoice();
         try held.keys("\x1b");
@@ -7084,10 +7166,10 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
             try std.testing.expect(held.root.input.layer.settingsOpen());
             try std.testing.expect(held.root.settings_page.reference_open);
             try std.testing.expect(!held.self.panel.open);
-            try std.testing.expect(std.mem.indexOf(u8, shown, "earlier message") != null);
+            try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+n") != null and std.mem.indexOf(u8, shown, "new chat") != null);
             const info_count = std.mem.count(u8, shown, " · info");
             try std.testing.expectEqual(@intFromBool(std.mem.indexOf(u8, shown, "open chat · info actions") != null), info_count);
-            for ([_][]const u8{ "Copy last answer", "/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "ctrl+g", "ctrl+d", "ctrl+n", "ctrl+end", "ctrl+c/d", "pgup/pgdn", "first session", "latest / last", "scroll / select" }) |stale|
+            for ([_][]const u8{ "Copy last answer", "/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "ctrl+g", "ctrl+d", "ctrl+end", "ctrl+c/d", "pgup/pgdn", "first session", "latest / last", "scroll / select" }) |stale|
                 try std.testing.expect(std.mem.indexOf(u8, shown, stale) == null);
             return shown;
         }
@@ -8220,7 +8302,7 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
             try self.settleReader();
             try std.testing.expectEqual(round + 1, fault.lost);
             try std.testing.expect(self.asks.reading == null);
-            try std.testing.expect(!fixture.screen.feed.opened.has(key));
+            try std.testing.expect(!fixture.screen.feed.tools.isOpen(key));
         }
     }
     var fenced: Fault = .{ .failure = error.HostInvocationFailed, .fenced = true };
@@ -10156,7 +10238,7 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     _ = try held.draw();
     _ = try held.self.expand();
     try std.testing.expectEqualDeep(target, held.self.asks.queued.ready.target.message);
-    held.screen.feed.opened = try held.screen.feed.opened.update(.{ .toggle = .{ .position = 40 } });
+    held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
     held.screen.feed.trim(1, 0);
     held.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 50 } } };
     try fixture.page(.fill_above, &.{.{ .key = 40, .text = summary, .target = target }}, true, false);
@@ -10164,7 +10246,7 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     _ = try held.draw();
     _ = try held.self.expand();
     try std.testing.expectEqualDeep(target, held.self.asks.queued.ready.target.message);
-    try std.testing.expect(held.screen.feed.opened.has(.{ .position = 40 }));
+    try std.testing.expect(held.screen.feed.tools.isOpen(.{ .position = 40 }));
     try fixture.page(.scan, &.{ .{ .key = 60, .text = "provisional\n", .provisional = true }, .{ .key = 61, .text = "between\n" } }, false, true);
     try fixture.page(.scan, &.{ .{ .key = 61, .text = "between\n" }, .{ .key = 62, .text = "applied\n" } }, false, true);
     try std.testing.expect(held.screen.feed.firstProvisional() == null);
@@ -10552,18 +10634,18 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try held.keys("\x0f");
     try held.settle();
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
     const resident = try std.testing.allocator.dupe(u8, window.text(key).bytes);
     defer std.testing.allocator.free(resident);
     var corrupt = saved.*;
     corrupt[corrupt.len - 1] ^= 1;
     try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = &corrupt });
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expectEqualStrings(resident, window.text(key).bytes);
     try held.keys("\x0f");
     try held.settle();
     try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = saved });
-    try std.testing.expect(window.opened.has(key));
+    try std.testing.expect(window.tools.isOpen(key));
     try std.testing.expect(window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     const opened = try std.testing.allocator.dupe(u8, try held.shown());
     defer std.testing.allocator.free(opened);
@@ -10580,7 +10662,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try held.settle();
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = false } }, self.asks.queued.ready.target);
     try Step.toggle(self, &listener, row.buffered(), null);
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expectEqualStrings(closed, try held.shown());
     try held.keys("\x0f");
     try held.settle();
@@ -10595,14 +10677,14 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", saved_extra, saved);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, FakeHost.completed);
     try self.settleReader();
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expect(!window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     var position: u64 = 100;
-    while (!window.opened.full()) : (position += 1) window.opened = try window.opened.update(.{ .toggle = .{ .position = position } });
+    while (!window.tools.openFull()) : (position += 1) window.tools.setOpen(.{ .position = position }, true);
     try held.keys("\x0f");
     try held.settle();
     try std.testing.expect(self.asks.queued == .none);
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
 }
 
 test "SessionFrontend history physical feed geometry" {
@@ -10668,7 +10750,7 @@ test "SessionFrontend End encodings return to end only when the editor delegates
     }
 }
 
-test "SessionFrontend close from browsed feed returns to end before saving the chat draft" {
+test "SessionFrontend Esc from browsed feed returns to end, Esc there asks before clearing, and Left at the draft's start leaves keeping it" {
     for ([_][]const u8{"\x1b"}) |close| {
         var drafts: session_drafts.Drafts = .{};
         defer drafts.deinit(std.testing.allocator);
@@ -10690,12 +10772,19 @@ test "SessionFrontend close from browsed feed returns to end before saving the c
             try std.testing.expectEqual(caret, held.self.input.composition().cursor);
             try std.testing.expect(drafts.take(std.testing.allocator, "aaaaaa") == null);
             try held.keys(close);
+            try std.testing.expect(held.left == null);
+            try std.testing.expect(held.self.clear_armed);
+            try std.testing.expectEqualStrings(text, held.self.input.composition().bytes);
+            try held.keys("\x1b[A\x01");
+            try std.testing.expectEqual(@as(usize, 0), held.self.input.composition().cursor);
+            try std.testing.expect(held.left == null);
+            try held.keys("\x1b[D");
             try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
         }
         const reopened = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
         defer reopened.destroy();
         try std.testing.expectEqualStrings(text, reopened.self.input.composition().bytes);
-        try std.testing.expectEqual(caret, reopened.self.input.composition().cursor);
+        try std.testing.expectEqual(@as(usize, 0), reopened.self.input.composition().cursor);
     }
 }
 
@@ -10706,11 +10795,11 @@ fn retryCellForTest(self: *Self) !struct { row: i16, col: i16 } {
     var expected: viewport.Sized(128, true) = .{ .quotes = true };
     try expected.append(text);
     try expected.prepare();
-    const height = expected.lineRows(.{ .width = width, .method = self.app_content.props.caps.width }, 0);
+    const height = expected.lineRows(.{ .width = width, .method = self.app_content.props.caps.measure() }, 0);
     const cells = try std.testing.allocator.alloc(vaxis.Cell, @as(usize, height) * width);
     defer std.testing.allocator.free(cells);
     @memset(cells, .{});
-    var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = self.app_content.props.caps.width, .buf = cells };
+    var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = self.app_content.props.caps.measure(), .buf = cells };
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
     _ = expected.draw(win, .{}, true, false, .{}, .{});
     for (cells, 0..) |cell, index| if (expected.cellOffset(cell) == start) return .{ .row = @intCast(self.app_content.drawn.pad + index / width), .col = @intCast(index % width) };
@@ -11172,7 +11261,7 @@ test "chat info Archive delegates once and settles only its exact Session answer
         try held.keys("draft");
         try held.clickStatus();
         _ = try held.draw();
-        held.self.app_info.panel.selected = 8;
+        held.self.app_info.panel.cursor.selected = 8;
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
         try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
@@ -11227,7 +11316,7 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         try held.keys("kept draft");
         try held.clickStatus();
         _ = try held.draw();
-        held.self.app_info.panel.selected = 8;
+        held.self.app_info.panel.cursor.selected = 8;
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, @intFromBool(!refused)), overview.archives);
         try std.testing.expectEqual(before + @intFromBool(!refused), overview.state.request_count);
@@ -11238,12 +11327,12 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         try held.clickStatus();
         _ = try held.draw();
         if (refused) {
-            held.self.app_info.panel.selected = 7;
+            held.self.app_info.panel.cursor.selected = 7;
             try held.keys("\r");
             try std.testing.expect(held.self.app_info.renaming);
             try held.keys("\x1b");
             overview.state.request_count = 0;
-            held.self.app_info.panel.selected = 8;
+            held.self.app_info.panel.cursor.selected = 8;
             try held.keys("\r");
             try std.testing.expectEqual(@as(usize, 1), overview.archives);
             try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
@@ -11279,7 +11368,7 @@ test "chat info archive owner errors propagate instead of becoming ordinary admi
     try held.clickStatus();
     _ = try held.draw();
     held.self.lender.step = Failed.step;
-    held.self.app_info.panel.selected = 8;
+    held.self.app_info.panel.cursor.selected = 8;
     try std.testing.expectError(error.TestArchiveDispatchFailed, held.keys("\r"));
     try std.testing.expect(held.self.app_info.rows.saving == null);
     try std.testing.expect(held.self.app_info.rows.notes[8] == null);
@@ -11620,7 +11709,7 @@ test "chat info retains Session detach keys with full-page and standalone choice
         } else try held.clickStatus();
         _ = try held.draw();
         if (choice != 0 and choice < 4) {
-            held.self.app_info.panel.selected = switch (choice) {
+            held.self.app_info.panel.cursor.selected = switch (choice) {
                 1 => 0,
                 2 => 4,
                 else => 7,
@@ -11749,7 +11838,6 @@ test "repair details rewrite from byte zero on first repeated and changed held f
                 try std.testing.expectEqualStrings(expected, self.screen.browsing.text());
                 try std.testing.expect(std.mem.indexOfScalar(u8, bytes, 0) == null);
                 try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
-                try std.testing.expect(self.screen.preview_complete);
                 try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
                 try std.testing.expectEqual(cursor, self.input.composition().cursor);
                 try std.testing.expectEqualStrings("original message", try self.input.message(original));
@@ -12358,8 +12446,8 @@ test "chat footer navigation opens existing standalone choices and preserves dra
         if (effort != null) {
             try held.frame();
             try held.keys("\t\t\t\r");
-            try std.testing.expect(self.app_info.standaloneOpen() and self.app_info.panel.choice != null);
-            try std.testing.expectEqual(@as(usize, 0), self.app_info.panel.choice.?.field);
+            try std.testing.expect(self.app_info.standaloneOpen() and self.app_info.panel.cursor.choice != null);
+            try std.testing.expectEqual(@as(usize, 0), self.app_info.panel.cursor.choice.?.field);
             try held.keys("\x1b");
         }
         try held.keys("\t!");
@@ -12522,15 +12610,15 @@ test "chat footer enter pick hint clicks the existing choice without opening Cha
     const cursor = self.input.composition().cursor;
     var ctx = held.context();
     try chromeClick(.{ .footer = .effort })(self, &ctx);
-    const low = for (self.app_info.panel.choice.?.labels, 0..) |label, index| {
+    const low = for (self.app_info.panel.cursor.choice.?.list.labels, 0..) |label, index| {
         if (std.mem.eql(u8, label, "low")) break index;
     } else return error.TestExpectedLowChoice;
-    for (0..self.app_info.panel.choice.?.labels.len) |_| {
-        const selected = self.app_info.panel.choice.?.selected;
+    for (0..self.app_info.panel.cursor.choice.?.list.labels.len) |_| {
+        const selected = self.app_info.panel.cursor.choice.?.selected;
         if (selected == low) break;
         try held.keys(if (selected < low) "\x1b[B" else "\x1b[A");
     }
-    try std.testing.expectEqual(low, self.app_info.panel.choice.?.selected);
+    try std.testing.expectEqual(low, self.app_info.panel.cursor.choice.?.selected);
     try chromeClick(.footer_pick)(self, &ctx);
     try std.testing.expectEqual(ChatInfo.Edit{ .effort = .low }, self.pending.edit().?);
     try std.testing.expectEqual(.configure, self.panel.saveEffect());
@@ -12910,7 +12998,7 @@ test "App Session copy button feedback follows only its own clipboard completion
     try std.testing.expect(!self.infoProps(self.nowMs()).copied);
 }
 
-test "App Session Left on an empty draft alone focuses the list while Esc leaves at every width" {
+test "App Session Left at the draft's start focuses the list when wide and leaves when narrow, while Esc leaves only an empty draft" {
     const Key = enum { left, escape };
     for ([_]u16{ 46, 140 }) |width| for ([_]struct { bytes: []const u8, cursor: usize }{
         .{ .bytes = "", .cursor = 0 },
@@ -12930,7 +13018,8 @@ test "App Session Left on an empty draft alone focuses the list while Esc leaves
             .escape => "\x1b",
         });
         const empty = draft.bytes.len == 0;
-        const to_list = key == .left and empty and width >= Root.split_at;
+        const at_start = key == .left and draft.cursor == 0;
+        const to_list = at_start and width >= Root.split_at;
         try std.testing.expectEqual(to_list, held.root.input.listFocused());
         if (to_list) {
             try std.testing.expectEqual(@as(?Outcome, null), held.left);
@@ -12942,7 +13031,8 @@ test "App Session Left on an empty draft alone focuses the list while Esc leaves
         } else {
             try std.testing.expectEqual(@as(?Outcome, null), held.left);
             try std.testing.expectEqualStrings(draft.bytes, held.self.input.composition().bytes);
-            try std.testing.expectEqual(if (key == .left) draft.cursor -| 1 else draft.cursor, held.self.input.composition().cursor);
+            // This fixture has no draft store, so a typed draft cannot leave with the chat and Left at its start stays.
+            try std.testing.expectEqual(if (key == .left and !at_start) draft.cursor - 1 else draft.cursor, held.self.input.composition().cursor);
         }
     };
 }
@@ -13031,11 +13121,11 @@ test "App Session Tab projection visits only drawn input and chrome controls at 
         try chromeClick(.status)(&held.self, &events);
         _ = try held.root.widget().draw(ctx);
         try std.testing.expect(held.root.focus_frame.modal);
-        const selected = held.self.app_info.panel.selected;
+        const selected = held.self.app_info.panel.cursor.selected;
         try held.keys("\t");
-        try std.testing.expect(selected != held.self.app_info.panel.selected);
+        try std.testing.expect(selected != held.self.app_info.panel.cursor.selected);
         try held.keys("\x1b[Z");
-        try std.testing.expectEqual(selected, held.self.app_info.panel.selected);
+        try std.testing.expectEqual(selected, held.self.app_info.panel.cursor.selected);
         try std.testing.expectEqualStrings("draft", held.self.input.composition().bytes);
     }
 }
@@ -13248,7 +13338,8 @@ test "App Session paste completion preserves retained draft caret after empty ne
         try std.testing.expectEqual(cursor + accepted.len, after_paste);
         var ctx = held.context();
         try held.root.showMain(&ctx);
-        try held.keys("\x1b[DX");
+        // Left at the draft's start would go back to the list, so the caret moves left only when it can.
+        try held.keys(if (after_paste == 0) "X" else "\x1b[DX");
         const insert = after_paste -| 1;
         var edited: [32]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&edited, "{s}X{s}", .{ expected[0..insert], expected[insert..] }), held.self.input.composition().bytes);

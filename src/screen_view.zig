@@ -7,7 +7,7 @@ pub const FileView = enum { inspection, details, action };
 /// What the view decision reads: the current view and whether an Action is held.
 pub const State = struct { view: Kind, held: bool };
 pub const Event = union(enum) { show_message, leave_message, show_file: FileView, latest, adopt_action, release_action, withdraw_action };
-/// `open` loads a file into the browsing document; `reopen_action` reloads the held Action and keeps how far it was read.
+/// `open` loads a file into the browsing document; `reopen_action` reloads the held Action.
 pub const Step = union(enum) { view: Kind, open: FileView, reopen_action };
 
 /// The one decision table for the screen's view; every writer of `view` goes through it.
