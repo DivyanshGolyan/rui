@@ -335,7 +335,7 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
             .at_most => |max| Rows(Row, max),
             .each => void,
         };
-        pub const sql = if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args));
+        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args)));
         pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(spec.sql);
         pub const uses_now = facts.uses_now;
         pub const single_row = facts.single_row;
@@ -356,7 +356,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const expect = spec.expect;
         pub const guarded = facts.shape != .insert_row;
         pub const bound_columns = facts.bound;
-        pub const sql = if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args));
+        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args)));
         pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(spec.sql);
         pub const uses_now = facts.uses_now;
         pub const session_fields: []const []const u8 = sessionFields(Args);
@@ -779,7 +779,7 @@ pub fn ObligationProjection(comptime spec: ObligationProjectionSpec) type {
         pub const expect: Expect = .{ .at_most = std.math.maxInt(u32) };
         pub const guarded = true;
         pub const bound_columns: []const BoundColumn = &.{};
-        pub const sql = renderStatement(text, fieldCount(Args));
+        pub const sql = statementText(renderStatement(text, fieldCount(Args)));
         pub const mysql: Template = mysqlTemplate(mysql_text);
         pub const uses_now = R.uses_now;
         pub const session_fields: []const []const u8 = &.{};
@@ -986,6 +986,16 @@ fn isFixtureWordByte(byte: u8) bool {
 }
 
 pub const max_parameters = 65;
+
+/// The longest statement text a SQLite Store prepares (its SQLITE_LIMIT_SQL_LENGTH). Every statement is a compile-time
+/// constant, so `statementText` refuses a longer one at compile time instead of the Store failing to prepare it at run
+/// time. The ready-set read, which folds each lane's readiness into one row, is the longest at about 16 KiB.
+pub const max_sql_bytes = 32 * 1024;
+
+fn statementText(comptime text: anytype) @TypeOf(text) {
+    if (text.len > max_sql_bytes) @compileError(std.fmt.comptimePrint("statement is {d} bytes, over the {d}-byte SQLite statement limit: ", .{ text.len, max_sql_bytes }) ++ text[0..200]);
+    return text;
+}
 
 const Parsed = struct {
     statement: Statement,
@@ -1742,7 +1752,10 @@ fn sessionError(comptime parsed: Parsed, comptime Args: type) ?[]const u8 {
         }
         const columns = schema.sessionColumns(table);
         const named = distinct(parsed.sessions);
-        if (named.len == 0 or named.len > columns.len) return if (columns.len == 1)
+        // A row whose every Session column is null carries no Session, so an INSERT of one names none.
+        const sessionless = named.len == 0 and parsed.statement == .insert and parsed.statement.insert.values == .row and
+            for (columns) |column| (if (!schema.isNullable(table, column)) break false) else true;
+        if ((named.len == 0 and !sessionless) or named.len > columns.len) return if (columns.len == 1)
             "rsql: a write to " ++ table ++ " names its Session exactly once, as @session(?k)"
         else
             "rsql: a write to " ++ table ++ " names each of its Sessions at most once, and one at least, as @session(?k)";
@@ -3375,7 +3388,7 @@ test "fixture SQL meets the Store's own grammar, so MySQL takes what the build t
     const written_read = "rsql: MySQL refuses a write whose subquery reads the table it writes (error 1093); read the value first and bind it";
     try std.testing.expectEqualStrings(written_read, comptime fixtureError("UPDATE session SET loaded_tool_set_id=(SELECT tool_set_id FROM session WHERE session_ref=?1) WHERE session_ref=?2").?);
     try std.testing.expectEqualStrings(written_read, comptime fixtureError("UPDATE message_admission SET admitted_at=2000 WHERE admission_id=(SELECT max(admission_id) FROM message_admission)").?);
-    try std.testing.expectEqualStrings(written_read, comptime fixtureError("INSERT INTO core_command(command_key,command_seq) VALUES(?1,(SELECT coalesce(max(command_seq),0)+1 FROM core_command))").?);
+    try std.testing.expectEqualStrings(written_read, comptime fixtureError("INSERT INTO command(command_key,command_seq) VALUES(?1,(SELECT coalesce(max(command_seq),0)+1 FROM command))").?);
     try std.testing.expectEqualStrings(written_read, comptime fixtureError("DELETE FROM turn WHERE turn_id IN (SELECT turn_id FROM turn)").?);
     try std.testing.expectEqualStrings(
         "rsql: MySQL takes WITH only after INSERT INTO t(columns); write INSERT INTO t(columns) WITH ... SELECT",
@@ -3637,11 +3650,11 @@ test "a write names its Session with @session on its table's own session_ref" {
 
     const Stop = struct { key: []const u8, session: SessionHead, turn_id: u64 };
     const inserted = "rsql: an INSERT names its Session as the session_ref value of its VALUES row";
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),?3,0,@now)", Stop, void));
-    try std.testing.expectEqualStrings(inserted, comptime statementError(.write, "INSERT INTO session_stop(session_ref,command_key,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),?3,0,@now)", Stop, void).?);
-    try std.testing.expectEqualStrings(inserted, comptime statementError(.write, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,coalesce(@session(?2),'x'),?3,0,@now)", Stop, void).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO command(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),?3,0,@now)", Stop, void));
+    try std.testing.expectEqualStrings(inserted, comptime statementError(.write, "INSERT INTO command(session_ref,command_key,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),?3,0,@now)", Stop, void).?);
+    try std.testing.expectEqualStrings(inserted, comptime statementError(.write, "INSERT INTO command(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,coalesce(@session(?2),'x'),?3,0,@now)", Stop, void).?);
     const copied = copied_message;
-    try std.testing.expectEqualStrings(copied, comptime statementError(.write, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) SELECT ?1,@session(?2),?3,0,@now", Stop, void).?);
+    try std.testing.expectEqualStrings("rsql: an INSERT ... SELECT copies one Session's row; command names its Sessions otherwise", comptime statementError(.write, "INSERT INTO command(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) SELECT ?1,@session(?2),?3,0,@now", Stop, void).?);
 
     const Copy = struct { session: SessionHead, key: []const u8 };
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO session_revision(session_ref,revision,command_key) SELECT session_ref,revision,?2 FROM session WHERE session_ref=@session(?1)", Copy, void));
@@ -3650,7 +3663,7 @@ test "a write names its Session with @session on its table's own session_ref" {
     try std.testing.expectEqualStrings(copied, comptime statementError(.write, "INSERT INTO session_revision(session_ref,revision,command_key) SELECT session_ref,revision,?2 FROM session JOIN turn ON turn.session_ref=session.session_ref WHERE session_ref=@session(?1)", Copy, void).?);
     try std.testing.expectEqualStrings(comptime untiedMessage("session", "session"), comptime statementError(.write, "INSERT INTO session_revision(session_ref,revision,command_key) SELECT session_ref,revision,?2 FROM session WHERE session_ref=@session(?1) OR revision=1", Copy, void).?);
     try std.testing.expectEqualStrings("rsql: an INSERT gives one value per column", comptime statementError(.write, "INSERT INTO session_revision(session_ref,revision,command_key) SELECT session_ref,revision FROM session WHERE session_ref=@session(?1) AND ?2 IS NOT NULL", Copy, void).?);
-    try std.testing.expectEqualStrings("rsql: an INSERT writes one VALUES row", comptime statementError(.write, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),?3,0,@now),(?1,'other',?3,0,@now)", Stop, void).?);
+    try std.testing.expectEqualStrings("rsql: an INSERT writes one VALUES row", comptime statementError(.write, "INSERT INTO command(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),?3,0,@now),(?1,'other',?3,0,@now)", Stop, void).?);
 }
 
 test "a Message's write names its two Sessions, each on its own column" {
@@ -3694,7 +3707,14 @@ test "a Message's write names its two Sessions, each on its own column" {
 test "a write to a table that carries no Sessions names no Session" {
     try std.testing.expectEqualStrings("rsql: content carries no Sessions; bind no SessionHead", comptime statementError(.write, "DELETE FROM content WHERE content_id=?1 AND ?2 IS NOT NULL", struct { id: u64, session: SessionHead }, void).?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO content(content_id) VALUES(?1)", struct { turn_id: u64 }, void));
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "DELETE FROM model_interruption_command WHERE session_ref=?1", struct { target: []const u8 }, void));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "DELETE FROM session_stop_owed WHERE child_ref=?1", struct { target: []const u8 }, void));
+}
+
+test "an INSERT of a row whose every Session column is null names no Session, and any other write to its table names one" {
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO command(command_key,kind,target) VALUES(?1,1,?2)", struct { key: []const u8, target: []const u8 }, void));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO command(command_key,session_ref) VALUES(?1,NULL)", struct { key: []const u8 }, void));
+    try std.testing.expectEqualStrings("rsql: an INSERT names its Session as the session_ref value of its VALUES row", comptime statementError(.write, "INSERT INTO command(command_key,session_ref) VALUES(?1,?2)", struct { key: []const u8, session: []const u8 }, void).?);
+    try std.testing.expectEqualStrings("rsql: a write to command names its Session exactly once, as @session(?k)", comptime statementError(.write, "DELETE FROM command WHERE command_key=?1", struct { key: []const u8 }, void).?);
 }
 
 test "typed statements are held to the dialect rules" {
@@ -3852,12 +3872,12 @@ test "a Page derives its text, Args and next keyset from the index it walks" {
         Results.sql,
     );
     const Interruptions = Page(.{
-        .arms = &.{.{ .on = .{ .index = "core_command_target_order" }, .alias = "command", .fixed = &.{.{ .column = "kind", .value = "4" }}, .columns = "command.accepted" }},
+        .arms = &.{.{ .on = .{ .index = "command_target_order" }, .alias = "command", .fixed = &.{.{ .column = "kind", .value = "4" }}, .columns = "command.accepted" }},
         .Row = struct { command_seq: Positive, accepted: bool },
         .take = 256,
     });
     try std.testing.expectEqualStrings(
-        "SELECT command.command_seq AS command_seq,command.accepted FROM core_command command INDEXED BY core_command_target_order " ++
+        "SELECT command.command_seq AS command_seq,command.accepted FROM command command INDEXED BY command_target_order " ++
             "WHERE command.target=?1 AND command.kind=4 AND command.command_seq>?2 ORDER BY command_seq LIMIT 257",
         Interruptions.sql,
     );
@@ -3894,13 +3914,13 @@ test "a Page refuses a key or a join that would let a chunk read rows it does no
         .Row = struct { operation_id: u64, call_ordinal: u64 },
         .take = 8,
     }).?);
-    try std.testing.expectEqualStrings("rsql: a Page's key column after the first is NOT NULL, or its index's predicate states it, and position is neither", comptime pageSpecError(.{
-        .arms = &.{.{ .on = .{ .index = "session_stop_exclusion" }, .alias = "stop", .columns = "" }},
-        .Row = struct { admission_cutoff: Positive, position: u64 },
+    try std.testing.expectEqualStrings("rsql: a Page's key column after the first is NOT NULL, or its index's predicate states it, and stop_position is neither", comptime pageSpecError(.{
+        .arms = &.{.{ .on = .{ .index = "command_stop_exclusion" }, .alias = "stop", .columns = "" }},
+        .Row = struct { admission_cutoff: Positive, stop_position: u64 },
         .take = 8,
     }).?);
     try std.testing.expectEqualStrings("rsql: a Page's fixed columns are its index's columns after the first, in order, and command_seq is not", comptime pageSpecError(.{
-        .arms = &.{.{ .on = .{ .index = "core_command_target_order" }, .alias = "command", .fixed = &.{.{ .column = "command_seq", .value = "1" }}, .columns = "" }},
+        .arms = &.{.{ .on = .{ .index = "command_target_order" }, .alias = "command", .fixed = &.{.{ .column = "command_seq", .value = "1" }}, .columns = "" }},
         .Row = struct { kind: Positive },
         .take = 8,
     }).?);
@@ -3970,8 +3990,8 @@ const session_cases = [_]SessionCase{
     .{
         .name = "12 a column of a table without Sessions in the slot",
         .rule = "slot",
-        .legal = messagesSelectJoin("m.session_ref", "model_interruption_command i ON i.session_ref=m.session_ref"),
-        .refused = messagesSelectJoin("i.session_ref", "model_interruption_command i ON i.session_ref=m.session_ref"),
+        .legal = messagesSelectJoin("m.session_ref", "session_stop_owed i ON i.child_ref=m.session_ref"),
+        .refused = messagesSelectJoin("i.child_ref", "session_stop_owed i ON i.child_ref=m.session_ref"),
         .Args = MessagesCopy,
         .expect = counted_copy,
         .message = copied_message,
@@ -4065,19 +4085,19 @@ const session_cases = [_]SessionCase{
     .{
         .name = "D an UPDATE's subquery not tied to the row it writes",
         .rule = "walk",
-        .legal = "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL AND NOT EXISTS(SELECT 1 FROM session_stop stopped " ++
+        .legal = "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL AND NOT EXISTS(SELECT 1 FROM command stopped " ++
             "WHERE stopped.session_ref=message_admission.session_ref AND message_admission.admission_id<=stopped.admission_cutoff)",
-        .refused = "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL AND NOT EXISTS(SELECT 1 FROM session_stop stopped " ++
+        .refused = "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL AND NOT EXISTS(SELECT 1 FROM command stopped " ++
             "WHERE stopped.command_key=message_admission.command_key AND message_admission.admission_id<=stopped.admission_cutoff)",
         .Args = struct { turn_id: u64, session: SessionHead },
         .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
-        .message = untiedMessage("session_stop", "stopped"),
+        .message = untiedMessage("command", "stopped"),
     },
     .{
         .name = "E an INSERT's VALUES subquery not tied",
         .rule = "walk",
-        .legal = "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),(SELECT max(turn_id) FROM turn WHERE session_ref=@session(?2) AND operation_id=?3),0,@now)",
-        .refused = "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),(SELECT max(turn_id) FROM turn WHERE operation_id=?3),0,@now)",
+        .legal = "INSERT INTO command(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),(SELECT max(turn_id) FROM turn WHERE session_ref=@session(?2) AND operation_id=?3),0,@now)",
+        .refused = "INSERT INTO command(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),(SELECT max(turn_id) FROM turn WHERE operation_id=?3),0,@now)",
         .Args = struct { key: []const u8, session: SessionHead, operation_id: u64 },
         .expect = one_copy,
         .message = untiedMessage("turn", "turn"),
@@ -4137,7 +4157,7 @@ test "a copy's other refusals come from the rule that owns each" {
         counted_copy,
     ).?);
     const Stop = struct { key: []const u8, session: SessionHead, turn_id: u64 };
-    const stop = "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),?3,0,@now)";
+    const stop = "INSERT INTO command(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),?3,0,@now)";
     try std.testing.expectEqual(@as(?[]const u8, null), comptime writeError(stop, Stop, one_copy));
     try std.testing.expectEqual(@as(?[]const u8, null), comptime writeError(stop, Stop, .{ .at_most = 1 }));
     try std.testing.expectEqualStrings(values_message, comptime writeError(stop, Stop, .{ .counted = .{ .otherwise = error.CorruptStore } }).?);

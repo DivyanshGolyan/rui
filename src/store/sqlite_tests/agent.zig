@@ -194,7 +194,7 @@ test "a stop or a context full ending stops every attached child below it, each 
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.stop;
     try std.testing.expectEqualStrings(child.slice(), owed.session.slice());
-    const stop_position = try store_testing.sqlite_only.queryU64(&storage, "SELECT position FROM session_stop WHERE command_key='tree-stop'", .{});
+    const stop_position = try store_testing.sqlite_only.queryU64(&storage, "SELECT stop_position FROM command WHERE command_key='tree-stop'", .{});
     var key_buffer: [64]u8 = undefined;
     try std.testing.expectEqualStrings(try std.fmt.bufPrint(&key_buffer, "rui.core/stop/{s}/{s}/{d}", .{ child.slice(), parent.slice(), stop_position }), owed.key.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
@@ -207,8 +207,8 @@ test "a stop or a context full ending stops every attached child below it, each 
     var grandchild_stop = try completeSessionStop(next.key.slice(), next.session.slice());
     try std.testing.expect(storage.stopOwedSession(&grandchild_stop, .{}) == .accepted);
     try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_stop WHERE session_ref=?1", .{child.slice()}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_stop WHERE session_ref=?1", .{standalone.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1", .{child.slice()}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1", .{standalone.slice()}));
     try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
     try expectDenseSessionPositions(&storage, child.slice());
     try expectDenseSessionPositions(&storage, grandchild.slice());
@@ -289,7 +289,7 @@ test "a child settles two parent stop obligations in place" {
         try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
     }
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_stop_owed WHERE child_ref=?1", .{child.slice()}));
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_stop WHERE session_ref=?1", .{child.slice()}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1", .{child.slice()}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -401,7 +401,7 @@ test "an owed stop a client's stop already settled, or a newer one replaced, run
     try submitTestMessage(&storage, &tmp, "stale-after", "stale-after", child.slice(), "after the stop");
     var stale = try completeSessionStop(selected.key.slice(), selected.session.slice());
     try std.testing.expect(storage.stopOwedSession(&stale, .{}) == .conflict);
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_stop WHERE session_ref=?1", .{child.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1", .{child.slice()}));
     try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
 
     var again = try completeSessionStop("stale-stop-again", parent.slice());
