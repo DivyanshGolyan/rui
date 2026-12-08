@@ -128,6 +128,15 @@ fn saved(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8, settin
     return @import("host_settings_file.zig").read(init.io, init.gpa, gpa, host, settings, checks, failure, null);
 }
 
+/// Reads the secret of the OAuth client configured for MCP server `name`, if any.
+pub fn resolveMcpClientSecret(init: std.process.Init, name: []const u8, server: *hs.McpServer, failure: *start_report.Failure) !void {
+    if (server.client_secret.source == .default) return;
+    resolve(init, &server.client_secret) catch |err| {
+        var path_buffer: [128]u8 = undefined;
+        return resolutionFailure(failure, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.clientSecret", .{name}), server.client_secret.source, err);
+    };
+}
+
 /// Fills `settings` with the saved Host settings of the Store at `dir`, as
 /// `rui host settings` shows them, for a command that acts on one of them.
 pub fn readSaved(init: std.process.Init, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !void {
@@ -1366,11 +1375,12 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
                     return resolutionFailure(failure, path, source.source, err);
                 };
             }
-        } else if (server.url.slice().len != 0 and server.bearer_token.source != .default) {
-            resolve(init, &server.bearer_token) catch |err| {
+        } else if (server.url.slice().len != 0) {
+            if (server.bearer_token.source != .default) resolve(init, &server.bearer_token) catch |err| {
                 var path_buffer: [128]u8 = undefined;
                 return resolutionFailure(failure, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}), server.bearer_token.source, err);
             };
+            try resolveMcpClientSecret(init, name.slice(), server, failure);
         }
     }
     return hs.seal(settings, failure);

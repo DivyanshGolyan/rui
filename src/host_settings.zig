@@ -18,6 +18,7 @@ pub const max_base_url_bytes = endpoint_value.max_endpoint_bytes;
 pub const max_path_bytes = std.posix.PATH_MAX - 1;
 pub const max_ca_file_bytes = max_path_bytes;
 pub const max_mcp_servers = 8;
+pub const max_mcp_client_id_bytes = 1024;
 pub const max_mcp_name_bytes = 64;
 pub const max_secret_env_name_bytes = 128;
 pub const socket_name = "rui.sock";
@@ -282,12 +283,16 @@ pub const Tools = struct {
 pub const McpServer = struct {
     url: Url = .{},
     bearer_token: Secret(.required) = .{},
+    client_id: Text(max_mcp_client_id_bytes) = .{},
+    client_secret: Secret(.required) = .{},
     stdio: ?*McpStdio = null,
     call_timeout_ms: Count(u32, 1, std.math.maxInt(u32), default_mcp_call_timeout_ms) = .{},
     background_after_ms: ?Count(u64, 0, std.math.maxInt(i64), default_background_after_ms) = null,
     pub const doc = .{
         .url = "HTTPS, or plain HTTP to a loopback host.",
-        .bearer_token = "HTTP bearer-token source. Leave it unset for a server that needs no token.",
+        .bearer_token = "HTTP bearer-token source. Leave it unset for a server that needs no token, or one you sign in to with rui host sign-in.",
+        .client_id = "OAuth client id you registered with the server's sign-in service, for rui host sign-in. Leave it unset to let Rui register itself.",
+        .client_secret = "The registered client's secret source, if the sign-in service gave one. Needs clientId.",
         .stdio = "Local MCP process. Select either stdio or the HTTP URL and token.",
         .call_timeout_ms = "The longest one tool call may run.",
         .background_after_ms = "Background this server's calls after this many milliseconds; 0 never backgrounds them. Default: execution.backgroundAfterMs.",
@@ -1528,7 +1533,7 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice()) |*name, *server| {
         var buffer: [max_leaf_path_bytes]u8 = undefined;
         if (server.stdio) |stdio| {
-            if (server.url.slice().len != 0 or server.bearer_token.source != .default or server.bearer_token.value().len != 0)
+            if (server.url.slice().len != 0 or server.bearer_token.source != .default or server.bearer_token.value().len != 0 or server.client_id.len != 0 or server.client_secret.source != .default)
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
             if (stdio.command.slice().len == 0)
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.command", .{name.slice()}) catch unreachable, "must name an executable");
@@ -1542,6 +1547,10 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
             // No token source: the server needs none, or says how to sign in when it answers.
             if (server.bearer_token.source != .default and !secret_value.valid(server.bearer_token.value()))
                 return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}) catch unreachable, "credential source has not been resolved");
+            if (server.client_secret.source != .default and server.client_id.len == 0)
+                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.clientSecret", .{name.slice()}) catch unreachable, "needs clientId");
+            if (server.client_secret.source != .default and !secret_value.valid(server.client_secret.value()))
+                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.clientSecret", .{name.slice()}) catch unreachable, "credential source has not been resolved");
         }
     }
     return .{ .proof = @ptrCast(settings) };
@@ -2013,6 +2022,10 @@ test "Host settings seal a single transport per MCP name after composition" {
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"url\":\"http://127.0.0.1/mcp\"}", .at = "tools.mcp.name" },
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"bearerToken\":{\"env\":\"HTTP_KEY\"}}", .at = "tools.mcp.name" },
         .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\",\"env\":{\"TOKEN\":{\"env\":\"CHILD_KEY\"}}}}", .at = "tools.mcp.name.stdio.env.TOKEN" },
+        .{ .input = "\"own\":{\"url\":\"https://mcp.example.test/mcp\",\"clientId\":\"rui-app\",\"clientSecret\":{\"value\":\"app-secret\"}}" },
+        .{ .input = "\"name\":{\"url\":\"https://mcp.example.test/mcp\",\"clientSecret\":{\"value\":\"app-secret\"}}", .at = "tools.mcp.name.clientSecret" },
+        .{ .input = "\"name\":{\"url\":\"https://mcp.example.test/mcp\",\"clientId\":\"rui-app\",\"clientSecret\":{\"env\":\"APP_SECRET\"}}", .at = "tools.mcp.name.clientSecret" },
+        .{ .input = "\"name\":{\"stdio\":{\"command\":\"mcp-agent\"},\"clientId\":\"rui-app\"}", .at = "tools.mcp.name" },
     }) |case| {
         settings.* = .{};
         defer settings.deinit();

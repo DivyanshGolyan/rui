@@ -91,6 +91,17 @@ export const SETTINGS_KINDS = {
 										}
 									}
 								},
+								"clientSecret": {
+									"kind": "secret",
+									"fields": {
+										"env": {
+											"kind": "bytes"
+										},
+										"file": {
+											"kind": "bytes"
+										}
+									}
+								},
 								"stdio": {
 									"fields": {
 										"cwd": {

@@ -1502,6 +1502,22 @@ export interface components {
                             /** @constant */
                             owner: true;
                         }) | null;
+                        /** @description OAuth client id you registered with the server's sign-in service, for rui host sign-in. Leave it unset to let Rui register itself. */
+                        clientId?: string;
+                        clientSecret?: ({
+                            env: string | {
+                                hex: string;
+                            };
+                        } | {
+                            file: string | {
+                                hex: string;
+                            };
+                        } | {
+                            value: string;
+                        } | {
+                            /** @constant */
+                            owner: true;
+                        }) | null;
                         stdio?: {
                             /** @description Executable name or path, passed directly to the operating system. */
                             command?: string;

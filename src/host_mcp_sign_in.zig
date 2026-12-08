@@ -13,6 +13,8 @@ const stderr = @import("stderr.zig");
 const auth_file = @import("mcp/auth_file.zig");
 const flow = @import("mcp/sign_in_flow.zig");
 const loopback = @import("oauth/loopback.zig");
+const grant = @import("oauth/grant.zig");
+const secret_value = @import("secret_value.zig");
 
 pub const wait_minutes = 30;
 
@@ -36,6 +38,16 @@ const Target = struct {
     path_len: usize = 0,
     ca_file: [hs.max_ca_file_bytes]u8 = undefined,
     ca_file_len: ?usize = null,
+    client_id: [hs.max_mcp_client_id_bytes]u8 = undefined,
+    client_id_len: usize = 0,
+    client_secret: [secret_value.max_key_bytes]u8 = undefined,
+    client_secret_len: ?usize = null,
+
+    /// The client the person registered and configured, if any.
+    fn client(self: *const Target) ?grant.Client {
+        if (self.client_id_len == 0) return null;
+        return .{ .id = self.client_id[0..self.client_id_len], .secret = if (self.client_secret_len) |len| self.client_secret[0..len] else null };
+    }
 
     fn net(self: *const Target) flow.Net {
         return .{
@@ -51,11 +63,12 @@ const Target = struct {
 
 pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, paste: loopback.Paste, cancelled: *const fn () bool) !void {
     var target: Target = .{};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&target));
     try find(init, .sign_in, store, name, &target);
     const rooms = try init.gpa.create(flow.Rooms);
     defer init.gpa.destroy(rooms);
     std.debug.print("Sign in to MCP server {s}.\n", .{name});
-    flow.run(init.io, target.url[0..target.url_len], target.recordPath(), target.net(), .{
+    flow.run(init.io, target.url[0..target.url_len], target.client(), target.recordPath(), target.net(), .{
         .paste = paste,
         .cancelled = cancelled,
         .wait_ns = wait_minutes * std.time.ns_per_min,
@@ -106,6 +119,7 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
     const settings = try init.gpa.create(hs.Settings);
     defer init.gpa.destroy(settings);
     settings.* = .{};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(settings));
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
     host_start.readSaved(init, store, settings, &failure) catch |err| {
@@ -113,7 +127,7 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
         return refuse(command, "the saved Host settings are invalid; run rui host settings --check to see why. Nothing was changed.", .{});
     };
     const servers = &settings.tools.mcp;
-    const server = for (servers.names[0..servers.len], servers.slice()) |*saved_name, *server| {
+    const server = for (servers.names[0..servers.len], servers.values[0..servers.len]) |*saved_name, *server| {
         if (std.mem.eql(u8, saved_name.slice(), name)) break server;
     } else return refuse(command, "no MCP server named {s} is saved in this Store's Host settings (tools.mcp). Nothing was changed.", .{name});
     if (server.stdio != null or server.url.slice().len == 0)
@@ -123,6 +137,20 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
     const url = server.url.slice();
     @memcpy(target.url[0..url.len], url);
     target.url_len = url.len;
+    if (command == .sign_in) {
+        const id = server.client_id.slice();
+        @memcpy(target.client_id[0..id.len], id);
+        target.client_id_len = id.len;
+        host_start.resolveMcpClientSecret(init, name, server, &failure) catch |err| {
+            if (err != error.SettingsInvalid) return err;
+            return refuse(command, "{s}", .{failure.message.slice()});
+        };
+        if (server.client_secret.source != .default) {
+            const secret = server.client_secret.value();
+            @memcpy(target.client_secret[0..secret.len], secret);
+            target.client_secret_len = secret.len;
+        }
+    }
     if (settings.network.ca_file) |*ca_file| {
         const bytes = ca_file.slice();
         @memcpy(target.ca_file[0..bytes.len], bytes);
@@ -156,8 +184,9 @@ fn failureText(buffer: []u8, name: []const u8, err: flow.RunError) []const u8 {
         error.LoginInterrupted => "Sign-in cancelled. Nothing was saved.",
         error.NoMetadata => std.fmt.bufPrint(buffer, "MCP server {s} does not say where to sign in (it publishes no OAuth metadata). Nothing was saved.", .{name}),
         error.ResourceMismatch, error.InvalidMetadata, error.InvalidUrl => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in metadata names another server or cannot be read. Nothing was saved.", .{name}),
-        error.NoRegistration => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server lets no app register itself, and Rui cannot use a client id you register yet. Nothing was saved.", .{name}),
+        error.NoRegistration => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server lets no app register itself: register one in that service, then set tools.mcp.{s}.clientId (and clientSecret if it gave one). Nothing was saved.", .{ name, name }),
         error.RegistrationRefused => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server refused to register Rui." ++ again, .{name}),
+        error.ClientAuthUnsupported => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server takes the client secret in no way Rui sends it (client_secret_basic or client_secret_post). Nothing was saved.", .{name}),
         error.Declined => std.fmt.bufPrint(buffer, "the sign-in was declined. Nothing was saved.", .{}),
         error.TimedOut => std.fmt.bufPrint(buffer, "no sign-in answer arrived in {d} minutes." ++ again, .{wait_minutes}),
         error.NoAnswerSource => std.fmt.bufPrint(buffer, "input ended and Rui could not listen for the browser, so no sign-in answer can arrive. Nothing was saved.", .{}),
