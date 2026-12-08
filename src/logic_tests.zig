@@ -40,6 +40,7 @@ const per_client = .{
     .{ "ImageViewer.zig", @import("ImageViewer.zig") },
     .{ "InputArea.zig", @import("InputArea.zig") },
     .{ "InputCapture.zig", @import("InputCapture.zig") },
+    .{ "line_client.zig", @import("line_client.zig") },
     .{ "model_choice.zig", @import("model_choice.zig") },
     .{ "overview_frames.zig", @import("overview_frames.zig") },
     .{ "overview_rows.zig", @import("overview_rows.zig") },
