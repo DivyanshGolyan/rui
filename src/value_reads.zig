@@ -97,10 +97,12 @@ pub fn firstLineWith(reads: client.SessionReads, position: u64, value: content_v
     }
 }
 
-/// Sent messages drawn as tiles leave their images out of the text: the reader draws them outside it.
+/// Sent messages and opened tool results drawn as tiles leave their images out of the text: the reader draws them outside it.
 fn labels(owner: content_value.Owner, tiles: bool) part_text.Labels {
-    if (owner != .message) return .detailed;
-    return if (tiles) .hidden else .compact;
+    return switch (owner) {
+        .message => if (tiles) .hidden else .compact,
+        .action => if (tiles) .hidden else .detailed,
+    };
 }
 
 /// The part list of a value with parts, read into `scratch`: the caller iterates it before `scratch` is read again.
