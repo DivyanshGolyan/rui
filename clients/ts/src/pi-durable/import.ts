@@ -16,7 +16,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 
 import { RuiRequestError } from "../errors.ts";
-import type { ImportedHistory, ImportHistoryOptions, ImportSource, TranscriptItem, TranscriptPart } from "../history-import.ts";
+import type { ImportedHistory, ImportHistoryOptions, ImportSource, TranscriptItem } from "../history-import.ts";
 import type { SessionCreate } from "../sessions.ts";
 import { PI_DURABLE_SYSTEM, PI_DURABLE_TARGET, type PiCursor, type PiStorage } from "./storage.ts";
 import { addSkipped, noneSkipped, PiTranslator, type PiSkipped } from "./transcript.ts";
@@ -182,37 +182,13 @@ export function readConversation(storage: PiStorage, conversationId: number, opt
 /**
  * `item` as the Host can land it today, or undefined when nothing of it has a door. The hub says
  * more than the Store holds: `src/server_import.zig` refuses a context `head`
- * (`head_unsupported`). An image part does land now, in a user Message and in a call's result
- * alike, and this reader leaves them out until it sends them. Each one left out is counted under
- * its reason's own name, and the reader still yields them all, so a Host that grows a door needs
- * no new reader.
+ * (`head_unsupported`), which is counted under its own name. The reader still yields it, so a Host
+ * that grows a door needs no new reader.
  */
 export function landable(item: TranscriptItem, skipped: PiSkipped): TranscriptItem | undefined {
-	switch (item.kind) {
-		case "instructions":
-			return item;
-		case "head":
-			skipped.head += 1;
-			return undefined;
-		case "user": {
-			const parts = withoutImages(item.parts, skipped);
-			// The hub refuses an item with no parts, so an item that was only an image goes with it.
-			return parts.length === 0 ? undefined : { kind: "user", parts };
-		}
-		case "assistant":
-			return {
-				kind: "assistant", dialect: item.dialect, model: item.model,
-				replies: item.replies.map((reply) => reply.kind !== "call" ? reply : {
-					...reply, result: { outcome: reply.result.outcome, parts: withoutImages(reply.result.parts, skipped) },
-				}),
-			};
-	}
-}
-
-function withoutImages(parts: readonly TranscriptPart[], skipped: PiSkipped): TranscriptPart[] {
-	const kept = parts.filter((part) => part.kind === "text");
-	skipped.imagePart += parts.length - kept.length;
-	return kept;
+	if (item.kind !== "head") return item;
+	skipped.head += 1;
+	return undefined;
 }
 
 /**
