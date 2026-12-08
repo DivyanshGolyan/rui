@@ -1105,7 +1105,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
             code_field = rows.items.len;
             try append(&rows, a, "Code", if (code.slice().len != 0) try a.dupe(u8, code.slice()) else "Waiting for code...", null, null);
-            try button(&buttons, a, "Copy code", .copy_code, if (code.len != 0) .{ .copy = code } else null);
+            try button(&buttons, a, "Copy code", .copy_code, if (code.slice().len != 0) .{ .copy = code } else null);
             try button(&buttons, a, "Open browser", .open_page, .{ .open = device_link });
             try button(&buttons, a, "Change method", .switch_method, .switch_method);
             try button(&buttons, a, "Back", .back, .back);
@@ -1208,7 +1208,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (footer_surface) |surface| parts[parts.len - 1] = .{ .origin = .{ .row = @intCast(panel_surface.size.height), .col = 3 }, .surface = surface };
     child.children = parts;
     self.scroll = panel.scroll;
-    if (code_field) |index| if (panel.fieldRow(index) != null and code.len != 0 and ctx.stringWidth(code.slice()) <= Panel.valueWidth(width)) {
+    if (code_field) |index| if (panel.fieldRow(index) != null and code.slice().len != 0 and ctx.stringWidth(code.slice()) <= Panel.valueWidth(width)) {
         self.drawn.copy = code;
     };
     var hits: std.ArrayList(Hit) = .empty;
