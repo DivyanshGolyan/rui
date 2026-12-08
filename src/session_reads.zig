@@ -519,7 +519,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             },
             else => null,
         } };
-        const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item, page.facts.work.work.state.holdsQueue(), &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, if (open) .{ .open = output.? } else .closed);
+        const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item, page.facts.work.work.state.holdsQueue(), &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, if (open) .{ .open = output.? } else .closed, job.request.tiles);
         row.provisional = pending;
         row.tight = rendered.tight;
         row.joins_group = rendered.joins_group;
@@ -778,7 +778,7 @@ pub fn fullMessage(raw: *anyopaque, task: *Task) !void {
     const target = job.request.target.?.message;
     try job.env.files.scratch.setLength(task.io, 0);
     var staging: ContentStaging = .{ .io = task.io, .file = job.env.files.scratch };
-    const display = switch (try value_reads.Display.open(requests, job.env.store, job.env.session, target.at(), target.content, job.env.files.parts)) {
+    const display = switch (try value_reads.Display.open(requests, job.env.store, job.env.session, target.at(), target.content, false, job.env.files.parts)) {
         .display => |opened| opened,
         .failure => |failure| return requests.failRead(failure),
     };
@@ -1477,7 +1477,7 @@ test "SUI-49 Message placement preserves provenance across pages" {
                             var buffer: [8192]u8 = undefined;
                             var out = std.Io.Writer.fixed(&buffer);
                             var sink: Sink = .{ .out = &out };
-                            const provisional = try View.render(requests, root, "k7m2qx", undefined, null, rows[index], held, &sink, false, "", .{ .viewport = .wcwidth }, .none);
+                            const provisional = try View.render(requests, root, "k7m2qx", undefined, null, rows[index], held, &sink, false, "", .{ .viewport = .wcwidth }, .none, false);
                             try row_text.expectVisible(expected[index].text, out.buffered());
                             try std.testing.expectEqual(expected[index].provisional, provisional);
                             try std.testing.expectEqual(expected[index].lowest, sink.lowest);
@@ -2088,7 +2088,7 @@ test "SUI-126 closed tool headings defer missing, truncated and corrupt output u
             var buffer: [512]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
             var sink: TestRowSink = .{ .out = &writer };
-            const result = View.render(.{ .io = std.testing.io }, root, "k7m2qx", undefined, null, item, false, &sink, false, "", if (self.fold == .none) .terminal else .{ .viewport = .wcwidth }, self.fold);
+            const result = View.render(.{ .io = std.testing.io }, root, "k7m2qx", undefined, null, item, false, &sink, false, "", if (self.fold == .none) .terminal else .{ .viewport = .wcwidth }, self.fold, false);
             if (self.fold == .closed) {
                 try std.testing.expect(!try result);
                 try std.testing.expectEqualStrings(tool_fold.heading_marker ++ "✓ Read file\n", row_text.visible(writer.buffered()));
@@ -2124,7 +2124,7 @@ test "a tool result a database team deleted keeps its row and opens to content u
         var writer = std.Io.Writer.fixed(&buffer);
         var sink: TestRowSink = .{ .out = &writer };
         // No Host listens at this root, so any content read would fail the render.
-        _ = try View.render(.{ .io = std.testing.io }, "/nonexistent-rui-root", "k7m2qx", undefined, null, item, false, &sink, false, "", if (fold == .none) .terminal else .{ .viewport = .wcwidth }, fold);
+        _ = try View.render(.{ .io = std.testing.io }, "/nonexistent-rui-root", "k7m2qx", undefined, null, item, false, &sink, false, "", if (fold == .none) .terminal else .{ .viewport = .wcwidth }, fold, false);
         const shown = row_text.visible(writer.buffered());
         switch (fold) {
             .closed => try std.testing.expectEqualStrings(tool_fold.heading_marker ++ "✓ Read file\n", shown),
@@ -2161,14 +2161,14 @@ test "Session Activity draws zero-byte assistant items without a row and still v
                     .assistant = .{ .content = .{ .value = .{ .text = .{ .length = host.text.len, .digest = protocol.contentDigest(host.text) } } }, .final = final },
                 } };
                 const requests: client.Requests = .{ .io = std.testing.io };
-                _ = try View.render(requests, root, "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none);
+                _ = try View.render(requests, root, "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none, false);
                 if (host.text.len == 0) {
                     try std.testing.expectEqualStrings("", writer.buffered());
                 } else {
                     try std.testing.expect(std.mem.indexOf(u8, row_text.visible(writer.buffered()), host.text) != null);
                 }
                 item.value.assistant.content.value.text.digest = protocol.contentDigest("different");
-                try std.testing.expectError(error.ContentBindingMismatch, View.render(requests, root, "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none));
+                try std.testing.expectError(error.ContentBindingMismatch, View.render(requests, root, "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none, false));
             };
         }
     };
@@ -2213,14 +2213,14 @@ test "activity golden stop with interrupted ending draws one line across pages" 
                 if (!split) page.facts.items[1] = if (historical) stop else ended;
                 for (0..page.facts.count) |index| {
                     const item = page.facts.items[if (historical) page.facts.count - index - 1 else index];
-                    _ = try View.render(undefined, "unused", session.slice(), undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none);
+                    _ = try View.render(undefined, "unused", session.slice(), undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none, false);
                 }
                 if (split) {
                     try std.testing.expectEqualStrings("", out.buffered());
                     page.facts.items[0] = ended;
                     for (0..page.facts.count) |index| {
                         const item = page.facts.items[if (historical) page.facts.count - index - 1 else index];
-                        _ = try View.render(undefined, "unused", session.slice(), undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none);
+                        _ = try View.render(undefined, "unused", session.slice(), undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none, false);
                     }
                 }
                 try std.testing.expectEqualStrings(if (colour) "\x1b[39m▪\x1b[39m Stopped\n" else "▪ Stopped\n", row_text.visible(out.buffered()));
@@ -2233,7 +2233,7 @@ test "activity golden stop with interrupted ending draws one line across pages" 
     var buffer: [256]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     var sink: Sink = .{ .out = &out };
-    _ = try View.render(undefined, "unused", session.slice(), undefined, null, page.facts.items[0], false, &sink, true, "", .{ .viewport = .wcwidth }, .none);
+    _ = try View.render(undefined, "unused", session.slice(), undefined, null, page.facts.items[0], false, &sink, true, "", .{ .viewport = .wcwidth }, .none, false);
     try std.testing.expectEqualStrings("\x1b[39m▪\x1b[39m Stopped\n", row_text.visible(out.buffered()));
 }
 
@@ -2277,7 +2277,7 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
         document.* = .{};
         var sink: Sink = .{ .document = document };
         const item: protocol.ActivityItem = .{ .position = index + 1, .at = 1, .value = kind.value };
-        try testing.expect(!try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, false, "", .{ .viewport = .wcwidth }, .none));
+        try testing.expect(!try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, false, "", .{ .viewport = .wcwidth }, .none, false));
         try document.prepare();
         text_.* = Text.fromDocument(document);
         try testing.expect(text_.bytes[0] != '\n' and std.mem.count(u8, text_.bytes, "\n") == 1);
