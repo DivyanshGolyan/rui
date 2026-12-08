@@ -45,6 +45,7 @@ const per_client = .{
     .{ "list_walk.zig", @import("list_walk.zig") },
     .{ "line_client.zig", @import("line_client.zig") },
     .{ "model_choice.zig", @import("model_choice.zig") },
+    .{ "overview_options.zig", @import("overview_options.zig") },
     .{ "mutation_reply.zig", @import("mutation_reply.zig") },
     .{ "overview_frames.zig", @import("overview_frames.zig") },
     .{ "overview_rows.zig", @import("overview_rows.zig") },
@@ -64,6 +65,7 @@ const per_client = .{
     .{ "settings_requests.zig", @import("settings_requests.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
     .{ "UpgradeJob.zig", @import("UpgradeJob.zig") },
+    .{ "upgrade_kept.zig", @import("upgrade_kept.zig") },
 };
 
 /// Values client cores exchange with their shells, which another client must be able to send and
