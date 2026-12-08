@@ -38,7 +38,7 @@ const store_schema = @import("../schema.zig");
 const turn_domain = @import("turn.zig");
 const history_import_domain = @import("history_import.zig");
 const admission_rule = @import("../../admission_rule.zig");
-const readiness_domain = @import("readiness.zig");
+const PickedReads = @import("session_facts.zig").PickedReads;
 const connection_pause = @import("../../connection_pause.zig");
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const AttemptBinding = store_core.AttemptBinding;
@@ -205,53 +205,21 @@ const tool_continuation_selection_in = rsql.Read(.{
 
 const PickedSession = struct { session: []const u8 };
 
-/// The picked Session's input that no Turn took and no stop covers, each with its skills.
-const picked_queue = rsql.Read(.{
-    .sql = "WITH " ++ readiness_domain.stoppedSql("=?1") ++ " SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills " ++
-        "FROM session_admission m @index(session_admission_session_pending) LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
-        "LEFT JOIN message_skill k ON k.admission_id=m.admission_id WHERE " ++ readiness_domain.uncoveredInputSql("=?1") ++ " GROUP BY m.admission_id,m.retry_turn_id",
-    .Args = PickedSession,
-    .Row = struct { admission_id: rsql.Positive, retry: bool, skills: u64 },
-    .cardinality = .each,
-});
-
-/// What the plain reads of the picked Session found: its facts as the ready set reads them, and its queued input
-/// folded as each row lands.
-const PickedReads = struct {
-    facts: readiness_domain.Picked = .{},
-    queue: admission_rule.Queue = .{},
-
-    fn queueReads(reads: *PickedReads, reader: anytype, session: *const change_ring.Id) void {
-        reads.queue = .{};
-        reads.facts.queue(reader, session);
-        reader.readEach(picked_queue, .{ .session = session }, std.math.maxInt(u64), reads);
-    }
-
-    pub fn visit(reads: *PickedReads, row: *const picked_queue.Row) bool {
-        reads.queue.add(.{ .admission = row.admission_id.get(), .retry = row.retry, .skills = row.skills });
-        return true;
-    }
-
-    /// What the admission rule selects for `kind`, headed by the Session's context row; null when the Session is gone
-    /// or takes nothing now.
-    fn selection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) ?Selection {
-        if (!found.get()) return null;
-        const chosen = admission_rule.select(kind, .{
-            .admitted = gate.admits(reads.facts.provider.slice()),
-            .facts = reads.facts.facts orelse return null,
-            .queue = reads.queue,
-        }) orelse return null;
-        return .{
-            .session = context.session,
-            .first_admission = .of(chosen.first_admission),
-            .cutoff = .of(chosen.cutoff),
-            .selected = chosen.selected,
-            .session_retry = chosen.session_retry,
-            .skills = chosen.skills,
-            .turn_id = if (chosen.turn) |turn| .of(turn) else null,
-        };
-    }
-};
+/// What the admission rule selects for `kind` from the picked Session's plain reads, headed by the Session's context
+/// row; null when the Session is gone or takes nothing now.
+fn pickedSelection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) ?Selection {
+    if (!found.get()) return null;
+    const chosen = reads.chosen(kind, gate) orelse return null;
+    return .{
+        .session = context.session,
+        .first_admission = .of(chosen.first_admission),
+        .cutoff = .of(chosen.cutoff),
+        .selected = chosen.selected,
+        .session_retry = chosen.session_retry,
+        .skills = chosen.skills,
+        .turn_id = if (chosen.turn) |turn| .of(turn) else null,
+    };
+}
 
 /// Test builds: one Session's selection for a kind found two ways, by the plain reads and the admission rule, with the
 /// Session's head from its context read as admission takes it, and by the scoped selection statement, for a test to
@@ -275,7 +243,7 @@ pub const Probe = if (@import("builtin").is_test) struct {
     }
 
     pub fn answers(probe: *const Probe, kind: ModelAdmissionKind, gate: connection_pause.Gate) Answers {
-        return .{ .plain = probe.plain.selection(kind, gate, &probe.context, probe.context_found), .statement = probe.statement };
+        return .{ .plain = pickedSelection(&probe.plain, kind, gate, &probe.context, probe.context_found), .statement = probe.statement };
     }
 } else struct {};
 
@@ -1510,7 +1478,7 @@ pub const AdmitModel = struct {
         switch (at) {
             .select => {
                 const store = t.input.entry.store;
-                if (t.input.picked != null) t.found = t.plain.selection(t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
+                if (t.input.picked != null) t.found = pickedSelection(&t.plain, t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
                 return t.decide(r);
             },
             .floor_facts, .floor_page => {

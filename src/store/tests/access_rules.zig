@@ -78,6 +78,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../domain/session_list_read.zig"),
         @embedFile("../domain/session_obligation.zig"),
         @embedFile("../domain/session_report_read.zig"),
+        @embedFile("../domain/session_facts.zig"),
         @embedFile("../domain/skills.zig"),
         @embedFile("../domain/sourced_input.zig"),
         @embedFile("../domain/tool_fulfillment.zig"),
