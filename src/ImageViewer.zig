@@ -6,7 +6,11 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Caps = @import("terminal.zig").Caps;
 const Dialog = @import("Dialog.zig");
+const tile_layout = @import("tile_layout.zig");
 const Self = @This();
+
+/// Which keys the viewer takes: a draft image's move, remove and close, or a sent message's image, which only closes.
+pub const Keys = enum { draft, history };
 
 pub const Props = struct {
     /// The shown image as the terminal holds it; null when the terminal has none for it, so its label stands in.
@@ -14,6 +18,7 @@ pub const Props = struct {
     at: usize,
     count: usize,
     caps: Caps,
+    keys: Keys = .draft,
 };
 
 props: Props = .{ .image = null, .at = 0, .count = 1, .caps = .{} },
@@ -39,7 +44,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (room.width != 0 and room.height != 0) {
         if (self.props.image != null and ctx.cell_size.width != 0 and ctx.cell_size.height != 0) {
             const image = self.props.image.?;
-            const fit = fitted(image, ctx.cell_size, room);
+            const fit = tile_layout.fitted(image.width, image.height, ctx.cell_size, room);
             const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
             placement.* = .{ .img_id = image.id, .options = .{ .size = .{ .cols = fit.width, .rows = fit.height } } };
             content.writeCell((room.width - fit.width) / 2, (room.height - fit.height) / 2, .{ .image = placement, .style = look.ground });
@@ -52,10 +57,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const arrows = if (self.props.caps.unicode) "← →" else "< >";
     const remove = if (self.props.caps.unicode) "⌫ remove" else "backspace remove";
     const dot = if (self.props.caps.unicode) " · " else " - ";
-    const leave = if (self.props.count > 1)
-        try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}{s}esc", .{ arrows, dot, remove, dot })
-    else
-        try std.fmt.allocPrint(ctx.arena, "{s}{s}esc", .{ remove, dot });
+    const leave = switch (self.props.keys) {
+        .history => "esc",
+        .draft => if (self.props.count > 1)
+            try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}{s}esc", .{ arrows, dot, remove, dot })
+        else
+            try std.fmt.allocPrint(ctx.arena, "{s}{s}esc", .{ remove, dot }),
+    };
     return Dialog.lay(ctx, self.widget(), look, content, size, .{ .title = title, .leave = leave });
 }
 
@@ -123,18 +131,24 @@ test "the viewer's box names the image and its keys, and shows the label when th
     try std.testing.expect(std.mem.indexOf(u8, last.items, "← →") == null and std.mem.indexOf(u8, last.items, "⌫ remove · esc") != null);
 }
 
-/// The cells `image` takes inside `slot` cells, keeping its shape, given the terminal's `cell` size in pixels.
-pub fn fitted(image: vaxis.Image, cell: vxfw.Size, slot: vxfw.Size) vxfw.Size {
-    std.debug.assert(cell.width != 0 and cell.height != 0 and slot.width != 0 and slot.height != 0);
-    const cell_width: f64 = @floatFromInt(cell.width);
-    const cell_height: f64 = @floatFromInt(cell.height);
-    const width: f64 = @floatFromInt(@max(1, image.width));
-    const height: f64 = @floatFromInt(@max(1, image.height));
-    const slot_cols: f64 = @floatFromInt(slot.width);
-    const slot_rows: f64 = @floatFromInt(slot.height);
-    const scale = @min(slot_cols * cell_width / width, slot_rows * cell_height / height);
-    return .{
-        .width = @intFromFloat(std.math.clamp(@round(width * scale / cell_width), 1, slot_cols)),
-        .height = @intFromFloat(std.math.clamp(@round(height * scale / cell_height), 1, slot_rows)),
-    };
+test "a sent message's image has no remove and no arrows in its keys, only esc" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var viewer: Self = .{};
+    for ([_]bool{ true, false }) |unicode| {
+        viewer.present(.{ .image = .init(3, 1920, 1080), .at = 1, .count = 3, .caps = .{ .unicode = unicode }, .keys = .history });
+        const layer = try viewer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 100, .height = 30 }, .cell_size = .{ .width = 10, .height = 20 } });
+        const box = layer.children[1].surface;
+        var title: std.ArrayList(u8) = .empty;
+        var keys: std.ArrayList(u8) = .empty;
+        for (0..box.size.width) |col| try title.appendSlice(allocator, box.readCell(@intCast(col), 0).char.grapheme);
+        for (0..box.size.width) |col| try keys.appendSlice(allocator, box.readCell(@intCast(col), box.size.height - 1).char.grapheme);
+        try std.testing.expect(std.mem.indexOf(u8, title.items, "Image 2 of 3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "esc") != null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "remove") == null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "⌫") == null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "backspace") == null);
+        try std.testing.expect(std.mem.indexOf(u8, keys.items, "<") == null and std.mem.indexOf(u8, keys.items, "←") == null);
+    }
 }

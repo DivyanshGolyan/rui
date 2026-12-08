@@ -1,7 +1,15 @@
 //! Opening an imported assistant item's Operation (#2081). The importer lands an assistant item in
-//! two commits: this one opens its Operation, in flight, and the item's settlement resolves it and
-//! counts the item. The Session's unsealed import keeps the scheduler off the Operation between
-//! the two, so an opening a crash cut off is found here again and answered, not opened twice.
+//! several commits, all at the item's step: this one opens its Operation, in flight; the item's
+//! settlement resolves it; then each call's result resolves that call (import_result.zig). The
+//! commit that finishes the item counts it: the first after which none of its calls waits on a
+//! result, so the settlement when no call was kept, or else the result of its last call. The Session's unsealed import keeps the scheduler off the Operation and its
+//! calls between commits.
+//!
+//! After a crash the importer re-sends the item at `next_ordinal` from its start, and each commit
+//! answers what already landed. Before the settlement commits, this opening answers the Operation
+//! it opened, not a second one. After it, this opening refuses `nothing_to_answer`, since the Turn
+//! waits on the item's calls, and the importer goes on to the results; a result that already
+//! landed refuses `unknown_call`, which the importer skips.
 
 const rsql = @import("../rsql.zig");
 const transition = @import("../transition.zig");

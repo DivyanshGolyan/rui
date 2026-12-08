@@ -3,6 +3,7 @@ const Editor = @import("DraftEditor.zig");
 const keymap = @import("keymap.zig");
 const slash_commands = @import("slash_commands.zig").conversation;
 const draft_recall = @import("draft_recall.zig");
+const draft_loan = @import("draft_loan.zig");
 const Self = @This();
 const media = @import("input_media.zig");
 const parts = @import("input_parts.zig");
@@ -78,9 +79,7 @@ pub const Landing = union(enum) {
 banks: [2][capacity]u8 = undefined,
 editors: [2]Editor = undefined,
 attachments: [2]Images = @splat(.{}),
-active: u1 = 0,
-submitted: ?struct { bank: u1, literal: bool, length: usize, cursor: usize } = null,
-serial: u64 = 0,
+drafts: draft_loan.State = .{},
 recall: draft_recall.Recall = .{},
 revision: u64 = 0,
 
@@ -104,9 +103,9 @@ pub fn replace(self: *Self, change: Editor.Replacement) Editor.KeyOutcome {
 pub const Insertion = struct { owner: *const Self, revision: u64, bank: u1, caret: usize };
 
 pub fn insertionTarget(self: *const Self) ?Insertion {
-    const current = &self.editors[self.active];
+    const current = &self.editors[self.drafts.bank()];
     if (!current.takesInsertion()) return null;
-    return .{ .owner = self, .revision = self.revision, .bank = self.active, .caret = current.cursor() };
+    return .{ .owner = self, .revision = self.revision, .bank = self.drafts.bank(), .caret = current.cursor() };
 }
 
 pub fn insertQuote(self: *Self, gpa: std.mem.Allocator, target: Insertion, body: []const u8) !Editor.KeyOutcome {
@@ -137,7 +136,7 @@ pub fn insertQuote(self: *Self, gpa: std.mem.Allocator, target: Insertion, body:
 }
 
 fn tracked(self: *Self, comptime Outcome: type, comptime method: anytype, args: anytype) Outcome {
-    const current = &self.editors[self.active];
+    const current = &self.editors[self.drafts.bank()];
     const edits = current.edits;
     const outcome = @call(.auto, method, .{current} ++ args);
     if (current.edits != edits) self.changed();
@@ -146,20 +145,20 @@ fn tracked(self: *Self, comptime Outcome: type, comptime method: anytype, args: 
 
 /// The editor the draft is typed into now; the other bank holds a sent message until it is released.
 pub fn editor(self: *Self) *Editor {
-    return &self.editors[self.active];
+    return &self.editors[self.drafts.bank()];
 }
 
 pub fn composition(self: *const Self) View {
-    const current = &self.editors[self.active];
+    const current = &self.editors[self.drafts.bank()];
     return .{ .bytes = current.text(), .cursor = current.cursor() };
 }
 
 pub fn isPasting(self: *const Self) bool {
-    return self.editors[self.active].pasting();
+    return self.editors[self.drafts.bank()].pasting();
 }
 
 pub fn snapshot(self: *const Self) Snapshot {
-    const current = &self.editors[self.active];
+    const current = &self.editors[self.drafts.bank()];
     return .{
         .bytes = current.text(),
         .cursor = current.cursor(),
@@ -176,8 +175,8 @@ pub fn restore(self: *Self, draft: Snapshot) void {
 pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void {
     std.debug.assert(draft.bytes.len <= capacity and draft.cursor <= draft.bytes.len);
     self.clear();
-    self.attachments[self.active] = attachments;
-    const current = &self.editors[self.active];
+    self.attachments[self.drafts.bank()] = attachments;
+    const current = &self.editors[self.drafts.bank()];
     current.restore(draft.bytes, draft.cursor, draft.rejected);
     _ = self.recall.update(.{ .shows = draft.anchor });
 }
@@ -207,11 +206,11 @@ test "Ctrl-J inserts at the caret without submitting, in every encoding" {
         errdefer std.debug.print("bytes={any}\n", .{bytes});
         self.init();
         _ = self.append("leftRIGHT");
-        self.editors[self.active].setCursor(4);
+        self.editors[self.drafts.bank()].setCursor(4);
         try std.testing.expect(self.typed(bytes) == .editor);
         try std.testing.expectEqualStrings("left\nRIGHT", self.composition().bytes);
         try std.testing.expectEqual(@as(usize, 5), self.composition().cursor);
-        try std.testing.expectEqual(null, self.submitted);
+        try std.testing.expect(!self.lent());
         try std.testing.expect(self.typed("\r") == .message);
     }
 }
@@ -225,33 +224,32 @@ fn accept(self: *Self, comptime Action: type, outcome: keymap.Outcome(Action), a
         .command => return if (admits.command) .command else .busy,
         .message, .word => {},
     };
-    if (!admits.message or self.submitted != null) return .busy;
+    if (!admits.message or self.drafts.lent()) return .busy;
     return .{ .message = self.seal(false, bytes.len) };
 }
 
 pub fn submitText(self: *Self, text: []const u8) Ticket {
-    std.debug.assert(self.submitted == null and text.len <= capacity);
-    @memcpy(self.banks[self.active][0..text.len], text);
+    std.debug.assert(!self.drafts.lent() and text.len <= capacity);
+    @memcpy(self.banks[self.drafts.bank()][0..text.len], text);
     return self.seal(true, text.len);
 }
 
 fn seal(self: *Self, literal: bool, length: usize) Ticket {
-    self.serial += 1;
-    self.submitted = .{ .bank = self.active, .literal = literal, .length = length, .cursor = if (literal) length else self.composition().cursor };
-    self.editors[self.active] = self.empty(self.active);
-    self.active ^= 1;
+    const typing = self.drafts.bank();
+    const serial = self.drafts.lend(literal, length, if (literal) length else self.composition().cursor);
+    self.editors[typing] = self.empty(typing);
     self.clear();
-    return .{ .owner = self, .serial = self.serial };
+    return .{ .owner = self, .serial = serial };
 }
 
 pub fn clear(self: *Self) void {
-    self.editors[self.active] = self.empty(self.active);
+    self.editors[self.drafts.bank()] = self.empty(self.drafts.bank());
     self.dropImages();
 }
 
 /// Adds `attachment` after the held images, unless the draft already holds `max_images`.
 pub fn addImage(self: *Self, attachment: Image) (error{TooManyImages} || std.mem.Allocator.Error)!void {
-    const held = &self.attachments[self.active];
+    const held = &self.attachments[self.drafts.bank()];
     if (held.items.items.len == max_images) return error.TooManyImages;
     try held.items.append(images_gpa, attachment);
     self.changed();
@@ -259,19 +257,19 @@ pub fn addImage(self: *Self, attachment: Image) (error{TooManyImages} || std.mem
 
 /// Removes the image at `index` in paste order, if the draft holds one there; later images move up.
 pub fn dropImage(self: *Self, index: usize) void {
-    const held = &self.attachments[self.active];
+    const held = &self.attachments[self.drafts.bank()];
     if (index >= held.items.items.len) return;
     _ = held.items.orderedRemove(index);
     self.changed();
 }
 
 fn dropImages(self: *Self) void {
-    self.attachments[self.active].deinit();
+    self.attachments[self.drafts.bank()].deinit();
     self.changed();
 }
 
 pub fn images(self: *const Self) []const Image {
-    return self.attachments[self.active].slice();
+    return self.attachments[self.drafts.bank()].slice();
 }
 
 pub fn draftEmpty(self: *const Self) bool {
@@ -373,9 +371,9 @@ pub fn land(self: *Self, step: Step, found: ?Found) Landing {
 }
 
 pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
-    const current = &self.editors[self.active];
-    current.* = self.empty(self.active);
-    const bank = &self.banks[self.active];
+    const current = &self.editors[self.drafts.bank()];
+    current.* = self.empty(self.drafts.bank());
+    const bank = &self.banks[self.drafts.bank()];
     const start = @intFromBool(found.slash);
     if (found.slash) bank[0] = '/';
     if (try file.readPositionalAll(io, bank[start..][0..found.length], 0) != found.length) return error.TruncatedDisplayScratch;
@@ -396,25 +394,33 @@ pub fn messageImages(self: *const Self, ticket: Ticket) ![]const Image {
 }
 
 pub fn release(self: *Self, ticket: Ticket) !void {
-    const submitted = try self.checked(ticket);
+    try self.owns(ticket);
+    const submitted = try self.drafts.release(ticket.serial);
     self.editors[submitted.bank] = self.empty(submitted.bank);
     self.attachments[submitted.bank].deinit();
-    self.submitted = null;
 }
 
 /// Reclaim a submitted draft when its composer has held editing during admission.
 pub fn restoreSubmitted(self: *Self, ticket: Ticket) !void {
-    const submitted = try self.checked(ticket);
+    _ = try self.checked(ticket);
     std.debug.assert(self.draftEmpty());
-    self.active = submitted.bank;
-    self.editors[self.active].restore(self.banks[self.active][0..submitted.length], submitted.cursor, null);
-    self.submitted = null;
+    const submitted = try self.drafts.reclaim(ticket.serial);
+    self.editors[submitted.bank].restore(self.banks[submitted.bank][0..submitted.length], submitted.cursor, null);
     self.changed();
 }
 
-fn checked(self: *const Self, ticket: Ticket) !@TypeOf(self.submitted.?) {
-    if (ticket.owner != self or ticket.serial != self.serial) return error.SubmissionChanged;
-    return self.submitted orelse error.NoSubmission;
+fn checked(self: *const Self, ticket: Ticket) !draft_loan.Loan {
+    try self.owns(ticket);
+    return self.drafts.held(ticket.serial);
+}
+
+fn owns(self: *const Self, ticket: Ticket) error{SubmissionChanged}!void {
+    if (ticket.owner != self) return error.SubmissionChanged;
+}
+
+/// A submitted message is out and the chat has not taken or returned it.
+pub fn lent(self: *const Self) bool {
+    return self.drafts.lent();
 }
 
 test "SessionInput snapshot restore keeps recall anchor and submitted loan independent" {
@@ -647,7 +653,7 @@ test "quote insertion preserves draft banks revision and caret ownership" {
     self.init();
     const ticket = self.submitText("loaned original");
     _ = self.append("leftRIGHT");
-    self.editors[self.active].setCursor(4);
+    self.editors[self.drafts.bank()].setCursor(4);
     const target = self.insertionTarget().?;
     const revision = self.revision;
     try std.testing.expectEqual(Editor.KeyOutcome.redraw, try self.insertQuote(gpa, target, "雪e\u{301}\n\n  indented"));
@@ -659,7 +665,7 @@ test "quote insertion preserves draft banks revision and caret ownership" {
     try std.testing.expectEqual(Editor.KeyOutcome.none, try self.insertQuote(gpa, target, "stale"));
     try std.testing.expectEqualStrings(after.bytes, self.composition().bytes);
     const moved = self.insertionTarget().?;
-    self.editors[self.active].setCursor(0);
+    self.editors[self.drafts.bank()].setCursor(0);
     try std.testing.expectEqual(Editor.KeyOutcome.none, try self.insertQuote(gpa, moved, "stale caret"));
     try std.testing.expectEqual(@as(usize, 0), self.composition().cursor);
 }
@@ -671,14 +677,14 @@ test "quote insertion overflow leaves the draft usable and untouched" {
     self.init();
     var text: [capacity - 1]u8 = @splat('a');
     _ = self.append(&text);
-    self.editors[self.active].setCursor(3);
+    self.editors[self.drafts.bank()].setCursor(3);
     const target = self.insertionTarget().?;
     const revision = self.revision;
     try std.testing.expectEqual(Editor.KeyOutcome{ .refused = .overflow }, try self.insertQuote(gpa, target, "a"));
     try std.testing.expectEqualStrings(&text, self.composition().bytes);
     try std.testing.expectEqual(@as(usize, 3), self.composition().cursor);
     try std.testing.expectEqual(revision, self.revision);
-    try std.testing.expectEqual(null, self.editors[self.active].rejected);
+    try std.testing.expectEqual(null, self.editors[self.drafts.bank()].rejected);
     try std.testing.expect(self.typed("\r") == .message);
 }
 
@@ -688,7 +694,7 @@ test "quote insertion never moves an existing regional indicator suffix into the
     defer gpa.destroy(self);
     self.init();
     _ = self.append("🇧 original suffix");
-    self.editors[self.active].setCursor(0);
+    self.editors[self.drafts.bank()].setCursor(0);
     try std.testing.expectEqual(Editor.KeyOutcome.redraw, try self.insertQuote(gpa, self.insertionTarget().?, "🇦"));
     try std.testing.expectEqualStrings("> 🇦\n🇧 original suffix", self.composition().bytes);
     try std.testing.expectEqual(@as(usize, "> 🇦\n".len), self.composition().cursor);
