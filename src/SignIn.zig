@@ -34,19 +34,10 @@ pub const Activate = *const fn (std.process.Init, selection.Intent, ?*const host
 pub const Ready = *const fn (std.process.Init, []const u8) core.Readinesses;
 const Published = struct { defaults: anyerror!void, activation: anyerror!Activation, connection: ?host_start.ConnectionSave = null };
 const Outcome = union(enum) { cancelled, failed: struct { cause: anyerror, shown: ?core.Failure = null }, published: Published };
-const Presentation = union(enum) { screen: *vxfw.EventContext, departure: *std.Io.Writer, native_departure };
-const max_receipt_bytes = @max(host_launch.max_report_bytes + 512, 4 * @import("host_settings.zig").max_path_bytes + 1024);
-const max_deferred_bytes = 16 * max_receipt_bytes;
-const Receipts = struct { file: std.Io.File, committed_end: u64 = 0, reported: u64 = 0, first_failure: ?anyerror = null };
-const ReceiptFailure = union(enum) {
-    unavailable: anyerror,
-    internal: anyerror,
-    fn cause(self: @This()) anyerror {
-        return switch (self) {
-            inline else => |cause_| cause_,
-        };
-    }
-};
+const Presentation = Receipts.Presentation;
+const Receipts = @import("sign_in_receipts.zig");
+const max_receipt_bytes = Receipts.max_receipt_bytes;
+const max_deferred_bytes = Receipts.max_deferred_bytes;
 pub const Edit = union(enum) { append: []const u8, erase, confirm, clear };
 
 pub const Browser = struct {
@@ -182,14 +173,8 @@ const Form = struct {
 };
 const Frozen = struct { intent: selection.Intent, provider: core.Provider, model: []const u8, key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit };
 const Paste = core.Paste;
-const Hit = struct { row: u16, start: u16, end: u16, action: core.Action };
-const Drawn = struct {
-    attempt: u64 = 0,
-    page: std.meta.Tag(core.Page) = .account,
-    focused: ?struct { control: core.Control, action: core.Action } = null,
-    copy: ?core.Code = null,
-    hits: []const Hit = &.{},
-};
+const Layout = @import("sign_in_layout.zig");
+const Hit = Layout.Hit;
 
 state: core.State = .{},
 init: ?std.process.Init = null,
@@ -198,10 +183,8 @@ target: protocol.Bounded(protocol.max_store_bytes) = .{},
 activate: ?Activate = null,
 ready: ?Ready = null,
 scratch: ?*const fn (std.process.Init) anyerror!std.Io.File = null,
-receipts: ?Receipts = null,
-reported_current: usize = 0,
-retention_failure: ?ReceiptFailure = null,
-reporting_failure: ?anyerror = null,
+/// Reports of finished attempts, printed when the person leaves.
+receipts: Receipts = .{},
 userdata: ?*anyopaque = null,
 on_done: ?*const fn (*anyopaque, *vxfw.EventContext, Activation) anyerror!void = null,
 on_close: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
@@ -209,8 +192,8 @@ caps: *const Caps = &default_caps,
 form: ?pages.Mapped(Form) = null,
 issue: ?[]const u8 = null,
 paste: Paste = .none,
-drawn: Drawn = .{},
-scroll: usize = 0,
+/// What the screen last drew and where its panel is scrolled.
+layout: Layout = .{},
 task: ClientTask = .{},
 exchange: std.Io.Mutex = .init,
 gate: std.atomic.Value(enum(u8) { cancellable, cancelled, publishing }) = .init(.cancellable),
@@ -245,8 +228,8 @@ pub fn reset(self: *Self) !void {
     self.frozen = null;
     self.issue = null;
     self.paste = self.paste.next(.reset);
-    self.drawn = .{};
-    self.scroll = 0;
+    self.layout.drawn = .{};
+    self.layout.scroll = 0;
     if (self.selectors.store) |store| try self.target.set(store);
 }
 
@@ -287,108 +270,31 @@ fn stopTo(self: *Self, writer: *std.Io.Writer) !void {
 pub fn deinit(self: *Self) void {
     std.debug.assert(self.task.thread == null);
     self.closeForm();
-    if (self.receipts) |receipt| receipt.file.close(self.init.?.io);
-    self.receipts = null;
+    self.receipts.reset(self.init);
     self.outcome = null;
     self.saved = null;
     self.frozen = null;
-    self.reported_current = 0;
-    self.retention_failure = null;
-    self.reporting_failure = null;
 }
 
-const ReceiptFault = struct { after: usize, cause: anyerror };
+const ReceiptFault = Receipts.Fault;
 noinline fn stageReceipt(self: *Self, fault: ?ReceiptFault) !void {
     if (self.outcome == null) return;
-    if (self.reported_current != 0) return self.retainFailure(.{ .internal = error.SignInReceiptPartlyReported });
+    if (self.receipts.reported_current != 0) return self.receipts.retain(.{ .internal = error.SignInReceiptPartlyReported });
     var bytes: [max_receipt_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
-    const failure = self.writeOutcome(&writer) catch |err| return self.retainFailure(.{ .internal = err });
+    const failure = self.writeOutcome(&writer) catch |err| return self.receipts.retain(.{ .internal = err });
     const receipt = writer.buffered();
-    if (receipt.len == 0) {
-        self.outcome = null;
-        return;
-    }
-    const end = if (self.receipts) |kept| kept.committed_end else 0;
-    if (receipt.len > max_deferred_bytes - end) return self.retainFailure(.{ .unavailable = error.SignInReceiptLimit });
-    const init_ = self.init orelse return self.retainFailure(.{ .internal = error.SignInReceiptUnavailable });
-    if (self.receipts == null) {
-        const make = self.scratch orelse return self.retainFailure(.{ .internal = error.SignInReceiptUnavailable });
-        const file = make(init_) catch |err| return self.retainFailure(.{ .unavailable = err });
-        self.receipts = .{ .file = file };
-    }
-    const kept = &self.receipts.?;
-    if (fault) |cut| {
-        kept.file.writePositionalAll(init_.io, receipt[0..@min(cut.after, receipt.len)], end) catch |err| return self.retainFailure(.{ .unavailable = err });
-        return self.retainFailure(.{ .unavailable = cut.cause });
-    }
-    kept.file.writePositionalAll(init_.io, receipt, end) catch |err| return self.retainFailure(.{ .unavailable = err });
-    kept.committed_end += receipt.len;
-    if (kept.first_failure == null) kept.first_failure = failure;
-    self.retention_failure = null;
+    if (receipt.len != 0) try self.receipts.stage(self.init, self.scratch, receipt, failure, fault);
     self.outcome = null;
-}
-fn retainFailure(self: *Self, failure: ReceiptFailure) anyerror {
-    self.retention_failure = failure;
-    return failure.cause();
-}
-fn receiptIoFailure(self: *Self, presentation: Presentation, cause: anyerror) anyerror {
-    if (self.reporting_failure == null) self.reporting_failure = cause;
-    return if (presentation == .native_departure) error.SignInReportingUnavailable else cause;
-}
-fn drainReceipts(self: *Self, presentation: Presentation) !void {
-    if (self.receipts) |*kept| {
-        const io = self.init.?.io;
-        switch (presentation) {
-            .native_departure => try @import("stderr.zig").writeReceiptFile(io, kept.file, kept.committed_end, &kept.reported),
-            .departure => |writer| {
-                var buffer: [4096]u8 = undefined;
-                while (kept.reported < kept.committed_end) {
-                    const wanted: usize = @intCast(@min(buffer.len, kept.committed_end - kept.reported));
-                    const count = try kept.file.readPositional(io, &.{buffer[0..wanted]}, kept.reported);
-                    if (count == 0) return error.SignInReceiptReadFailed;
-                    var at: usize = 0;
-                    while (at < count) {
-                        const written = try writer.write(buffer[at..count]);
-                        if (written == 0) return error.WriteFailed;
-                        kept.reported += written;
-                        at += written;
-                    }
-                }
-            },
-            .screen => unreachable,
-        }
-    }
 }
 
 noinline fn finishReceipts(self: *Self, presentation: Presentation) !void {
-    self.drainReceipts(presentation) catch |err| return self.receiptIoFailure(presentation, err);
+    try self.receipts.drain(self.init, presentation);
     var bytes: [max_receipt_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
     const current_failure = try self.writeOutcome(&writer);
-    const receipt = writer.buffered();
-    switch (presentation) {
-        .native_departure => @import("stderr.zig").writeReceiptBytes(receipt, &self.reported_current) catch |err| return self.receiptIoFailure(presentation, err),
-        .departure => |output| while (self.reported_current < receipt.len) {
-            const count = output.write(receipt[self.reported_current..]) catch |err| return self.receiptIoFailure(presentation, err);
-            if (count == 0) return self.receiptIoFailure(presentation, error.WriteFailed);
-            self.reported_current += count;
-        },
-        .screen => unreachable,
-    }
-    var failure: ?anyerror = current_failure;
-    if (self.receipts) |kept| if (kept.first_failure != null) {
-        failure = kept.first_failure;
-    };
-    if (failure == null) if (self.retention_failure) |retained| {
-        if (retained == .internal) failure = retained.cause();
-    };
+    const failure = try self.receipts.finish(self.init, presentation, writer.buffered(), current_failure);
     self.outcome = null;
-    self.reported_current = 0;
-    self.retention_failure = null;
-    self.reporting_failure = null;
-    if (self.receipts) |kept| kept.file.close(self.init.?.io);
-    self.receipts = null;
     if (failure) |err| return err;
 }
 
@@ -572,7 +478,7 @@ fn failedKind(self: *const Self, failure: @FieldType(Outcome, "failed")) core.Fa
 }
 
 fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
-    if (self.retention_failure) |failure| try writer.print("Replacement sign-in was not started: previous report could not be retained ({s}).\n", .{@errorName(failure.cause())});
+    if (self.receipts.retention_failure) |failure| try writer.print("Replacement sign-in was not started: previous report could not be retained ({s}).\n", .{@errorName(failure.cause())});
     const outcome = self.outcome orelse return null;
     switch (outcome) {
         .cancelled => return null,
@@ -700,12 +606,12 @@ fn failureText(failure: core.Failure) []const u8 {
 }
 
 fn formEditable(self: *const Self) bool {
-    return self.state.current() == .api and self.task.thread == null and self.drawn.page == .api and self.drawn.attempt == self.state.attemptNumber();
+    return self.state.current() == .api and self.task.thread == null and self.layout.drawn.page == .api and self.layout.drawn.attempt == self.state.attemptNumber();
 }
 
 fn focusedAction(self: *const Self) ?core.Action {
-    if (self.drawn.attempt != self.state.attemptNumber() or self.drawn.page != std.meta.activeTag(self.state.current())) return null;
-    const focused = self.drawn.focused orelse return null;
+    if (self.layout.drawn.attempt != self.state.attemptNumber() or self.layout.drawn.page != std.meta.activeTag(self.state.current())) return null;
+    const focused = self.layout.drawn.focused orelse return null;
     return if (focused.control == self.state.focused()) focused.action else null;
 }
 fn activeField(self: *const Self) ?core.Field {
@@ -776,9 +682,9 @@ fn activateDrawn(self: *Self, ctx: *vxfw.EventContext, action: core.Action) !voi
     return self.activateDrawnWithFault(ctx, action, null);
 }
 fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Action, form_fault: ?FormFault) !void {
-    if (self.drawn.attempt != self.state.attemptNumber() or self.drawn.page != std.meta.activeTag(self.state.current())) return;
+    if (self.layout.drawn.attempt != self.state.attemptNumber() or self.layout.drawn.page != std.meta.activeTag(self.state.current())) return;
     var next = self.state;
-    const effect = next.step(.{ .activate = .{ .attempt = self.drawn.attempt, .page = self.drawn.page, .action = action } });
+    const effect = next.step(.{ .activate = .{ .attempt = self.layout.drawn.attempt, .page = self.layout.drawn.page, .action = action } });
     if (effect == .cancel and self.task.thread != null and self.gate.load(.acquire) == .publishing) {
         self.issue = "Finishing publication. Its saved result cannot be cancelled.";
         ctx.redraw = true;
@@ -912,7 +818,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
     if (input == .mouse) {
         const mouse = input.mouse;
-        if (mouse.type == .press and mouse.button == .left) for (self.drawn.hits) |hit| {
+        if (mouse.type == .press and mouse.button == .left) for (self.layout.drawn.hits) |hit| {
             if (mouse.row == hit.row and mouse.col >= hit.start and mouse.col < hit.end) return self.activateDrawn(ctx, hit.action);
         };
         return;
@@ -948,8 +854,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.redraw = true;
     } else if (key.matchExact(vaxis.Key.enter, .{})) {
         if (focused_action) |action| try self.activateDrawn(ctx, action);
-    } else if (key.matchExact(keymap.letter(.copy_code), .{}) and self.drawn.copy != null) {
-        try self.activateDrawn(ctx, .{ .copy = self.drawn.copy.? });
+    } else if (key.matchExact(keymap.letter(.copy_code), .{}) and self.layout.drawn.copy != null) {
+        try self.activateDrawn(ctx, .{ .copy = self.layout.drawn.copy.? });
     }
 }
 
@@ -957,7 +863,7 @@ const Button = struct { label: []const u8, control: core.Control, action: ?core.
 fn button(buttons: *std.ArrayList(Button), alloc: std.mem.Allocator, label: []const u8, control: core.Control, action: ?core.Action) !void {
     try buttons.append(alloc, .{ .label = if (std.mem.eql(u8, label, "Close")) try alloc.dupe(u8, label) else try std.fmt.allocPrint(alloc, "[ {s} ]", .{label}), .control = control, .action = action });
 }
-const Row = struct { label: []const u8, value: []const u8 = "", control: ?core.Control = null, action: ?core.Action = null, caret: ?u16 = null };
+const Row = Layout.Row;
 fn append(rows: *std.ArrayList(Row), alloc: std.mem.Allocator, label: []const u8, value: []const u8, control: ?core.Control, action: ?core.Action) !void {
     try rows.append(alloc, .{ .label = label, .value = value, .control = control, .action = action });
 }
@@ -1021,7 +927,7 @@ fn pasteStatus(self: *const Self, a: std.mem.Allocator) std.mem.Allocator.Error!
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
-    self.drawn = .{ .attempt = self.state.attemptNumber(), .page = std.meta.activeTag(self.state.current()) };
+    self.layout.drawn = .{ .attempt = self.state.attemptNumber(), .page = std.meta.activeTag(self.state.current()) };
     if (size.width == 0 or size.height == 0) return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
     const look = self.palette();
     const fit = Dialog.bound(size);
@@ -1148,7 +1054,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         field.* = .{ .label = row.label, .value = row.value, .selectable = row.control != null or row.action != null };
         if (row.control == self.state.focused()) {
             selected = i;
-            self.drawn.focused = if (row.action) |action| .{ .control = row.control.?, .action = action } else null;
+            self.layout.drawn.focused = if (row.action) |action| .{ .control = row.control.?, .action = action } else null;
         }
     }
     var button_width: usize = 3;
@@ -1157,7 +1063,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         button_width += @as(usize, ctx.stringWidth(entry.label)) + if (i == 0) @as(usize, 0) else 5;
         if (entry.control == self.state.focused()) {
             selected = rows.items.len + i;
-            self.drawn.focused = if (entry.action) |action| .{ .control = entry.control, .action = action } else null;
+            self.layout.drawn.focused = if (entry.action) |action| .{ .control = entry.control, .action = action } else null;
         }
     }
     var footer_surface: ?vxfw.Surface = null;
@@ -1191,7 +1097,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             },
         },
         .cursor = .{ .selected = selected },
-        .scroll = self.scroll,
+        .scroll = self.layout.scroll,
     };
     const panel_surface = try panel.widget().draw(ctx.withConstraints(.{}, .{ .width = room, .height = fit.height - footer_height }));
     // The box ends where the rows end: as wide as the widest row (or the footer), never the whole room.
@@ -1207,9 +1113,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     @memcpy(parts[0..panel_surface.children.len], panel_surface.children);
     if (footer_surface) |surface| parts[parts.len - 1] = .{ .origin = .{ .row = @intCast(panel_surface.size.height), .col = 3 }, .surface = surface };
     child.children = parts;
-    self.scroll = panel.scroll;
+    self.layout.scroll = panel.scroll;
     if (code_field) |index| if (panel.fieldRow(index) != null and code.slice().len != 0 and ctx.stringWidth(code.slice()) <= Panel.valueWidth(width)) {
-        self.drawn.copy = code;
+        self.layout.drawn.copy = code;
     };
     var hits: std.ArrayList(Hit) = .empty;
     var focused_visible = false;
@@ -1220,7 +1126,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             if (target_.index == selected and Panel.valueWidth(width) > 0) child.cursor = .{ .row = target_.row, .col = @min(Panel.valueEnd(width) - 1, Panel.value_column + caret) };
         };
         if (action_) |action| {
-            if (action == .copy and self.drawn.copy == null) continue;
+            if (action == .copy and self.layout.drawn.copy == null) continue;
             if (target_.index == selected) focused_visible = true;
             if (action == .open and field) {
                 const linked = @import("ConversationViewport.zig").linkedSegment(rows.items[target_.index].value, look.ground, action.open);
@@ -1234,7 +1140,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const selected_action = if (selected < rows.items.len) rows.items[selected].action else buttons.items[selected - rows.items.len].action;
         const selected_label = if (selected < rows.items.len) rows.items[selected].label else buttons.items[selected - rows.items.len].label;
         if (selected_action != null and selected_action.? == .copy and selected_action.?.copy.len <= width) {
-            self.drawn.copy = selected_action.?.copy;
+            self.layout.drawn.copy = selected_action.?.copy;
             _ = line.paint(ctx, child, try a.dupe(u8, selected_action.?.copy.slice()), 0, 0, look.selection, width);
         } else if (selected_action != null and selected_action.? == .field and self.form != null) {
             const field = selected_action.?.field;
@@ -1242,18 +1148,18 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = line.paint(ctx, child, view.text, 0, 0, look.selection, width);
             child.cursor = .{ .row = 0, .col = view.caret };
         } else {
-            if (self.state.current() == .device) self.drawn.copy = null;
+            if (self.state.current() == .device) self.layout.drawn.copy = null;
             _ = line.paint(ctx, child, selected_label, 0, 0, look.selection, width);
         }
         if (selected_action) |action| {
-            if (action != .copy or self.drawn.copy != null) {
+            if (action != .copy or self.layout.drawn.copy != null) {
                 try hits.append(a, .{ .row = @intCast(origin.row), .start = @intCast(origin.col), .end = @intCast(origin.col + width), .action = action });
                 focused_visible = true;
             }
         }
     }
-    self.drawn.hits = hits.items;
-    if (!focused_visible) self.drawn.focused = null;
+    self.layout.drawn.hits = hits.items;
+    if (!focused_visible) self.layout.drawn.focused = null;
     return Dialog.lay(ctx, self.widget(), look, child, size, .{});
 }
 
@@ -1597,7 +1503,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
         _ = form.model.set("model-before", "model-before".len);
         _ = try testingDraw(&page, ctx.alloc, 90, 28);
         var clicked = false;
-        for (page.drawn.hits) |hit| if (hit.action == .connect) {
+        for (page.layout.drawn.hits) |hit| if (hit.action == .connect) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
             clicked = true;
             break;
@@ -1639,7 +1545,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
 }
 
 fn testingClickConnect(page: *Self, ctx: *vxfw.EventContext) !void {
-    for (page.drawn.hits) |hit| if (hit.action == .connect) {
+    for (page.layout.drawn.hits) |hit| if (hit.action == .connect) {
         try page.widget().handleEvent(ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
         return;
     };
@@ -1844,17 +1750,17 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
         try page.target.set("/synthetic store");
         const account = try testingDraw(&page, ctx.alloc, width, 30);
         const text = try testingText(account, ctx.alloc);
-        try std.testing.expectEqual(@as(usize, 3), page.drawn.hits.len);
+        try std.testing.expectEqual(@as(usize, 3), page.layout.drawn.hits.len);
         try std.testing.expect(std.mem.indexOf(u8, text, "Choose account") == null and std.mem.indexOf(u8, text, "Navigation") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Sign in to begin.") != null and std.mem.indexOf(u8, text, "Tab / Shift-Tab") == null);
         try std.testing.expectEqual(@as(usize, 1), account.children[0].surface.children.len);
-        const button_hit = page.drawn.hits[2];
-        try std.testing.expect(button_hit.action == .close and button_hit.row > page.drawn.hits[1].row + 1);
+        const button_hit = page.layout.drawn.hits[2];
+        try std.testing.expect(button_hit.action == .close and button_hit.row > page.layout.drawn.hits[1].row + 1);
         try std.testing.expectEqualStrings("C", account.children[0].surface.readCell(@intCast(button_hit.start - account.children[0].origin.col), @intCast(button_hit.row - account.children[0].origin.row)).char.grapheme);
         try testingSend(&page, &ctx, "\t\t\r", width, 30);
         try std.testing.expectEqual(@as(usize, 1), owner.closed);
         _ = try testingDraw(&page, ctx.alloc, width, 30);
-        for (page.drawn.hits) |hit| if (hit.action == .close) {
+        for (page.layout.drawn.hits) |hit| if (hit.action == .close) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
             break;
         };
@@ -1877,14 +1783,14 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
                 const frame = try testingDraw(&page, ctx.alloc, width, 30);
                 try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), label) != null);
                 if (case.page == .browser and control == .open_page) {
-                    try std.testing.expect(page.drawn.focused == null);
+                    try std.testing.expect(page.layout.drawn.focused == null);
                     continue;
                 }
-                try std.testing.expectEqual(control, page.drawn.focused.?.control);
+                try std.testing.expectEqual(control, page.layout.drawn.focused.?.control);
                 var visible = false;
-                for (page.drawn.hits) |hit| {
+                for (page.layout.drawn.hits) |hit| {
                     try std.testing.expect(hit.row < 30 and hit.start < hit.end and hit.end <= width);
-                    if (std.meta.activeTag(hit.action) == std.meta.activeTag(page.drawn.focused.?.action)) visible = true;
+                    if (std.meta.activeTag(hit.action) == std.meta.activeTag(page.layout.drawn.focused.?.action)) visible = true;
                 }
                 try std.testing.expect(visible);
                 const controls = page.state.controls();
@@ -1904,7 +1810,7 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
             page.state = .{ .page = from, .focus = .back };
             _ = try testingDraw(&page, ctx.alloc, width, 30);
             var clicked = false;
-            for (page.drawn.hits) |hit| if (hit.action == .back) {
+            for (page.layout.drawn.hits) |hit| if (hit.action == .back) {
                 try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
                 clicked = true;
                 break;
@@ -1966,11 +1872,11 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
             }
             try std.testing.expectEqualStrings(url, readable.items);
             try std.testing.expectEqual(@as(usize, if (width == 46) 2 else 1), url_rows);
-            try std.testing.expectEqualStrings("ABCD-1234", page.drawn.copy.?.slice());
+            try std.testing.expectEqualStrings("ABCD-1234", page.layout.drawn.copy.?.slice());
             try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "c copies code. Esc back.") != null);
             try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
             var copied = false;
-            for (page.drawn.hits) |hit| if (hit.action == .copy) {
+            for (page.layout.drawn.hits) |hit| if (hit.action == .copy) {
                 try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
                 copied = true;
                 break;
@@ -1988,7 +1894,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         try page.code.set("ABCD-1234");
         _ = try testingDraw(&page, ctx.alloc, 90, 28);
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
-        try std.testing.expectEqualStrings("ABCD-1234", page.drawn.copy.?.slice());
+        try std.testing.expectEqualStrings("ABCD-1234", page.layout.drawn.copy.?.slice());
         try testingSend(&page, &ctx, "\x1b[200~c\r\x1b[201~", 90, 28);
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
         try testingSend(&page, &ctx, "c", 90, 28);
@@ -1996,23 +1902,23 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         try std.testing.expectEqualStrings("ABCD-1234", ctx.cmds.items[0].copy_to_clipboard);
         page.state.focus = .open_page;
         const tiny = try testingDraw(&page, ctx.alloc, 72, 3);
-        try std.testing.expect(page.drawn.copy == null);
+        try std.testing.expect(page.layout.drawn.copy == null);
         try std.testing.expect(std.mem.indexOf(u8, try testingText(tiny, ctx.alloc), "ABCD-1234") == null);
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = keymap.letter(.copy_code), .text = "c" } });
         try std.testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
         for ([_]u16{ 0, 1, 2, 3 }) |height| for ([_]u16{ 0, 1, 8, 9, 28, 72 }) |width| {
             page.state.focus = .copy_code;
             const frame = try testingDraw(&page, ctx.alloc, width, height);
-            if (page.drawn.copy != null) try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "ABCD-1234") != null);
+            if (page.layout.drawn.copy != null) try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "ABCD-1234") != null);
         };
         for ([_]u16{ 27, 28, 29, 30, 31 }) |width| {
             page.state.focus = .copy_code;
             const frame = try testingDraw(&page, ctx.alloc, width, 30);
-            try std.testing.expectEqual(width >= 30, page.drawn.copy != null);
-            if (page.drawn.copy != null) try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "ABCD-1234") != null);
+            try std.testing.expectEqual(width >= 30, page.layout.drawn.copy != null);
+            if (page.layout.drawn.copy != null) try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "ABCD-1234") != null);
         }
         _ = try testingDraw(&page, ctx.alloc, 90, 28);
-        const old = page.drawn.copy.?;
+        const old = page.layout.drawn.copy.?;
         page.state.attempt += 1;
         try page.activateDrawn(&ctx, .{ .copy = old });
         try std.testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
@@ -2034,7 +1940,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         try testingSend(&page, &ctx, "\x1b[200~c\r\x1b[201~", width, 30);
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
         _ = try testingDraw(&page, ctx.alloc, width, 30);
-        const action = page.drawn.focused.?.action;
+        const action = page.layout.drawn.focused.?.action;
         page.state.attempt += 1;
         try page.activateDrawn(&ctx, action);
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
@@ -2053,7 +1959,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
         _ = try testingDraw(&page, ctx.alloc, width, 30);
         const copy_tag: std.meta.Tag(core.Action) = if (browser_method) .copy_url else .copy;
-        for (page.drawn.hits) |hit| if (std.meta.activeTag(hit.action) == copy_tag) {
+        for (page.layout.drawn.hits) |hit| if (std.meta.activeTag(hit.action) == copy_tag) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
             break;
         };
@@ -2106,8 +2012,8 @@ test "Sign-in browser shows URL rejects stray long callback and switches only af
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.Reported, rig.page.stopTo(&report.writer));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "Sign-in answer not valid. (Reported)"));
-    try std.testing.expect(rig.page.task.thread == null and rig.page.browser == null and rig.page.receipts == null and rig.page.outcome == null);
-    try std.testing.expect(rig.page.reported_current == 0 and rig.page.retention_failure == null and rig.page.reporting_failure == null);
+    try std.testing.expect(rig.page.task.thread == null and rig.page.browser == null and rig.page.receipts.kept == null and rig.page.outcome == null);
+    try std.testing.expect(rig.page.receipts.reported_current == 0 and rig.page.receipts.retention_failure == null and rig.page.receipts.reporting_failure == null);
     const reported = report.written().len;
     try rig.page.stopTo(&report.writer);
     try std.testing.expectEqual(reported, report.written().len);
@@ -2301,7 +2207,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
         page.state.focus = .back;
         _ = try testingDraw(&page, ctx.alloc, 46, 30);
         var back_clicked = false;
-        for (page.drawn.hits) |hit| if (hit.action == .back) {
+        for (page.layout.drawn.hits) |hit| if (hit.action == .back) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
             back_clicked = true;
             break;
@@ -2474,7 +2380,7 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         try rig.send("\r");
         try rig.wait(testingCompleted);
         try page.advance(&rig.ctx);
-        try std.testing.expect(page.receipts != null);
+        try std.testing.expect(page.receipts.kept != null);
         try page.stageReceipt(null);
         var key_file: protocol.Bounded(@import("host_settings.zig").max_path_bytes) = .{};
         try key_file.set("/synthetic owned/.openai-retained.key");
@@ -2482,9 +2388,9 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         page.outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.InjectedCredentialWriteFailure, .cleanup = .{ .cause = error.AccessDenied, .key_file = key_file } } } } };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expect(page.state.page == .failed);
-        const committed = page.receipts.?.committed_end;
+        const committed = page.receipts.kept.?.committed_end;
         try page.reset();
-        try std.testing.expect(page.outcome != null and page.receipts.?.committed_end == committed);
+        try std.testing.expect(page.outcome != null and page.receipts.kept.?.committed_end == committed);
         try rig.send("\r");
         if (later == .cancelled) {
             try rig.send("\r");
@@ -2493,14 +2399,14 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         } else try rig.send("\t\t\r");
         try rig.wait(testingCompleted);
         try page.advance(&rig.ctx);
-        const fd = page.receipts.?.file.handle;
+        const fd = page.receipts.kept.?.file.handle;
         var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
         try std.testing.expectError(error.UnsupportedPreferencesVersion, page.stopTo(&report.writer));
         const text = report.written();
         for ([_][]const u8{ marker, "UnsupportedPreferencesVersion", "/synthetic owned/.openai-retained.key", "InjectedCredentialWriteFailure", "AccessDenied" }) |needle| {
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, needle));
         }
-        try std.testing.expect(page.receipts == null and page.outcome == null);
+        try std.testing.expect(page.receipts.kept == null and page.outcome == null);
         try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) < 0);
         const count = text.len;
         try page.stopTo(&report.writer);
@@ -2525,8 +2431,8 @@ test "Sign-in receipt admission retains old metadata on quota create and append 
     page.outcome = .{ .failed = .{ .cause = error.LoginDenied } };
     page.scratch = Hooks.unavailable;
     try rig.send("\r");
-    try std.testing.expect(page.retention_failure.?.unavailable == error.DiskQuota);
-    try std.testing.expect(page.receipts == null);
+    try std.testing.expect(page.receipts.retention_failure.?.unavailable == error.DiskQuota);
+    try std.testing.expect(page.receipts.kept == null);
     try std.testing.expectEqual(@as(u64, 7), page.state.attempt);
     try std.testing.expect(page.state.page == .method and page.attempt == .key and page.task.thread == null);
     try std.testing.expectEqualStrings("old-model", page.frozen.?.model);
@@ -2534,16 +2440,16 @@ test "Sign-in receipt admission retains old metadata on quota create and append 
     page.scratch = testingScratch;
     for ([_]ReceiptFault{ .{ .after = 0, .cause = error.NoSpaceLeft }, .{ .after = 7, .cause = error.DiskQuota } }) |fault| {
         try std.testing.expectError(fault.cause, page.stageReceipt(fault));
-        try std.testing.expectEqual(@as(u64, 0), page.receipts.?.committed_end);
+        try std.testing.expectEqual(@as(u64, 0), page.receipts.kept.?.committed_end);
         try std.testing.expect(page.outcome.?.failed.cause == error.LoginDenied);
     }
     try page.stageReceipt(null);
-    const committed = page.receipts.?.committed_end;
+    const committed = page.receipts.kept.?.committed_end;
     page.outcome = .{ .failed = .{ .cause = error.LoginExpired } };
-    page.receipts.?.committed_end = max_deferred_bytes;
+    page.receipts.kept.?.committed_end = max_deferred_bytes;
     try std.testing.expectError(error.SignInReceiptLimit, page.stageReceipt(null));
     try std.testing.expect(page.outcome.?.failed.cause == error.LoginExpired);
-    page.receipts.?.committed_end = committed;
+    page.receipts.kept.?.committed_end = committed;
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.LoginDenied, page.stopTo(&report.writer));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "LoginDenied"));
@@ -2580,7 +2486,7 @@ test "Sign-in native departure fully acknowledged successful launch remains succ
             .create => {
                 page.scratch = Hooks.unavailable;
                 try std.testing.expectError(cause, page.stageReceipt(null));
-                try std.testing.expect(page.receipts == null);
+                try std.testing.expect(page.receipts.kept == null);
             },
             .cap => while (true) {
                 page.stageReceipt(null) catch |err| {
@@ -2599,10 +2505,10 @@ test "Sign-in native departure fully acknowledged successful launch remains succ
             },
         }
         try std.testing.expect(page.outcome != null);
-        try std.testing.expectEqual(cause, page.retention_failure.?.unavailable);
-        try std.testing.expect(page.reporting_failure == null);
-        const fd: ?std.posix.fd_t = if (page.receipts) |kept| kept.file.handle else null;
-        if (page.receipts) |kept| try std.testing.expect(kept.first_failure == null and kept.reported == 0);
+        try std.testing.expectEqual(cause, page.receipts.retention_failure.?.unavailable);
+        try std.testing.expect(page.receipts.reporting_failure == null);
+        const fd: ?std.posix.fd_t = if (page.receipts.kept) |kept| kept.file.handle else null;
+        if (page.receipts.kept) |kept| try std.testing.expect(kept.first_failure == null and kept.reported == 0);
         var expected: std.Io.Writer.Allocating = .init(rig.arena.allocator());
         for (0..committed) |_| try expected.writer.writeAll(marker);
         try expected.writer.print("Replacement sign-in was not started: previous report could not be retained ({s}).\n", .{@errorName(cause)});
@@ -2620,7 +2526,7 @@ test "Sign-in native departure fully acknowledged successful launch remains succ
         try std.testing.expectEqualStrings(expected.written(), report);
         try std.testing.expectEqual(committed + 1, std.mem.count(u8, report, marker));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, "Replacement sign-in was not started"));
-        try std.testing.expect(page.receipts == null and page.outcome == null and page.retention_failure == null and page.reporting_failure == null);
+        try std.testing.expect(page.receipts.kept == null and page.outcome == null and page.receipts.retention_failure == null and page.receipts.reporting_failure == null);
         if (fd) |handle| try std.testing.expect(std.c.fcntl(handle, std.c.F.GETFD) < 0);
         try page.stop();
         try std.testing.expectEqual(@as(u64, report.len), (try output.stat(page.init.?.io)).size);
@@ -2634,7 +2540,7 @@ test "Sign-in committed prefix excludes failed dirty tail and shorter overwrite 
     const page = &rig.page;
     page.outcome = .{ .failed = .{ .cause = error.FirstCommittedMarker } };
     try page.stageReceipt(null);
-    const prefix = page.receipts.?.committed_end;
+    const prefix = page.receipts.kept.?.committed_end;
     var large = try testingActivation(page.init.?);
     large.launch = .failed(.child_refused, error.HostStartupFailed);
     @memset(&large.launch.?.startup_bytes, 'x');
@@ -2643,10 +2549,10 @@ test "Sign-in committed prefix excludes failed dirty tail and shorter overwrite 
     large.launch.?.startup_len = large.launch.?.startup_bytes.len;
     page.outcome = .{ .published = .{ .defaults = {}, .activation = large } };
     try std.testing.expectError(error.NoSpaceLeft, page.stageReceipt(.{ .after = max_receipt_bytes, .cause = error.NoSpaceLeft }));
-    try std.testing.expectEqual(prefix, page.receipts.?.committed_end);
+    try std.testing.expectEqual(prefix, page.receipts.kept.?.committed_end);
     page.outcome = .{ .failed = .{ .cause = error.X } };
     try page.stageReceipt(null);
-    try std.testing.expect((try page.receipts.?.file.stat(page.init.?.io)).size > page.receipts.?.committed_end);
+    try std.testing.expect((try page.receipts.kept.?.file.stat(page.init.?.io)).size > page.receipts.kept.?.committed_end);
     page.outcome = .{ .failed = .{ .cause = error.FinalInMemoryMarker } };
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.FirstCommittedMarker, page.stopTo(&report.writer));
@@ -2682,15 +2588,15 @@ test "Sign-in deferred read failure retains custody and teardown closes the sing
     const page = &rig.page;
     page.outcome = .{ .failed = .{ .cause = error.RetainedOperationFailure } };
     try page.stageReceipt(null);
-    const fd = page.receipts.?.file.handle;
-    try page.receipts.?.file.setLength(page.init.?.io, 0);
+    const fd = page.receipts.kept.?.file.handle;
+    try page.receipts.kept.?.file.setLength(page.init.?.io, 0);
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.SignInReceiptReadFailed, page.stopTo(&report.writer));
-    try std.testing.expect(page.receipts != null and page.receipts.?.reported == 0);
-    try std.testing.expect(page.receipts.?.first_failure.? == error.RetainedOperationFailure);
+    try std.testing.expect(page.receipts.kept != null and page.receipts.kept.?.reported == 0);
+    try std.testing.expect(page.receipts.kept.?.first_failure.? == error.RetainedOperationFailure);
     try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) >= 0);
     page.deinit();
-    try std.testing.expect(page.receipts == null and page.outcome == null);
+    try std.testing.expect(page.receipts.kept == null and page.outcome == null);
     try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) < 0);
     page.deinit();
 }
@@ -2710,7 +2616,7 @@ test "Sign-in receipt budget admits full escaped cleanup identity and refuses cu
         page.outcome = retained;
         page.stageReceipt(null) catch |err| {
             try std.testing.expectEqual(error.SignInReceiptLimit, err);
-            try std.testing.expect(page.retention_failure.?.unavailable == err);
+            try std.testing.expect(page.receipts.retention_failure.?.unavailable == err);
             break;
         };
         accepted += 1;
@@ -2718,7 +2624,7 @@ test "Sign-in receipt budget admits full escaped cleanup identity and refuses cu
     }
     try std.testing.expect(accepted >= 16);
     try std.testing.expect(page.outcome != null);
-    const kept = page.receipts.?;
+    const kept = page.receipts.kept.?;
     try std.testing.expect(kept.committed_end <= max_deferred_bytes);
     try std.testing.expect((try kept.file.stat(page.init.?.io)).size <= max_deferred_bytes);
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
@@ -2726,7 +2632,7 @@ test "Sign-in receipt budget admits full escaped cleanup identity and refuses cu
     try std.testing.expectEqual(accepted + 1, std.mem.count(u8, report.written(), "RetainedSaveCause"));
     try std.testing.expectEqual(accepted + 1, std.mem.count(u8, report.written(), "RetainedCleanupCause"));
     try std.testing.expect(std.mem.indexOf(u8, report.written(), "SignInReceiptLimit") != null);
-    try std.testing.expect(page.receipts == null and page.outcome == null);
+    try std.testing.expect(page.receipts.kept == null and page.outcome == null);
     try std.testing.expect(std.c.fcntl(kept.file.handle, std.c.F.GETFD) < 0);
 }
 
@@ -2761,16 +2667,16 @@ test "Sign-in departure resumes only acknowledged bytes after deferred or curren
         _ = try page.writeOutcome(&expected.writer);
         const bytes = try rig.arena.allocator().alloc(u8, expected.written().len);
         var sink: Sink = .{ .bytes = bytes, .limit = if (fail_in_current) first_length + 7 else 7 };
-        const fd = page.receipts.?.file.handle;
+        const fd = page.receipts.kept.?.file.handle;
         try std.testing.expectError(error.WriteFailed, page.stopTo(&sink.writer));
-        try std.testing.expect(page.receipts != null and page.outcome != null);
-        try std.testing.expectEqual(@as(u64, if (fail_in_current) first_length else 7), page.receipts.?.reported);
-        try std.testing.expectEqual(@as(usize, if (fail_in_current) 7 else 0), page.reported_current);
+        try std.testing.expect(page.receipts.kept != null and page.outcome != null);
+        try std.testing.expectEqual(@as(u64, if (fail_in_current) first_length else 7), page.receipts.kept.?.reported);
+        try std.testing.expectEqual(@as(usize, if (fail_in_current) 7 else 0), page.receipts.reported_current);
         try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) >= 0);
         sink.limit = bytes.len;
         try std.testing.expectError(error.FirstOperationCause, page.stopTo(&sink.writer));
         try std.testing.expectEqualStrings(expected.written(), bytes[0..sink.count]);
-        try std.testing.expect(page.receipts == null and page.outcome == null);
+        try std.testing.expect(page.receipts.kept == null and page.outcome == null);
         try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) < 0);
         try page.stopTo(&sink.writer);
         try std.testing.expectEqual(bytes.len, sink.count);
@@ -2793,7 +2699,7 @@ test "Sign-in native departure contextualizes deferred read and current output f
         try page.stageReceipt(null);
         page.outcome = .{ .failed = .{ .cause = error.LastOperationCause } };
         _ = try page.writeOutcome(&expected.writer);
-        const retained_fd = page.receipts.?.file.handle;
+        const retained_fd = page.receipts.kept.?.file.handle;
         const output = try rig.tmp.dir.createFile(io, "native-departure", .{ .read = true });
         defer output.close(io);
         const readonly = try rig.tmp.dir.openFile(io, "native-departure", .{});
@@ -2804,35 +2710,35 @@ test "Sign-in native departure contextualizes deferred read and current output f
         if (std.c.dup2(output.handle, 2) != 2) return error.TestRedirectFailed;
         defer std.debug.assert(std.c.dup2(saved_stderr, 2) == 2);
         switch (failure) {
-            .deferred_read => try page.receipts.?.file.setLength(io, 7),
+            .deferred_read => try page.receipts.kept.?.file.setLength(io, 7),
             .current_output => {
-                try page.drainReceipts(.native_departure);
-                try std.testing.expectEqual(@as(u64, first_length), page.receipts.?.reported);
+                try page.receipts.drain(page.init, .native_departure);
+                try std.testing.expectEqual(@as(u64, first_length), page.receipts.kept.?.reported);
                 if (std.c.dup2(readonly.handle, 2) != 2) return error.TestRedirectFailed;
             },
         }
         try std.testing.expectError(error.SignInReportingUnavailable, page.stop());
         const cause = if (failure == .deferred_read) error.ReceiptReadFailed else error.ReceiptWriteFailed;
-        try std.testing.expectEqual(cause, page.reporting_failure.?);
-        try std.testing.expect(page.receipts != null and page.outcome != null);
-        try std.testing.expect(page.retention_failure == null);
-        try std.testing.expectEqual(error.FirstOperationCause, page.receipts.?.first_failure.?);
+        try std.testing.expectEqual(cause, page.receipts.reporting_failure.?);
+        try std.testing.expect(page.receipts.kept != null and page.outcome != null);
+        try std.testing.expect(page.receipts.retention_failure == null);
+        try std.testing.expectEqual(error.FirstOperationCause, page.receipts.kept.?.first_failure.?);
         try std.testing.expectEqual(error.LastOperationCause, page.outcome.?.failed.cause);
         const acknowledged = if (failure == .deferred_read) 7 else first_length;
-        try std.testing.expectEqual(@as(u64, acknowledged), page.receipts.?.reported);
-        try std.testing.expectEqual(@as(usize, 0), page.reported_current);
+        try std.testing.expectEqual(@as(u64, acknowledged), page.receipts.kept.?.reported);
+        try std.testing.expectEqual(@as(usize, 0), page.receipts.reported_current);
         try std.testing.expect(std.c.fcntl(retained_fd, std.c.F.GETFD) >= 0);
         const bytes = try rig.arena.allocator().alloc(u8, expected.written().len + 1);
         const partial = bytes[0..try output.readPositionalAll(io, bytes, 0)];
         try std.testing.expectEqualStrings(expected.written()[0..acknowledged], partial);
-        if (failure == .deferred_read) try page.receipts.?.file.writePositionalAll(io, expected.written()[0..first_length], 0);
+        if (failure == .deferred_read) try page.receipts.kept.?.file.writePositionalAll(io, expected.written()[0..first_length], 0);
         if (std.c.dup2(output.handle, 2) != 2) return error.TestRedirectFailed;
         try std.testing.expectError(error.FirstOperationCause, page.stop());
         const report = bytes[0..try output.readPositionalAll(io, bytes, 0)];
         try std.testing.expectEqualStrings(expected.written(), report);
         for ([_][]const u8{ "FirstOperationCause", "LastOperationCause" }) |name| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, name));
-        try std.testing.expect(page.receipts == null and page.outcome == null and page.reporting_failure == null);
-        try std.testing.expectEqual(@as(usize, 0), page.reported_current);
+        try std.testing.expect(page.receipts.kept == null and page.outcome == null and page.receipts.reporting_failure == null);
+        try std.testing.expectEqual(@as(usize, 0), page.receipts.reported_current);
         try std.testing.expect(std.c.fcntl(retained_fd, std.c.F.GETFD) < 0);
         try page.stop();
         try std.testing.expectEqual(@as(u64, report.len), (try output.stat(io)).size);
@@ -3050,20 +2956,20 @@ test "Sign-in required receipt context retains original I/O causes without chang
         var before_bytes: [max_receipt_bytes]u8 = undefined;
         var before: std.Io.Writer = .fixed(&before_bytes);
         _ = try page.writeOutcome(&before);
-        try std.testing.expectEqual(error.SignInReportingUnavailable, page.receiptIoFailure(.native_departure, cause));
-        try std.testing.expectEqual(cause, page.reporting_failure.?);
+        try std.testing.expectEqual(error.SignInReportingUnavailable, page.receipts.ioFailure(.native_departure, cause));
+        try std.testing.expectEqual(cause, page.receipts.reporting_failure.?);
         try std.testing.expect(page.outcome.?.failed.cause == error.OriginalOperationFailure);
         var after_bytes: [max_receipt_bytes]u8 = undefined;
         var after: std.Io.Writer = .fixed(&after_bytes);
         _ = try page.writeOutcome(&after);
         try std.testing.expectEqualStrings(before.buffered(), after.buffered());
-        try std.testing.expectEqual(cause, page.receiptIoFailure(.{ .departure = &after }, cause));
+        try std.testing.expectEqual(cause, page.receipts.ioFailure(.{ .departure = &after }, cause));
         page.deinit();
     }
     var internal: Self = .{};
-    try std.testing.expectEqual(error.SignInReceiptPartlyReported, internal.retainFailure(.{ .internal = error.SignInReceiptPartlyReported }));
-    try std.testing.expect(internal.retention_failure.? == .internal);
-    try std.testing.expectEqual(error.SignInReceiptPartlyReported, internal.retention_failure.?.cause());
+    try std.testing.expectEqual(error.SignInReceiptPartlyReported, internal.receipts.retain(.{ .internal = error.SignInReceiptPartlyReported }));
+    try std.testing.expect(internal.receipts.retention_failure.? == .internal);
+    try std.testing.expectEqual(error.SignInReceiptPartlyReported, internal.receipts.retention_failure.?.cause());
 }
 
 test "Sign-in matching recheck keeps original uncertainty authority and never activates before confirmed durability" {
