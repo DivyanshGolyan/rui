@@ -2419,7 +2419,7 @@ test "schema migrations rebuild canonical admission, conversation, Session and m
         .{ .name = "context_capture", .step = 118 },
         .{ .name = "action_value", .step = 118 },
         .{ .name = "turn", .step = 119 },
-        .{ .name = "session", .step = 120 },
+        .{ .name = "session", .step = 119 },
         .{ .name = "session_revision", .step = 120 },
         .{ .name = "conversation_entry", .step = 120 },
         .{ .name = "model_call", .step = 120 },

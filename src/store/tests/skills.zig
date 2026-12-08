@@ -168,7 +168,13 @@ test "skills catalog provenance fences readSkills and reload, answers SessionDam
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             switch (corruption) {
-                .detached, .private_metadata, .private_instruction => {
+                // The newest announcing entry names the offered catalog (#2369), so a database team deleting it leaves
+                // a Session that offers no catalog, like one that never captured one.
+                .detached => if (consumer == .skills) {
+                    try std.testing.expectEqual(@as(usize, 0), (try storage.readSkills(arena.allocator(), session.slice())).catalog.entries.len);
+                    try std.testing.expect(!storage.isFenced());
+                },
+                .private_metadata, .private_instruction => {
                     switch (consumer) {
                         .skills => try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice())),
                         .history => {
