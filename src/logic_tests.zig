@@ -577,7 +577,6 @@ test "the overview core reads session list pages as the client decodes them" {
     try std.testing.expectEqual(@as(usize, 2), read.rows.len);
     const started = read.rows[0];
     try std.testing.expectEqualStrings("k7m2qx", &started.reference);
-    try std.testing.expectEqualStrings("/home/d/code/rui", started.workspace);
     try std.testing.expectEqualStrings("Review PR 412", started.label.?);
     try std.testing.expectEqual(page.rows[0].work.state, started.state);
     try std.testing.expectEqualDeep(overview_view.First{ .position = 1, .admission = 4, .sender = null, .content = .{ .text = .{ .length = 5, .digest = @splat(0xaa) } } }, started.first.?);
@@ -643,11 +642,6 @@ const CountingAllocator = struct {
 
 fn benchmarkRows(rows: []overview_view.Listed, now_s: u64, shift: u64) void {
     const alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
-    const workspaces = comptime blk: {
-        var paths: [20][]const u8 = undefined;
-        for (&paths, 0..) |*path, at| path.* = std.fmt.comptimePrint("/home/d/code/project-{d}", .{at});
-        break :blk paths;
-    };
     const kinds = std.enums.values(overview_view.Kind);
     for (rows, 0..) |*row, at| {
         var reference: overview_view.Reference = undefined;
@@ -671,7 +665,6 @@ fn benchmarkRows(rows: []overview_view.Listed, now_s: u64, shift: u64) void {
         };
         row.* = .{
             .reference = reference,
-            .workspace = workspaces[at % workspaces.len],
             .provider = @import("connection.zig").Name.parse("codex").?,
             .label = if (at % 3 == 0) null else "Find why the store tests fail on the second run",
             .state = state,
