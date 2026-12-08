@@ -1824,7 +1824,7 @@ pub const State = struct {
         return self.upgrade.available;
     }
 
-    /// Whether an ended Upgrade still holds every chat until the overview reads the Host again.
+    /// Whether an ended Upgrade blocks every chat; only another Upgrade or a changed Rui lifts it, not a new Host read.
     pub fn upgradeBlocks(self: *const State) bool {
         return self.upgrade.after == .blocked;
     }
