@@ -86,12 +86,14 @@ pub const Restart = struct { view: RestartView = .idle, words: []const u8 = "" }
 pub const ConnectionsSnapshot = connections_cache.Snapshot;
 
 const settings_page = @import("settings_page.zig");
+const settings_requests = @import("settings_requests.zig");
+const settings_read = @import("settings_read.zig");
 const connections_cache = @import("connections_cache.zig");
 const ConnectionCheck = @import("model_refresh_state.zig").Check;
 const Note = connections_panel.Note;
 const connection_order = @import("connection_order.zig");
 
-pub const Row = enum { model, effort, permissions, notifications, sign_in, version, memory, keys, connections };
+pub const Row = settings_page.Row;
 const row_count = std.enums.values(Row).len;
 
 backend: ?Backend = null,
@@ -104,25 +106,19 @@ fetched: connections_cache.Fetched = .{},
 drawn: connections_cache.Drawn = .{},
 connection_notice: ?[]const u8 = null,
 connection_editor: ?*ConnectionEditor = null,
-connection_editor_cancelled: bool = false,
-connection_edit_pending: bool = false,
-connection_check_ticket: u64 = 0,
-connection_check_pending: ?u64 = null,
-connection_detail_ticket: u64 = 0,
-connection_detail_pending: ?u64 = null,
+/// What the dialog asked of the Host and has not heard back.
+requests: settings_requests.Requests = .{},
 connection_toolbar: Panel = .{},
-drawn_connection_actions: []const EditorAction = &.{},
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
-values: preferences.Values = .{},
-read_failed: bool = false,
+/// The preferences last read from the backend.
+stored: settings_read.Stored = .{},
 panel: Panel = .{},
 model_choice: ModelChoice = .{},
 fields: [row_count]Panel.Field = undefined,
-saving_row: ?Row = null,
 failures: std.EnumArray(Row, ?[]const u8) = .initFill(null),
-effort_choices: [std.enums.values(catalog.ReasoningEffort).len + 1][]const u8 = undefined,
-effort_count: usize = 0,
+/// The effort labels the open effort choice shows; the panel points into them.
+effort_choices: setting_words.EffortChoices = .{},
 version: []const u8 = "",
 upgrade_buffer: [upgrade_status.max_line_bytes]u8 = undefined,
 
@@ -167,7 +163,7 @@ fn cancelEdit(self: *Self) void {
     self.panel.closeChoice();
     self.model_choice.cancel();
     self.closeConnectionEditor();
-    self.connection_detail_pending = null;
+    self.requests.detail = null;
 }
 
 pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
@@ -180,27 +176,15 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
 }
 
 const ConnectionKey = enum { check, up, down, restart, add, edit, remove };
-const EditorAction = enum {
-    add,
-    edit,
-    remove,
+const EditorAction = connections_cache.Action;
 
-    fn key(self: EditorAction) ConnectionKey {
-        return switch (self) {
-            .add => .add,
-            .edit => .edit,
-            .remove => .remove,
-        };
-    }
-
-    fn label(self: EditorAction) []const u8 {
-        return switch (self) {
-            .add => comptime std.fmt.comptimePrint("{u} Add connection", .{keymap.letter(.add)}),
-            .edit => comptime std.fmt.comptimePrint("{u} Edit", .{keymap.letter(.edit)}),
-            .remove => comptime std.fmt.comptimePrint("{u} Remove", .{keymap.letter(.remove)}),
-        };
-    }
-};
+fn actionKey(action: EditorAction) ConnectionKey {
+    return switch (action) {
+        .add => .add,
+        .edit => .edit,
+        .remove => .remove,
+    };
+}
 
 /// The keys the open Connections reference acts on; the router must hand them to the page.
 fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
@@ -210,14 +194,9 @@ fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
     if (key.matches(keymap.letter(.down), .{})) return .down;
     if (key.matches(keymap.letter(.restart), .{})) return .restart;
     for (self.connection_toolbar.targets) |target| {
-        if (target.index >= self.drawn_connection_actions.len) continue;
-        const action = self.drawn_connection_actions[target.index];
-        const shortcut: u21 = switch (action) {
-            .add => keymap.letter(.add),
-            .edit => keymap.letter(.edit),
-            .remove => keymap.letter(.remove),
-        };
-        if (key.matches(shortcut, .{})) return action.key();
+        if (target.index >= self.drawn.actions.len) continue;
+        const action = self.drawn.actions[target.index];
+        if (key.matches(action.shortcut(), .{})) return actionKey(action);
     }
     return null;
 }
@@ -273,52 +252,52 @@ pub fn refresh(self: *Self) !void {
 
 fn readValues(self: *Self) void {
     const backend = self.backend orelse {
-        self.read_failed = true;
+        self.stored.failed = true;
         self.failures.set(.model, " · settings unavailable");
         return;
     };
-    const was_failed = self.read_failed;
-    self.values = backend.read(backend.context) catch {
-        self.read_failed = true;
+    const was_failed = self.stored.failed;
+    self.stored.values = backend.read(backend.context) catch {
+        self.stored.failed = true;
         self.failures.set(.model, " · couldn't read settings");
         return;
     };
-    self.read_failed = false;
+    self.stored.failed = false;
     if (was_failed) self.failures.set(.model, null);
 }
 
 fn provider(self: *const Self) ?connection.Name {
-    return connection.Name.parse(if (self.values.provider.len == 0) defaults.provider else self.values.provider.slice());
+    return connection.Name.parse(if (self.stored.values.provider.len == 0) defaults.provider else self.stored.values.provider.slice());
 }
 
 fn model(self: *const Self) []const u8 {
-    return if (self.values.model.len == 0) defaults.recommended_model else self.values.model.slice();
+    return if (self.stored.values.model.len == 0) defaults.recommended_model else self.stored.values.model.slice();
 }
 
 fn choiceEffort(self: *const Self) ?catalog.ReasoningEffort {
-    return self.values.reasoning_effort;
+    return self.stored.values.reasoning_effort;
 }
 
 fn permissionMode(self: *const Self) protocol.PermissionMode {
-    return self.values.permission_mode orelse std.meta.stringToEnum(protocol.PermissionMode, defaults.permission_mode).?;
+    return self.stored.values.permission_mode orelse std.meta.stringToEnum(protocol.PermissionMode, defaults.permission_mode).?;
 }
 
 fn value(self: *const Self, row: Row) []const u8 {
     if (row == .keys or row == .memory or row == .connections) return "";
     if (row == .version) return self.version;
-    if (self.read_failed) return "unavailable";
+    if (self.stored.failed) return "unavailable";
     return switch (row) {
         .model => self.model(),
         .effort => setting_words.effort(self.choiceEffort()),
         .permissions => setting_words.permission(self.permissionMode()),
-        .notifications => if (self.values.notifications) "on" else "off",
+        .notifications => if (self.stored.values.notifications) "on" else "off",
         .sign_in => if (self.provider()) |saved| provider_route.signInOf(saved) orelse "unavailable" else "unavailable",
         .version, .memory, .keys, .connections => unreachable,
     };
 }
 
 fn tail(self: *Self, row: Row) ?[]const u8 {
-    if (self.saving_row == row) return " · saving";
+    if (self.requests.saving == row) return " · saving";
     if (self.failures.get(row)) |failure| return failure;
     if (row != .version) return null;
     const backend = self.backend orelse return null;
@@ -388,7 +367,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     if (row == .keys or row == .connections) {
         self.fetched.facts = null;
         if (row == .connections) {
-            self.drawn_connection_actions = &.{};
+            self.drawn.actions = &.{};
             self.readConnections();
             self.refreshStep(.{ .opened = self.clock() });
         }
@@ -401,7 +380,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         self.failures.set(row, " · settings unavailable");
         return;
     };
-    if (self.saving_row != null) return;
+    if (self.requests.saving != null) return;
     self.failures.set(row, null);
     switch (row) {
         .version => backend.upgrade(backend.context) catch {
@@ -417,7 +396,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         .memory, .keys, .connections => unreachable,
         .model, .effort, .permissions, .notifications => {
             try self.refresh();
-            if (self.read_failed) {
+            if (self.stored.failed) {
                 self.failures.set(row, " · couldn't read settings");
                 return;
             }
@@ -436,20 +415,11 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
             if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
         .effort => {
-            self.effort_choices[0] = setting_words.effort_default;
-            self.effort_count = 1;
-            const shown = self.choiceEffort();
-            var current: ?usize = if (shown == null) 0 else null;
-            for (std.enums.values(catalog.ReasoningEffort)) |effort| {
-                if (!capability.supportsReasoningEffort(catalog.shipped, self.model(), effort)) continue;
-                if (shown == effort) current = self.effort_count;
-                self.effort_choices[self.effort_count] = setting_words.effort(effort);
-                self.effort_count += 1;
-            }
-            self.panel.openChoice(self.effort_choices[0..self.effort_count], current);
+            self.effort_choices = .forModel(self.choiceEffort(), self.model());
+            self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
         },
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
-        .notifications => try self.save(ctx, row, .{ .notifications = !self.values.notifications }),
+        .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
         .sign_in, .version, .memory, .keys, .connections => {},
     }
     ctx.redraw = true;
@@ -460,9 +430,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
     const row: Row = @fromBackingInt(@intCast(field));
     try self.save(ctx, row, switch (row) {
         .effort => .{
-            .reasoning_effort = if (choice == 0) .clear else .{
-                .set = std.meta.stringToEnum(catalog.ReasoningEffort, self.effort_choices[choice]).?,
-            },
+            .reasoning_effort = if (self.effort_choices.effortAt(choice)) |effort| .{ .set = effort } else .clear,
         },
         .permissions => .{ .permission_mode = .{ .set = setting_words.permissionAt(choice) } },
         .model, .notifications, .sign_in, .version, .memory, .keys, .connections => unreachable,
@@ -488,7 +456,7 @@ fn save(self: *Self, ctx: *vxfw.EventContext, row: Row, edit: preferences.Edit) 
         ctx.redraw = true;
         return;
     };
-    self.saving_row = row;
+    self.requests.saving = row;
     try self.poll();
     ctx.redraw = true;
 }
@@ -574,7 +542,7 @@ fn clock(self: *const Self) u64 {
 
 fn poll(self: *Self) !void {
     const backend = self.backend orelse return;
-    const row = self.saving_row orelse return;
+    const row = self.requests.saving orelse return;
     const state = backend.save_state(backend.context);
     switch (state) {
         .idle, .pending => return,
@@ -582,13 +550,13 @@ fn poll(self: *Self) !void {
     }
     if (!self.startupModelOpen() or (row == .model and state == .saved)) self.cancelEdit();
     self.readValues();
-    self.failures.set(row, if (state == .failed) " · couldn't save" else if (self.read_failed) " · couldn't read settings" else null);
-    self.saving_row = null;
+    self.failures.set(row, if (state == .failed) " · couldn't save" else if (self.stored.failed) " · couldn't read settings" else null);
+    self.requests.saving = null;
 }
 
 pub fn closeReference(self: *Self) void {
     self.shown.update(.closed);
-    self.connection_detail_pending = null;
+    self.requests.detail = null;
     self.closeConnectionEditor();
 }
 
@@ -605,8 +573,8 @@ pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
     const changed = switch (update) {
         .saved => |saved| self.showSavedConnections(saved),
         .detail => |detail| changed: {
-            if (self.connection_detail_pending != detail.request.ticket) break :changed false;
-            self.connection_detail_pending = null;
+            if (self.requests.detail != detail.request.ticket) break :changed false;
+            self.requests.detail = null;
             self.connectionDetail(detail.request, detail.result);
             break :changed true;
         },
@@ -656,7 +624,7 @@ fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) voi
 }
 
 fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result) void {
-    self.connection_edit_pending = false;
+    self.requests.connection_edit = false;
     self.connection_notice = switch (result) {
         .answered => |answer| switch (answer) {
             .committed => switch (kind) {
@@ -702,36 +670,36 @@ fn openConnectionEditor(self: *Self, screen: @import("connection_form.zig").Scre
 fn closeConnectionEditor(self: *Self) void {
     if (self.connection_editor) |editor| editor.destroy(self.backend.?.edit_connections.?.allocator);
     self.connection_editor = null;
-    self.connection_editor_cancelled = false;
+    self.requests.close_editor = false;
 }
 
 fn submitConnection(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const backend = self.backend.?;
     try backend.edit_connections.?.submit(backend.context, name, change);
-    self.connection_edit_pending = true;
+    self.requests.connection_edit = true;
 }
 
 fn submitConnectionCheck(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const backend = self.backend.?;
-    const ticket = self.connection_check_ticket +% 1;
+    const ticket = self.requests.check_ticket +% 1;
     try backend.edit_connections.?.check.?.submit(backend.context, ticket, name, change);
-    self.connection_check_ticket = ticket;
-    self.connection_check_pending = ticket;
+    self.requests.check_ticket = ticket;
+    self.requests.check = ticket;
 }
 
 fn cancelConnectionCheck(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const ticket = self.connection_check_pending orelse return;
-    self.connection_check_pending = null;
+    const ticket = self.requests.check orelse return;
+    self.requests.check = null;
     const backend = self.backend.?;
     backend.edit_connections.?.check.?.cancel(backend.context, ticket);
 }
 
 fn connectionDraftChecked(self: *Self, ticket: u64, result: anyerror!DraftCheckOutcome) bool {
-    if (self.connection_check_pending != ticket) return false;
-    self.connection_check_pending = null;
+    if (self.requests.check != ticket) return false;
+    self.requests.check = null;
     const form = self.connection_editor orelse return false;
     form.checked(draftCheckWords(result));
     return true;
@@ -767,32 +735,32 @@ fn draftCheckWords(result: anyerror!DraftCheckOutcome) ?[]const u8 {
 
 fn cancelConnection(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.connection_editor_cancelled = true;
+    self.requests.close_editor = true;
 }
 
 fn editorAction(self: *Self, action: EditorAction) void {
     const backend = self.backend orelse return;
     const edit = backend.edit_connections orelse return;
-    if (self.connection_edit_pending or self.connection_detail_pending != null) return;
+    if (self.requests.connection_edit or self.requests.detail != null) return;
     if (action == .add) return self.openConnectionEditor(.add);
     if (self.reference_list.selected >= self.drawn.saved.len) return;
     const saved = self.drawn.saved[self.reference_list.selected] orelse return;
     if (saved.credential == .sign_in) return;
     const target: @import("connection_form.zig").Target = .{ .name = saved.name, .label = saved.label, .revision = saved.revision };
     if (action == .remove) return self.openConnectionEditor(.{ .remove = target });
-    self.connection_detail_ticket +%= 1;
-    const request: DetailRequest = .{ .ticket = self.connection_detail_ticket, .target = target };
+    self.requests.detail_ticket +%= 1;
+    const request: DetailRequest = .{ .ticket = self.requests.detail_ticket, .target = target };
     edit.detail(backend.context, request) catch {
         self.connection_notice = "Could not open the connection editor.";
         return;
     };
-    self.connection_detail_pending = request.ticket;
+    self.requests.detail = request.ticket;
     self.connection_notice = null;
 }
 
 fn clickEditorAction(raw: *anyopaque, _: *vxfw.EventContext, at: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.editorAction(self.drawn_connection_actions[at]);
+    self.editorAction(self.drawn.actions[at]);
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -806,7 +774,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             self.fetched.changed = false;
             if (self.shown.connectionsOpen()) ctx.redraw = true;
         }
-        const was_saving = self.saving_row != null;
+        const was_saving = self.requests.saving != null;
         try self.poll();
         if (was_saving) ctx.redraw = true;
         if (self.shown.connectionsOpen()) {
@@ -830,7 +798,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             editor.reject(.init(.settings_invalid, "Could not queue the connection save. Try again."));
             return ctx.consumeAndRedraw();
         };
-        if (self.connection_editor_cancelled) self.closeConnectionEditor();
+        if (self.requests.close_editor) self.closeConnectionEditor();
         return;
     }
     if (self.shown.referenceOpen()) {
@@ -914,17 +882,17 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         return surface;
     }
     const size = ctx.max.size();
-    const notice = if (self.connection_detail_pending != null) "Reading saved connection..." else if (self.connection_edit_pending) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
+    const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
     const toolbar_height: u16 = @min(size.height, 1 + @as(u16, @intFromBool(notice != null)));
     const content = try self.reference_list.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - toolbar_height }));
-    self.drawn_connection_actions = if (self.connection_detail_pending != null or self.connection_edit_pending)
+    self.drawn.actions = if (self.requests.detail != null or self.requests.connection_edit)
         &.{}
     else if (self.reference_list.selected < list.len and list[self.reference_list.selected].saved != null and list[self.reference_list.selected].saved.?.credential != .sign_in)
         &.{ .add, .edit, .remove }
     else
         &.{.add};
-    const actions = try ctx.arena.alloc([]const u8, self.drawn_connection_actions.len);
-    for (self.drawn_connection_actions, actions) |action, *label| label.* = action.label();
+    const actions = try ctx.arena.alloc([]const u8, self.drawn.actions.len);
+    for (self.drawn.actions, actions) |action, *label| label.* = action.label();
     self.connection_toolbar.present(.{
         .title = notice orelse "",
         .show_title = notice != null,
@@ -1101,13 +1069,13 @@ test "App settings choices submit typed edits and show saved values after the ba
     try std.testing.expectEqual(.keep, model_edit.store);
     try std.testing.expectEqual(.keep, model_edit.reasoning_effort);
     try std.testing.expectEqual(@as(?bool, null), model_edit.notifications);
-    try std.testing.expectEqual(@as(?Row, .model), page.saving_row);
+    try std.testing.expectEqual(@as(?Row, .model), page.requests.saving);
     page.bind();
     try std.testing.expectEqualStrings(" · saving", page.fields[@backingInt(Row.model)].tail.?);
     try fixture.values.model.set(chosen_model);
     try fixture.values.provider.set("codex");
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqual(@as(?Row, .model), page.saving_row);
+    try std.testing.expectEqual(@as(?Row, .model), page.requests.saving);
     try std.testing.expectEqualStrings(defaults.recommended_model, page.model());
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
@@ -1116,18 +1084,18 @@ test "App settings choices submit typed edits and show saved values after the ba
 
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqualStrings("model default", page.effort_choices[0]);
-    for (page.effort_choices[1..page.effort_count]) |text| try std.testing.expect(capability.supportsReasoningEffort(catalog.shipped, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
-    try std.testing.expect(page.effort_count > 1);
-    const chosen_effort = std.meta.stringToEnum(catalog.ReasoningEffort, page.effort_choices[1]).?;
+    try std.testing.expectEqualStrings("model default", page.effort_choices.slice()[0]);
+    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.supportsReasoningEffort(catalog.shipped, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
+    try std.testing.expect(page.effort_choices.slice().len > 1);
+    const chosen_effort = page.effort_choices.effortAt(1).?;
     page.panel.cursor.point(1);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(chosen_effort, fixture.last_edit.?.reasoning_effort.set);
-    try std.testing.expectEqual(@as(?catalog.ReasoningEffort, null), page.values.reasoning_effort);
+    try std.testing.expectEqual(@as(?catalog.ReasoningEffort, null), page.stored.values.reasoning_effort);
     fixture.values.reasoning_effort = chosen_effort;
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqual(chosen_effort, page.values.reasoning_effort.?);
+    try std.testing.expectEqual(chosen_effort, page.stored.values.reasoning_effort.?);
     try press(&page, &ctx, vaxis.Key.enter);
     page.panel.cursor.point(0);
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1141,11 +1109,11 @@ test "App settings choices submit typed edits and show saved values after the ba
     page.select(.notifications);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(?bool, false), fixture.last_edit.?.notifications);
-    try std.testing.expect(page.values.notifications);
+    try std.testing.expect(page.stored.values.notifications);
     fixture.values.notifications = false;
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(!page.values.notifications);
+    try std.testing.expect(!page.stored.values.notifications);
 
     page.select(.sign_in);
     fixture.last_edit = null;
@@ -1168,7 +1136,7 @@ test "App settings failures stay on the field and can recover" {
     fixture.fail_save = true;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(.notifications).?);
-    try std.testing.expect(page.values.notifications);
+    try std.testing.expect(page.stored.values.notifications);
     fixture.fail_save = false;
     try press(&page, &ctx, vaxis.Key.enter);
     fixture.values.notifications = false;
@@ -1176,8 +1144,8 @@ test "App settings failures stay on the field and can recover" {
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(page.failures.get(.notifications) != null);
     try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(.notifications).?);
-    try std.testing.expect(!page.values.notifications);
-    try std.testing.expectEqual(@as(?Row, null), page.saving_row);
+    try std.testing.expect(!page.stored.values.notifications);
+    try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
     page.bind();
     try std.testing.expectEqualStrings(" · couldn't save", page.fields[@backingInt(Row.notifications)].tail.?);
     try page.widget().handleEvent(&ctx, .tick);
@@ -1189,10 +1157,10 @@ test "App settings failures stay on the field and can recover" {
     try std.testing.expectEqual(@as(?[]const u8, null), page.failures.get(.notifications));
     fixture.fail_read = true;
     try page.refresh();
-    try std.testing.expect(page.read_failed);
+    try std.testing.expect(page.stored.failed);
     fixture.fail_read = false;
     try page.refresh();
-    try std.testing.expect(!page.read_failed);
+    try std.testing.expect(!page.stored.failed);
 }
 
 test "App settings completion uses the backend outcome and reports read failures on the edited row" {
@@ -1206,13 +1174,13 @@ test "App settings completion uses the backend outcome and reports read failures
             try page.refresh();
             page.select(.notifications);
             try press(&page, &ctx, vaxis.Key.enter);
-            try std.testing.expectEqual(@as(?Row, .notifications), page.saving_row);
+            try std.testing.expectEqual(@as(?Row, .notifications), page.requests.saving);
             fixture.save_status = state;
             fixture.fail_read = fail_read;
             try page.widget().handleEvent(&ctx, .tick);
-            try std.testing.expectEqual(@as(?Row, null), page.saving_row);
-            try std.testing.expectEqual(fail_read, page.read_failed);
-            try std.testing.expect(page.values.notifications);
+            try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
+            try std.testing.expectEqual(fail_read, page.stored.failed);
+            try std.testing.expect(page.stored.values.notifications);
             const failure: ?[]const u8 = if (state == .failed) " · couldn't save" else if (fail_read) " · couldn't read settings" else null;
             if (failure) |text| {
                 try std.testing.expectEqualStrings(text, page.failures.get(.notifications).?);
@@ -1277,7 +1245,7 @@ test "startup model choice survives a pending Settings save until a model edit s
             try std.testing.expect(name.eql(fixture.startup_provider.?));
             try std.testing.expectEqualStrings(if (pick_row) "local-offered" else "local", fixture.startup_model.slice());
         }
-        try std.testing.expectEqual(@as(?Row, null), page.saving_row);
+        try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
         if (answer == .failed) try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(row).?);
     };
 }
@@ -1411,7 +1379,7 @@ test "App settings refresh invalidates choices tied to the old saved snapshot" {
     fixture.fail_read = true;
     try page.refresh();
     try std.testing.expect(!page.hasChoice());
-    try std.testing.expect(page.read_failed);
+    try std.testing.expect(page.stored.failed);
     try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
 }
 
@@ -1445,7 +1413,7 @@ test "App settings Permissions choices save both modes and display the saved wor
         try std.testing.expectEqual(mode, (try preferences.load(home)).permission_mode.?);
         page.bind();
         try std.testing.expectEqualStrings(if (mode == .bypass) "run without asking" else "ask first", page.fields[@backingInt(Row.permissions)].value);
-        try std.testing.expectEqual(@as(?Row, null), page.saving_row);
+        try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
     }
 }
 
@@ -1642,7 +1610,7 @@ test "App settings Keys and Connections are last and Keys opens by Enter or clic
         try std.testing.expect(drawn.widget.eql(page.widget()));
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.shown.referenceOpen());
-        try std.testing.expect(page.saving_row == null);
+        try std.testing.expect(page.requests.saving == null);
     };
 }
 
@@ -2125,11 +2093,11 @@ test "Connections Settings actions use the drawn saved revision across a refresh
 }
 
 test "Connection draft Test settlement preserves the current form ticket" {
-    var page: Self = .{ .connection_check_pending = 2 };
+    var page: Self = .{ .requests = .{ .check = 2 } };
     page.updateConnections(.{ .checked = .{ .ticket = 1, .result = .{ .observed = .available } } });
-    try std.testing.expectEqual(@as(?u64, 2), page.connection_check_pending);
+    try std.testing.expectEqual(@as(?u64, 2), page.requests.check);
     page.updateConnections(.{ .checked = .{ .ticket = 2, .result = error.Cancelled } });
-    try std.testing.expectEqual(@as(?u64, null), page.connection_check_pending);
+    try std.testing.expectEqual(@as(?u64, null), page.requests.check);
     try std.testing.expectEqualStrings("No model list to check. Enter a model ID manually.", draftCheckWords(.{ .observed = .unlisted }).?);
     try std.testing.expectEqualStrings("Model list request rejected (401 or 403).", draftCheckWords(.{ .observed = .{ .failed = .unauthorized } }).?);
 }

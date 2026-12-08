@@ -7527,10 +7527,10 @@ test "App settings typed saves own their strings and settle through the Overview
     page.select(.notifications);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
-    try std.testing.expect(!page.values.notifications);
+    try std.testing.expect(!page.stored.values.notifications);
     try std.testing.expect(try rig.settle() == null);
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(page.values.notifications);
+    try std.testing.expect(page.stored.values.notifications);
     try std.testing.expect(page.failures.get(.notifications) == null);
     try std.testing.expect((try preferences.load(home)).lastChat("/store") != null);
 
@@ -7541,12 +7541,12 @@ test "App settings typed saves own their strings and settle through the Overview
         page.panel.cursor.point(if (mode == .bypass) 0 else 1);
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
-        try std.testing.expectEqual(@as(?AppSettings.Row, .permissions), page.saving_row);
+        try std.testing.expectEqual(@as(?AppSettings.Row, .permissions), page.requests.saving);
         try std.testing.expect(try rig.settle() == null);
         try page.widget().handleEvent(&ctx, .tick);
         try std.testing.expectEqual(mode, (try preferences.load(home)).permission_mode.?);
-        try std.testing.expectEqual(@as(?protocol.PermissionMode, mode), page.values.permission_mode);
-        try std.testing.expectEqual(@as(?AppSettings.Row, null), page.saving_row);
+        try std.testing.expectEqual(@as(?protocol.PermissionMode, mode), page.stored.values.permission_mode);
+        try std.testing.expectEqual(@as(?AppSettings.Row, null), page.requests.saving);
         try std.testing.expectEqualStrings("gpt-5.5", overview.state.default.?.model.slice());
     }
 }
@@ -7611,7 +7611,7 @@ test "App settings typed worker failure reaches its row and a later save recover
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expect(try rig.settle() == null);
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(!page.values.notifications);
+    try std.testing.expect(!page.stored.values.notifications);
     try std.testing.expect(page.failures.get(.notifications) == null);
     try std.testing.expect(overview.defaultsSave() == .saved);
 }

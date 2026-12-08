@@ -4,6 +4,9 @@ const std = @import("std");
 
 pub const Reference = enum { keys, connections };
 
+/// The dialog's rows, top to bottom.
+pub const Row = enum { model, effort, permissions, notifications, sign_in, version, memory, keys, connections };
+
 pub const State = struct {
     open: ?Reference = null,
 
