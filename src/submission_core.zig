@@ -93,7 +93,7 @@ pub fn Core(comptime Loan: type) type {
                 .view = if (self.intent) |intent| .{ .kind = intent.kind(), .state = self.progress.state, .key = self.key, .last_error = self.last_error } else null,
                 .retryable = retryable,
                 .unconfirmed = retryable and original_state.retriesAsMessage(self.progress.state, self.intent.? == .message, running),
-                .held = intent_loan orelse if (self.settled_message) |settled| settled.ticket else null,
+                .held = self.held(),
                 .message_key = message_key,
                 .last_key = queue_lifecycle.lastKey(self.queue),
                 .admission = admission: {
@@ -102,15 +102,20 @@ pub fn Core(comptime Loan: type) type {
                     break :admission if (std.mem.eql(u8, &key, &message.key)) message.admission else null;
                 },
                 .probe = probe: {
-                    const held = self.settled_message orelse break :probe null;
-                    break :probe if (held.store.len == 0) null else .{ .store = held.store, .key = held.key };
+                    const settled = self.settled_message orelse break :probe null;
+                    break :probe if (settled.store.len == 0) null else .{ .store = settled.store, .key = settled.key };
                 },
                 .message_settled = self.settled_message != null,
             };
         }
 
-        pub fn queueView(self: *const Self, queue: ?queue_lifecycle.Queue, held: bool, at_latest: bool) queue_lifecycle.Presentation {
-            return queue_lifecycle.view(self.queue, queue, held, at_latest);
+        pub fn queueView(self: *const Self, queue: ?queue_lifecycle.Queue, at_latest: bool) queue_lifecycle.Presentation {
+            return queue_lifecycle.view(self.queue, queue, self.held() != null, at_latest);
+        }
+
+        fn held(self: *const Self) ?Loan {
+            const loan = if (self.intent) |intent| intent.ticket() else null;
+            return loan orelse if (self.settled_message) |settled| settled.ticket else null;
         }
     };
 }

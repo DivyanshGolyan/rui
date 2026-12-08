@@ -440,7 +440,7 @@ pub fn messageKey(self: *const Self) ?[36]u8 {
 }
 
 pub fn queueView(self: *const Self, queue: ?queue_lifecycle.Queue, at_latest: bool) queue_lifecycle.Presentation {
-    return self.core.queueView(queue, self.heldTicket() != null, at_latest);
+    return self.core.queueView(queue, at_latest);
 }
 
 pub fn lastMessageKey(self: *const Self) ?[36]u8 {
