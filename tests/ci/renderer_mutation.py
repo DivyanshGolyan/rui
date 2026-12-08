@@ -132,8 +132,8 @@ MUTATIONS = (
              "return false and text.len == 1 and std.mem.indexOfScalar",
              logic("only a draft of exactly one choice letter is refused as a reason")),
     Mutation("unread-action-decision", "choice submission requires a completely delivered Action", "4d5cf8ba",
-             "src/session_consent.zig", "if (!shown.read) return .{ .row = .selector, .approval = .reading };",
-             "if (false and !shown.read) return .{ .row = .selector, .approval = .reading };",
+             "src/session_consent.zig", "if (pending.presentation == .preview) return .{ .approval = .preview };",
+             "if (false and pending.presentation == .preview) return .{ .approval = .preview };",
              logic("projection selects the selector beside a whole visible Action nobody is typing at, and a reason beside one they are")),
 )
 

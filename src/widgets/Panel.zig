@@ -4,6 +4,7 @@ const vxfw = vaxis.vxfw;
 const Self = @This();
 const Hover = @import("Hover.zig");
 const key_list_step = @import("key_list_step.zig");
+const panel_cursor = @import("panel_cursor.zig");
 const cell_line = @import("cell_line.zig");
 const RowInset = @import("RowInset.zig");
 const lit = @import("lit.zig");
@@ -32,7 +33,10 @@ pub const Current = union(enum) {
         };
     }
 };
-pub const Choice = struct { field: usize, labels: []const []const u8, current: Current, selected: usize };
+/// What an open value list shows, as the panel's parent passed it down.
+pub const List = struct { labels: []const []const u8, current: Current };
+/// Which row the person is on and the value list they opened (panel_cursor core).
+pub const Cursor = panel_cursor.State(List);
 pub const CustomChoice = struct {
     field: usize,
     widget: vxfw.Widget,
@@ -84,27 +88,43 @@ props: Props = .{},
 body: struct { top: u16 = 2, height: u16 = 0 } = .{},
 custom_origin: u16 = 0,
 custom_height: u16 = 0,
-selected: usize = 0,
-choice: ?Choice = null,
+cursor: Cursor = .{},
 scroll: usize = 0,
 targets: []const Target = &.{},
 hover: Hover = .{},
 
 pub fn present(self: *Self, props: Props) void {
     self.props = props;
-    const count = props.fields.len + props.actions.len;
-    self.selected = @min(self.selected, count -| 1);
-    if (self.choice) |choice| if (choice.field >= props.fields.len) {
-        self.choice = null;
-    };
+    self.cursor.fit(self.cursorRows());
 }
 
 pub fn select(self: *Self, index: usize) void {
-    if (self.selectable(index)) self.selected = index;
+    self.cursor.select(self.cursorRows(), index);
+}
+
+/// Puts the cursor on `index` before the rows are presented.
+pub fn place(self: *Self, index: usize) void {
+    self.cursor.place(index);
 }
 
 pub fn selectedIndex(self: *const Self) usize {
-    return self.selected;
+    return self.cursor.selected;
+}
+
+/// Whether a value list is open under a field.
+pub fn choosing(self: *const Self) bool {
+    return self.cursor.choice != null;
+}
+
+/// The open value list's cursor, when the list is open under `field`.
+pub fn listCursor(self: *const Self, field: usize) ?usize {
+    const choice = self.cursor.choice orelse return null;
+    return if (choice.field == field) choice.selected else null;
+}
+
+/// The row the cursor is on: inside the open value list when there is one.
+pub fn cursorRow(self: *const Self) usize {
+    return self.cursor.current();
 }
 
 pub fn style(self: *const Self) Style {
@@ -126,52 +146,47 @@ pub fn openChecklist(self: *Self, labels: []const []const u8, checked: []const b
 }
 
 fn openWith(self: *Self, labels: []const []const u8, current: Current, selected: usize) void {
-    if (self.selected >= self.props.fields.len or (!self.props.fields[self.selected].selectable or !self.props.fields[self.selected].visible) or labels.len == 0) return;
-    self.choice = .{ .field = self.selected, .labels = labels, .current = current, .selected = selected };
+    self.cursor.open(self.cursorRows(), .{ .labels = labels, .current = current }, labels.len, selected);
 }
 
 pub fn selectChoice(self: *Self, index: usize) void {
-    if (self.choice) |*choice| if (index < choice.labels.len) {
-        choice.selected = index;
-    };
+    self.cursor.point(index);
 }
 
 pub fn closeChoice(self: *Self) void {
-    self.choice = null;
+    self.cursor.close();
 }
 
 fn selectable(self: *const Self, at: usize) bool {
     return at < self.props.fields.len + self.props.actions.len and (at >= self.props.fields.len or (self.props.fields[at].selectable and self.props.fields[at].visible));
 }
 
-fn move(self: *Self, down: bool, only: ?usize) void {
-    if (only) |field| if (self.choice == null) {
-        self.selected = field;
-        return;
-    };
-    if (self.choice) |*choice| {
-        if (down) choice.selected = @min(choice.selected + 1, choice.labels.len - 1) else choice.selected -|= 1;
-        return;
+/// The panel's rows as the cursor core reads them.
+const Rows = struct {
+    panel: *const Self,
+
+    pub fn count(self: Rows) usize {
+        return self.panel.props.fields.len + self.panel.props.actions.len;
     }
-    const count = self.props.fields.len + self.props.actions.len;
-    if (count == 0) return;
-    var at = @min(self.selected, count - 1);
-    while (if (down) at + 1 < count else at > 0) {
-        at = if (down) at + 1 else at - 1;
-        if (self.selectable(at)) {
-            self.selected = at;
-            return;
-        }
+
+    pub fn fields(self: Rows) usize {
+        return self.panel.props.fields.len;
     }
+
+    pub fn selectable(self: Rows, at: usize) bool {
+        return self.panel.selectable(at);
+    }
+};
+
+fn cursorRows(self: *const Self) Rows {
+    return .{ .panel = self };
 }
 
-fn activate(self: *Self, ctx: *vxfw.EventContext, only: ?usize) !void {
-    if (self.choice) |choice| {
-        self.closeChoice();
-        if (self.props.on_pick) |callback| try callback(self.props.userdata.?, ctx, choice.field, choice.selected);
-    } else if (self.selectable(only orelse self.selected)) {
-        self.selected = only orelse self.selected;
-        if (self.props.on_activate) |callback| try callback(self.props.userdata.?, ctx, self.selected);
+fn run(self: *Self, ctx: *vxfw.EventContext, activation: Cursor.Activation) !void {
+    switch (activation) {
+        .none => {},
+        .pick => |pick| if (self.props.on_pick) |callback| try callback(self.props.userdata.?, ctx, pick.field, pick.value),
+        .activate => |at| if (self.props.on_activate) |callback| try callback(self.props.userdata.?, ctx, at),
     }
 }
 
@@ -193,17 +208,14 @@ pub fn traverse(self: *Self, ctx: *vxfw.EventContext, reverse: bool, comptime ne
     defer ctx.alloc.free(order);
     var count: usize = 0;
     for (self.targets) |target| {
-        if (target.choice != (self.choice != null)) continue;
+        if (target.choice != self.choosing()) continue;
         if (!target.choice and !self.selectable(target.index)) continue;
         if (target.end <= target.start) continue;
         if (std.mem.indexOfScalar(usize, order[0..count], target.index) != null) continue;
         order[count] = target.index;
         count += 1;
     }
-    const current = if (self.choice) |choice| choice.selected else self.selected;
-    if (nextTarget(usize, order[0..count], current, reverse)) |next| {
-        if (self.choice) |*choice| choice.selected = next else self.selected = next;
-    }
+    if (nextTarget(usize, order[0..count], self.cursor.current(), reverse)) |next| self.cursor.land(next);
     ctx.consumeAndRedraw();
 }
 
@@ -223,29 +235,24 @@ fn eventFor(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, only: ?usiz
     switch (input) {
         .key_press => |key| {
             if (key.matches(vaxis.Key.up, .{})) {
-                self.move(false, only);
+                self.cursor.move(self.cursorRows(), false, only);
             } else if (key.matches(vaxis.Key.down, .{})) {
-                self.move(true, only);
+                self.cursor.move(self.cursorRows(), true, only);
             } else if (key.matches(vaxis.Key.enter, .{})) {
-                try self.activate(ctx, only);
+                try self.run(ctx, self.cursor.activate(self.cursorRows(), only));
             } else return;
             ctx.consumeAndRedraw();
         },
         .mouse => |mouse| {
             switch (mouse.button) {
-                .wheel_up => self.move(false, only),
-                .wheel_down => self.move(true, only),
+                .wheel_up => self.cursor.move(self.cursorRows(), false, only),
+                .wheel_down => self.cursor.move(self.cursorRows(), true, only),
                 .left => {
                     if (mouse.type != .press) return;
                     for (self.targets) |target| {
                         if (mouse.row != target.row or mouse.col < target.start or mouse.col >= target.end) continue;
-                        if (target.choice) {
-                            if (self.choice) |*choice| choice.selected = target.index else return;
-                        } else {
-                            self.closeChoice();
-                            self.selected = target.index;
-                        }
-                        try self.activate(ctx, only);
+                        if (target.choice and !self.choosing()) return;
+                        try self.run(ctx, self.cursor.press(self.cursorRows(), target.index, target.choice, only));
                         ctx.consumeAndRedraw();
                         return;
                     }
@@ -263,8 +270,8 @@ fn rowOf(self: *const Self, field: usize) usize {
     var row: usize = 0;
     for (self.props.fields[0..@min(field, self.props.fields.len)]) |before| row += @intFromBool(before.visible);
     if (field >= self.props.fields.len and self.props.stacked_actions) row += field - self.props.fields.len;
-    if (self.choice) |choice| if (field > choice.field) {
-        row += choice.labels.len;
+    if (self.cursor.choice) |choice| if (field > choice.field) {
+        row += choice.list.labels.len;
     };
     if (self.props.custom_choice) |choice| if (field > choice.field) {
         row += self.custom_height;
@@ -275,8 +282,8 @@ fn rowOf(self: *const Self, field: usize) usize {
 
 fn activeRow(self: *const Self) usize {
     if (self.props.custom_choice) |choice| return self.rowOf(choice.field) + @as(usize, if (choice.value_widget == null) 1 else 0);
-    if (self.choice) |choice| return self.rowOf(choice.field) + 1 + choice.selected;
-    return self.rowOf(@min(self.selected, (self.props.fields.len + self.props.actions.len) -| 1));
+    if (self.cursor.choice) |choice| return self.rowOf(choice.field) + 1 + choice.selected;
+    return self.rowOf(@min(self.cursor.selected, (self.props.fields.len + self.props.actions.len) -| 1));
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -306,7 +313,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     };
     var visible_fields: usize = 0;
     for (self.props.fields) |field| visible_fields += @intFromBool(field.visible);
-    const rows = visible_fields + self.custom_height + (if (self.props.actions.len > 0) (if (self.props.stacked_actions) self.props.actions.len else @as(usize, 1)) + self.props.action_gap else 0) + if (self.choice) |choice| choice.labels.len else @as(usize, 0);
+    const rows = visible_fields + self.custom_height + (if (self.props.actions.len > 0) (if (self.props.stacked_actions) self.props.actions.len else @as(usize, 1)) + self.props.action_gap else 0) + if (self.cursor.choice) |choice| choice.list.labels.len else @as(usize, 0);
     var size = available;
     if (self.props.natural_height) size.height = @intCast(@min(available.height, @max(ctx.min.height, header + rows + bottom_padding)));
     self.body = .{ .top = header, .height = size.height -| header -| bottom_padding };
@@ -333,7 +340,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         return surface;
     }
     const count = self.props.fields.len + self.props.actions.len;
-    if (count > 0) self.selected = @min(self.selected, count - 1);
+    if (count > 0) self.cursor.fit(self.cursorRows());
     const active = self.activeRow();
     if (active < self.scroll) self.scroll = active;
     const active_end = if (self.props.custom_choice) |choice| self.rowOf(choice.field) + self.custom_height else active;
@@ -344,17 +351,17 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (!field.visible) continue;
         if (self.visible(self.rowOf(index))) |row| {
             const live = self.props.custom_choice == null and field.selectable;
-            const cell_style = if (live) self.look(self.choice == null and self.selected == index, .{ .row = row, .width = size.width }) else self.look(null, .{ .row = row, .width = size.width });
+            const cell_style = if (live) self.look(self.cursor.choice == null and self.cursor.selected == index, .{ .row = row, .width = size.width }) else self.look(null, .{ .row = row, .width = size.width });
             fillRow(surface, row, cell_style);
             _ = paintTo(ctx, surface, try displayText(ctx.arena, field.label, self.props.unicode), 3, row, cell_style, @min(value_column, RowInset.bounds(size.width).end));
             try self.drawFieldValue(ctx, &surface, index, row, value_column, cell_style, &children, &targets);
         }
-        if (self.choice) |choice| if (choice.field == index) {
-            for (choice.labels, 0..) |label, at| {
+        if (self.cursor.choice) |choice| if (choice.field == index) {
+            for (choice.list.labels, 0..) |label, at| {
                 const row = self.visible(self.rowOf(index) + 1 + at) orelse continue;
                 const cell_style = self.look(at == choice.selected, .{ .row = row, .width = size.width });
                 fillRow(surface, row, cell_style);
-                self.drawMark(ctx, surface, choice.current.has(at), 5, row, cell_style, RowInset.bounds(size.width).end);
+                self.drawMark(ctx, surface, choice.list.current.has(at), 5, row, cell_style, RowInset.bounds(size.width).end);
                 _ = paintTo(ctx, surface, try displayText(ctx.arena, label, self.props.unicode), 7, row, cell_style, RowInset.bounds(size.width).end);
                 try targets.append(.{ .row = row, .start = 0, .end = size.width, .index = at, .choice = true });
             }
@@ -372,7 +379,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const row = self.visible(self.rowOf(self.props.fields.len + at)) orelse continue;
             if (self.props.stacked_actions) col = @min(3, size.width);
             const start = col;
-            const selected = self.choice == null and self.props.custom_choice == null and self.selected == self.props.fields.len + at;
+            const selected = self.cursor.choice == null and self.props.custom_choice == null and self.cursor.selected == self.props.fields.len + at;
             const displayed = try displayText(ctx.arena, action, self.props.unicode);
             const end = paint(ctx, surface, displayed, col, row, self.props.style.ground);
             const rect: Hover.Rect = .{ .row = row, .col = start, .width = end - start };
@@ -433,7 +440,7 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
         custom = try choice.widget.draw(ctx.withConstraints(.{}, .{ .width = available.width, .height = @min(choice.height, available.height -| 1 -| input_rows) }));
         self.custom_height = custom.?.size.height;
     }
-    const rows: usize = if (self.choice) |choice| choice.labels.len else if (custom != null) self.custom_height + input_rows else 1;
+    const rows: usize = if (self.cursor.choice) |choice| choice.list.labels.len else if (custom != null) self.custom_height + input_rows else 1;
     const size: vxfw.Size = .{ .width = available.width, .height = @intCast(@min(available.height, 1 + rows)) };
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.props.style.ground });
@@ -449,19 +456,19 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
         };
         self.custom_origin = @min(size.height, 1 + input_rows);
         if (self.custom_height > 0) try children.append(.{ .origin = .{ .row = self.custom_origin, .col = 0 }, .surface = custom.? });
-    } else if (self.choice) |choice| {
+    } else if (self.cursor.choice) |choice| {
         const height = size.height -| 1;
         if (choice.selected < self.scroll) self.scroll = choice.selected;
         if (choice.selected >= self.scroll + height) self.scroll = choice.selected + 1 -| height;
-        self.scroll = @min(self.scroll, choice.labels.len -| height);
+        self.scroll = @min(self.scroll, choice.list.labels.len -| height);
         for (0..height) |offset| {
             const at = self.scroll + offset;
             const row: u16 = @intCast(offset + 1);
             const rect: Hover.Rect = .{ .row = row, .width = size.width };
             const cell_style = self.look(at == choice.selected, rect);
             fillRow(surface, row, cell_style);
-            self.drawMark(ctx, surface, choice.current.has(at), 3, row, cell_style, RowInset.bounds(size.width).end);
-            _ = paintTo(ctx, surface, try displayText(ctx.arena, choice.labels[at], self.props.unicode), 5, row, cell_style, RowInset.bounds(size.width).end);
+            self.drawMark(ctx, surface, choice.list.current.has(at), 3, row, cell_style, RowInset.bounds(size.width).end);
+            _ = paintTo(ctx, surface, try displayText(ctx.arena, choice.list.labels[at], self.props.unicode), 5, row, cell_style, RowInset.bounds(size.width).end);
             try targets.append(.{ .row = row, .start = 0, .end = size.width, .index = at, .choice = true });
         }
     } else if (size.height > 1) {
@@ -610,21 +617,21 @@ test "Panel key and mouse movement stops at ends and activates distinct actions"
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try pressKey(&panel, &ctx, vaxis.Key.up);
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     for (0..7) |_| try pressKey(&panel, &ctx, vaxis.Key.down);
-    try std.testing.expectEqual(@as(usize, 4), panel.selected);
+    try std.testing.expectEqual(@as(usize, 4), panel.cursor.selected);
     try pressKey(&panel, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(?usize, 4), fixture.activated);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .wheel_up, .type = .press, .mods = .{}, .row = 0, .col = 0 } });
-    try std.testing.expectEqual(@as(usize, 3), panel.selected);
+    try std.testing.expectEqual(@as(usize, 3), panel.cursor.selected);
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 8 }, .cell_size = .{} };
     _ = try panel.widget().draw(draw_ctx);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 3, .col = 2 } });
-    try std.testing.expectEqual(@as(usize, 1), panel.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.selected);
     try std.testing.expectEqual(@as(?usize, 1), fixture.activated);
     for ([_]i16{ 3, 14, 26 }, 2..) |col, index| {
         try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 4, .col = col } });
-        try std.testing.expectEqual(index, panel.selected);
+        try std.testing.expectEqual(index, panel.cursor.selected);
         try std.testing.expectEqual(@as(?usize, index), fixture.activated);
     }
     fixture.activated = null;
@@ -639,37 +646,37 @@ test "Panel inline choices open pick cancel and scroll in the same field" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     panel.openChoice(&.{ "alpha", "beta", "gamma", "delta" }, 1);
-    try std.testing.expectEqual(@as(usize, 1), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.choice.?.selected);
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 28, .height = 8 }, .cell_size = .{} };
     const drawn = try panel.widget().draw(draw_ctx);
     try std.testing.expectEqualStrings("✓", drawn.readCell(5, 4).char.grapheme);
     try std.testing.expect(drawn.readCell(7, 4).style.reverse);
     try pressKey(&panel, &ctx, vaxis.Key.up);
     try pressKey(&panel, &ctx, vaxis.Key.up);
-    try std.testing.expectEqual(@as(usize, 0), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.choice.?.selected);
     try pressKey(&panel, &ctx, vaxis.Key.down);
     try pressKey(&panel, &ctx, vaxis.Key.enter);
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
     try std.testing.expectEqual(@as(?usize, 0), fixture.picked_field);
     try std.testing.expectEqual(@as(?usize, 1), fixture.picked);
     panel.openChoice(&.{ "alpha", "beta" }, 0);
     try pressKey(&panel, &ctx, vaxis.Key.escape);
     try std.testing.expect(!ctx.consume_event);
-    try std.testing.expect(panel.choice != null);
+    try std.testing.expect(panel.cursor.choice != null);
     panel.closeChoice();
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
     try std.testing.expectEqual(@as(?usize, 1), fixture.picked);
     panel.openChoice(&.{ "alpha", "beta", "gamma", "delta" }, 0);
     for (0..5) |_| try pressKey(&panel, &ctx, vaxis.Key.down);
-    try std.testing.expectEqual(@as(usize, 3), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 3), panel.cursor.choice.?.selected);
     const clipped = try panel.widget().draw(draw_ctx.withConstraints(.{}, .{ .width = 28, .height = 4 }));
     try std.testing.expectEqualStrings("d", clipped.readCell(7, 3).char.grapheme);
     try std.testing.expect(panel.scroll > 0);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .wheel_up, .type = .press, .mods = .{}, .row = 3, .col = 7 } });
-    try std.testing.expectEqual(@as(usize, 2), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 2), panel.cursor.choice.?.selected);
     _ = try panel.widget().draw(draw_ctx);
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 3, .col = 7 } });
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
     try std.testing.expectEqual(@as(?usize, 0), fixture.picked);
 }
 
@@ -680,18 +687,18 @@ test "Panel read-only fields skip navigation clicks and activation" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try pressKey(&panel, &ctx, vaxis.Key.down);
-    try std.testing.expectEqual(@as(usize, 2), panel.selected);
+    try std.testing.expectEqual(@as(usize, 2), panel.cursor.selected);
     try pressKey(&panel, &ctx, vaxis.Key.up);
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     _ = try panel.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} });
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 3, .col = 2 } });
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     try std.testing.expectEqual(@as(?usize, null), fixture.activated);
-    panel.selected = 1;
+    panel.cursor.selected = 1;
     try pressKey(&panel, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(?usize, null), fixture.activated);
     panel.openChoice(&.{"no"}, null);
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
 }
 
 test "Panel full-width choice and editable title remain bounded and own input" {
@@ -712,7 +719,7 @@ test "Panel full-width choice and editable title remain bounded and own input" {
     };
     var child: Child = .{};
     var title: Child = .{};
-    var panel: Self = .{ .props = .{ .title = "Title", .title_widget = title.widget(), .fields = &.{ .{ .label = "One", .value = "1" }, .{ .label = "Model", .value = "x" } }, .custom_choice = .{ .field = 1, .widget = child.widget() } }, .selected = 1 };
+    var panel: Self = .{ .props = .{ .title = "Title", .title_widget = title.widget(), .fields = &.{ .{ .label = "One", .value = "1" }, .{ .label = "Model", .value = "x" } }, .custom_choice = .{ .field = 1, .widget = child.widget() } }, .cursor = .{ .selected = 1 } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -741,14 +748,14 @@ test "Panel stacked actions retain independent navigation and mouse targets" {
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     _ = try panel.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} });
     for (0..3) |at| {
-        const selected = panel.selected;
+        const selected = panel.cursor.selected;
         try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .none, .type = .motion, .mods = .{}, .row = @intCast(3 + at), .col = 3 } });
         const hovered = try panel.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} });
         try std.testing.expectEqual(panel.style().hover, hovered.readCell(3, @intCast(3 + at)).style);
         try std.testing.expect(panel.hover.pointing);
-        try std.testing.expectEqual(selected, panel.selected);
+        try std.testing.expectEqual(selected, panel.cursor.selected);
         try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(3 + at), .col = 3 } });
-        try std.testing.expectEqual(at + 1, panel.selected);
+        try std.testing.expectEqual(at + 1, panel.cursor.selected);
         try std.testing.expectEqual(@as(?usize, at + 1), fixture.activated);
     }
     for (0..10) |width| for (0..8) |height| {
@@ -806,12 +813,12 @@ test "Panel hidden fields compact rows while preserving navigation actions and c
         const actions_row = model_row + 2;
         for (0..46) |col| try std.testing.expectEqualStrings(" ", drawn.readCell(@intCast(col), actions_row - 1).char.grapheme);
         try pressKey(&panel, &events, vaxis.Key.down);
-        try std.testing.expectEqual(@as(usize, 3), panel.selected);
+        try std.testing.expectEqual(@as(usize, 3), panel.cursor.selected);
         try pressKey(&panel, &events, vaxis.Key.down);
-        try std.testing.expectEqual(@as(usize, 4), panel.selected);
+        try std.testing.expectEqual(@as(usize, 4), panel.cursor.selected);
         try panel.widget().handleEvent(&events, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(actions_row), .col = 3 } });
         try std.testing.expectEqual(@as(?usize, 4), fixture.activated);
-        panel.selected = 3;
+        panel.cursor.selected = 3;
         panel.openChoice(&.{ "first", "second" }, 0);
         const choice = try panel.widget().draw(ctx);
         try std.testing.expectEqualStrings("f", choice.readCell(7, model_row + 1).char.grapheme);
@@ -1202,7 +1209,7 @@ test "Panel hover highlights fields choices and actions without changing keyboar
         const surface = try panel.widget().draw(ctx);
         try std.testing.expectEqual(panel.style().hover.bg, surface.readCell(@intCast(point.col), @intCast(point.row)).style.bg);
         try std.testing.expectEqual(panel.style().selection.bg, surface.readCell(39, 2).style.bg);
-        try std.testing.expectEqual(@as(usize, 0), panel.selected);
+        try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
         try std.testing.expectEqual(@as(?usize, null), fixture.activated);
         try std.testing.expect(panel.hover.pointing);
     }
@@ -1219,7 +1226,7 @@ test "Panel hover highlights fields choices and actions without changing keyboar
     surface = try panel.widget().draw(ctx);
     try std.testing.expectEqual(panel.style().hover.bg, surface.readCell(39, 4).style.bg);
     try std.testing.expectEqual(panel.style().selection.bg, surface.readCell(39, 3).style.bg);
-    try std.testing.expectEqual(@as(usize, 0), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.choice.?.selected);
     try std.testing.expectEqual(@as(?usize, null), fixture.picked);
     try panel.widget().handleEvent(&events, .{ .mouse = .{ .col = 39, .row = 4, .button = .left, .type = .press, .mods = .{} } });
     try std.testing.expectEqual(@as(?usize, 1), fixture.picked);
@@ -1278,17 +1285,17 @@ test "Panel marks the value in force in quiet ink on its own row, and a current 
 }
 
 test "Panel checklist marks every checked row and shares the choice guard" {
-    var panel: Self = .{ .props = .{ .title = "Tools", .fields = &.{ .{ .label = "Tools", .value = "2" }, .{ .label = "Heading", .value = "", .selectable = false } } }, .selected = 1 };
+    var panel: Self = .{ .props = .{ .title = "Tools", .fields = &.{ .{ .label = "Tools", .value = "2" }, .{ .label = "Heading", .value = "", .selectable = false } } }, .cursor = .{ .selected = 1 } };
     const labels = [_][]const u8{ "bash", "web search", "skill" };
     const checked = [_]bool{ true, false, true };
     panel.openChecklist(&labels, &checked);
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
 
     panel.select(0);
     panel.openChecklist(&labels, &checked);
-    try std.testing.expectEqual(@as(usize, 0), panel.choice.?.selected);
-    for (checked, 0..) |want, at| try std.testing.expectEqual(want, panel.choice.?.current.has(at));
-    try std.testing.expect(!panel.choice.?.current.has(3));
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.choice.?.selected);
+    for (checked, 0..) |want, at| try std.testing.expectEqual(want, panel.cursor.choice.?.list.current.has(at));
+    try std.testing.expect(!panel.cursor.choice.?.list.current.has(3));
 
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1306,7 +1313,7 @@ test "SUI-247 a Panel action is underlined under the keyboard, never reversed, a
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 10 }, .cell_size = .{} };
-    panel.selected = panel.props.fields.len;
+    panel.cursor.selected = panel.props.fields.len;
     var surface = try panel.widget().draw(ctx);
     // "R" is the first letter of Rename and appears nowhere else in this panel.
     var at: ?[2]u16 = null;
@@ -1320,7 +1327,7 @@ test "SUI-247 a Panel action is underlined under the keyboard, never reversed, a
     try std.testing.expectEqual(vaxis.Style.Underline.single, cursor.ul_style);
     try std.testing.expectEqual(panel.style().ground.bg, cursor.bg);
 
-    panel.selected = 0;
+    panel.cursor.selected = 0;
     surface = try panel.widget().draw(ctx);
     const plain = surface.readCell(cell[0], cell[1]).style;
     try std.testing.expect(!plain.reverse);
@@ -1334,12 +1341,12 @@ test "SUI-247 a Panel action is underlined under the keyboard, never reversed, a
     const pointed = surface.readCell(cell[0], cell[1]).style;
     try std.testing.expect(!pointed.reverse);
     try std.testing.expectEqual(panel.style().hover.bg, pointed.bg);
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
 }
 
 test "Panel choice-only renders title checked rows and bounded natural content without page chrome" {
     var fixture: Fixture = .{};
-    var panel: Self = .{ .props = .{ .title = "Settings must not appear", .fields = &.{ .{ .label = "Hidden", .value = "hidden" }, .{ .label = "Effort", .value = "high" } }, .actions = &.{"No action"}, .userdata = &fixture, .on_pick = Fixture.pickRow }, .selected = 1 };
+    var panel: Self = .{ .props = .{ .title = "Settings must not appear", .fields = &.{ .{ .label = "Hidden", .value = "hidden" }, .{ .label = "Effort", .value = "high" } }, .actions = &.{"No action"}, .userdata = &fixture, .on_pick = Fixture.pickRow }, .cursor = .{ .selected = 1 } };
     panel.openChoice(&.{ "low", "high", "xhigh" }, 1);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1367,23 +1374,23 @@ test "Panel choice-only renders title checked rows and bounded natural content w
 
 test "Panel choice-only outcome navigation never activates hidden fields" {
     var fixture: Fixture = .{};
-    var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{ .{ .label = "Permissions", .value = "ask" }, .{ .label = "Effort", .value = "high", .tail = " · couldn't save" }, .{ .label = "Notifications", .value = "on" } }, .userdata = &fixture, .on_activate = Fixture.activateRow }, .selected = 1 };
+    var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{ .{ .label = "Permissions", .value = "ask" }, .{ .label = "Effort", .value = "high", .tail = " · couldn't save" }, .{ .label = "Notifications", .value = "on" } }, .userdata = &fixture, .on_activate = Fixture.activateRow }, .cursor = .{ .selected = 1 } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]u21{ vaxis.Key.up, vaxis.Key.down }) |key| {
         try panel.choiceEvent(&ctx, .{ .key_press = .{ .codepoint = key } }, 1);
-        try std.testing.expectEqual(@as(usize, 1), panel.selected);
+        try std.testing.expectEqual(@as(usize, 1), panel.cursor.selected);
         try panel.choiceEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } }, 1);
         try std.testing.expectEqual(@as(?usize, 1), fixture.activated);
     }
     for ([_]vaxis.Mouse.Button{ .wheel_up, .wheel_down }) |button| {
         try panel.choiceEvent(&ctx, .{ .mouse = .{ .button = button, .type = .press, .mods = .{}, .row = 1, .col = 0 } }, 1);
-        try std.testing.expectEqual(@as(usize, 1), panel.selected);
+        try std.testing.expectEqual(@as(usize, 1), panel.cursor.selected);
         try panel.choiceEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } }, 1);
         try std.testing.expectEqual(@as(?usize, 1), fixture.activated);
     }
-    panel.selected = 2;
+    panel.cursor.selected = 2;
     try panel.choiceEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } }, 1);
     try std.testing.expectEqual(@as(?usize, 1), fixture.activated);
 }
@@ -1395,7 +1402,7 @@ test "Panel retained standalone fields share field targets hover and clipping wi
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
     for ([_]bool{ false, true }) |standalone| for ([_]bool{ false, true }) |selectable_field| {
         var fixture: Fixture = .{};
-        var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{ .{ .label = "Hidden", .value = "never" }, .{ .label = "Effort", .value = "high", .tail = " · couldn't save", .selectable = selectable_field } }, .userdata = &fixture, .on_activate = Fixture.activateRow, .style = .{ .hover = .{ .ul_style = .single } } }, .selected = 0 };
+        var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{ .{ .label = "Hidden", .value = "never" }, .{ .label = "Effort", .value = "high", .tail = " · couldn't save", .selectable = selectable_field } }, .userdata = &fixture, .on_activate = Fixture.activateRow, .style = .{ .hover = .{ .ul_style = .single } } }, .cursor = .{ .selected = 0 } };
         const row: u16 = if (standalone) 1 else 3;
         _ = if (standalone) try panel.drawChoice(draw_ctx, 1) else try panel.widget().draw(draw_ctx);
         if (standalone) try panel.choiceEvent(&events, .{ .mouse = .{ .col = 45, .row = @intCast(row), .button = .none, .type = .motion, .mods = .{} } }, 1) else try panel.widget().handleEvent(&events, .{ .mouse = .{ .col = 45, .row = @intCast(row), .button = .none, .type = .motion, .mods = .{} } });
@@ -1409,7 +1416,7 @@ test "Panel retained standalone fields share field targets hover and clipping wi
     };
     for ([_]u16{ 0, 1, 2, 46, 140 }) |width| for ([_]u16{ 0, 1, 2, 8 }) |height| {
         var fixture: Fixture = .{};
-        var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{ .{ .label = "Hidden", .value = "never" }, .{ .label = "Model", .value = "unavailable", .tail = " · couldn't read settings" } }, .userdata = &fixture, .on_activate = Fixture.activateRow }, .selected = 0 };
+        var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{ .{ .label = "Hidden", .value = "never" }, .{ .label = "Model", .value = "unavailable", .tail = " · couldn't read settings" } }, .userdata = &fixture, .on_activate = Fixture.activateRow }, .cursor = .{ .selected = 0 } };
         _ = try panel.drawChoice(draw_ctx, 1);
         const drawn = try panel.drawChoice(draw_ctx.withConstraints(.{}, .{ .width = width, .height = height }), 1);
         const actionable = width > 0 and height > 1;
@@ -1492,7 +1499,7 @@ test "Panel subtitle and visible field projection share actual bounded body geom
     try std.testing.expectEqual(@as(usize, 1), full.children.len);
     try std.testing.expectEqual(@as(i17, 2), full.children[0].origin.row);
     for ([_]u16{ 0, 1, 2, 3, 4, 19, 46 }) |width| for (0..13) |height| {
-        panel.selected = 2;
+        panel.cursor.selected = 2;
         const value = try panel.widget().draw(ctx.withConstraints(.{}, .{ .width = width, .height = @intCast(height) }));
         for (value.children) |child| {
             try std.testing.expect(child.origin.row >= 0 and child.origin.col >= 0);
@@ -1511,7 +1518,7 @@ test "Panel subtitle and visible field projection share actual bounded body geom
     var untitled_props = panel.props;
     untitled_props.subtitle = null;
     panel.present(untitled_props);
-    panel.selected = 0;
+    panel.cursor.selected = 0;
     panel.scroll = 0;
     _ = try panel.widget().draw(ctx);
     try std.testing.expectEqual(@as(?u16, 2), panel.fieldRow(0));
@@ -1602,22 +1609,22 @@ test "SUI-184 a Panel keeps its selection and open choice fitted to its inputs, 
     }
 
     panel.selectChoice(1);
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
     panel.select(3);
     panel.openChoice(&.{ "x", "y" }, null);
     panel.selectChoice(1);
-    try std.testing.expectEqual(@as(usize, 1), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.choice.?.selected);
     panel.selectChoice(2);
-    try std.testing.expectEqual(@as(usize, 1), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.choice.?.selected);
     panel.closeChoice();
 
     panel.select(4);
-    panel.choice = .{ .field = 3, .labels = &.{ "x", "y" }, .current = .{ .one = null }, .selected = 0 };
+    panel.cursor.choice = .{ .field = 3, .list = .{ .labels = &.{ "x", "y" }, .current = .{ .one = null } }, .count = 2, .selected = 0 };
     panel.present(.{ .fields = fields[0..4], .actions = &.{"Save"} });
-    try std.testing.expect(panel.choice != null);
+    try std.testing.expect(panel.cursor.choice != null);
     try std.testing.expectEqual(@as(usize, 4), panel.selectedIndex());
     panel.present(.{ .fields = fields[0..3] });
-    try std.testing.expect(panel.choice == null);
+    try std.testing.expect(panel.cursor.choice == null);
     try std.testing.expectEqual(@as(usize, 2), panel.selectedIndex());
     panel.present(.{});
     try std.testing.expectEqual(@as(usize, 0), panel.selectedIndex());

@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import { Rui, RuiRequestError, type Session, type TranscriptItem } from "../src/index.ts";
+import { SCRIPTED_MODEL, ScriptedProvider } from "../src/testing.ts";
+
+const binary = process.env.RUI_BINARY;
+const skip = binary ? false : "set RUI_BINARY to a built rui";
+
+const SOURCE = { system: "pi-durable", version: "pi-durable-1.6.0", id: "maps/conversation-1" };
+/** What the Store resolves a call the source lost with (`src/store` writes it, not this client). */
+const LOST_RESULT = "The source of this imported history stopped before this call returned. Rui did not run it.";
+
+/** A user turn, an assistant item whose two calls the source recorded as one result and one loss,
+ * and a final answer whose reasoning another provider's dialect wrote, so the Host drops it. */
+const CONVERSATION: TranscriptItem[] = [
+	{ kind: "user", parts: [{ kind: "text", text: "read notes.md and plan.md" }] },
+	{
+		kind: "assistant", dialect: "openai_responses", model: SCRIPTED_MODEL, replies: [
+			{ kind: "reasoning", bag: JSON.stringify({ type: "reasoning", id: "rs_1", summary: [], encrypted_content: "opaque" }) },
+			{ kind: "text", text: "Reading both." },
+			{
+				kind: "call", call_id: "call-1", name: "read_file", arguments: JSON.stringify({ path: "notes.md" }),
+				result: { outcome: "succeeded", parts: [{ kind: "text", text: "the notes" }] },
+			},
+			{
+				kind: "call", call_id: "call-2", name: "read_file", arguments: JSON.stringify({ path: "plan.md" }),
+				result: { outcome: "lost", parts: [] },
+			},
+		],
+	},
+	{
+		kind: "assistant", dialect: "anthropic_messages", model: SCRIPTED_MODEL, replies: [
+			{ kind: "reasoning", bag: JSON.stringify({ type: "thinking", thinking: "plan", signature: "sig" }) },
+			{ kind: "text", text: "Here is the plan." },
+		],
+	},
+];
+
+const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+/** A kind the hub reads whole and the Host has no Store door for yet, with the name that refuses
+ * it. Reaching that name, rather than a shape rule such as `malformed` or `wrong_members`, is what
+ * says these types still mirror the hub (`src/import_transcript.zig`). */
+const UNDOORED: readonly [TranscriptItem, string][] = [
+	[{ kind: "instructions", text: "be brief" }, "instructions_unsupported"],
+	[{ kind: "head", first_kept: 0, summary: "earlier work" }, "head_unsupported"],
+	[{ kind: "user", parts: [{ kind: "image", media_type: "image/png", data: PIXEL_PNG }] }, "image_part_unsupported"],
+];
+
+const HISTORY = [
+	["user", "read notes.md and plan.md"],
+	["assistant", "Reading both."],
+	["tool_result", "the notes"],
+	["tool_result", LOST_RESULT],
+	["assistant", "Here is the plan."],
+];
+
+function tempRoot(t: TestContext): string {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-history-import-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	return root;
+}
+
+async function connect(provider: ScriptedProvider, root: string): Promise<Rui> {
+	return Rui.connect({ store: { sqlite: { dir: join(root, "store") } }, ...provider.settings }, { binary: binary ?? "rui" });
+}
+
+/** A fresh Session, which has sent nothing: only such a Session takes an import. */
+async function freshSession(rui: Rui, root: string): Promise<Session> {
+	return rui.sessions.create({
+		workspace: root, connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000,
+		tools: [], permissionMode: "bypass",
+	}, { idempotencyKey: "session" });
+}
+
+/** The imported history as the Session's own feed reads it back. */
+async function historyOf(session: Session, t: TestContext): Promise<string[][]> {
+	const read: string[][] = [];
+	for await (const entry of session.listActivity({ kinds: ["user", "assistant", "tool_result"], signal: t.signal })) {
+		if (entry.kind !== "user" && entry.kind !== "assistant" && entry.kind !== "tool_result") continue;
+		read.push([entry.kind, entry.text ?? await session.readContent(entry)]);
+	}
+	return read;
+}
+
+test("IMP-1 one call imports a foreign conversation into a fresh Session, which reads it back as its own history", { skip, timeout: 60_000 }, async (t) => {
+	const root = tempRoot(t);
+	const provider = await ScriptedProvider.start();
+	let rui: Rui | undefined;
+	try {
+		rui = await connect(provider, root);
+		const session = await freshSession(rui, root);
+
+		for (const [item, code] of UNDOORED) {
+			await assert.rejects(
+				rui.importHistory({ session: session.id, source: SOURCE, items: [item] }),
+				(error: unknown) => error instanceof RuiRequestError && error.code === code,
+				`${item.kind} is refused by ${code}`,
+			);
+		}
+
+		const imported = await rui.importHistory({ session: session.id, source: SOURCE, items: CONVERSATION });
+
+		assert.match(imported.importId, /^[0-9]+$/);
+		assert.deepEqual(
+			{ sealed: imported.sealed, landed: imported.landed, sent: imported.sent, skipped: imported.skipped },
+			{ sealed: true, landed: 3, sent: 3, skipped: 0 },
+		);
+		// The answer item's reasoning came from another dialect, so the Host left it out and said so.
+		assert.equal(imported.droppedReasoning, 1);
+		assert.deepEqual(await historyOf(session, t), HISTORY);
+		assert.equal(provider.requests.length, 0, "an import asks the provider for nothing");
+	} finally {
+		try { await rui?.close(); } finally { await provider.close(); }
+	}
+});
+
+test("IMP-2 a reader that stopped mid-import resumes through begin, seals, and finds a sealed import done", { skip, timeout: 60_000 }, async (t) => {
+	const root = tempRoot(t);
+	const provider = await ScriptedProvider.start();
+	let rui: Rui | undefined;
+	try {
+		rui = await connect(provider, root);
+		const session = await freshSession(rui, root);
+
+		// The reader stops once its first item has landed, as a crash between items leaves it.
+		const stopped = new AbortController();
+		async function* untilStopped(): AsyncGenerator<TranscriptItem> {
+			yield CONVERSATION[0]!;
+			stopped.abort(new Error("the reader stopped"));
+			yield CONVERSATION[1]!;
+		}
+		await assert.rejects(rui.importHistory({ session: session.id, source: SOURCE, items: untilStopped(), signal: stopped.signal }));
+
+		const resumed = await rui.importHistory({ session: session.id, source: SOURCE, items: CONVERSATION });
+		assert.deepEqual(
+			{ sealed: resumed.sealed, landed: resumed.landed, sent: resumed.sent, skipped: resumed.skipped, dropped: resumed.droppedReasoning },
+			{ sealed: true, landed: 3, sent: 2, skipped: 1, dropped: 1 },
+		);
+		// The same end state the uninterrupted import leaves: the stop cost the history nothing.
+		assert.deepEqual(await historyOf(session, t), HISTORY);
+
+		const again = await rui.importHistory({ session: session.id, source: SOURCE, items: CONVERSATION });
+		assert.deepEqual(
+			{ id: again.importId, sealed: again.sealed, landed: again.landed, sent: again.sent },
+			{ id: resumed.importId, sealed: true, landed: 3, sent: 0 },
+		);
+		assert.equal(provider.requests.length, 0, "an import asks the provider for nothing");
+	} finally {
+		try { await rui?.close(); } finally { await provider.close(); }
+	}
+});

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const connection_names = @import("connection_names.zig");
+const keymap = @import("keymap.zig");
 const provider_route = @import("provider_route.zig");
 const setting_words = @import("setting_words.zig");
 const connection = @import("connection.zig");
@@ -144,11 +145,11 @@ fn startupModelOpen(self: *const Self) bool {
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     if (self.connection_editor != null) return .{ .title = "Connections", .leave = "esc" };
-    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
+    return if (self.reference_open and self.reference == .connections) .{ .title = edges.title, .leave = comptime std.fmt.comptimePrint("{u} check · {u}/{u} move · {u} restart · esc", .{ keymap.letter(.check), keymap.letter(.up), keymap.letter(.down), keymap.letter(.restart) }) } else edges;
 }
 
 pub fn hasChoice(self: *const Self) bool {
-    return self.panel.choice != null or self.model_choice.active;
+    return self.panel.choosing() or self.model_choice.active;
 }
 
 pub fn cancelChoice(self: *Self) void {
@@ -187,9 +188,9 @@ const EditorAction = enum {
 
     fn label(self: EditorAction) []const u8 {
         return switch (self) {
-            .add => "a Add connection",
-            .edit => "e Edit",
-            .remove => "x Remove",
+            .add => comptime std.fmt.comptimePrint("{u} Add connection", .{keymap.letter(.add)}),
+            .edit => comptime std.fmt.comptimePrint("{u} Edit", .{keymap.letter(.edit)}),
+            .remove => comptime std.fmt.comptimePrint("{u} Remove", .{keymap.letter(.remove)}),
         };
     }
 };
@@ -197,21 +198,42 @@ const EditorAction = enum {
 /// The keys the open Connections reference acts on; the router must hand them to the page.
 fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
     if (!self.reference_open or self.reference != .connections) return null;
-    if (key.matches('c', .{})) return .check;
-    if (key.matches('u', .{})) return .up;
-    if (key.matches('d', .{})) return .down;
-    if (key.matches('r', .{})) return .restart;
+    if (key.matches(keymap.letter(.check), .{})) return .check;
+    if (key.matches(keymap.letter(.up), .{})) return .up;
+    if (key.matches(keymap.letter(.down), .{})) return .down;
+    if (key.matches(keymap.letter(.restart), .{})) return .restart;
     for (self.connection_toolbar.targets) |target| {
         if (target.index >= self.drawn_connection_actions.len) continue;
         const action = self.drawn_connection_actions[target.index];
         const shortcut: u21 = switch (action) {
-            .add => 'a',
-            .edit => 'e',
-            .remove => 'x',
+            .add => keymap.letter(.add),
+            .edit => keymap.letter(.edit),
+            .remove => keymap.letter(.remove),
         };
         if (key.matches(shortcut, .{})) return action.key();
     }
     return null;
+}
+
+test "every Connections screen key is read by the Connections screen, and its toolbar label shows the same letter" {
+    const page: Self = .{ .reference_open = true, .reference = .connections };
+    for (keymap.screen_rows) |row| {
+        if (row.screen != .connections) continue;
+        switch (row.action) {
+            .check, .up, .down, .restart => try std.testing.expect(page.connectionKey(.{ .codepoint = row.letter }) != null),
+            .add, .edit, .remove => {
+                const action: EditorAction = switch (row.action) {
+                    .add => .add,
+                    .edit => .edit,
+                    else => .remove,
+                };
+                var buf: [4]u8 = undefined;
+                const letter = buf[0..try std.unicode.utf8Encode(row.letter, &buf)];
+                try std.testing.expect(std.mem.startsWith(u8, action.label(), letter));
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }
 
 pub fn takesPaste(self: *const Self) bool {
@@ -1088,7 +1110,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     for (page.effort_choices[1..page.effort_count]) |text| try std.testing.expect(capability.supportsReasoningEffort(catalog.shipped, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
     try std.testing.expect(page.effort_count > 1);
     const chosen_effort = std.meta.stringToEnum(catalog.ReasoningEffort, page.effort_choices[1]).?;
-    page.panel.choice.?.selected = 1;
+    page.panel.cursor.point(1);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(chosen_effort, fixture.last_edit.?.reasoning_effort.set);
     try std.testing.expectEqual(@as(?catalog.ReasoningEffort, null), page.values.reasoning_effort);
@@ -1097,7 +1119,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expectEqual(chosen_effort, page.values.reasoning_effort.?);
     try press(&page, &ctx, vaxis.Key.enter);
-    page.panel.choice.?.selected = 0;
+    page.panel.cursor.point(0);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(.clear, fixture.last_edit.?.reasoning_effort);
     try std.testing.expectEqual(.keep, fixture.last_edit.?.provider);
@@ -1355,7 +1377,7 @@ test "App settings sign-in and effort choices reflect saved values without assum
     fixture.values.reasoning_effort = .max;
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqual(@as(?usize, null), page.panel.choice.?.current.one);
+    try std.testing.expectEqual(@as(?usize, null), page.panel.cursor.choice.?.list.current.one);
     page.cancelChoice();
 }
 
@@ -1401,10 +1423,10 @@ test "App settings Permissions choices save both modes and display the saved wor
     for ([_]protocol.PermissionMode{ .ask, .bypass }) |mode| {
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.hasChoice());
-        try std.testing.expectEqual(@as(?usize, if (page.permissionMode() == .bypass) 0 else 1), page.panel.choice.?.current.one);
-        try std.testing.expectEqualStrings("run without asking", page.panel.choice.?.labels[0]);
-        try std.testing.expectEqualStrings("ask first", page.panel.choice.?.labels[1]);
-        page.panel.choice.?.selected = if (mode == .bypass) 0 else 1;
+        try std.testing.expectEqual(@as(?usize, if (page.permissionMode() == .bypass) 0 else 1), page.panel.cursor.choice.?.list.current.one);
+        try std.testing.expectEqualStrings("run without asking", page.panel.cursor.choice.?.list.labels[0]);
+        try std.testing.expectEqualStrings("ask first", page.panel.cursor.choice.?.list.labels[1]);
+        page.panel.cursor.point(if (mode == .bypass) 0 else 1);
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(!page.hasChoice());
         try std.testing.expectEqual(mode, fixture.last_edit.?.permission_mode.set);
@@ -1554,7 +1576,7 @@ test "App settings mouse hover and click use the same field choices as Enter" {
         var surface = try page.widget().draw(draw_ctx);
         try std.testing.expectEqual(page.panel.style().hover.bg, surface.children[0].surface.readCell(1, permissions_row).style.bg);
         try std.testing.expectEqual(page.panel.style().selection.bg, surface.children[0].surface.readCell(1, 1).style.bg);
-        try std.testing.expectEqual(@as(usize, 0), page.panel.selected);
+        try std.testing.expectEqual(@as(usize, 0), page.panel.cursor.selected);
         try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
         try page.widget().handleEvent(&events, .mouse_leave);
         surface = try page.widget().draw(draw_ctx);
@@ -1562,8 +1584,8 @@ test "App settings mouse hover and click use the same field choices as Enter" {
         mouse.button = .left;
         mouse.type = .press;
         try page.widget().handleEvent(&events, .{ .mouse = mouse });
-        try std.testing.expectEqual(@as(usize, @backingInt(Row.permissions)), page.panel.choice.?.field);
-        const selected = page.panel.choice.?.selected;
+        try std.testing.expectEqual(@as(usize, @backingInt(Row.permissions)), page.panel.cursor.choice.?.field);
+        const selected = page.panel.cursor.choice.?.selected;
         const next: protocol.PermissionMode = if (initial == .ask) .bypass else .ask;
         const choice_row: u16 = permissions_row + 1 + @as(u16, if (next == .bypass) 0 else 1);
         _ = try page.widget().draw(draw_ctx);
@@ -1574,7 +1596,7 @@ test "App settings mouse hover and click use the same field choices as Enter" {
         try page.widget().handleEvent(&events, .{ .mouse = mouse });
         surface = try page.widget().draw(draw_ctx);
         try std.testing.expectEqual(page.panel.style().hover.bg, surface.children[0].surface.readCell(1, choice_row).style.bg);
-        try std.testing.expectEqual(selected, page.panel.choice.?.selected);
+        try std.testing.expectEqual(selected, page.panel.cursor.choice.?.selected);
         mouse.button = .left;
         mouse.type = .press;
         try page.widget().handleEvent(&events, .{ .mouse = mouse });
@@ -1684,9 +1706,9 @@ test "App settings live Memory is optional read-only and independent of saved pr
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
             page.select(.version);
             try press(&page, &ctx, vaxis.Key.down);
-            try std.testing.expectEqual(@as(usize, @backingInt(Row.keys)), page.panel.selected);
+            try std.testing.expectEqual(@as(usize, @backingInt(Row.keys)), page.panel.cursor.selected);
             try press(&page, &ctx, vaxis.Key.up);
-            try std.testing.expectEqual(@as(usize, @backingInt(Row.version)), page.panel.selected);
+            try std.testing.expectEqual(@as(usize, @backingInt(Row.version)), page.panel.cursor.selected);
             try std.testing.expectEqual(reads, fixture.read_calls);
             try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
             _ = arena.reset(.retain_capacity);
@@ -1708,26 +1730,25 @@ test "Tab wraps only drawn selectable targets and inline choices" {
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 10 }, .cell_size = .{} };
     _ = try panel.widget().draw(draw_ctx);
     try panel.traverse(&ctx, false, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 3), panel.selected);
+    try std.testing.expectEqual(@as(usize, 3), panel.cursor.selected);
     try panel.traverse(&ctx, false, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 4), panel.selected);
+    try std.testing.expectEqual(@as(usize, 4), panel.cursor.selected);
     try panel.traverse(&ctx, false, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     try panel.traverse(&ctx, true, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 4), panel.selected);
-    panel.selected = 0;
+    try std.testing.expectEqual(@as(usize, 4), panel.cursor.selected);
+    panel.cursor.selected = 0;
     panel.openChoice(&.{ "yes", "no" }, 0);
     _ = try panel.widget().draw(draw_ctx);
     try panel.traverse(&ctx, true, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 1), panel.choice.?.selected);
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     _ = try panel.widget().draw(draw_ctx.withConstraints(.{}, .{ .width = 0, .height = 0 }));
     try panel.traverse(&ctx, false, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 1), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.choice.?.selected);
 }
 
 test "Keys scrolls every shortcut within the retained draft viewport" {
-    const keymap = @import("keymap.zig");
     for ([_]u16{ 46, 140 }) |width| for ([_]u16{ 12, 20 }) |height| for ([_][]const u8{ "", "one\ntwo\nthree\nfour\nfive\nsix" }) |draft| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -1741,21 +1762,24 @@ test "Keys scrolls every shortcut within the retained draft viewport" {
         };
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        var seen: [keymap.list.len]bool = undefined;
+        var seen: [keys_panel.fields.len]bool = undefined;
         @memset(&seen, false);
         while (true) {
             const shown = try input.widget().draw(draw_ctx);
             const surface = shown.children[0].surface.children[0].surface;
             try std.testing.expect(page.reference_list.viewport_height > 0);
-            const columns: usize = if (page.reference_list.total_rows == keymap.list.len) 1 else 2;
+            const columns: usize = if (page.reference_list.total_rows == keys_panel.fields.len) 1 else 2;
             for (0..page.reference_list.viewport_height) |row| {
                 var line: std.Io.Writer.Allocating = .init(arena.allocator());
                 for (0..surface.size.width) |col| try line.writer.writeAll(surface.readCell(@intCast(col), @intCast(row)).char.grapheme);
                 for (0..columns) |column| {
                     const index = (page.reference_list.row_offset + row) * columns + column;
-                    if (index >= keymap.list.len) continue;
-                    try std.testing.expect(std.mem.indexOf(u8, line.written(), keymap.list[index].key) != null);
-                    try std.testing.expect(std.mem.indexOf(u8, line.written(), keymap.list[index].meaning) != null);
+                    if (index >= keys_panel.fields.len) continue;
+                    // At 46 columns a one-column row cuts long meanings, so only the first word must show there.
+                    const meaning = keys_panel.fields[index].value;
+                    const first_word = meaning[0 .. std.mem.indexOfScalar(u8, meaning, ' ') orelse meaning.len];
+                    try std.testing.expect(std.mem.indexOf(u8, line.written(), keys_panel.fields[index].label) != null);
+                    try std.testing.expect(std.mem.indexOf(u8, line.written(), if (width == 140) meaning else first_word) != null);
                     seen[index] = true;
                 }
             }

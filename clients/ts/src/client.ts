@@ -10,6 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { prepareSettings, type HostSettings, type PreparedSettings } from "./settings.ts";
 import { Follows } from "./follow.ts";
 import { readPage } from "./feed.ts";
+import { importHistory, type ImportedHistory, type ImportHistoryOptions } from "./history-import.ts";
 import { Line, LineProtocolError, type LineFrame, type LineHandler } from "./line.ts";
 import { serveAppTools, type AppTool, type AppToolServer, type ServeOptions } from "./app-tools.ts";
 import { resolveBinary } from "./binary.ts";
@@ -175,6 +176,14 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 
 	resume(): Promise<void> {
 		return setPaused(this, false);
+	}
+
+	/**
+	 * Imports a foreign conversation into a fresh Session: one call sends every item and seals the import. Call it again
+	 * with the same source and items to resume after a crash, and again after it sealed to learn that it is done.
+	 */
+	importHistory(options: ImportHistoryOptions): Promise<ImportedHistory> {
+		return importHistory(this, options);
 	}
 
 	/**
