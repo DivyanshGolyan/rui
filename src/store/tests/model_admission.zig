@@ -694,7 +694,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
         fn running(storage: *Store, tmp: *std.testing.TmpDir, session: Session, key: []const u8) !AttemptBinding {
             try submitTestMessage(storage, tmp, key, key, session.slice(), "start");
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
             return binding;
         }
 
@@ -739,7 +739,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try settleCallsForTesting(&storage, &tmp, gone_model, "gone-calls", &.{
                 .{ .item_id = "gone", .name = "bash", .encoded_call_id = "gone", .decoded_call_id = "gone", .encoded_arguments = "{\\\"description\\\":\\\"Gone\\\",\\\"cmd\\\":\\\"gone\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Gone\",\"cmd\":\"gone\",\"timeout_ms\":null}" },
             });
-            const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call WHERE operation_id=?1", .{gone_model.operation_id});
+            const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL", .{gone_model.operation_id});
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});
 
             // An open Turn owed a continuation, and one that takes the Message queued after its calls were answered.
