@@ -718,7 +718,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
     return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .models = Backend.models, .ask_models = Backend.askModels, .choose_draft = Backend.chooseDraft };
 }
 
-fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
+pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
     return .{
         .caps = self.viewCaps(),
         .copied = self.notice.showsPanelCopy(now_ms),
@@ -11241,7 +11241,7 @@ test "chat info Configure and Copy admission either owns work or refuses before 
             try std.testing.expectEqualDeep(before_command, self.pending.command());
         } else {
             try result;
-            try std.testing.expectEqual(ChatInfo.SaveState.pending, backend.state(backend.context));
+            try std.testing.expectEqual(ChatInfo.SaveState.pending, self.infoProps(self.nowMs()).save);
             if (effect == edits.len) {
                 try std.testing.expectEqualStrings("/copy", self.pending.command().?);
                 try std.testing.expect(self.pending.edit() == null);
@@ -11273,7 +11273,7 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     try self.finishConfigure(.{ .outcome = .{ .unconfirmed = .{ .key = key, .store = try .from("/store-a") } } });
     try std.testing.expectEqualStrings("Updating…", self.footerFacts().?.model);
     try std.testing.expect(info_save.awaitingCurrent(self.panel.saveEffect()) and self.panel.status.owed);
-    try std.testing.expectEqual(ChatInfo.SaveState.unconfirmed, self.infoBackend().state(self.infoBackend().context));
+    try std.testing.expectEqual(ChatInfo.SaveState.unconfirmed, self.infoProps(self.nowMs()).save);
     self.job.result.status = true;
     self.job.request.open_status = true;
     self.job.env.status_taken = &self.panel.status.pages[1];

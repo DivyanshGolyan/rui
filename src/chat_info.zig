@@ -78,8 +78,10 @@ pub const Props = struct {
     configure_latest: ?@import("configure_outcome.zig").Original = null,
 };
 
+/// Takes the screen's props and lays the panel out from them.
 pub fn present(self: *Self, props: Props) void {
     self.props = props;
+    self.bind();
 }
 
 pub const Row = enum {
