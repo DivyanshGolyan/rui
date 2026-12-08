@@ -13,14 +13,17 @@ const shells = .{
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
 /// A widget joins once it keeps only what its own host needs (hover, pressed, measured sizes, the
-/// props its parent passed down) and anything the person chose lives in a core.
+/// props its parent passed down) and anything the person chose lives in a core. A task's stop
+/// handle is runtime, not state.
 const per_client = .{
     .{ "BackgroundTools.zig", @import("BackgroundTools.zig") },
+    .{ "cancellation.zig", @import("cancellation.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
     .{ "DraftEditor.zig", @import("DraftEditor.zig") },
     .{ "InputCapture.zig", @import("InputCapture.zig") },
     .{ "Palette.zig", @import("Palette.zig") },
     .{ "PermissionCard.zig", @import("PermissionCard.zig") },
+    .{ "SessionInput.zig", @import("SessionInput.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
 };
 
