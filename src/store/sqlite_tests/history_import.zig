@@ -448,7 +448,7 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     // Its call waits for its result, so the item is not counted yet; what the Host dropped from it is.
     try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-calls", &calls, importedItem(session.slice(), import.import_id, 1, 3));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, session.slice()));
-    try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT dropped_reasoning FROM history_import WHERE import_id=?1", .{import.import_id}));
+    try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT import_dropped_reasoning FROM session WHERE import_id=?1", .{import.import_id}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND rejection_code IS NULL", .{opened.operation_id}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND authorized=1", .{opened.operation_id}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE target_ref=?1", .{session.slice()}));
@@ -574,12 +574,12 @@ fn rejectedCallsLeaveNothingToWaitOn(case: *store_testing.Case) !void {
         const opened = (try storage.openImportedOperation(s, .{ .import_id = import.import_id, .ordinal = 1 }, tools, .{})).opened;
         try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, item.name, item.calls, importedItem(s, import.import_id, 1, 0));
         // A call the import's tools do not name is rejected at settlement, so nothing waits on its result.
-        try std.testing.expectEqual(@as(u64, if (item.counted) 2 else 1), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{import.import_id}));
+        try std.testing.expectEqual(@as(u64, if (item.counted) 2 else 1), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{import.import_id}));
         if (item.counted) continue;
         try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, import.import_id, 1, "call-r", .{ .succeeded = .{ .text = "done" } }));
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{import.import_id}));
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{import.import_id}));
         try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, import.import_id, 1, "call-k", .{ .succeeded = .{ .text = "notes" } }));
-        try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT next_ordinal FROM history_import WHERE import_id=?1", .{import.import_id}));
+        try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT import_next_ordinal FROM session WHERE import_id=?1", .{import.import_id}));
     }
     try std.testing.expect(!storage.isFenced());
 }
