@@ -876,7 +876,7 @@ fn bodyVisible(self: *const Self) bool {
 fn selectionContextActive(self: *const Self) bool {
     const root = self.app_hooks.root;
     return self.bodyVisible() and self.screen.view == .feed and !self.app_consent.asking() and
-        root.input.mainFocused() and !root.input.pasting;
+        root.input.mainFocused() and !root.input.inPaste();
 }
 
 fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
@@ -925,7 +925,7 @@ fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
 }
 
 fn quoteReady(self: *const Self) bool {
-    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and !self.app_consent.asking() and !self.app_hooks.root.input.pasting;
+    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and !self.app_consent.asking() and !self.app_hooks.root.input.inPaste();
 }
 
 fn appQuoteBegin(raw: *anyopaque) ?Input.Insertion {
@@ -1122,7 +1122,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         null;
     const source: slash_menu.Source = if (how != null) self.menuSource() else .none;
     const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
-    const previous = self.app_consent.row;
+    const previous = self.app_consent.focus();
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const tiles_shown = self.app_input.composer.tilesDrawn();
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
@@ -1247,8 +1247,8 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             }
         },
     }
-    if (self.app_consent.asking() and previous != self.app_consent.row) {
-        try ctx.requestFocus(if (self.app_consent.row == .selector) self.app_card.widget() else self.app_input.composer.widget());
+    if (self.app_consent.asking() and previous != self.app_consent.focus()) {
+        try ctx.requestFocus(if (self.app_consent.focus() == .selector) self.app_card.widget() else self.app_input.composer.widget());
     }
     ctx.consumeEvent();
     ctx.redraw = true;
@@ -1380,7 +1380,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here) return;
     switch (event) {
-        .init, .focus_in => try ctx.requestFocus(if (self.app_input.permission != null and self.app_consent.row == .selector) self.app_card.widget() else self.app_input.composer.widget()),
+        .init, .focus_in => try ctx.requestFocus(if (self.app_input.permission != null and self.app_consent.focus() == .selector) self.app_card.widget() else self.app_input.composer.widget()),
         .tick => {
             try self.updateReaderPresentation(ctx, .allow_margin);
             try self.app_card.widget().handleEvent(ctx, .tick);
@@ -1496,7 +1496,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         ctx.redraw = true;
     }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, self.admits(false));
+        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.inPaste(), self.admits(false));
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.screen.showFile(self.init.io, self.files.action, .action);
         self.app_consent.apply(.{ .adopt = request });
@@ -1538,7 +1538,7 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .leaving) {
         const outcome = self.presence.leaving;
         self.closePresentation();
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, self.admits(false));
+        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.inPaste(), self.admits(false));
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.keepDraft();
         self.app_card.withdraw();
@@ -1602,7 +1602,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or self.line.empty()) "What shall we work on?" else "",
         .editor = self.input.editor(),
-        .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
+        .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.listed()),
     });
     var palette: ?vxfw.Widget = null;
     if (menu_frame) |frame| {
@@ -4367,8 +4367,8 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
     var observed: ?session_list.Snapshot = null;
     if (result.adopt) {
         const adopted = &self.job.result;
-        observed = .{ .read_version = adopted.work.read_version, .work = adopted.work.work };
-        self.live.work = adopted.work.work;
+        observed = adopted.work.snapshot();
+        self.live.work = observed.?.work;
         self.queue.update(.{ .landed = .{ .cutoff = adopted.queue_cutoff, .queued = adopted.queued, .line = adopted.queued_line } });
         if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
             _ = self.submission.send(.{ .observe = .{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queue.facts() } } }) catch unreachable;
@@ -5273,7 +5273,7 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         const expected_draft = if (alt) "left\n> abcde\nRIGHT" else "leftRIGHT";
         try std.testing.expectEqualStrings(expected_draft, held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, if (alt) "left\n> abcde\n".len else 4), held.self.input.composition().cursor);
-        try std.testing.expectEqual(null, held.self.input.submitted);
+        try std.testing.expect(!held.self.input.lent());
         try std.testing.expectEqual(null, held.self.submission.core.intent);
 
         try Reports.send(&ctx, frame, 0, release, 'm');
@@ -7408,7 +7408,7 @@ test "conversation slash archive and restore share one pending or unknown ledger
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
         try std.testing.expectEqual(@as(usize, 1), overview.state.request_count);
         try std.testing.expect(held.self.pending.command() == null);
-        try std.testing.expect(held.self.input.submitted == null);
+        try std.testing.expect(!held.self.input.lent());
         try std.testing.expect(held.self.submission.facts().view == null);
         try std.testing.expectEqual(@as(usize, 0), UnusedArchiveCommand.calls);
         if (unknown) {
@@ -7625,7 +7625,7 @@ test "malformed UTF-8 rejects its line, and typing after it reaches the draft" {
         try held.settle();
         const shown = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, shown, "Input rejected; nothing sent.") != null);
-        try std.testing.expectEqual(null, held.self.input.submitted);
+        try std.testing.expect(!held.self.input.lent());
         try held.keys("hi");
         try held.settle();
         try std.testing.expectEqualStrings("hi", held.self.input.composition().bytes);
@@ -7657,7 +7657,7 @@ test "Alt-J adds no line and keeps the draft; Ctrl-J, Shift-Enter and Alt-Enter 
         try held.keys("two");
         try held.settle();
         try std.testing.expectEqualStrings(case.draft, held.self.input.composition().bytes);
-        try std.testing.expectEqual(null, held.self.input.submitted);
+        try std.testing.expect(!held.self.input.lent());
     }
 }
 
@@ -7676,7 +7676,7 @@ test "unknown terminal sequences leave the Session draft usable" {
         try std.testing.expectEqual(null, held.self.input.snapshot().rejected);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "onetwo") != null);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Input rejected") == null);
-        try std.testing.expectEqual(null, held.self.input.submitted);
+        try std.testing.expect(!held.self.input.lent());
     }
 }
 
@@ -9799,7 +9799,7 @@ fn keyedAcceptedHandoff() !void {
     try std.testing.expectEqualStrings("accepted keyed original", self.submission.message().?.text);
     try fixture.page(.opening, &.{.{ .key = 11, .text = "accepted keyed original\n", .message_key = @splat('K') }}, true, true);
     try std.testing.expect(!self.submission.facts().message_settled);
-    try std.testing.expect(self.input.submitted == null);
+    try std.testing.expect(!self.input.lent());
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "accepted keyed original"));
@@ -11182,7 +11182,7 @@ test "Enter while the Host line or opening holds sending keeps the draft, names 
         };
         try held.keys("sent right after a restart\r");
         try std.testing.expect(held.self.submission.core.intent == null);
-        if (!accepted) try std.testing.expect(held.self.input.submitted == null);
+        if (!accepted) try std.testing.expect(!held.self.input.lent());
         try std.testing.expectEqualStrings("sent right after a restart", held.self.input.composition().bytes);
         try say_text.expect(if (stopped) session_notice.host_not_ready else session_notice.opening_not_ready, held.self.notice.current(held.self.nowMs()).?);
         try std.testing.expectEqual(@as(usize, @intFromBool(stopped)), host.reads);
@@ -13039,7 +13039,7 @@ test "App Session Tab encodings preserve drafts except when accepting a drawn ro
         const accepted = drawn and tab.accepts and case.row != null;
         try std.testing.expectEqualStrings(if (accepted) case.row.? else case.text, self.input.composition().bytes);
         try std.testing.expectEqual(if (accepted) (case.caret orelse case.row.?.len) else caret, self.input.composition().cursor);
-        try std.testing.expect(self.submission.core.intent == null and self.input.submitted == null);
+        try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
         try std.testing.expect(held.left == null);
     };
 }
@@ -13063,7 +13063,7 @@ test "App Session bracketed paste keeps Tab literal with drawn command and skill
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{s}{s}{s}", .{ draft[0..caret], paste, draft[caret..] }), self.input.composition().bytes);
         try std.testing.expectEqual(caret + paste.len, self.input.composition().cursor);
         try std.testing.expect(!held.root.input.pasting and !self.input.editor().pasting());
-        try std.testing.expect(self.submission.core.intent == null and self.input.submitted == null);
+        try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
         try std.testing.expect(held.left == null);
     };
 }
@@ -13102,7 +13102,7 @@ test "App Session paste completion preserves retained draft caret after empty ne
         try held.keys("\x1b[201~");
         try std.testing.expect(!held.root.input.pasting);
         try std.testing.expect(!held.self.input.editor().pasting());
-        try std.testing.expect(held.self.submission.core.intent == null and held.self.input.submitted == null);
+        try std.testing.expect(held.self.submission.core.intent == null and !held.self.input.lent());
         var pasted: [32]u8 = undefined;
         const accepted = if (list_focused) "" else paste;
         const expected = try std.fmt.bufPrint(&pasted, "{s}{s}{s}", .{ "ab"[0..cursor], accepted, "ab"[cursor..] });
@@ -13116,7 +13116,7 @@ test "App Session paste completion preserves retained draft caret after empty ne
         var edited: [32]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&edited, "{s}X{s}", .{ expected[0..insert], expected[insert..] }), held.self.input.composition().bytes);
         try std.testing.expectEqual(insert + 1, held.self.input.composition().cursor);
-        try std.testing.expect(held.self.submission.core.intent == null and held.self.input.submitted == null);
+        try std.testing.expect(held.self.submission.core.intent == null and !held.self.input.lent());
     };
 }
 
@@ -13214,7 +13214,7 @@ test "App Session quote gesture preserves the caret and cancels under Escape mod
         }
         try Pointer.mouse(&fixture.ctx, frame, .{ .row = @intCast(row), .col = 13, .type = .release, .button = .left, .mods = .{ .alt = true } });
         try std.testing.expectEqualStrings(if (case == .insert) "left\n> quoted source\nRIGHT" else "leftRIGHT", self.input.composition().bytes);
-        try std.testing.expectEqual(null, self.input.submitted);
+        try std.testing.expect(!self.input.lent());
         try std.testing.expectEqual(null, self.submission.core.intent);
         try std.testing.expectEqual(departure.Presence.here, self.presence);
         for (fixture.ctx.cmds.items) |command| try std.testing.expect(command != .copy_to_clipboard);
