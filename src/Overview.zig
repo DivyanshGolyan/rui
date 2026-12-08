@@ -1249,7 +1249,7 @@ fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
     const available = self.release_watch.poll(self.init, self.animationMs());
-    if (!std.meta.eql(available, self.state.upgradeFacts().available)) {
+    if (!std.meta.eql(available, self.state.availableUpgrade())) {
         _ = try self.event(.{ .available_upgrade = available });
         ctx.redraw = true;
     }
@@ -1260,7 +1260,7 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
     const done = job.life.started() and try job.advance();
     const stands = job.status();
-    if (!std.meta.eql(stands, self.state.upgradeFacts().run.?)) {
+    if (!std.meta.eql(stands, self.state.upgradeRun().?)) {
         try self.appNext(ctx, try self.event(.{ .upgrade = stands }));
         ctx.redraw = true;
     }
@@ -1384,7 +1384,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
     const guidance = has_failure or self.upgrade_guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
-    const outcome: session_upgrade.Outcome = if (self.state.upgradeFacts().run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
+    const outcome: session_upgrade.Outcome = if (self.state.upgradeRun()) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
     if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
         if (self.makeRelaunch(left, guidance)) |made| {
             if (guidance) self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
@@ -1647,8 +1647,8 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.app_settings_line.present(.{
         .selected = self.root.input.onSettingsRow() or (self.root.input.listFocused() and self.state.selection() == .settings),
         .memory = self.state.memoryShown(),
-        .run = self.state.upgradeFacts().run,
-        .available = self.state.upgradeFacts().available,
+        .run = self.state.upgradeRun(),
+        .available = self.state.availableUpgrade(),
         .caps = self.caps,
         .edge = card,
     });
@@ -1848,10 +1848,10 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return owner(raw).startUpgrade();
         }
         fn run(raw: *anyopaque) ?upgrade_status.Run {
-            return owner(raw).state.upgradeFacts().run;
+            return owner(raw).state.upgradeRun();
         }
         fn available(raw: *anyopaque) ?upgrade_status.Version {
-            return owner(raw).state.upgradeFacts().available;
+            return owner(raw).state.availableUpgrade();
         }
         fn signIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
             try owner(raw).openSignIn(ctx);
@@ -2369,7 +2369,7 @@ fn observed(raw: *anyopaque, read: session_list.Snapshot, opening: bool) !void {
 fn service(raw: *anyopaque) !bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     errdefer self.lent_failed = true;
-    if (self.state.upgradeFacts().after == .blocked) return false;
+    if (self.state.upgradeBlocks()) return false;
     const now_ms = self.realMs();
     if (self.state.wakeAt()) |at| if (now_ms >= at) {
         _ = try self.event(.{ .tick = now_ms });
