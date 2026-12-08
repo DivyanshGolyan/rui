@@ -76,8 +76,10 @@ def inventory():
             "expected": "one\ntwo"},
         {"name": "mouse-x10-split", "scenario": "editor", "chunks":
             [chunk(b"a\x1b[M"), chunk(b" isZ\r", 0.02)], "expected": "aZ"},
+        # A bare Esc with text only asks to clear, so the draft leaves with Left at its start. Exactly three Lefts
+        # leave: had the Esc not expired, it would swallow the first Left and the chat would stay open.
         {"name": "bare-esc-expiry", "scenario": "editor", "chunks":
-            [chunk(b"ab\x1b"), chunk(b"", 0.15)],
+            [chunk(b"ab\x1b"), chunk(b"", 0.15), chunk(b"\x1b[D\x1b[D\x1b[D")],
             "reopen_draft": "ab", "submit_chunks": [chunk(b"Z\r")], "expected": "abZ"},
         {"name": "resize", "scenario": "editor", "chunks":
             [chunk("A中bc\x1b[D".encode()), {"resize": [32, 12]}, chunk(b"Z\r", 0.1)], "expected": "A中bZc"},
