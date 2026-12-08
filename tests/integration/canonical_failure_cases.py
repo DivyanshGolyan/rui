@@ -673,7 +673,7 @@ def store_read_cases(state):
         with sqlite3.connect(store / "rui.sqlite3") as database:
             database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             page_size = database.execute("PRAGMA page_size").fetchone()[0]
-            root = database.execute("SELECT rootpage FROM sqlite_schema WHERE name='sqlite_autoindex_core_command_1'").fetchone()[0]
+            root = database.execute("SELECT rootpage FROM sqlite_schema WHERE name='sqlite_autoindex_command_1'").fetchone()[0]
         assert not (store / "rui.sqlite3-wal").exists()
         with open(store / "rui.sqlite3", "r+b") as file:
             file.seek((root - 1) * page_size)
