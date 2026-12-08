@@ -60,7 +60,11 @@ pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, paste
         .cancelled = cancelled,
         .wait_ns = wait_minutes * std.time.ns_per_min,
         .opener = os.linkOpener(init.environ_map),
-    }, rooms, display) catch |err| return failed(.sign_in, name, err);
+    }, rooms, display) catch |err| {
+        if (err == error.LoginInterrupted) return err;
+        var buffer: [512]u8 = undefined;
+        return failed(.sign_in, failureText(&buffer, name, err));
+    };
     try std.Io.File.stdout().writeStreamingAll(init.io, "Rui: Signed in. A running Host uses this sign-in from its next request to the server.\n");
 }
 
@@ -69,7 +73,7 @@ pub fn signOut(init: std.process.Init, store: []const u8, name: []const u8) !voi
     try find(init, .sign_out, store, name, &target);
     const room = try init.gpa.create(flow.Room);
     defer init.gpa.destroy(room);
-    const ended = flow.signOut(init.io, target.recordPath(), target.net(), room) catch |err| return failed(.sign_out, name, err);
+    const ended = flow.signOut(init.io, target.recordPath(), target.net(), room) catch |err| return failed(.sign_out, signOutFailure(err));
     var buffer: [512]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(init.io, try signedOutText(&buffer, name, ended));
 }
@@ -140,41 +144,49 @@ fn refuse(command: Command, comptime format: []const u8, args: anytype) error{Re
     return error.Reported;
 }
 
-fn failed(command: Command, name: []const u8, err: anyerror) anyerror {
-    if (err == error.LoginInterrupted) return err;
-    var buffer: [512]u8 = undefined;
-    stderr.diagnostic("{s}: {s}\n", .{ command.words(), failureText(&buffer, name, err) });
+fn failed(command: Command, message: []const u8) error{Reported} {
+    stderr.diagnostic("{s}: {s}\n", .{ command.words(), message });
     return error.Reported;
 }
 
-fn failureText(buffer: []u8, name: []const u8, err: anyerror) []const u8 {
+/// What the person reads when a sign-in fails; every way it can fail has its words.
+fn failureText(buffer: []u8, name: []const u8, err: flow.RunError) []const u8 {
     const again = " Nothing was saved; run rui host sign-in again.";
     return switch (err) {
+        error.LoginInterrupted => "Sign-in cancelled. Nothing was saved.",
         error.NoMetadata => std.fmt.bufPrint(buffer, "MCP server {s} does not say where to sign in (it publishes no OAuth metadata). Nothing was saved.", .{name}),
-        error.ResourceMismatch, error.InvalidMetadata => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in metadata names another server or cannot be read. Nothing was saved.", .{name}),
+        error.ResourceMismatch, error.InvalidMetadata, error.InvalidUrl => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in metadata names another server or cannot be read. Nothing was saved.", .{name}),
         error.NoRegistration => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server lets no app register itself, and Rui cannot use a client id you register yet. Nothing was saved.", .{name}),
         error.RegistrationRefused => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server refused to register Rui." ++ again, .{name}),
         error.Declined => std.fmt.bufPrint(buffer, "the sign-in was declined. Nothing was saved.", .{}),
         error.TimedOut => std.fmt.bufPrint(buffer, "no sign-in answer arrived in {d} minutes." ++ again, .{wait_minutes}),
         error.NoAnswerSource => std.fmt.bufPrint(buffer, "input ended and Rui could not listen for the browser, so no sign-in answer can arrive. Nothing was saved.", .{}),
-        error.InvalidCallback, error.MissingCode, error.IssuerMismatch, error.IssuerMissing => std.fmt.bufPrint(buffer, "the browser's answer was not a whole sign-in from MCP server {s}'s sign-in server." ++ again, .{name}),
+        error.WaitFailed => std.fmt.bufPrint(buffer, "Rui could not wait for the browser's answer." ++ again, .{}),
+        error.NotCallbackAddress, error.StateMismatch, error.InvalidCallback, error.MissingCode, error.IssuerMismatch, error.IssuerMissing => std.fmt.bufPrint(buffer, "the browser's answer was not a whole sign-in from MCP server {s}'s sign-in server." ++ again, .{name}),
         error.Unreachable, error.Unanswered, error.Unavailable => std.fmt.bufPrint(buffer, "could not reach MCP server {s}'s sign-in server." ++ again, .{name}),
         error.InvalidGrant, error.InvalidClient, error.Refused => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server refused the sign-in code." ++ again, .{name}),
-        error.NotStored => std.fmt.bufPrint(buffer, "could not save the sign-in in its private directory. Nothing was saved.", .{}),
-        error.NotSignedIn => std.fmt.bufPrint(buffer, "no sign-in to MCP server {s} is kept here. Nothing was changed.", .{name}),
-        else => std.fmt.bufPrint(buffer, "{s} failed ({s}). Nothing was changed.", .{ name, @errorName(err) }),
-    } catch "the sign-in failed.";
+        error.InvalidAnswer => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server answered with tokens Rui cannot keep." ++ again, .{name}),
+        error.TooLong, error.LinkTooLong, error.OutOfMemory => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in addresses or answers are longer than Rui holds. Nothing was saved.", .{name}),
+        error.NotStored => std.fmt.bufPrint(buffer, "could not save the sign-in in its private directory." ++ again, .{}),
+    } catch "the sign-in failed. Nothing was saved.";
+}
+
+fn signOutFailure(err: flow.SignOutError) []const u8 {
+    return switch (err) {
+        error.Unreadable => "could not read the sign-in file. Nothing was changed.",
+        error.NotStored => "could not change the sign-in file, so its tokens are still there; run rui host sign-out again.",
+    };
 }
 
 test "each sign-in failure names its cause in the words the person reads" {
     var buffer: [512]u8 = undefined;
-    for ([_]struct { anyerror, []const u8 }{
+    for ([_]struct { flow.RunError, []const u8 }{
         .{ error.NoMetadata, "MCP server docs does not say where to sign in (it publishes no OAuth metadata). Nothing was saved." },
         .{ error.TimedOut, "no sign-in answer arrived in 30 minutes. Nothing was saved; run rui host sign-in again." },
         .{ error.InvalidGrant, "MCP server docs's sign-in server refused the sign-in code. Nothing was saved; run rui host sign-in again." },
         .{ error.Unanswered, "could not reach MCP server docs's sign-in server. Nothing was saved; run rui host sign-in again." },
         .{ error.Declined, "the sign-in was declined. Nothing was saved." },
-        .{ error.Unexpected, "docs failed (Unexpected). Nothing was changed." },
+        .{ error.InvalidAnswer, "MCP server docs's sign-in server answered with tokens Rui cannot keep. Nothing was saved; run rui host sign-in again." },
     }) |case| try std.testing.expectEqualStrings(case[1], failureText(&buffer, "docs", case[0]));
     for ([_]struct { flow.SignedOut, []const u8 }{
         .{ .absent, "Rui: no sign-in to MCP server docs is kept here. Nothing was changed.\n" },

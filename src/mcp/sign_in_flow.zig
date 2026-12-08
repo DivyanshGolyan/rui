@@ -38,6 +38,7 @@ pub const Room = struct {
     decoded: [8 * 1024]u8,
     file: auth_file.Scratch,
     record: auth_record.Record,
+    previous: auth_record.Record,
 
     fn wipe(self: *Room) void {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
@@ -217,6 +218,8 @@ pub fn finish(io: std.Io, pending: *Pending, received: []const u8, path: []const
         .code => |code| code,
         .refused => return error.Declined,
     };
+    // The sign-in this one replaces, so its token is revoked once the new one is kept.
+    room.previous = if (auth_file.read(path, &room.file) catch null) |previous| previous.* else .{ .generation = 0 };
     const form = grant.exchange(pending.client(), code, &pending.verifier, pending.port, pending.resource.slice(), &room.form, &room.authorization) catch return error.TooLong;
     var fields: [2]http.Field = undefined;
     const answer = send(io, .{ .url = pending.token_endpoint.slice(), .fields = formFields(form, &fields), .body = form.body }, net, room) orelse return error.Unanswered;
@@ -224,6 +227,7 @@ pub fn finish(io: std.Io, pending: *Pending, received: []const u8, path: []const
     const tokens = try grant.readTokens(arena.allocator(), answer.status, answer.body);
     auth_record.signedIn(pending.registration(), tokens, now_seconds, &room.record) catch return error.InvalidAnswer;
     _ = auth_file.signIn(path, &room.file, &room.record) catch return error.NotStored;
+    if (room.previous.revocation()) |previous| _ = revoke(io, previous, net, room);
 }
 
 /// How the person's answer may arrive besides the browser's own return.
@@ -258,12 +262,22 @@ pub const RunError = BeginError || FinishError || error{
     NoAnswerSource,
     LoginInterrupted,
     LinkTooLong,
+    /// Waiting for the answer failed: the listener or the paste could not be read.
+    WaitFailed,
 };
+
+/// `err` as the `RunError` it is, or `WaitFailed` for the wait's own failures.
+fn narrow(err: anyerror) RunError {
+    inline for (@typeInfo(RunError).error_set.error_names.?) |name| {
+        if (err == @field(anyerror, name)) return @field(RunError, name);
+    }
+    return error.WaitFailed;
+}
 
 /// Signs in to the server at `configured` and stores the sign-in at `path`:
 /// shows the link, then waits for the browser to return to the listener or
 /// for the person to paste the address it ended on.
-pub fn run(io: std.Io, configured: []const u8, path: []const u8, net: Net, wait: Wait, rooms: *Rooms, display: anytype) !void {
+pub fn run(io: std.Io, configured: []const u8, path: []const u8, net: Net, wait: Wait, rooms: *Rooms, display: anytype) RunError!void {
     defer std.crypto.secureZero(u8, std.mem.asBytes(rooms));
     var listener = loopback.listen(io, &registration.redirect_ports);
     defer if (listener) |*server| server.deinit(io);
@@ -274,12 +288,13 @@ pub fn run(io: std.Io, configured: []const u8, path: []const u8, net: Net, wait:
     std.Io.randomSecure(io, &random) catch return error.Unavailable;
     try begin(io, configured, null, port, &random, net, &rooms.flow, &rooms.pending);
     const link = try rooms.pending.link(&rooms.link);
-    try display(Shown{ .link = link });
+    display(Shown{ .link = link }) catch |err| return narrow(err);
     if (wait.opener) |opener| opener.open(io, link) catch {};
     rooms.loop.open();
     defer rooms.loop.close(io);
     const judge: Judge(display) = .{ .io = io, .path = path, .net = net, .rooms = rooms };
-    switch (try loopback.wait(io, &rooms.loop, if (listener) |*server| server else null, wait.paste, wait.cancelled, wait.wait_ns, judge)) {
+    const arrived = loopback.wait(io, &rooms.loop, if (listener) |*server| server else null, wait.paste, wait.cancelled, wait.wait_ns, judge) catch |err| return narrow(err);
+    switch (arrived) {
         .browser => |connection| connection.answer(io, loopback.page_signed_in),
         .pasted => {},
         .timed_out => return error.TimedOut,
@@ -321,21 +336,42 @@ pub const SignedOut = enum {
 
 /// Ends the sign-in stored at `path`: asks the authorization server to revoke
 /// its token (RFC 7009), then keeps only the client, so the next sign-in
-/// reuses it.
-pub fn signOut(io: std.Io, path: []const u8, net: Net, room: *Room) !SignedOut {
+/// reuses it. A Host that refreshes meanwhile only moves the record on, so
+/// signing out retries on its newer generation.
+pub fn signOut(io: std.Io, path: []const u8, net: Net, room: *Room) SignOutError!SignedOut {
     defer room.wipe();
-    const record = try auth_file.read(path, &room.file) orelse return .absent;
+    const stored = auth_file.read(path, &room.file) catch return error.Unreadable;
+    const record = stored orelse return .absent;
     if (record.signedOut()) return .absent;
-    const generation = record.generation;
-    var revoked = false;
-    if (record.revocation()) |revocation| revoke: {
-        const form = grant.revoke(revocation.client, revocation.token, &room.form, &room.authorization) catch break :revoke;
-        var fields: [2]http.Field = undefined;
-        const answer = send(io, .{ .url = revocation.endpoint, .fields = formFields(form, &fields), .body = form.body }, net, room) orelse break :revoke;
-        revoked = answer.status == 200;
-    }
-    _ = try auth_file.change(path, &room.file, generation, .signed_out, credentials.nowSeconds(io));
+    const revoked = if (record.revocation()) |revocation| revoke(io, revocation, net, room) else false;
+    for (0..sign_out_attempts) |_| {
+        const read = auth_file.read(path, &room.file) catch return error.Unreadable;
+        const current = read orelse break;
+        if (current.signedOut()) break;
+        _ = auth_file.change(path, &room.file, current.generation, .signed_out, credentials.nowSeconds(io)) catch |err| switch (err) {
+            error.Superseded => continue,
+            else => return error.NotStored,
+        };
+        break;
+    } else return error.NotStored;
     return if (revoked) .revoked else .unconfirmed;
+}
+
+const sign_out_attempts = 3;
+
+pub const SignOutError = error{
+    /// The record file could not be read.
+    Unreadable,
+    /// The record file could not be changed; the tokens are still there.
+    NotStored,
+};
+
+/// Asks the authorization server to revoke a token (RFC 7009 §2); true when it confirmed.
+fn revoke(io: std.Io, revocation: auth_record.Revocation, net: Net, room: *Room) bool {
+    const form = grant.revoke(revocation.client, revocation.token, &room.form, &room.authorization) catch return false;
+    var fields: [2]http.Field = undefined;
+    const answer = send(io, .{ .url = revocation.endpoint, .fields = formFields(form, &fields), .body = form.body }, net, room) orelse return false;
+    return answer.status == 200;
 }
 
 /// The header fields that carry a form to a token or revocation endpoint.
@@ -391,16 +427,20 @@ fn reply(buffer: []u8, status: []const u8, body: []const u8) []const u8 {
 const Fixture = struct {
     const not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     script: Script,
-    texts: [5][2048]u8,
+    texts: [6][2048]u8,
     bodies: [2][1024]u8,
-    answers: [11][]const u8,
+    answers: [1 + 2 * 16][]const u8,
     configured: [64]u8,
     tmp: std.testing.TmpDir,
     path_buffer: [std.Io.Dir.max_path_bytes]u8,
 
-    fn start(self: *Fixture) !void {
+    const Served = enum { resource, server, registered, tokens, tokens_two, revoked };
+    const sign_in = [_]Served{ .resource, .server, .registered, .tokens };
+
+    /// Serves `order`, each answer twice.
+    fn start(self: *Fixture, order: []const Served) !void {
         self.answers[0] = not_found;
-        self.script = .{ .reply = not_found, .more = &self.answers };
+        self.script = .{ .reply = not_found, .more = self.answers[0 .. 1 + 2 * order.len] };
         try self.script.start();
         errdefer self.script.stop();
         const port = self.script.port;
@@ -408,11 +448,20 @@ const Fixture = struct {
         const server = reply(&self.texts[1], "200 OK", try std.fmt.bufPrint(&self.bodies[1], "{{\"issuer\":\"http://127.0.0.1:{d}\",\"authorization_endpoint\":\"http://127.0.0.1:{d}/authorize\",\"token_endpoint\":\"http://127.0.0.1:{d}/token\",\"revocation_endpoint\":\"http://127.0.0.1:{d}/revoke\",\"registration_endpoint\":\"http://127.0.0.1:{d}/register\",\"code_challenge_methods_supported\":[\"S256\"],\"authorization_response_iss_parameter_supported\":true}}", .{ port, port, port, port, port }));
         const registered = reply(&self.texts[2], "201 Created", "{\"client_id\":\"client-7\"}");
         const tokens = reply(&self.texts[3], "200 OK", "{\"access_token\":\"access.one\",\"token_type\":\"Bearer\",\"expires_in\":600,\"refresh_token\":\"refresh-one\",\"scope\":\"files:read\"}");
+        const tokens_two = reply(&self.texts[5], "200 OK", "{\"access_token\":\"access.two\",\"token_type\":\"Bearer\",\"refresh_token\":\"refresh-two\"}");
         const revoked = reply(&self.texts[4], "200 OK", "");
-        // The resource's metadata is not under its path, so its root is tried.
-        for ([_][]const u8{ prm, server, registered, tokens, revoked }, 0..) |answer, index| {
-            self.answers[1 + 2 * index] = answer;
-            self.answers[2 + 2 * index] = answer;
+        // The resource's metadata is not under its path, so its root is tried first.
+        for (order, 0..) |answer, index| {
+            const bytes = switch (answer) {
+                .resource => prm,
+                .server => server,
+                .registered => registered,
+                .tokens => tokens,
+                .tokens_two => tokens_two,
+                .revoked => revoked,
+            };
+            self.answers[1 + 2 * index] = bytes;
+            self.answers[2 + 2 * index] = bytes;
         }
         self.tmp = std.testing.tmpDir(.{});
         var private = try self.tmp.dir.createDirPathOpen(std.testing.io, "mcp", .{ .permissions = .fromMode(0o700) });
@@ -444,7 +493,7 @@ test "a sign-in finds the authorization server, registers, links the browser and
     const io = std.testing.io;
     const fixture = try gpa.create(Fixture);
     defer gpa.destroy(fixture);
-    try fixture.start();
+    try fixture.start(&Fixture.sign_in);
     defer fixture.stop();
     const port = fixture.script.port;
     const script = &fixture.script;
@@ -468,8 +517,17 @@ test "a sign-in finds the authorization server, registers, links the browser and
 
     // Text that is not this attempt's callback is refused before anything is
     // sent, and the attempt still takes its own.
-    try std.testing.expectError(error.StateMismatch, finish(io, pending, "/auth/callback?code=c&state=other", path, .{}, room, 1_000));
-    try std.testing.expectError(error.NotCallbackAddress, finish(io, pending, "/favicon.ico", path, .{}, room, 1_000));
+    var strays: [4][256]u8 = undefined;
+    for ([_]struct { []const u8, anyerror }{
+        .{ "/favicon.ico", error.NotCallbackAddress },
+        .{ "http://localhost:33418/auth/callback?code=c", error.NotCallbackAddress },
+        .{ "/auth/callback?code=c&state=other", error.StateMismatch },
+        .{ "/auth/callback?code=c", error.StateMismatch },
+        .{ "/auth/callback?state=x&state=y", error.StateMismatch },
+        .{ try std.fmt.bufPrint(&strays[0], "/auth/callback?code=c&state={s}&state={s}", .{ &pending.state, &pending.state }), error.StateMismatch },
+        // This attempt's state with a repeated code is refused, and the attempt is left whole.
+        .{ try std.fmt.bufPrint(&strays[1], "/auth/callback?code=c&code=d&state={s}", .{&pending.state}), error.InvalidCallback },
+    }) |case| try std.testing.expectError(case[1], finish(io, pending, case[0], path, .{}, room, 1_000));
 
     var callback: [512]u8 = undefined;
     const received = try std.fmt.bufPrint(&callback, "/auth/callback?code=code-1&state={s}&iss=http%3A%2F%2F127.0.0.1%3A{d}", .{ &pending.state, port });
@@ -520,12 +578,12 @@ const TestPerson = struct {
     }
 };
 
-test "a whole sign-in takes the pasted callback, and signing out revokes the token and keeps the client" {
+test "a whole sign-in takes the pasted callback, signing in again revokes the old token, and signing out revokes the new one" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fixture = try gpa.create(Fixture);
     defer gpa.destroy(fixture);
-    try fixture.start();
+    try fixture.start(&(Fixture.sign_in ++ [_]Fixture.Served{ .resource, .server, .registered, .tokens_two, .revoked, .revoked }));
     defer fixture.stop();
     const path = try fixture.recordPath();
     const rooms = try gpa.create(Rooms);
@@ -534,14 +592,19 @@ test "a whole sign-in takes the pasted callback, and signing out revokes the tok
     TestPerson.pasted_len = 0;
     TestPerson.at = 0;
 
-    try run(io, try fixture.url(), path, .{}, .{ .paste = .{ .read = TestPerson.read }, .cancelled = TestPerson.never, .wait_ns = std.time.ns_per_min }, rooms, TestPerson.display);
+    const wait: Wait = .{ .paste = .{ .read = TestPerson.read }, .cancelled = TestPerson.never, .wait_ns = std.time.ns_per_min };
+    try run(io, try fixture.url(), path, .{}, wait, rooms, TestPerson.display);
     try std.testing.expect(std.mem.indexOf(u8, fixture.sent(), "grant_type=authorization_code&code=code-1") != null);
-    const stored = (try auth_file.read(path, &rooms.flow.file)).?;
-    try std.testing.expectEqualStrings("access.one", stored.access_token.slice());
+    try std.testing.expectEqualStrings("access.one", (try auth_file.read(path, &rooms.flow.file)).?.access_token.slice());
+
+    try run(io, try fixture.url(), path, .{}, wait, rooms, TestPerson.display);
+    try std.testing.expect(std.mem.startsWith(u8, fixture.sent(), "POST /revoke"));
+    try std.testing.expect(std.mem.indexOf(u8, fixture.sent(), "token=refresh-one&") != null);
+    try std.testing.expectEqualStrings("access.two", (try auth_file.read(path, &rooms.flow.file)).?.access_token.slice());
 
     try std.testing.expectEqual(SignedOut.revoked, try signOut(io, path, .{}, &rooms.flow));
     try std.testing.expect(std.mem.startsWith(u8, fixture.sent(), "POST /revoke"));
-    try std.testing.expect(std.mem.indexOf(u8, fixture.sent(), "token=refresh-one&token_type_hint=refresh_token") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixture.sent(), "token=refresh-two&token_type_hint=refresh_token") != null);
     const ended = (try auth_file.read(path, &rooms.flow.file)).?;
     try std.testing.expectEqual(auth_record.State.signed_out, ended.state);
     try std.testing.expectEqual(@as(usize, 0), ended.refresh_token.len);

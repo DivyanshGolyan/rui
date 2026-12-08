@@ -67,8 +67,9 @@ pub const Query = struct {
 };
 
 /// Reads the callback from what the listener received or the person pasted: a
-/// path, or the whole address on `port`. A repeated parameter is refused, and so
-/// is a state other than this attempt's.
+/// path, or the whole address on `port`. Only this attempt's state, given once,
+/// makes it this attempt's callback (anything else is `StateMismatch`, so the
+/// attempt waits on); a repeated parameter in that callback is refused.
 pub fn callbackQuery(port: u16, state: *const Secret, received: []const u8) error{ NotCallbackAddress, InvalidCallback, StateMismatch }!Query {
     var target = std.mem.trim(u8, received, " \t\r\n`");
     if (!std.mem.startsWith(u8, target, "/")) {
@@ -82,6 +83,8 @@ pub fn callbackQuery(port: u16, state: *const Secret, received: []const u8) erro
     if (!std.mem.eql(u8, target[0..question], callback_path)) return error.NotCallbackAddress;
 
     var query: Query = .{};
+    var repeated = false;
+    var state_repeated = false;
     var params = std.mem.splitScalar(u8, target[@min(question + 1, target.len)..], '&');
     while (params.next()) |raw| {
         // A paste from a page that HTML-escaped the address.
@@ -91,12 +94,15 @@ pub fn callbackQuery(port: u16, state: *const Secret, received: []const u8) erro
         const value = pair[@min(equals + 1, pair.len)..];
         inline for (@typeInfo(Query).@"struct".field_names) |name| {
             if (std.mem.eql(u8, pair[0..equals], name)) {
-                if (@field(query, name) != null) return error.InvalidCallback;
-                @field(query, name) = value;
+                if (@field(query, name) != null) {
+                    repeated = true;
+                    state_repeated = state_repeated or std.mem.eql(u8, name, "state");
+                } else @field(query, name) = value;
             }
         }
     }
-    if (!stateMatches(query, state)) return error.StateMismatch;
+    if (state_repeated or !stateMatches(query, state)) return error.StateMismatch;
+    if (repeated) return error.InvalidCallback;
     return query;
 }
 
@@ -129,7 +135,10 @@ test "a callback's query comes from a path or this port's address, each paramete
     try std.testing.expectEqualStrings("access_denied", (try callbackQuery(1455, &state, "/auth/callback?error=access_denied&state=" ++ state)).@"error".?);
     for ([_][]const u8{ "http://127.0.0.1:1456/auth/callback?code=c", "http://localhost:1455/auth/callback?code=c", "/other?code=c" }) |elsewhere|
         try std.testing.expectError(error.NotCallbackAddress, callbackQuery(1455, &state, elsewhere));
-    try std.testing.expectError(error.InvalidCallback, callbackQuery(1455, &state, "/auth/callback?code=a&code=b"));
+    try std.testing.expectError(error.InvalidCallback, callbackQuery(1455, &state, "/auth/callback?code=a&code=b&state=" ++ state));
+    // Without this attempt's state, once, nothing is judged: the attempt waits on.
+    for ([_][]const u8{ "/auth/callback?code=a&code=b", "/auth/callback?state=x&state=y", "/auth/callback?code=c&state=" ++ state ++ "&state=" ++ state }) |stray|
+        try std.testing.expectError(error.StateMismatch, callbackQuery(1455, &state, stray));
     try std.testing.expectEqualStrings("x", (try callbackQuery(1455, &state, "/auth/callback?code=c&iss=x&state=" ++ state)).iss.?);
     try std.testing.expectError(error.InvalidCallback, callbackQuery(1455, &state, "/auth/callback?code=c&iss=x&iss=y&state=" ++ state));
     for ([_][]const u8{ "/auth/callback?code=c", "/auth/callback?code=c&state=t", "/auth/callback?code=c&state=" ++ state ++ "s" }) |forged|
