@@ -109,7 +109,7 @@ fn draftFacts(draft: Line.Draft, at: Line.Footer) Facts {
         .choose_connection = names and !draft.pending,
         .choose_settings = !draft.pending,
         .model = if (draft.model.len == 0) "Choose model" else draft.model,
-        .effort = draft.shownEffort(),
+        .effort = draft.effort,
         .show_default_effort = ready and (capability == null or capability.?.efforts.count() != 0),
         .folder = draft.folder,
         .home = at.home,
@@ -224,17 +224,11 @@ pub const Line = struct {
     pub const Draft = struct {
         connection: *const connection.Name,
         model: []const u8,
+        /// The effort to show: null until creation can go ahead.
         effort: ?ReasoningEffort,
-        saved_effort: ?ReasoningEffort,
         folder: []const u8,
         pending: bool,
         ready: bool,
-
-        /// The effort shows once creation can go ahead, falling back to the one its model starts at.
-        pub fn shownEffort(self: Draft) ?ReasoningEffort {
-            if (!self.pending and !self.ready) return null;
-            return self.effort orelse model_capability.startEffort(model_catalog.shipped, self.saved_effort, self.model);
-        }
     };
 
     /// `updating` while a saved change is not yet read back; `draft` for a chat not yet created.
@@ -440,7 +434,7 @@ test "a draft's footer offers choices until its creation is under way, and shows
         errdefer std.debug.print("row {d}\n", .{row});
         const served: connection_names.NameSet = if (case.names) .of(&.{connection.Name.parse("claude").?}) else .{};
         const line: Line = .{};
-        const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false, .draft = .{ .connection = &codex, .model = case.model, .effort = case.effort, .saved_effort = null, .folder = "/w", .pending = case.pending, .ready = case.ready } }).?;
+        const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false, .draft = .{ .connection = &codex, .model = case.model, .effort = if (case.pending or case.ready) case.effort else null, .folder = "/w", .pending = case.pending, .ready = case.ready } }).?;
         try std.testing.expectEqualDeep(case.facts, shown);
     }
 }
