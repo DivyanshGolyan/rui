@@ -4141,9 +4141,11 @@
       "steps": [
         {"wait": "Read an image"},
         {"mouse": {"at": "Read an image", "do": "click"}},
-        {"wait": "[Image 1]"}
+        {"wait": "[Image 1]"},
+        {"gone": "Opening tool output"},
+        {"sleep": 2}
       ],
-      "expect": ["Read an image", "[Image 1]"],
+      "expect": ["Read an image"],
       "absent": ["[image 1"],
       "absent_sidebar_regex": [
         "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
