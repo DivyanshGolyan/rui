@@ -123,9 +123,9 @@ test "schema 79 preserves legacy refusal diagnostics without inventing input" {
         var storage: Store = undefined;
         try opening.open(&storage, std.testing.io, path, root);
         defer storage.close() catch unreachable;
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key='legacy-refusal-diagnostic' AND primary_content_id IS NULL AND secondary_content_id IS NOT NULL", .{}));
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key='legacy-refusal-diagnostic' AND primary_content_id IS NULL AND secondary_content_id IS NOT NULL", .{}));
         const diagnostic = try storage.commandResult("legacy-refusal-diagnostic");
-        try std.testing.expectEqual(diagnostic.length, try store_testing.queryU64(&storage, "SELECT c.byte_length FROM content c JOIN core_command cmd ON cmd.secondary_content_id=c.content_id WHERE cmd.command_key='legacy-refusal-diagnostic'", .{}));
+        try std.testing.expectEqual(diagnostic.length, try store_testing.queryU64(&storage, "SELECT c.byte_length FROM content c JOIN command cmd ON cmd.secondary_content_id=c.content_id WHERE cmd.command_key='legacy-refusal-diagnostic'", .{}));
         const observed = try store_testing.observeCommandForTesting(&storage, "legacy-refusal-diagnostic");
         try std.testing.expect(observed.status == .rejected and observed.kind.message == null);
     }
@@ -401,20 +401,20 @@ test "schema 57 refusal rows migrate to wire 10 without changing command identit
             .{ .key = "legacy-unknown-addressed", .target = "absent", .code = .unknown_session },
         };
 
-        fn expectCommands(database: *c.sqlite3, commands: []const wire_request.MessageCommand) !void {
+        fn expectCommands(database: *c.sqlite3, commands: []const wire_request.MessageCommand, comptime table: []const u8) !void {
             for (commands, cases, 0..) |*command, case, index| {
                 const digest = command.semanticDigest();
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(database, "SELECT count(*) FROM core_command c " ++
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(database, "SELECT count(*) FROM " ++ table ++ " c " ++
                     "WHERE c.command_key=?1 AND c.kind=2 AND c.target=?2 AND c.input_digest=?3 " ++
                     "AND c.accepted=0 AND c.code=?4 AND c.command_seq=?5 AND c.revision=0 AND c.created=0 " ++
                     "AND c.primary_content_id IS NULL AND c.secondary_content_id IS NULL", .{ case.key, case.target, store_testing.Blob{ .bytes = &digest }, @tagName(case.code), 1000 + index }));
             }
-            try std.testing.expectEqual(@as(u64, 12), try store_testing.sqliteQueryU64(database, "SELECT count(*) FROM core_command", .{}));
+            try std.testing.expectEqual(@as(u64, 12), try store_testing.sqliteQueryU64(database, "SELECT count(*) FROM " ++ table, .{}));
             try std.testing.expectEqual(@as(u64, 9), try store_testing.sqliteQueryU64(database, "SELECT next_position FROM session WHERE session_ref='brhkcj'", .{}));
         }
 
         fn expectSaved(database: *c.sqlite3, commands: []const wire_request.MessageCommand) !void {
-            try expectCommands(database, commands);
+            try expectCommands(database, commands, "core_command");
             for (cases, 0..) |case, index| {
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(database, "SELECT count(*) FROM sent_rejection s " ++
                     "WHERE s.command_key=?1 AND s.sender_session_ref='brhkcj' AND s.sender_position=?2 AND s.rejected_at=?3", .{ case.key, 6 + index, 1793781800 + index }));
@@ -461,14 +461,14 @@ test "schema 57 refusal rows migrate to wire 10 without changing command identit
         try std.testing.expectEqual(@as(u64, store_schema.schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT format FROM store", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM sqlite_schema WHERE name='store_meta'", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
-        try Legacy.expectCommands(storage.sqliteDatabase(), commands);
+        try Legacy.expectCommands(storage.sqliteDatabase(), commands, "command");
         for (commands, Legacy.cases) |*command, case| {
             const replay = storage.submitMessageWithModel(command, null, .{});
             try std.testing.expect(replay == .rejected);
             try std.testing.expect(replay.rejected.replayed);
             try std.testing.expectEqual(case.code, replay.rejected.code);
         }
-        try Legacy.expectCommands(storage.sqliteDatabase(), commands);
+        try Legacy.expectCommands(storage.sqliteDatabase(), commands, "command");
     }
 }
 
@@ -508,9 +508,9 @@ test "schema 53 moves forward with loaded tools defaulting to NULL" {
         try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ table, .{})) > 0);
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ table ++ " WHERE loaded_tool_set_id IS NOT NULL", .{}));
     }
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key IN ('legacy-configure','legacy-create-message')", .{}));
-    try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command", .{})) > 0);
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE missing_settings IS NOT NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key IN ('legacy-configure','legacy-create-message')", .{}));
+    try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{})) > 0);
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE missing_settings IS NOT NULL", .{}));
     var configure: wire_request.ConfigureCommand = .{};
     try configure.key.set("legacy-configure");
     const configure_replay = try storage.configure(&configure, .{});

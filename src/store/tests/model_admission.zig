@@ -780,13 +780,13 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, restarted, "restarted-start"), "restarted-calls", &.{
                 .{ .item_id = "reached", .name = "bash", .encoded_call_id = "reached", .decoded_call_id = "reached", .encoded_arguments = "{\\\"description\\\":\\\"Reached\\\",\\\"cmd\\\":\\\"reached\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Reached\",\"cmd\":\"reached\",\"timeout_ms\":null}" },
             });
-            try store_testing.exec(&storage, "UPDATE session_stop SET action_cutoff=?1 WHERE session_ref=?2", .{ try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{}), restarted.slice() });
+            try store_testing.exec(&storage, "UPDATE command SET action_cutoff=?1 WHERE session_ref=?2", .{ try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{}), restarted.slice() });
             const reselected = try configureTestSessionAsk(&storage, "reselected");
             var stop_reselected = try completeSessionStop("reselected-stop", reselected.slice());
             try std.testing.expect(storage.stopSession(&stop_reselected, .{}) == .accepted);
             const reselected_model = try running(&storage, &tmp, reselected, "reselected-start");
             try settleCallsForTesting(&storage, &tmp, reselected_model, "reselected-calls", &rejected);
-            try store_testing.exec(&storage, "UPDATE session_stop SET selected_turn_id=?1 WHERE session_ref=?2", .{ reselected_model.turn_id, reselected.slice() });
+            try store_testing.exec(&storage, "UPDATE command SET selected_turn_id=?1 WHERE session_ref=?2", .{ reselected_model.turn_id, reselected.slice() });
 
             const selected = try configured(&storage, "selected", &.{"bash"});
             var stop_selected = try completeSessionStop("selected-stop", selected.slice());
@@ -795,7 +795,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try settleCallsForTesting(&storage, &tmp, selected_model, "selected-calls", &.{
                 .{ .item_id = "selected", .name = "bash", .encoded_call_id = "selected", .decoded_call_id = "selected", .encoded_arguments = "{\\\"description\\\":\\\"Selected\\\",\\\"cmd\\\":\\\"selected\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Selected\",\"cmd\":\"selected\",\"timeout_ms\":null}" },
             });
-            try store_testing.exec(&storage, "UPDATE session_stop SET selected_turn_id=?1 WHERE session_ref=?2", .{ selected_model.turn_id, selected.slice() });
+            try store_testing.exec(&storage, "UPDATE command SET selected_turn_id=?1 WHERE session_ref=?2", .{ selected_model.turn_id, selected.slice() });
 
             // A child of the stopped Session with no Turn, owed its stop, whose queued Message waits for it.
             const idle_child = try configureTestSession(&storage, "idle-child");

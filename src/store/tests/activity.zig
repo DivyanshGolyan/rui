@@ -652,7 +652,7 @@ test "every activity row is dated by the fact that owns it" {
                 "UPDATE model_operation SET resolved_at=104;" ++
                 "UPDATE action_operation SET resolved_at=CASE call_ordinal WHEN 0 THEN 105 ELSE 106 END;" ++
                 "UPDATE turn SET outcome_at=107;" ++
-                "UPDATE session_stop SET stopped_at=108", .{});
+                "UPDATE command SET stopped_at=108 WHERE session_ref IS NOT NULL", .{});
             var request: protocol.ActivityPage = .{};
             try request.session.set(session.slice());
             const page = try store_core.activityPageForTesting(&storage, request);
