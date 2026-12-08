@@ -25,5 +25,15 @@ export { FEED_KINDS, INLINE_TEXT_BYTES, type FeedEntry, type FeedKind, type List
 
 export type { AvailableContent, ContentValue, PartOwner, Part } from "./parts.ts";
 
+export type {
+	ImportedHistory,
+	ImportHistoryOptions,
+	ImportSource,
+	TranscriptItem,
+	TranscriptPart,
+	TranscriptReply,
+	TranscriptResult,
+} from "./history-import.ts";
+
 export type { SessionSearchRequest, SessionSearchKind, SessionSearchPage, SessionSearchHit, SessionSearchWitness, SessionSearchHighlight } from "./session-search.ts";
 export { appTool, recordDigest, type AppTool, type AppToolContext, type AppToolResult, type AppToolServer, type ServeOptions } from "./app-tools.ts";

@@ -39,6 +39,7 @@ pub const fixtures = [_]Fixture{
     .{ .step = "overview-integration", .description = "Run the overview's groups, counts line, memory and clicks as a real terminal shows them", .script = "tests/integration/overview_integration.py", .screen = true },
     .{ .step = "peer-integration", .description = "Run the peer round trip through Rui-launched Bash", .script = "tests/integration/peer_integration.py", .screen = true },
     .{ .step = "conversation-page-integration", .description = "Run public Conversation wire reads against a real Host and canonical Store", .script = "tests/integration/conversation_page_integration.py" },
+    .{ .step = "history-import-integration", .description = "Import one foreign conversation into a fresh Session over the Host's import doors", .script = "tests/integration/history_import_integration.py" },
     .{ .step = "host-allocator-integration", .description = "Observe the Host allocator environment before main", .script = "tests/integration/host_allocator_test.py" },
 };
 

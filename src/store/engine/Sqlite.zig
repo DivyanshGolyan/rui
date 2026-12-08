@@ -133,8 +133,6 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     const sender_sweep = "UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL";
     if (@import("builtin").is_test) @import("../mysql_dialect_check.zig").shadowPrepare(comptime rsql.render(.mysql, sender_sweep));
     try sqlite.exec(database.?, comptime portable(sender_sweep));
-    if (@import("builtin").is_test) @import("../mysql_dialect_check.zig").shadowPrepare(comptime rsql.render(.mysql, store_schema.identity_mark_seed));
-    try sqlite.exec(database.?, comptime portable(store_schema.identity_mark_seed));
 
     if (@import("builtin").is_test) try sqlite.createTouchOracleForTesting(database.?);
     return .{ .database = database.? };
@@ -557,7 +555,7 @@ const Corpus = struct {
     };
 
     fn checkpoint(self: *Sqlite) !Checkpoint {
-        const stmt = try self.cachedStatic("SELECT generation,indexed,initial,coalesce((SELECT max(key) FROM corpus_publication),0),field,byte_offset,chunk,skipping,(SELECT meta_value FROM store_meta WHERE meta_key='store_id') FROM corpus_checkpoint WHERE slot=1");
+        const stmt = try self.cachedStatic("SELECT corpus_generation,corpus_indexed,corpus_initial,coalesce((SELECT max(key) FROM corpus_publication),0),corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping,store_id FROM store WHERE slot=1");
         defer sqlite.resetCached(stmt);
         if (!try row(stmt)) return error.CorruptStore;
         var result: Checkpoint = .{ .generation = .{}, .indexed = c.sqlite3_column_int64(stmt, 1), .initial = c.sqlite3_column_int64(stmt, 2), .latest = c.sqlite3_column_int64(stmt, 3), .progress = .{
@@ -684,7 +682,7 @@ const Corpus = struct {
             state.indexed = item.key;
             state.progress = .{};
         }
-        const advance = try self.cachedStatic("UPDATE corpus_checkpoint SET indexed=?1,field=?2,byte_offset=?3,chunk=?4,skipping=?5 WHERE slot=1");
+        const advance = try self.cachedStatic("UPDATE store SET corpus_indexed=?1,corpus_field=?2,corpus_byte_offset=?3,corpus_chunk=?4,corpus_skipping=?5 WHERE slot=1");
         defer sqlite.resetCached(advance);
         try sqlite.bindI64(advance, 1, state.indexed);
         try sqlite.bindU64(advance, 2, state.progress.field);
