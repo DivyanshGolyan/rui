@@ -46,17 +46,21 @@ pub const Step = struct {
         return std.mem.eql(u8, command_key, own.key(&buffer));
     }
 
-    /// What an item adds to its import's counts as it lands.
+    /// What one commit of an item adds to its import. An assistant item lands over several
+    /// commits at its step; only the one that `finishes` it moves `next_ordinal` on, so
+    /// `next_ordinal` stays the ordinal of the item to send next.
     pub const Counts = struct {
+        /// Whether this commit lands the last of the item.
+        finishes: bool,
         /// Reasoning parts the Host dropped from an assistant item (another model's reasoning).
         dropped_reasoning: u64 = 0,
         /// Calls whose source stopped before they returned.
         lost_calls: u64 = 0,
     };
 
-    /// Count this item as landed, with what it adds to the import's counts.
+    /// Add what this commit of the item counts, and count the item as landed if it finishes it.
     pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, counts: Counts) void {
-        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + 1, .dropped_reasoning = counts.dropped_reasoning, .lost_calls = counts.lost_calls });
+        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + @intFromBool(counts.finishes), .dropped_reasoning = counts.dropped_reasoning, .lost_calls = counts.lost_calls });
     }
 
     /// Name this import as the writer of `turn_id`, a Turn its item opened.
