@@ -1199,7 +1199,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const origin = Dialog.origin(size, .{ .width = width, .height = height });
     var child = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height });
     @memset(child.buffer, .{ .style = look.ground });
-    @memcpy(child.buffer[0..panel_surface.buffer.len], panel_surface.buffer);
+    for (0..panel_surface.size.height) |row| @memcpy(child.buffer[row * width ..][0..panel_surface.size.width], panel_surface.buffer[row * panel_surface.size.width ..][0..panel_surface.size.width]);
     child.cursor = panel_surface.cursor;
     const extra: usize = @intFromBool(footer_surface != null);
     const parts = try a.alloc(vxfw.SubSurface, panel_surface.children.len + extra);

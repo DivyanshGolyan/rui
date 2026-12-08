@@ -397,7 +397,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
-/// The width every row fits in whole: the heading, each visible field's label column, value and tail, an open value list,
+/// The width every row fits in whole: the heading, each visible field's label column, value, tail and a caret cell, an open value list,
 /// and the actions, each with the right inset the rows keep.
 fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!usize {
     if (self.props.custom_choice != null or self.props.title_widget != null) return std.math.maxInt(u16);
@@ -413,7 +413,8 @@ fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     for (self.props.fields) |field| {
         if (!field.visible) continue;
         const value = try text(ctx, field.value, unicode) + try text(ctx, field.tail orelse "", unicode);
-        widest = @max(widest, if (value == 0) 3 + try text(ctx, field.label, unicode) + RowInset.right else value_column + value + RowInset.right);
+        // One cell past the value stays in the row, so a caret after an edited value sits inside it.
+        widest = @max(widest, if (value == 0) 3 + try text(ctx, field.label, unicode) + RowInset.right else value_column + value + 1 + RowInset.right);
     }
     if (self.cursor.choice) |choice| for (choice.list.labels) |label| {
         widest = @max(widest, 7 + try text(ctx, label, unicode) + RowInset.right);
@@ -1679,10 +1680,10 @@ test "a naturally sized panel is as wide as its widest row and as tall as its ro
     defer arena.deinit();
     const Case = struct { fields: []const Field, actions: []const []const u8 = &.{}, stacked: bool = false, want: u16 };
     const cases = [_]Case{
-        // The widest row is the field whose value ends furthest right: the value column, the value, then the inset.
-        .{ .fields = &.{ .{ .label = "Model", .value = "gpt" }, .{ .label = "Folder", .value = "/home/someone" } }, .want = value_column + 13 + RowInset.right },
+        // The widest row is the field whose value ends furthest right: the value column, the value, a caret cell, then the inset.
+        .{ .fields = &.{ .{ .label = "Model", .value = "gpt" }, .{ .label = "Folder", .value = "/home/someone" } }, .want = value_column + 13 + 1 + RowInset.right },
         // A hidden row takes no width, and a value's tail counts with it.
-        .{ .fields = &.{ .{ .label = "Model", .value = "gpt", .tail = " · high" }, .{ .label = "Hidden", .value = "a very long hidden value", .visible = false } }, .want = value_column + 10 + RowInset.right },
+        .{ .fields = &.{ .{ .label = "Model", .value = "gpt", .tail = " · high" }, .{ .label = "Hidden", .value = "a very long hidden value", .visible = false } }, .want = value_column + 10 + 1 + RowInset.right },
         // Actions on one row are as wide as all of them with their gaps; stacked, as wide as the widest.
         .{ .fields = &.{}, .actions = &.{ "Rename chat", "Archive" }, .want = 3 + 11 + 5 + 7 + RowInset.right },
         .{ .fields = &.{}, .actions = &.{ "Rename chat", "Archive" }, .stacked = true, .want = 3 + 11 + RowInset.right },
