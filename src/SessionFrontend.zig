@@ -1990,7 +1990,7 @@ test "App Session Up on a waiting Action's draft asks for a recall from an empty
         try std.testing.expectEqual(draft == .empty, self.input.draftEmpty());
         try held.keys("\x1b[A");
         try std.testing.expect(self.input.nextStep() != null);
-        try std.testing.expect(!self.submission.running());
+        try std.testing.expect(self.submission.facts().view == null);
     }
 }
 
