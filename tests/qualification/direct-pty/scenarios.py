@@ -149,6 +149,9 @@ def editor(fixture, row):
         expected.append("TD4 saved conversation")
         assert_submitted(fixture.endpoint.requests, list(expected))
     chunks(tty, row["chunks"])
+    if "esc_notice" in row:
+        tty.marker(row["esc_notice"])
+        chunks(tty, row["leave_chunks"])
     if "reopen_draft" in row:
         escaped_overview(tty, "TD4 saved conversation")
         tty.send(b"\x1b[H\x1b[B\x1b[B\r")

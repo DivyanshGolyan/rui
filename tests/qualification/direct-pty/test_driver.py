@@ -188,14 +188,22 @@ class OverviewTests(unittest.TestCase):
                                   endpoint=SimpleNamespace(requests=[]))
         row = next(row for row in inventory() if row["name"] == "bare-esc-expiry")
         self.assertEqual((row["reopen_draft"], row["reopen_caret"], row["expected"]), ("ab", 0, "Zab"))
-        with patch.object(scenarios, "chunks"), patch.object(scenarios, "escaped_overview") as overview, \
+        with patch.object(scenarios, "chunks") as chunked, patch.object(scenarios, "escaped_overview") as overview, \
                 patch.object(scenarios, "assert_submitted") as submitted, patch.object(scenarios, "leave"):
+            order = Mock()
+            order.attach_mock(chunked, "chunks")
+            order.attach_mock(tty.marker, "marker")
             scenarios.editor(fixture, row)
+        # The notice proves the Esc arrived alone, so it must be seen before any Left is sent.
+        esc_steps = [step for step in order.mock_calls if step != call.marker("TD4 saved conversation answer")][:3]
+        self.assertEqual(esc_steps, [call.chunks(tty, row["chunks"]), call.marker("esc again to clear"),
+                                     call.chunks(tty, row["leave_chunks"])])
         fixture.answer.assert_has_calls([call("TD4 saved conversation answer"), call("TD4 exact answer")])
         overview.assert_called_once_with(tty, "TD4 saved conversation")
         self.assertEqual(tty.send.call_args_list, [call(b"TD4 saved conversation\r"), call(b"\x1b[H\x1b[B\x1b[B\r")])
         self.assertEqual(tty.draft.call_args_list, [call("", 0), call("ab", 0), call("", 0)])
-        self.assertEqual(tty.marker.call_args_list, [call("TD4 saved conversation answer"), call("TD4 exact answer")])
+        self.assertEqual(tty.marker.call_args_list, [call("TD4 saved conversation answer"), call("esc again to clear"),
+                                                     call("TD4 exact answer")])
         self.assertEqual(submitted.call_args_list, [
             call(fixture.endpoint.requests, ["TD4 saved conversation"]),
             call(fixture.endpoint.requests, ["TD4 saved conversation", "Zab"]),

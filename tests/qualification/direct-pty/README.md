@@ -37,10 +37,11 @@ wheel and split-X10 reports must leave submitted text unchanged.
 The bare ESC expiry row first sends a real `TD4 saved conversation` Message
 through the same resumed chat and waits for its answer. This makes its only
 Session a populated conversation: a Configure-only empty Session intentionally
-disappears from the overview on departure. The row waits 150 ms after Esc, then
-sends exactly three Lefts: two move the caret to the draft's start and the third leaves
-(an Esc that had not expired would swallow one, and the chat would stay open).
-A bare Esc with text only asks to clear. The row then observes that known conversation
+disappears from the overview on departure. The row waits 150 ms after Esc and
+requires the chat box's "esc again to clear" notice before sending anything else: only an Esc
+that expired alone shows it, since an Esc joined to a later key reads as Alt+that key.
+It then sends three Lefts: two move the caret to the draft's start and the third leaves
+with the draft kept. The row then observes that known conversation
 name, the pinned New Session and Settings rows and the overview footer with no editor,
 then selects the sole conversation with Home, Down, Enter (the pinned New Session action
 may remain selected). It requires the exact restored `ab` draft with its caret at the start
@@ -79,6 +80,7 @@ terminal behavior.
 An `editor` row supplies `expected`, the exact submitted Unicode text.
 With `reopen_draft`, it first checks that `chunks` returned to the overview,
 reopens the sole populated Session and checks that restored draft (caret at `reopen_caret`, default its end), then runs `submit_chunks`.
+With `esc_notice`, it waits for that text after `chunks` and then sends `leave_chunks`.
 Such rows first admit the seed Message described above; unsent empty chats are
 not expected to remain in the overview.
 
