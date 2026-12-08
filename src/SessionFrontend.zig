@@ -5029,7 +5029,7 @@ test "a read asks for history tiles only when the terminal places images at a kn
     self.app_hooks.caps = &caps;
     self.init.io = std.testing.io;
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
-    self.submission = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = &self.input, .environment = .empty };
+    self.submission = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } };
 
     const Terminal = struct {
         var places = false;
