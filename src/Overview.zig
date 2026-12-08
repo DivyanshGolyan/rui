@@ -3662,7 +3662,6 @@ test "the overview asks for frames only while a spinning mark is on screen" {
     try std.testing.expect(!try Frames.after(rig, 24));
 }
 
-
 fn readFailure(code: []const u8) protocol_reply.ReadFailure {
     var failure: protocol_reply.ReadFailure = .{ .status = 500, .diagnostic = .{ .type = .{}, .code = .{} } };
     failure.diagnostic.type.set("invocation_error") catch unreachable;
