@@ -5765,7 +5765,7 @@ fn sui4NestedKeys() !void {
         try overview.root.openSettings(&ctx);
         overview.root.settings_page.select(.keys);
         try overview.root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(overview.root.settings_page.reference_open);
+        try std.testing.expect(overview.root.settings_page.view.referenceOpen());
         var shown = try rig.shown(width, 24);
         defer shown.deinit();
         const text = try shown.text();
@@ -5774,7 +5774,7 @@ fn sui4NestedKeys() !void {
         try std.testing.expect(std.mem.indexOf(u8, text, "/help") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Ctrl-X twice") == null);
         try std.testing.expect(try rig.press("\x1b") == null);
-        try std.testing.expect(!overview.root.settings_page.reference_open);
+        try std.testing.expect(!overview.root.settings_page.view.referenceOpen());
         try std.testing.expect(overview.root.input.layer.settingsOpen());
         try std.testing.expect(overview.root.session == null);
         try std.testing.expect(try rig.press("\x1b") == null);
