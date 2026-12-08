@@ -61,6 +61,7 @@ const per_client = .{
     .{ "sign_in_layout.zig", @import("sign_in_layout.zig") },
     .{ "sign_in_handoff.zig", @import("sign_in_handoff.zig") },
     .{ "sign_in_browser.zig", @import("sign_in_browser.zig") },
+    .{ "sign_in_receipts.zig", @import("sign_in_receipts.zig") },
     .{ "SessionScreen.zig", @import("SessionScreen.zig") },
     .{ "SessionSubmission.zig", @import("SessionSubmission.zig") },
     .{ "session_read_job.zig", @import("session_read_job.zig") },
