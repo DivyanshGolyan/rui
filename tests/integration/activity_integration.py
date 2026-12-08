@@ -249,7 +249,7 @@ def main():
             stop_process(process)
             process = None
             for corrupt, position, ordinal in (("UPDATE turn SET outcome_position=NULL WHERE outcome_code IS NOT NULL", pending[0]["position"], 0),
-                    ("UPDATE action_operation SET call_ordinal=call_ordinal+1000 WHERE parent_operation_id=(SELECT min(parent_operation_id) FROM action_operation)", results[0]["position"], results[0]["ordinal"])):
+                    ("UPDATE model_output_item SET attempt_ordinal=attempt_ordinal+1000 WHERE item_kind=3 AND operation_id=(SELECT min(operation_id) FROM model_output_item WHERE item_kind=3)", results[0]["position"], results[0]["ordinal"])):
                 for mode in ("page", "content"):
                     with sqlite3.connect(store / "rui.sqlite3") as db:
                         saved.backup(db)
