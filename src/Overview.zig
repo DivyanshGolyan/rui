@@ -427,6 +427,8 @@ app_session: ?Left = null,
 reader_wake: vxfw.App.Wake = .{},
 follow: Follow = .{},
 retired: std.ArrayList(struct { left: Left, frame: u64 }) = .empty,
+/// Frames the root has drawn; a session retired before frame N is freed once N is drawn.
+frames_drawn: u64 = 0,
 interrupted: *client.Cancellation,
 worker: ClientTask = .{},
 upgrade_job: UpgradeJob = .{},
@@ -622,7 +624,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .tick => {
             try self.pumpLine(ctx);
             try self.pumpSearch(ctx);
-            if (self.state.pointer_over and (!self.root.listVisible() or self.root.input.layer != .main)) {
+            if (self.state.pointerOver() and (!self.root.listVisible() or !self.root.input.onMain())) {
                 self.app_sessions.forgetPosition();
                 try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = false } }));
                 ctx.redraw = true;
@@ -630,13 +632,13 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.signInIsFirstRun()) return;
             if (self.search.presentation() == null) try self.appNext(ctx, try self.event(.{ .list_settled = .{
                 .wide = self.root.size.width >= Root.split_at,
-                .focused = self.root.input.listFocused() and self.root.input.layer == .main,
-                .click_clock_ms = if (self.root.input.pasting) null else self.animationMs(),
+                .focused = self.root.input.listFocused() and self.root.input.onMain(),
+                .click_clock_ms = if (self.root.input.inPaste()) null else self.animationMs(),
             } }));
-            while (self.retired.items.len != 0 and self.retired.items[0].frame < self.root.frames) {
+            while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames_drawn) {
                 self.disposeSession(self.retired.orderedRemove(0).left);
             }
-            const revision = self.state.presentation_revision;
+            const revision = self.state.revision();
             const host_state = self.hostState();
             const host_launch = self.host.launch;
             if (self.root.session != null) {
@@ -665,20 +667,19 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             const launch = try self.eventResult(.launch_poll);
             try self.appNext(ctx, launch.next);
             if (self.state.initialPresentation(true) == .released) {
-                if (self.root.input.layer == .main and self.root.input.mainFocused()) {
+                if (self.root.input.onMain() and self.root.input.mainFocused()) {
                     if (self.root.session) |session| try ctx.requestFocus(session);
                 }
                 _ = try self.event(.presentation_presented);
                 ctx.redraw = true;
             }
-            try self.root.tickHiddenSettings(ctx);
-            if (self.state.presentation_revision != revision or self.hostState() != host_state or !std.meta.eql(self.host.launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
+            if (self.state.revision() != revision or self.hostState() != host_state or !std.meta.eql(self.host.launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
-            if (self.title.next(open, self.state.summary.counts.needs_you)) |text| try ctx.setTitle(text);
+            if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
         },
         .key_press, .paste_start, .paste_end => try appKey(self, ctx, input, .{
-            .under = if (self.root.input.layer.settingsOpen()) .settings else .main,
-            .pasted = self.root.input.pasting,
+            .under = if (self.root.input.settingsOpen()) .settings else .main,
+            .pasted = self.root.input.inPaste(),
         }),
         else => {},
     }
@@ -708,7 +709,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         }
     }
     const semantic = listKey(input, delivery);
-    const before = self.state.cursor.selected;
+    const before = self.state.selection();
     try self.appNext(ctx, try self.event(.{ .input = .{
         .key = semantic,
         .under = delivery.under == .settings,
@@ -717,7 +718,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         .list_origin = delivery.list_origin,
         .at_ms = self.realMs(),
     } }));
-    if (delivery.list_origin and !delivery.pasted and delivery.under == .main and !std.meta.eql(before, self.state.cursor.selected)) {
+    if (delivery.list_origin and !delivery.pasted and delivery.under == .main and !std.meta.eql(before, self.state.selection())) {
         self.app_sessions.followSelection();
     }
     ctx.consumeAndRedraw();
@@ -872,10 +873,10 @@ fn listKey(input: vxfw.Event, delivery: @import("app_input.zig").Effects.Deliver
 fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (!over) self.app_sessions.forgetPosition();
-    if (self.state.pointer_over == over) return;
-    const revision = self.state.presentation_revision;
+    if (self.state.pointerOver() == over) return;
+    const revision = self.state.revision();
     try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = over } }));
-    ctx.redraw = ctx.redraw or self.state.presentation_revision != revision;
+    ctx.redraw = ctx.redraw or self.state.revision() != revision;
 }
 
 fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) anyerror!void {
@@ -885,7 +886,7 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
         ctx.redraw = true;
         return;
     }
-    if (self.state.archive != .archived) return;
+    if (!self.state.showsArchived()) return;
     try self.appNext(ctx, try self.event(.{ .viewport = .{ .first = top, .end = top + height } }));
     ctx.redraw = true;
 }
@@ -929,10 +930,10 @@ fn appPointerFree(raw: *anyopaque, ctx: *vxfw.EventContext) anyerror!void {
 }
 
 fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void {
-    if (self.state.carry.pressed == null) return;
-    const revision = self.state.presentation_revision;
+    if (!self.state.carrying()) return;
+    const revision = self.state.revision();
     try self.appNext(ctx, try self.event(.{ .pointer = value }));
-    ctx.redraw = ctx.redraw or self.state.presentation_revision != revision or value.phase == .released;
+    ctx.redraw = ctx.redraw or self.state.revision() != revision or value.phase == .released;
 }
 
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
@@ -979,6 +980,11 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
             if (opening.browse) _ = try self.root.focusList(ctx);
         },
     }
+}
+
+fn frameDrawn(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    self.frames_drawn += 1;
 }
 
 fn appListEntered(raw: *anyopaque) !void {
@@ -1034,21 +1040,14 @@ fn openComposer(self: *Self, ctx: *vxfw.EventContext, binding: ?view.Default) !v
     else
         return error.HostModelUnavailable;
     const saved: preferences.Values = if (self.options.home.len == 0) .{} else try preferences.load(self.options.home);
-    const remembered: ?preferences.LastChat = if (client.resolveClientPaths(self.init.io, self.options.store)) |paths| matched: {
-        const last = saved.lastChat(paths.store_identity.slice()) orelse break :matched null;
-        break :matched if (last.connection.eql(selected.provider) and last.model.eql(selected.model.slice())) last else null;
-    } else |_| null;
-    const creation: SessionFrontend.FirstCreation = .{
-        .route = .{ .connection = selected.provider, .model = selected.model, .effort = if (remembered) |last| last.effort else null },
-        .workspace = try protocol.Bounded(protocol.max_workspace_bytes).from(self.options.workspace),
-        .preferences = .{ .reasoning_effort = if (remembered == null) saved.reasoning_effort else null, .permission_mode = saved.permission_mode },
-    };
-    try self.attachSession(ctx, null, creation);
+    const paths = client.resolveClientPaths(self.init.io, self.options.store) catch null;
+    const store: ?[]const u8 = if (paths) |*found| found.store_identity.slice() else null;
+    try self.attachSession(ctx, null, try SessionFrontend.FirstCreation.first(selected.provider, selected.model, &saved, store, self.options.workspace));
 }
 
 fn servedConnections(raw: *anyopaque) connection_names.NameSet {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return if (self.state.host) |host| host.served else .{};
+    return self.state.served() orelse .{};
 }
 
 fn sessionCreated(raw: *anyopaque, created: SessionFrontend.Created) !void {
@@ -1060,7 +1059,7 @@ fn sessionCreated(raw: *anyopaque, created: SessionFrontend.Created) !void {
         .revision = created.defaults_revision,
         .accepted = .{ .store = created.store, .choice = created.route },
     });
-    if (self.state.left) return;
+    if (self.state.hasLeft()) return;
     const next = try self.event(.{ .composer_admitted = created.reference });
     std.debug.assert(next == null);
 }
@@ -1250,7 +1249,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
         .ended => |ended| left.ended = ended,
         .overview => |recovery| {
             if (recovery != .none) _ = try self.event(.{ .unconfirmed = .{ .reference = left.session, .recovery = recovery } });
-            try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.root.frames });
+            try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.frames_drawn });
             self.app_session = null;
             _ = try self.event(.{ .conversation = null });
             try self.root.closeSession(ctx);
@@ -1283,7 +1282,7 @@ fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
     const available = self.release_watch.poll(self.init, self.animationMs());
-    if (!std.meta.eql(available, self.state.upgrade.available)) {
+    if (!std.meta.eql(available, self.state.upgradeFacts().available)) {
         _ = try self.event(.{ .available_upgrade = available });
         ctx.redraw = true;
     }
@@ -1294,7 +1293,7 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
     const done = job.life.started() and try job.advance();
     const stands = job.status();
-    if (!std.meta.eql(stands, self.state.upgrade.run.?)) {
+    if (!std.meta.eql(stands, self.state.upgradeFacts().run.?)) {
         try self.appNext(ctx, try self.event(.{ .upgrade = stands }));
         ctx.redraw = true;
     }
@@ -1418,7 +1417,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
     const guidance = has_failure or self.upgrade_guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
-    const outcome: session_upgrade.Outcome = if (self.state.upgrade.run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
+    const outcome: session_upgrade.Outcome = if (self.state.upgradeFacts().run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
     if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
         if (self.makeRelaunch(left)) |made| {
             var request = made;
@@ -1656,7 +1655,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         .notice = if (view.footerNotice(&self.state)) |notice| try @import("session_chrome.zig").noticeLine(ctx.arena, notice) else null,
         .style = @import("widget_style.zig").of(self.caps, .{ .colour = .quiet }),
     };
-    if (self.state.notice) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
+    if (self.state.noticeShown()) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
     const notice = try view.noticeSegments(ctx.arena, &self.state, ctx.max.width.?, self.caps);
     var children: [3]vxfw.Widget = undefined;
     var count: usize = 0;
@@ -1700,7 +1699,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     // The list is a card like the composer, beside a chat or alone: a closed box whose sides take a column each, with the
     // tabs on its top edge and Settings on its bottom edge. Its edge is indigo while the keyboard is in it, which is always
     // when no chat is open.
-    const keys_here = self.root.session == null or self.root.input.listFocused() or self.root.input.area == .settings_row;
+    const keys_here = self.root.session == null or self.root.input.listFocused() or self.root.input.onSettingsRow();
     const card: ?OverviewLines.Edge = if (size.width >= 2) .{ .lit = keys_here } else null;
     const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
     _ = try view.step(&self.state, .{ .layout = .{
@@ -1722,10 +1721,10 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .on_pointer = .{ .userdata = self, .moved = appPointer },
     });
     self.app_settings_line.present(.{
-        .selected = self.root.input.area == .settings_row or (self.root.input.listFocused() and self.state.cursor.selected == .settings),
-        .memory = self.state.memory,
-        .run = self.state.upgrade.run,
-        .available = self.state.upgrade.available,
+        .selected = self.root.input.onSettingsRow() or (self.root.input.listFocused() and self.state.selection() == .settings),
+        .memory = self.state.memoryShown(),
+        .run = self.state.upgradeFacts().run,
+        .available = self.state.upgradeFacts().available,
         .caps = self.caps,
         .edge = card,
     });
@@ -1806,7 +1805,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
-    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
+    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .frame_drawn = .{ .context = self, .drawn = frameDrawn }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled };
     self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
@@ -1844,7 +1843,7 @@ fn listVisible(raw: *anyopaque) bool {
 }
 
 fn signInIsFirstRun(self: *const Self) bool {
-    return self.root.input.layer.signInOpen() and !self.root.input.layer.settingsOpen() and self.state.default == null;
+    return self.root.input.signInOpen() and !self.root.input.settingsOpen() and self.state.defaultChoice() == null;
 }
 
 fn closeSignIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
@@ -1892,7 +1891,7 @@ fn defaultsSave(self: *const Self) AppSettings.SaveState {
 }
 
 pub fn startUpgrade(self: *Self) !void {
-    if (self.state.left) return error.UpgradeUnavailable;
+    if (self.state.hasLeft()) return error.UpgradeUnavailable;
     if (self.app_session) |shown| if (shown.frontend) |frontend| {
         if (!frontend.admitsUpgrade()) return error.UpgradeUnavailable;
     };
@@ -1925,10 +1924,10 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return owner(raw).startUpgrade();
         }
         fn run(raw: *anyopaque) ?upgrade_status.Run {
-            return owner(raw).state.upgrade.run;
+            return owner(raw).state.upgradeFacts().run;
         }
         fn available(raw: *anyopaque) ?upgrade_status.Version {
-            return owner(raw).state.upgrade.available;
+            return owner(raw).state.upgradeFacts().available;
         }
         fn signIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
             try owner(raw).openSignIn(ctx);
@@ -1945,19 +1944,19 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn askConnections(raw: *anyopaque) void {
             const overview = owner(raw);
             overview.queueHost(null);
-            if (platform.resolveClientSelection(overview.options.store) == .mysql or overview.state.left or overview.commands.full()) return;
+            if (platform.resolveClientSelection(overview.options.store) == .mysql or overview.state.hasLeft() or overview.commands.full()) return;
             if (overview.worker.thread != null and overview.job == .saved_connections) return;
             if (overview.commands.holds(.saved_connections)) return;
             overview.queue(.saved_connections);
         }
         fn connectionDetail(raw: *anyopaque, request: AppSettings.DetailRequest) !void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full()) return error.ConnectionSettingsBusy;
+            if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             overview.queue(.{ .connection_detail = request });
         }
         fn editConnection(raw: *anyopaque, name: ConnectionName, change: ConnectionChange) !void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full()) return error.ConnectionSettingsBusy;
+            if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             // Reserve the recovery receipt before a write can stage a private key.
             try overview.connection_failures.ensureUnusedCapacity(overview.init.gpa, 1);
             const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
@@ -1965,7 +1964,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn checkDraftConnection(raw: *anyopaque, ticket: u64, name: ConnectionName, change: ConnectionChange) !void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full()) return error.ConnectionSettingsBusy;
+            if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
             overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = captured } });
         }
@@ -1984,12 +1983,12 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         }
         fn moveConnection(raw: *anyopaque, name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full() or overview.queuedOrRunning(.move) != null) return;
+            if (overview.state.hasLeft() or overview.commands.full() or overview.queuedOrRunning(.move) != null) return;
             overview.queue(.{ .move = .{ .name = name, .direction = direction } });
         }
         fn restartHost(raw: *anyopaque) void {
             const overview = owner(raw);
-            if (overview.state.left or overview.commands.full() or overview.queuedOrRunning(.restart) != null) return;
+            if (overview.state.hasLeft() or overview.commands.full() or overview.queuedOrRunning(.restart) != null) return;
             overview.queue(.restart);
         }
         fn restartOf(raw: *anyopaque) AppSettings.Restart {
@@ -2094,7 +2093,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
 }
 
 fn sendStatuses(self: *Self) void {
-    if (self.state.left) return;
+    if (self.state.hasLeft()) return;
     const out = self.attention;
     if (!self.state.statusesOwed()) return;
     if (!(preferences.load(self.options.home) catch preferences.Values{}).notifications) {
@@ -2347,7 +2346,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.connection_failures.appendAssumeCapacity(result.answered.failed);
             }
             self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
-            if (self.state.left) switch (result) {
+            if (self.state.hasLeft()) switch (result) {
                 .failed => |problem| return problem.cause,
                 .unconfirmed => |uncertain| return uncertain.original,
                 .answered => |published| switch (published) {
@@ -2363,13 +2362,13 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.restart_words = answer.restarted.words;
                 self.restarted = answer.restarted.category;
                 // The Host that answered before the restart is gone; read the one that is there now.
-                if (self.state.left) {
+                if (self.state.hasLeft()) {
                     if (answer.restarted.failure) |err| return err;
                 } else self.queueHost(null);
             } else |err| {
                 self.restart_words.set("could not restart the Host") catch unreachable;
                 self.restarted = .failed;
-                if (self.state.left) return err;
+                if (self.state.hasLeft()) return err;
             }
         },
         .move => |request| {
@@ -2383,7 +2382,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             } else |_| .failed;
             self.last_move = .{ .name = request.name, .what = what };
             // Leaving ends the screen that shows the row, so the terminal says what the saved order came to.
-            if (self.state.left) {
+            if (self.state.hasLeft()) {
                 if (outcome) |_| {
                     if (what == .uncertain) return error.SavedOrderUnconfirmed;
                 } else |err| return err;
@@ -2394,7 +2393,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
             self.defaults_written = if (outcome) |_| true else |_| false;
-            outcome catch |err| if (self.state.left) return err;
+            outcome catch |err| if (self.state.hasLeft()) return err;
         },
     }
     return null;
@@ -2416,8 +2415,9 @@ fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
         .defaults = preferences.load(self.options.home) catch return null,
     };
     snapshot.intent.provider = self.state.savedProvider(snapshot.intent.provider, if (snapshot.defaults.provider.len != 0) snapshot.defaults.provider.slice() else null);
-    var usable: provider_selection.Readinesses = if (self.state.host == null) .initFill(.configured) else .{};
-    if (self.state.host) |host| for (host.served.slice()) |name| usable.set(name, .configured);
+    const served = self.state.served();
+    var usable: provider_selection.Readinesses = if (served == null) .initFill(.configured) else .{};
+    if (served) |names| for (names.slice()) |name| usable.set(name, .configured);
     const binding = (snapshot.resolve(&usable) catch return null) orelse return null;
     return view.Default.of(binding.provider.slice(), binding.model.slice());
 }
@@ -2460,7 +2460,7 @@ fn observed(raw: *anyopaque, read: session_list.Snapshot, opening: bool) !void {
 fn service(raw: *anyopaque) !bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     errdefer self.lent_failed = true;
-    if (self.state.upgrade.after == .blocked) return false;
+    if (self.state.upgradeFacts().after == .blocked) return false;
     const now_ms = self.realMs();
     if (self.state.wakeAt()) |at| if (now_ms >= at) {
         _ = try self.event(.{ .tick = now_ms });
@@ -2498,7 +2498,7 @@ fn quiesceUpgrade(self: *Self) !bool {
 
 fn memoryValue(raw: *anyopaque) ?view.Memory {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.state.memory;
+    return self.state.memoryShown();
 }
 
 fn modelsSnapshot(raw: *anyopaque) @import("model_choice.zig").Snapshot {
@@ -2543,7 +2543,7 @@ fn archiveState(raw: *anyopaque) @import("chat_info.zig").SaveState {
 
 fn upgradeValue(raw: *anyopaque) session_upgrade.Upgrade {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.state.upgrade;
+    return self.state.upgradeFacts();
 }
 
 fn conversationLine(raw: *anyopaque, can_stop: bool) SessionFrontend.Lender.Said {
@@ -2810,7 +2810,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     }
     // Inside the card the mark sits in the list's mark column when the whole line still fits; the words come first.
     const room = max_width -| display_text.width(words, .terminal);
-    const inset: u16 = if (self.state.card and room >= 3) 3 else 0;
+    const inset: u16 = if (self.state.drawsCard() and room >= 3) 3 else 0;
     const text = try std.mem.concat(ctx.arena, u8, &.{ "   "[0..inset], words });
     const label: vxfw.Text = .{ .text = text, .softwrap = false, .style = @import("widget_style.zig").of(self.caps, .{ .colour = switch (mark.tone) {
         .ink => .ink,
@@ -5771,7 +5771,7 @@ fn sui4NestedKeys() !void {
         try overview.root.openSettings(&ctx);
         overview.root.settings_page.select(.keys);
         try overview.root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(overview.root.settings_page.reference_open);
+        try std.testing.expect(overview.root.settings_page.shown.referenceOpen());
         var shown = try rig.shown(width, 24);
         defer shown.deinit();
         const text = try shown.text();
@@ -5780,7 +5780,7 @@ fn sui4NestedKeys() !void {
         try std.testing.expect(std.mem.indexOf(u8, text, "/help") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Ctrl-X twice") == null);
         try std.testing.expect(try rig.press("\x1b") == null);
-        try std.testing.expect(!overview.root.settings_page.reference_open);
+        try std.testing.expect(!overview.root.settings_page.shown.referenceOpen());
         try std.testing.expect(overview.root.input.layer.settingsOpen());
         try std.testing.expect(overview.root.session == null);
         try std.testing.expect(try rig.press("\x1b") == null);
@@ -7521,10 +7521,10 @@ test "App settings typed saves own their strings and settle through the Overview
     page.select(.notifications);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
-    try std.testing.expect(!page.values.notifications);
+    try std.testing.expect(!page.stored.values.notifications);
     try std.testing.expect(try rig.settle() == null);
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(page.values.notifications);
+    try std.testing.expect(page.stored.values.notifications);
     try std.testing.expect(page.failures.get(.notifications) == null);
     try std.testing.expect((try preferences.load(home)).lastChat("/store") != null);
 
@@ -7535,12 +7535,12 @@ test "App settings typed saves own their strings and settle through the Overview
         page.panel.cursor.point(if (mode == .bypass) 0 else 1);
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
-        try std.testing.expectEqual(@as(?AppSettings.Row, .permissions), page.saving_row);
+        try std.testing.expectEqual(@as(?AppSettings.Row, .permissions), page.requests.saving);
         try std.testing.expect(try rig.settle() == null);
         try page.widget().handleEvent(&ctx, .tick);
         try std.testing.expectEqual(mode, (try preferences.load(home)).permission_mode.?);
-        try std.testing.expectEqual(@as(?protocol.PermissionMode, mode), page.values.permission_mode);
-        try std.testing.expectEqual(@as(?AppSettings.Row, null), page.saving_row);
+        try std.testing.expectEqual(@as(?protocol.PermissionMode, mode), page.stored.values.permission_mode);
+        try std.testing.expectEqual(@as(?AppSettings.Row, null), page.requests.saving);
         try std.testing.expectEqualStrings("gpt-5.5", overview.state.default.?.model.slice());
     }
 }
@@ -7605,7 +7605,7 @@ test "App settings typed worker failure reaches its row and a later save recover
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expect(try rig.settle() == null);
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(!page.values.notifications);
+    try std.testing.expect(!page.stored.values.notifications);
     try std.testing.expect(page.failures.get(.notifications) == null);
     try std.testing.expect(overview.defaultsSave() == .saved);
 }

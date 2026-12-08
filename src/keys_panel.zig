@@ -181,7 +181,7 @@ test "SUI-206 the keys panel takes the dialog palette at every colour depth, and
         try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
         try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .none, .type = .motion, .mods = .{}, .row = 0, .col = 5 } });
         const surface = try list.widget().draw(context);
-        try std.testing.expectEqual(@as(usize, 1), list.selected);
+        try std.testing.expectEqual(@as(usize, 1), list.at.selected);
 
         const selected = surface.readCell(0, 1).style;
         try std.testing.expect(std.meta.eql(look.selection.bg, selected.bg));
@@ -206,12 +206,12 @@ test "Keys page headings and spacers are the only rows that are not selectable, 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var list = panel(.{});
-        list.selected = start;
+        list.at.selected = start;
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         const context: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 20 }, .cell_size = .{} };
         _ = try list.widget().draw(context);
         try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = codepoint } });
         _ = try list.widget().draw(context);
-        try std.testing.expect(fields[list.selected].selectable);
+        try std.testing.expect(fields[list.at.selected].selectable);
     };
 }

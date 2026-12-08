@@ -104,8 +104,8 @@ read: ChatRead = .{},
 panel: Panel = .{ .props = .{ .title = "Chat", .action_gap = 1, .natural_height = true, .top_rule = false } },
 fields: [rename_row]Panel.Field = undefined,
 actions: [3][]const u8 = undefined,
-effort_labels: [std.enums.values(catalog.ReasoningEffort).len + 1][]const u8 = undefined,
-effort_count: usize = 0,
+/// The effort labels the open effort choice shows; the panel points into them.
+effort_choices: setting_words.EffortChoices = .{},
 editing: chat_edit.Editing = .none,
 model_choice: ModelChoice = .{},
 account_choices: connection_names.NameSet = .{},
@@ -300,18 +300,10 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
     _ = info_rows.step(&self.rows, .{ .cleared = row });
     switch (row) {
         0 => {
-            self.effort_labels[0] = setting_words.effort_default;
-            self.effort_count = 1;
             const model = if (draft) |choice| choice.model else self.read.session.model.slice();
             const shown = if (draft) |choice| choice.effort else if (self.rows.standalone != null or self.read.session.effort_override) self.read.session.effort else null;
-            var current: ?usize = if (shown == null) 0 else null;
-            for (std.enums.values(catalog.ReasoningEffort)) |effort| {
-                if (!capability.supportsReasoningEffort(catalog.shipped, model, effort)) continue;
-                if (shown == effort) current = self.effort_count;
-                self.effort_labels[self.effort_count] = setting_words.effort(effort);
-                self.effort_count += 1;
-            }
-            self.panel.openChoice(self.effort_labels[0..self.effort_count], current);
+            self.effort_choices = .forModel(shown, model);
+            self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
         },
         1 => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.read.session.permission)),
         2 => {
@@ -378,7 +370,7 @@ const tool_labels: [std.enums.values(tools.BuiltInTool).len][]const u8 = labels:
 fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (row) {
-        0 => try self.save(ctx, row, .{ .effort = if (choice == 0) null else std.meta.stringToEnum(catalog.ReasoningEffort, self.effort_labels[choice]).? }),
+        0 => try self.save(ctx, row, .{ .effort = self.effort_choices.effortAt(choice) }),
         1 => try self.save(ctx, row, .{ .permission = setting_words.permissionAt(choice) }),
         account_row => self.saveDraft(ctx, row, .{ .connection = self.account_choices.slice()[choice] }),
         2 => {
@@ -1855,7 +1847,7 @@ test "Chat info standalone choices reuse edits hide pending preserve failures an
     try std.testing.expectEqual(Row.effort, page.standaloneField().?);
     const drawn = try page.standaloneWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} });
     try std.testing.expectEqualStrings("E", drawn.readCell(1, 0).char.grapheme);
-    try std.testing.expectEqual(@as(u16, @intCast(1 + page.effort_count)), drawn.size.height);
+    try std.testing.expectEqual(@as(u16, @intCast(1 + page.effort_choices.slice().len)), drawn.size.height);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expect(!page.hasChoice());
     try std.testing.expect(!page.standaloneOpen());
@@ -1955,13 +1947,13 @@ test "Chat info standalone effort checks the actual Session effort without chang
         try std.testing.expectEqual(if (!explicit) @as(?usize, 0) else actual, page.panel.cursor.choice.?.list.current.one);
         page.cancelChoice();
         try page.openStandaloneChoice(&ctx, .effort);
-        try std.testing.expectEqual(@as(usize, 2), page.effort_count);
-        try std.testing.expectEqualStrings("model default", page.effort_labels[0]);
-        try std.testing.expectEqualStrings("high", page.effort_labels[1]);
+        try std.testing.expectEqual(@as(usize, 2), page.effort_choices.slice().len);
+        try std.testing.expectEqualStrings("model default", page.effort_choices.slice()[0]);
+        try std.testing.expectEqualStrings("high", page.effort_choices.slice()[1]);
         try std.testing.expectEqual(actual, page.panel.cursor.choice.?.list.current.one);
         for ([_]u16{ 46, 140 }) |width| {
             const drawn = try page.standaloneWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} });
-            for (0..page.effort_count) |row| try std.testing.expectEqualStrings(if (actual == row) "✓" else " ", drawn.readCell(3, @intCast(row + 1)).char.grapheme);
+            for (0..page.effort_choices.slice().len) |row| try std.testing.expectEqualStrings(if (actual == row) "✓" else " ", drawn.readCell(3, @intCast(row + 1)).char.grapheme);
         }
     };
 }

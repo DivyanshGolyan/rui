@@ -1168,7 +1168,9 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .tiles = .{
             .shown = tiles_shown,
             .selected = self.tiles.selected(tiles_shown),
-            .first_line = self.input.editor().onFirstLine(),
+            // Finding the caret's row lays the draft out up to the caret, so it is asked only when tiles
+            // show, the one case the step reads it; asked on every key it made typing quadratic (#3398).
+            .first_line = tiles_shown != 0 and self.input.editor().onFirstLine(),
             .menu_pick = self.menu.drawnPick() != null,
         },
     };
@@ -7124,7 +7126,7 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
             const shown = try text(held);
             errdefer std.debug.print("Keys frame:\n{s}\n", .{shown});
             try std.testing.expect(held.root.input.layer.settingsOpen());
-            try std.testing.expect(held.root.settings_page.reference_open);
+            try std.testing.expect(held.root.settings_page.shown.referenceOpen());
             try std.testing.expect(!held.self.panel.open);
             try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+n") != null and std.mem.indexOf(u8, shown, "new chat") != null);
             const info_count = std.mem.count(u8, shown, " · info");
