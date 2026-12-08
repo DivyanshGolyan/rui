@@ -950,7 +950,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try item_file.sync(std.testing.io);
             var item = try store_testing.completeMessage(step.key(&step_key), importing.slice(), item_file, "imported");
             defer item.removeTemporaryContent(std.testing.io) catch unreachable;
-            try std.testing.expect(storage.appendImportedMessage(&item, step, .{}) == .accepted);
+            try std.testing.expect((try storage.appendImportedMessage(&item, null, step, .{})) == .accepted);
 
             // Input queued last, so no admission above takes it; the parent's stop covers its own.
             const queued = try configureTestSession(&storage, "queued");
@@ -1149,7 +1149,7 @@ test "the plain reads and the admission rule select what the scoped selection st
             try item_file.sync(std.testing.io);
             var item = try store_testing.completeMessage(step.key(&step_key), importing.slice(), item_file, "imported");
             defer item.removeTemporaryContent(std.testing.io) catch unreachable;
-            try std.testing.expect(storage.appendImportedMessage(&item, step, .{}) == .accepted);
+            try std.testing.expect((try storage.appendImportedMessage(&item, null, step, .{})) == .accepted);
 
             const sessions = [_]change_ring.Id{
                 idOf(fresh),      idOf(skilled),             idOf(joining),             idOf(continuing), idOf(asking), idOf(busy),  idOf(reselected),

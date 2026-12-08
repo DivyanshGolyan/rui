@@ -50,9 +50,6 @@ pub const Refusal = enum {
     invalid_source,
     /// Where the model's context starts has no Store door yet.
     head_unsupported,
-    /// An imported user item holds an image, which has no Store door yet: a Message's parts are
-    /// captured on the Host, and an import carries no capture. A call's result holds its images.
-    image_part_unsupported,
     /// A call names something that is no tool name here, so no record can hold it.
     invalid_tool_name,
     /// One item names more distinct tools than a tool set holds.
@@ -146,17 +143,25 @@ pub const Importer = struct {
         };
     }
 
-    /// A user item is the Session's next Message, keyed by its step: a repeat replays it.
+    /// A user item is the Session's next Message, keyed by its step: a repeat replays it. An item
+    /// holding an image is captured first, so the Message stores the part list a live Message's
+    /// parts store, and the capture stays open until the Store has read the loan. An all-text item
+    /// is its text parts joined, as every landed import's Message already is.
     fn landUser(self: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, parts: []const import_transcript.Part) !Answer(Landed) {
-        if (imaged(parts)) return .{ .refused = @tagName(Refusal.image_part_unsupported) };
-        const text = try joinedText(arena, parts);
+        var capture: InputCapture = undefined;
+        var captured: ?InputCapture.Loan = null;
+        defer if (captured != null) capture.close();
+        var command: wire_request.MessageCommand = .{};
+        if (imaged(parts)) {
+            captured = try self.captureParts(&capture, parts);
+        } else {
+            const text = try joinedText(arena, parts);
+            command.text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) };
+        }
         var key_buffer: [Step.max_key_bytes]u8 = undefined;
-        var command: wire_request.MessageCommand = .{
-            .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) },
-        };
         command.session.set(session) catch return error.InvalidSession;
         command.key.set(step.key(&key_buffer)) catch unreachable;
-        return switch (self.store.appendImportedMessage(&command, step, self.faults)) {
+        return switch (try self.store.appendImportedMessage(&command, captured, step, self.faults)) {
             .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
             .rejected => |rejected| .{ .refused = @tagName(rejected.code) },
             .conflict => .{ .refused = @tagName(Refusal.conflict) },

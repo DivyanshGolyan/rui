@@ -182,10 +182,10 @@ export function readConversation(storage: PiStorage, conversationId: number, opt
 /**
  * `item` as the Host can land it today, or undefined when nothing of it has a door. The hub says
  * more than the Store holds: `src/server_import.zig` refuses a context `head`
- * (`head_unsupported`) and a user item's image parts (`image_part_unsupported`). A call result's
- * images do land, and this reader leaves them out until it sends them. Each one left out is
- * counted under its reason's own name, and the reader still yields them all, so a Host that grows
- * a door needs no new reader.
+ * (`head_unsupported`). An image part does land now, in a user Message and in a call's result
+ * alike, and this reader leaves them out until it sends them. Each one left out is counted under
+ * its reason's own name, and the reader still yields them all, so a Host that grows a door needs
+ * no new reader.
  */
 export function landable(item: TranscriptItem, skipped: PiSkipped): TranscriptItem | undefined {
 	switch (item.kind) {
