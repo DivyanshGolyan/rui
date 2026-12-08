@@ -75,7 +75,9 @@ pub const Landing = union(enum) {
     show: Found,
 };
 
-/// The typed draft held while Up and Down browse sent messages: Down past the newest message brings it back.
+/// The typed draft held while the keys browse: Down past the newest message brings it back. The bytes
+/// are copied at the first Up, because the box keeps the typed text until a sent message replaces it;
+/// the images stay in the box until that replacement too, then move here.
 const Stash = struct { bytes: [capacity]u8, length: usize, cursor: usize, images: Images };
 
 banks: [2][capacity]u8 = undefined,
@@ -176,10 +178,12 @@ pub fn restore(self: *Self, draft: Snapshot) void {
     self.restoreWithImages(draft, .{});
 }
 
-/// Takes ownership of `attachments`.
+/// Takes ownership of `attachments`. A held stash goes back into the box first, so nothing it holds is
+/// released unseen; the snapshot then replaces the box. Snapshot() does not carry the stash, so a typed
+/// draft held mid-browse is not kept across a restore: it is returned to the box, then replaced.
 pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void {
     std.debug.assert(draft.bytes.len <= capacity and draft.cursor <= draft.bytes.len);
-    self.dropStash();
+    self.restoreStash();
     self.clear();
     self.attachments[self.active] = attachments;
     const current = &self.editors[self.active];
@@ -188,7 +192,10 @@ pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void
 }
 
 pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, admits: Admits) Event(@TypeOf(keys).Action) {
-    if (event == .paste_start) _ = self.recall.update(.paste_started);
+    if (event == .paste_start) {
+        _ = self.recall.update(.paste_started);
+        self.settle();
+    }
     const outcome = self.tracked(keymap.Outcome(@TypeOf(keys).Action), Editor.appEvent, .{ keys, event, pasting });
     if (outcome == .action and self.images().len != 0 and event == .key_press and @import("keypress.zig").named(event.key_press) == .ctrl_d)
         return .{ .editor = .none };
@@ -347,13 +354,18 @@ pub fn deinit(self: *Self) void {
     for (&self.attachments) |*held| held.deinit();
 }
 
+/// An edit makes the draft the person's own: a shown message is forgotten, owed steps drop, and the
+/// stash goes with them, because the box now holds the edited text.
 fn changed(self: *Self) void {
+    self.dropStash();
     self.revision +%= 1;
     _ = self.recall.update(.edited);
 }
 
 /// Up (older) or Down was pressed on a draft that browses sent messages: the caller has decided
 /// it does (see session_keys.editorAction). The first Up holds the typed draft in the stash.
+/// Up (older) or Down was pressed on a draft that browses sent messages: the caller has decided
+/// it does (see session_keys.editorAction). The first press on a typed draft holds it in the stash.
 pub fn press(self: *Self, older: bool) void {
     if (!self.recalled() and self.stash == null) self.holdDraft();
     std.debug.assert(self.recall.update(.{ .pressed = older }) == .queued);
@@ -364,27 +376,33 @@ pub fn recalled(self: *const Self) bool {
     return self.recall.shown != null;
 }
 
-/// The typed draft is held while Up and Down browse sent messages.
+/// The keys browse: a sent message is shown or a recall is pending. Exactly then the stash is held.
+pub fn browsing(self: *const Self) bool {
+    return self.recall.browsing();
+}
+
+/// The typed draft is held while the keys browse.
 pub fn stashed(self: *const Self) bool {
     return self.stash != null;
 }
 
+/// Copies the typed draft into the stash. The box keeps its text and images until a sent message replaces it.
 fn holdDraft(self: *Self) void {
     const draft = self.composition();
-    var held: Stash = .{ .bytes = undefined, .length = draft.bytes.len, .cursor = draft.cursor, .images = self.attachments[self.active] };
+    var held: Stash = .{ .bytes = undefined, .length = draft.bytes.len, .cursor = draft.cursor, .images = .{} };
     @memcpy(held.bytes[0..draft.bytes.len], draft.bytes);
-    self.attachments[self.active] = .{};
-    self.editors[self.active] = self.empty(self.active);
     self.stash = held;
-    self.revision +%= 1;
 }
 
-/// Puts the held draft back in the box, with its images and caret, and drops the stash.
+/// Puts the held draft back in the box, with its caret and its images, and drops the stash. A typed box
+/// still holds its own images; a box showing a sent message has had them moved into the stash.
 fn restoreStash(self: *Self) void {
-    const held = self.stash orelse return;
+    var held = self.stash orelse return;
     self.stash = null;
-    self.attachments[self.active].deinit();
-    self.attachments[self.active] = held.images;
+    if (self.recalled()) {
+        self.attachments[self.active].deinit();
+        self.attachments[self.active] = held.images;
+    } else held.images.deinit();
     self.editors[self.active].restore(held.bytes[0..held.length], held.cursor, null);
     self.changed();
 }
@@ -394,8 +412,16 @@ fn dropStash(self: *Self) void {
     self.stash = null;
 }
 
+/// Ends the stash once the keys no longer browse. The box then keeps what it shows, which is the typed
+/// draft: a sent message in the box keeps the browse going.
+fn settle(self: *Self) void {
+    if (!self.browsing()) self.dropStash();
+}
+
 pub fn nextStep(self: *Self) ?Step {
-    return switch (self.recall.update(.poll)) {
+    const effect = self.recall.update(.poll);
+    self.settle();
+    return switch (effect) {
         .read => |read| .{ .from = read.from, .older = read.older, .revision = self.revision },
         .none => null,
         else => unreachable,
@@ -404,12 +430,15 @@ pub fn nextStep(self: *Self) ?Step {
 
 pub fn abandonStep(self: *Self) void {
     _ = self.recall.update(.abandoned);
+    self.settle();
 }
 
 pub fn land(self: *Self, step: Step, found: ?Found) Landing {
-    return switch (self.recall.update(.{ .landed = .{ .older = step.older, .same_draft = step.revision == self.revision, .found = found != null } })) {
+    const effect = self.recall.update(.{ .landed = .{ .older = step.older, .same_draft = step.revision == self.revision, .found = found != null } });
+    // A show keeps the browse going (its fill shows the message), so only the other answers settle here.
+    const landing: Landing = switch (effect) {
+        .show => return .{ .show = found.? },
         .stale => .stale,
-        .show => .{ .show = found.? },
         .oldest => .oldest,
         .emptied => {
             if (self.stashed()) self.restoreStash() else self.clear();
@@ -417,16 +446,30 @@ pub fn land(self: *Self, step: Step, found: ?Found) Landing {
         },
         else => unreachable,
     };
+    self.settle();
+    return landing;
 }
 
+/// Shows the sent message `found` in the box. The read lands in a scratch buffer, so a failed read leaves
+/// the box, and a held typed draft, as they were. A typed box moves its images into the stash first.
 pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
+    errdefer self.settle();
+    var scratch: [capacity]u8 = undefined;
+    const start = @intFromBool(found.slash);
+    if (found.slash) scratch[0] = '/';
+    if (try file.readPositionalAll(io, scratch[start..][0..found.length], 0) != found.length) return error.TruncatedDisplayScratch;
+    const length = start + found.length;
+    const bank = &self.banks[self.active];
+    @memcpy(bank[0..length], scratch[0..length]);
+    if (self.stash) |*held| {
+        if (!self.recalled()) {
+            held.images.deinit();
+            held.images = self.attachments[self.active];
+            self.attachments[self.active] = .{};
+        }
+    } else self.attachments[self.active].deinit();
     const current = &self.editors[self.active];
     current.* = self.empty(self.active);
-    const bank = &self.banks[self.active];
-    const start = @intFromBool(found.slash);
-    if (found.slash) bank[0] = '/';
-    if (try file.readPositionalAll(io, bank[start..][0..found.length], 0) != found.length) return error.TruncatedDisplayScratch;
-    const length = start + found.length;
     std.debug.assert(current.set(bank[0..length], length) == null);
     self.revision +%= 1;
     _ = self.recall.update(.{ .shows = found.at });
@@ -589,7 +632,7 @@ test "a typed draft is stashed when browsing starts, and Down past the newest me
     _ = input.typed("abc\x1b[D");
     input.press(true);
     try std.testing.expect(input.stashed());
-    try std.testing.expectEqualStrings("", input.composition().bytes);
+    try std.testing.expectEqualStrings("abc", input.composition().bytes);
     var step = input.nextStep().?;
     try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
     try input.fill(io, file, newest);
@@ -602,6 +645,84 @@ test "a typed draft is stashed when browsing starts, and Down past the newest me
     try std.testing.expect(!input.recalled());
     try std.testing.expectEqualStrings("abc", input.composition().bytes);
     try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
+}
+
+test "browsing keeps typed text: Down past the newest message brings the draft back, and an edit or a typed key ends the browse" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "newest", 0);
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    const Sequence = enum { typed_returns, edited_then_browses, typed_before_landing, empty_returns };
+    for (std.enums.values(Sequence)) |sequence| {
+        errdefer std.debug.print("sequence={s}\n", .{@tagName(sequence)});
+        var input: Self = undefined;
+        input.init();
+        defer input.deinit();
+        switch (sequence) {
+            .typed_returns => {
+                _ = input.typed("abc\x1b[D");
+                input.press(true);
+                try std.testing.expectEqualStrings("abc", input.composition().bytes);
+                var step = input.nextStep().?;
+                try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+                try input.fill(io, file, newest);
+                try std.testing.expect(input.recalled() and input.browsing());
+                input.press(false);
+                step = input.nextStep().?;
+                try std.testing.expectEqual(Landing.emptied, input.land(step, null));
+                try std.testing.expectEqualStrings("abc", input.composition().bytes);
+                try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
+                try std.testing.expect(!input.stashed() and !input.browsing());
+            },
+            .edited_then_browses => {
+                _ = input.typed("abc");
+                input.press(true);
+                var step = input.nextStep().?;
+                try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+                try input.fill(io, file, newest);
+                _ = input.typed("\x7f\x7f\x7f\x7f\x7f\x7f" ++ "xyz");
+                try std.testing.expectEqualStrings("xyz", input.composition().bytes);
+                try std.testing.expect(!input.recalled() and !input.stashed() and !input.browsing());
+                _ = input.typed("\x1b[B");
+                try std.testing.expectEqualStrings("xyz", input.composition().bytes);
+                try std.testing.expect(input.nextStep() == null);
+                input.press(true);
+                step = input.nextStep().?;
+                try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+                try input.fill(io, file, newest);
+                input.press(false);
+                step = input.nextStep().?;
+                try std.testing.expectEqual(Landing.emptied, input.land(step, null));
+                try std.testing.expectEqualStrings("xyz", input.composition().bytes);
+                try std.testing.expect(!input.stashed() and !input.browsing());
+            },
+            .typed_before_landing => {
+                _ = input.typed("abc");
+                input.press(true);
+                try std.testing.expectEqualStrings("abc", input.composition().bytes);
+                const step = input.nextStep().?;
+                _ = input.typed("d");
+                try std.testing.expectEqual(Landing.stale, input.land(step, newest));
+                try std.testing.expectEqualStrings("abcd", input.composition().bytes);
+                try std.testing.expect(!input.stashed() and !input.recalled() and !input.browsing());
+                try std.testing.expect(input.nextStep() == null);
+            },
+            .empty_returns => {
+                input.press(true);
+                var step = input.nextStep().?;
+                try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+                try input.fill(io, file, newest);
+                input.press(false);
+                step = input.nextStep().?;
+                try std.testing.expectEqual(Landing.emptied, input.land(step, null));
+                try std.testing.expectEqualStrings("", input.composition().bytes);
+                try std.testing.expect(!input.stashed() and !input.recalled() and !input.browsing());
+            },
+        }
+    }
 }
 
 test "a recall step lands only on the draft it began from, one at a time" {

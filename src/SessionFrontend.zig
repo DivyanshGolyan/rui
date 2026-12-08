@@ -1136,7 +1136,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .saving = self.app_info.saving(),
         .draft_empty = self.input.draftEmpty(),
         .recalled = self.input.recalled(),
-        .browsing = self.input.recalled() or self.input.stashed(),
+        .browsing = self.input.browsing(),
         .settled = self.settledView(),
         .clear_armed = clear_armed,
         .menu_open = self.menu.onScreen(),
@@ -1947,9 +1947,11 @@ test "App Session approval routing gives the draft editor first refusal for sing
         const before = self.app_preview.first;
         try held.keys(case.bytes);
         if (row == .draft and case.key == .up and !draft.multiline) {
-            // Up on the first drawn row browses to an older sent message: the typed draft waits in the stash.
+            // Up on the first drawn row browses to an older sent message: the typed draft is stashed
+            // and stays in the box until the recall lands, so a pending recall never empties the box.
             try std.testing.expect(self.input.stashed());
-            try std.testing.expectEqualStrings("", self.input.composition().bytes);
+            try std.testing.expectEqualStrings(draft.text, self.input.composition().bytes);
+            try std.testing.expectEqual(draft.cursor, self.input.composition().cursor);
             try std.testing.expectEqual(ConsentPolicy.Row.draft, self.app_consent.row);
             try std.testing.expectEqual(ConsentPolicy.Choice.allow_once, self.app_consent.highlight);
         } else if (row == .draft) {

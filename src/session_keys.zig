@@ -428,8 +428,9 @@ test "Up, Down and Escape are decided once for every route: browse, keep their m
     const Armed = enum { unarmed, armed };
     const Arrow = enum { up, down, escape };
     const Result = enum { recall_older, recall_newer, ignored, blocked, arm_clear, clear, keeps_up, keeps_down, keeps_escape, unexpected };
-    // Every draft, overlay and armed-Escape combination. `stashed` is a recalled message the person
-    // edited: the typed draft is held, so Down browses. `not_live` is a chat that is not settled.
+    // Every draft, overlay and armed-Escape combination. `stashed` is a typed draft held while a recall
+    // is pending, so Down browses; an edited recalled message is `typed`, and Down does nothing there.
+    // `not_live` is a chat that is not settled.
     const Cell = struct { draft: Draft, overlay: Overlay, armed: Armed, up: Result, down: Result, esc: Result };
     const cells = [_]Cell{
         .{ .draft = .empty, .overlay = .live, .armed = .unarmed, .up = .recall_older, .down = .ignored, .esc = .keeps_escape },
