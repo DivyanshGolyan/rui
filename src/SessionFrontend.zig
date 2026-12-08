@@ -116,8 +116,7 @@ app_input: InputArea = undefined,
 /// The draft images' thumbnails the composer draws this frame.
 thumbnails_shown: composer_thumbnails.Shown = @splat(null),
 /// The images this frame's thumbnails were reconciled for: the draft's images, then the history images the feed showed.
-held_thumbnails: [composer_thumbnails.max_tiles]feed_window.Image = undefined,
-held_thumbnail_count: usize = 0,
+held_thumbnails: feed_window.Held(composer_thumbnails.max_tiles) = .{},
 /// The place of the draft image opened big, while one is.
 viewer: image_viewer.Viewer = .{},
 /// The sent message's image opened big, by the tile it was clicked from, while one is. Opening a draft image clears it.
@@ -174,7 +173,7 @@ asks: Asks = .{},
 presence: departure.Presence = .here,
 notice: session_chrome.Board(notice_capacity) = .{},
 /// The last key was an Escape that asked once to clear the chat box; any other key disarms it.
-clear_armed: bool = false,
+clear_arm: session_keys.ClearArm = .{},
 failures: held_failure.Hold(failure_capacity) = .{},
 chrome: SessionChrome = undefined,
 line: reads.Line = .{},
@@ -1120,8 +1119,7 @@ pub fn keyOwner(self: *Self) Root.Keys {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const clear_armed = self.clear_armed;
-    self.clear_armed = false;
+    const clear_armed = self.clear_arm.take();
     if (self.presence != .here) return;
     if (self.keptViewing()) |viewing| return self.viewerKey(ctx, event, viewing);
     const quote_held = self.app_content.cancelQuote();
@@ -1442,34 +1440,19 @@ fn removeImage(self: *Self, index: usize) void {
 /// Brings the terminal's thumbnails in line with the held images: the draft's, then the history images the last feed draw
 /// showed that the draft does not hold. Reads the last draw's images, so a draw that shows new ones calls this again.
 fn reconcileThumbnails(self: *Self) void {
-    var count: usize = 0;
-    for (self.input.images()) |image| {
-        if (count == self.held_thumbnails.len) break;
-        self.held_thumbnails[count] = .{ .digest = image.digest(), .media = image.identity.kind.image.media };
-        count += 1;
-    }
-    for (self.app_content.tileImages()) |image| {
-        if (count == self.held_thumbnails.len) break;
-        if (heldIndex(self.held_thumbnails[0..count], image.digest) != null) continue;
-        self.held_thumbnails[count] = image;
-        count += 1;
-    }
-    self.held_thumbnail_count = count;
-    self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.held_thumbnails[0..count]) else @splat(null);
+    self.held_thumbnails = .{};
+    for (self.input.images()) |image| self.held_thumbnails.add(.{ .digest = image.digest(), .media = image.identity.kind.image.media }, .any);
+    for (self.app_content.tileImages()) |image| self.held_thumbnails.add(image, .distinct);
+    self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.held_thumbnails.slice()) else @splat(null);
 }
 
 /// Whether the last feed draw showed a history image this frame's reconcile did not hold, while one more could be held.
 fn drawnUnheld(self: *const Self) bool {
-    if (self.held_thumbnail_count == composer_thumbnails.max_tiles) return false;
+    if (self.held_thumbnails.full()) return false;
     for (self.app_content.tileImages()) |image| {
-        if (heldIndex(self.held_thumbnails[0..self.held_thumbnail_count], image.digest) == null) return true;
+        if (!self.held_thumbnails.holds(image.digest)) return true;
     }
     return false;
-}
-
-fn heldIndex(held: []const feed_window.Image, digest: [32]u8) ?usize {
-    for (held, 0..) |image, index| if (std.mem.eql(u8, &image.digest, &digest)) return index;
-    return null;
 }
 
 /// The thumbnail the terminal holds for a history image, found by its digest; the feed draws it.
@@ -3648,7 +3631,7 @@ fn editorOutcome(self: *Self, outcome: keymap.Outcome(ConversationAction), facts
             .perform => |kept| try self.perform(kept),
             .ignore => {},
             .arm_clear => {
-                self.clear_armed = true;
+                self.clear_arm.arm();
                 self.notice.update(.{ .post = Say.quiet("esc again to clear") });
             },
             .clear => self.input.discardDraft(),
@@ -10759,7 +10742,7 @@ test "SessionFrontend Esc from browsed feed returns to end, Esc there asks befor
             try std.testing.expect(drafts.take(std.testing.allocator, "aaaaaa") == null);
             try held.keys(close);
             try std.testing.expect(held.left == null);
-            try std.testing.expect(held.self.clear_armed);
+            try std.testing.expect(held.self.clear_arm.armed());
             try std.testing.expectEqualStrings(text, held.self.input.composition().bytes);
             try held.keys("\x1b[A\x01");
             try std.testing.expectEqual(@as(usize, 0), held.self.input.composition().cursor);
