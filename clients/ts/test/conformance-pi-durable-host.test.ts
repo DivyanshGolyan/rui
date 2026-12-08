@@ -138,7 +138,7 @@ function result(id: number, call: SourceCall, answered: NonNullable<SourceCall["
 }
 
 /** Reasons that name a whole entry pi-durable recorded. */
-const DROPPED = ["customKind", "displayOnly", "emptyItem", "unmatchedResult", "instructions", "head"] as const;
+const DROPPED = ["customKind", "displayOnly", "emptyItem", "unmatchedResult", "head"] as const;
 /** Reasons that name something inside an entry whose item still landed. */
 const TRIMMED = ["reasoning", "call", "foreignImage", "contextEdits", "imagePart"] as const;
 /** Every reason the spoke counts belongs to exactly one of the two, so a new reason stops this
