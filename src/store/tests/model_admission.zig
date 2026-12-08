@@ -986,8 +986,11 @@ test "the plain reads and the admission rule select what the scoped selection st
             try submitTestMessage(&storage, &tmp, "retry-later-message", "retry-later-message", retry_later.session.slice(), "before the retry");
             const retried = try store_testing.queryU64(&storage, "SELECT min(admission_id) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
             const behind = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
-            try store_testing.exec(&storage, "UPDATE admission SET retry_turn_id=NULL WHERE admission_id=?1", .{retried});
-            try store_testing.exec(&storage, "UPDATE admission SET retry_turn_id=?1 WHERE admission_id=?2", .{ retry_later.turn, behind });
+            // A retry row carries no Message columns, so the edit swaps the two rows' keys rather than moving the retry.
+            const swapping: u64 = 1_000_000_000;
+            try store_testing.exec(&storage, "UPDATE admission SET admission_id=?1 WHERE admission_id=?2", .{ swapping, retried });
+            try store_testing.exec(&storage, "UPDATE admission SET admission_id=?1 WHERE admission_id=?2", .{ retried, behind });
+            try store_testing.exec(&storage, "UPDATE admission SET admission_id=?1 WHERE admission_id=?2", .{ behind, swapping });
 
             // A child owed its parent's stop, whose queued Message waits for it.
             const parent = try configureTestSession(&storage, "parent");
