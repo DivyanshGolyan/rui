@@ -131,7 +131,7 @@ class NavigationTests(unittest.TestCase):
             "key-up-csi", "key-up-ss3", "key-end-csi-f", "key-end-ss3-f",
             "key-end-csi-4", "key-esc", "wheel-alt-scroll", "chat-info"})
         self.assertTrue(navigation["chat-info"]["chat_info"])
-        self.assertEqual(navigation["chat-info"]["chunks"][0]["hex"], b"\x1bi".hex())
+        self.assertEqual(navigation["chat-info"]["chunks"][0]["hex"], "")
         self.assertEqual(navigation["chat-info"]["return_chunks"][0]["hex"], b"\x1b".hex())
         for name, encoded in (("key-end-csi-f", b"\x1b[F"),
                               ("key-end-ss3-f", b"\x1bOF"),

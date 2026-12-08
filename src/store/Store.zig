@@ -1473,7 +1473,7 @@ pub const Store = struct {
         const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
         const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation);
         if (preparation.phase == .weighing) return null;
-        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, if (preparation.pending()) outcome else idleUnlessAdmitted(&entry, outcome)) catch |err| {
+        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
                 mapped.value.deinit();
@@ -1534,13 +1534,6 @@ pub const Store = struct {
             return err;
         };
         ready.settle(queued, store.servedSet());
-    }
-
-    noinline fn idleUnlessAdmitted(entry: *const Entry, outcome: anytype) !?AttemptAdmission {
-        if (try outcome) |selected| return selected;
-        var checks: model_admission_domain.CheckIdle = .{};
-        try transition.run(entry, model_admission_domain.CheckIdle, &checks, .{});
-        return null;
     }
 
     noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
@@ -2884,11 +2877,13 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (surveyed) survey.queue(&reads, self.idleScope(&through));
     const ready = &self.identities().ready;
     const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
+    // The oracle's full reads would crowd a batching engine's tail, which must stay the size production sends.
+    const checked = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();
-    if (@import("builtin").is_test) if (surveyed and ready.trusted()) oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
+    if (@import("builtin").is_test) if (checked) oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
+    // A tail with no room is dropped: the set keeps `through`, and the next survey catches up from the ring.
     if (reads.failure != null) {
-        ready.distrust();
         self.engine.dropTail();
         return writer.passCommit(null);
     }
@@ -2903,7 +2898,7 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (!surveyed) return;
     if (ready.trusted()) ready.settle(queued, self.servedSet());
     const answered = self.readyKept(kept.asked == .paused, kept.capacity);
-    if (ready.trusted()) {
+    if (checked and ready.trusted()) {
         if (@import("builtin").is_test)
             oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
     }

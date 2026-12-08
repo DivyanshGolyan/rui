@@ -1236,26 +1236,31 @@ fn labelRow(sink: anytype, label: MessageLabel, colour: bool) !void {
     try print(sink, "{s}{s}{s}\n", .{ Style.quiet.code(colour), label.text, Style.normal.code(colour) });
 }
 
-pub fn message(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, sink: anytype, colour: bool) !void {
-    return messageWith(client.SessionReads.selected(requests, store, session), scratch, item, value, labels, sink, colour);
+pub fn message(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, sink: anytype, colour: bool) !void {
+    return messageWith(client.SessionReads.selected(requests, store, session), scratch, item, value, labels, tiles, sink, colour);
 }
 
-fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, sink: anytype, colour: bool) !void {
+fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, sink: anytype, colour: bool) !void {
     if (!visibleMessage(value)) return;
     if (messageLabel(value.state, labels)) |label| try labelRow(sink, label, colour);
     switch (value.origin) {
         .peer => |sender| return peerLine(sink, sender, value.admitted_at),
         .person, .action, .server_event => {},
     }
+    const display: ?value_reads.Display = switch (value.content) {
+        .value => |shown| try open(reads, scratch, item, shown, tiles),
+        .unavailable => null,
+    };
     if (comptime std.meta.hasMethod(@TypeOf(sink), "userMessage")) try sink.userMessage(true);
+    if (display) |opened| if (opened.tiled) try sink.feed(Text.tiles_on);
     try userPrefix(sink, value.admitted_at);
     switch (value.content) {
         .value => |shown| {
             const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = shown, .row = item.value == .user };
-            const display = try open(reads, scratch, item, shown);
+            const opened = display orelse unreachable;
             var body: UserBody(@TypeOf(sink)) = undefined;
-            try body.init(sink, display.length, false);
-            try stream(reads, &display, &body);
+            try body.init(sink, opened.length, false);
+            try stream(reads, &opened, &body);
             if (try body.finishMessage(block)) {
                 try sink.feed("\n");
             } else try Text.writeBody(sink, "\n");
@@ -1270,8 +1275,8 @@ pub const unavailable_body = Mark.body ++ Mark.summary ++ unavailable_words ++ M
 /// What a client shows for content a database team deleted (#2371).
 pub const unavailable_words = "content unavailable";
 
-fn open(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value) !value_reads.Display {
-    return switch (try value_reads.Display.openActivity(reads, item.position, item.ordinal, value, scratch)) {
+fn open(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value, tiles: bool) !value_reads.Display {
+    return switch (try value_reads.Display.openActivity(reads, item.position, item.ordinal, value, tiles, scratch)) {
         .display => |display| display,
         .failure => |failure| reads.failRead(failure),
     };
@@ -1281,9 +1286,11 @@ fn stream(reads: client.SessionReads, display: *const value_reads.Display, targe
     if (try display.streamBound(target)) |failure| return reads.failRead(failure);
 }
 
-fn content(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value, target: anytype) !void {
-    const display = try open(reads, scratch, item, value);
+/// Streams `value` into `target`; returns whether its images are drawn as tiles outside the text, which `tiles` asks for.
+fn content(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value, target: anytype, tiles: bool) !bool {
+    const display = try open(reads, scratch, item, value, tiles);
     try stream(reads, &display, target);
+    return display.tiled;
 }
 
 pub fn toolResult(presentation: protocol.ToolPresentation, sink: anytype, colour: bool) !void {
@@ -1435,14 +1442,14 @@ test "SUI-187 a change of connection draws one quiet line naming it and no other
     }) |case| {
         out.end = 0;
         const item: protocol.ActivityItem = .{ .position = 3, .at = 1, .value = .{ .session_changed = .{ .revision = 2, .field = .provider, .provider = work } } };
-        try std.testing.expect(!try render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, case[0], "", .{ .viewport = .wcwidth }, .none));
+        try std.testing.expect(!try render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, case[0], "", .{ .viewport = .wcwidth }, .none, false));
         try std.testing.expectEqualStrings(case[1], row_text.visible(out.buffered()));
     }
     out.end = 0;
     inline for (comptime std.enums.values(protocol.SessionField)) |field| {
         if (field == .provider) continue;
         const item: protocol.ActivityItem = .{ .position = 3, .at = 1, .value = .{ .session_changed = .{ .revision = 2, .field = field } } };
-        for ([_]bool{ false, true }) |colour| try std.testing.expect(!try render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none));
+        for ([_]bool{ false, true }) |colour| try std.testing.expect(!try render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, colour, "", .{ .viewport = .wcwidth }, .none, false));
     }
     try std.testing.expectEqual(@as(usize, 0), out.end);
 }
@@ -1664,12 +1671,13 @@ pub fn visibleMessage(value: protocol.ActivityItem.Message) bool {
     return value.origin.personFacing();
 }
 
-pub fn render(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold) !bool {
-    _ = try renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold);
+pub fn render(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool) !bool {
+    _ = try renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold, tiles);
     return false;
 }
 
-pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold) !Rendered {
+/// `tiles` leaves a sent message's images out of its text: the caller draws them as tiles outside the bubble.
+pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool) !Rendered {
     const projection = Projection.from(&item.value);
     const row = projection.row;
     switch (item.value) {
@@ -1677,12 +1685,14 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
         else => {},
     }
     if (projection.activity) |projected| {
+        // An opened result whose images draw as tiles starts its output with the tiles mark its band reads.
+        var tiled = false;
         if (projected.content) |body| switch (fold) {
             .closed => {},
             .open => |output| {
                 output.* = .{};
                 switch (body.*) {
-                    .value => |value| try content(reads, scratch, item, value, output),
+                    .value => |value| tiled = try content(reads, scratch, item, value, output, tiles),
                     // A tool result a database team deleted opens to say so (#2371).
                     .unavailable => try output.feed(unavailable_words),
                 }
@@ -1693,7 +1703,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
                         pub fn feed(_: *@This(), _: []const u8) !void {}
                     };
                     var discard: Discard = .{};
-                    try content(reads, scratch, item, value, &discard);
+                    _ = try content(reads, scratch, item, value, &discard, false);
                 },
                 .unavailable => {},
             },
@@ -1702,7 +1712,10 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             .tool => |presentation| {
                 if (projected.content == null) try sink.feed(tool_fold.row_marker);
                 try toolHeadingWith(presentation.*, sink, colour, projected.content != null and fold != .none);
-                if (projected.content != null and fold == .open) try fold.open.finish(sink);
+                if (projected.content != null and fold == .open) {
+                    if (tiled) try sink.feed(Text.tiles_on);
+                    try fold.open.finish(sink);
+                }
             },
             .received => |received| {
                 try peerLine(sink, received.origin.peer, received.admitted_at);
@@ -1716,16 +1729,16 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             _ = held;
             return row;
         },
-        .received => |value| try messageWith(reads, scratch, item, value, .none, sink, colour),
+        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, sink, colour),
         .user => |value| {
             if (value.origin != .person) return row;
-            try messageWith(reads, scratch, item, value, .none, sink, colour);
+            try messageWith(reads, scratch, item, value, .none, tiles, sink, colour);
         },
         .assistant => |assistant| switch (assistant.content) {
             .value => |value| {
                 var answer: Answer(@TypeOf(sink)) = undefined;
                 answer.init(sink, home, colour, destination);
-                try content(reads, scratch, item, value, &answer);
+                _ = try content(reads, scratch, item, value, &answer, false);
                 try answer.finish();
                 if (value.identity().length != 0) try Text.writeBody(sink, "\n");
             },
@@ -1783,7 +1796,7 @@ fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protoc
             value.state = .excluded;
             if (wrote) try sink.feed("\n");
             wrote = true;
-            try messageWith(reads, scratch, item, value, .lasting(false), sink, colour);
+            try messageWith(reads, scratch, item, value, .lasting(false), false, sink, colour);
             if (@hasDecl(std.meta.Child(@TypeOf(sink)), "excludedMessage")) sink.excludedMessage(value.key.slice());
         }
         cursor = page.continuation() orelse return wrote;

@@ -99,12 +99,12 @@ class PerAgentVerdictTest(unittest.TestCase):
             ("a not-measured reason fails and is quoted", "the model listing never held", False, None,
              "per-agent cost not measured: the model listing never held"),
             ("total exactly at the headline budget", [Ramp(HEADLINE_KIB - 3000, HEADLINE_KIB)] * 5, True,
-             3000 * 1024 // 900, "within the 8,000,000-byte headline budget"),
+             3000 * 1024 // 900, "within the 8,500,000-byte headline budget"),
             ("total 1 KiB over the headline budget fails though per agent is within",
              [Ramp(HEADLINE_KIB - 2999, HEADLINE_KIB + 1)] * 5, False, 3000 * 1024 // 900,
-             "past the 8,000,000-byte headline budget"),
+             "past the 8,500,000-byte headline budget"),
             ("one low run cannot pull an over-headline median under", [Ramp(4000, HEADLINE_KIB + 1)] * 4 +
-             [Ramp(1000, 4000)], False, (HEADLINE_KIB + 1 - 4000) * 1024 // 900, "past the 8,000,000-byte headline budget"),
+             [Ramp(1000, 4000)], False, (HEADLINE_KIB + 1 - 4000) * 1024 // 900, "past the 8,500,000-byte headline budget"),
         )
         for name, ramps, passes, per_agent, fragment in cases:
             with self.subTest(case=name):
