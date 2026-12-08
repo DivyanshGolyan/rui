@@ -91,14 +91,18 @@ export const SETTINGS_KINDS = {
 										}
 									}
 								},
-								"clientSecret": {
-									"kind": "secret",
+								"client": {
 									"fields": {
-										"env": {
-											"kind": "bytes"
-										},
-										"file": {
-											"kind": "bytes"
+										"secret": {
+											"kind": "secret",
+											"fields": {
+												"env": {
+													"kind": "bytes"
+												},
+												"file": {
+													"kind": "bytes"
+												}
+											}
 										}
 									}
 								},

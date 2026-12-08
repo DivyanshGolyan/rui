@@ -136,20 +136,20 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
     const url = server.url.slice();
     @memcpy(target.url[0..url.len], url);
     target.url_len = url.len;
-    if (command == .sign_in) {
-        const id = server.client_id.slice();
+    if (command == .sign_in) if (server.client) |client| {
+        const id = client.id.slice();
         @memcpy(target.client_id[0..id.len], id);
         target.client_id_len = id.len;
         host_start.resolveMcpClientSecret(init, name, server, &failure) catch |err| {
             if (err != error.SettingsInvalid) return err;
             return refuse(command, "{s}", .{failure.message.slice()});
         };
-        if (server.client_secret.source != .default) {
-            const secret = server.client_secret.value();
+        if (client.secret.source != .default) {
+            const secret = client.secret.value();
             @memcpy(target.client_secret[0..secret.len], secret);
             target.client_secret_len = secret.len;
         }
-    }
+    };
     if (settings.network.ca_file) |*ca_file| {
         const bytes = ca_file.slice();
         @memcpy(target.ca_file[0..bytes.len], bytes);
@@ -178,7 +178,7 @@ fn failureText(buffer: []u8, name: []const u8, err: flow.RunError) []const u8 {
         error.LoginInterrupted => "Sign-in cancelled. Nothing was saved.",
         error.NoMetadata => std.fmt.bufPrint(buffer, "MCP server {s} does not say where to sign in (it publishes no OAuth metadata). Nothing was saved.", .{name}),
         error.ResourceMismatch, error.InvalidMetadata, error.InvalidUrl => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in metadata names another server or cannot be read. Nothing was saved.", .{name}),
-        error.NoRegistration => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server lets no app register itself: register one in that service, then set tools.mcp.{s}.clientId (and clientSecret if it gave one). Nothing was saved.", .{ name, name }),
+        error.NoRegistration => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server lets no app register itself: register one in that service, then set tools.mcp.{s}.client.id (and client.secret if it gave one). Nothing was saved.", .{ name, name }),
         error.RegistrationRefused => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server refused to register Rui." ++ again, .{name}),
         error.ClientAuthUnsupported => std.fmt.bufPrint(buffer, "MCP server {s}'s sign-in server takes the client secret in no way Rui sends it (client_secret_basic or client_secret_post). Nothing was saved.", .{name}),
         error.Declined => std.fmt.bufPrint(buffer, "the sign-in was declined. Nothing was saved.", .{}),
