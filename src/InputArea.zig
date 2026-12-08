@@ -19,8 +19,9 @@ facts: vxfw.Widget = empty.widget(),
 status: ?vxfw.Widget = empty.widget(),
 /// The way back to the end of the feed, drawn in the middle of the box's top edge; null while the feed is at its end.
 marker: ?vxfw.Widget = null,
-/// The fixed bottom rows the last draw laid out: footer, status and where the box's rule sits. Measured, not chosen.
-drawn_bottom: @import("draft_layout.zig").FixedBottom = @import("draft_layout.zig").fixedBottom(0, 0, .chat),
+/// Where a draw reports the fixed bottom rows it laid out (footer, status, the box's rule), for tests
+/// that check the layout; nothing reads it in a running app.
+bottom: ?*@import("draft_layout.zig").FixedBottom = null,
 /// The columns the box and its footer sit in; null is the whole pane. The feed sets this to its message column.
 column: ?Span = null,
 
@@ -52,7 +53,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .{ .footer_rows = 0, .status_rows = status_rows, .rule = size.height - status_rows - layout.min_rule_height }
     else
         layout.fixedBottom(size.height, status_rows, .chat);
-    self.drawn_bottom = bottom;
+    if (self.bottom) |shared| shared.* = bottom;
     const facts_rows = bottom.footer_rows;
     const footer_rows = facts_rows + bottom.status_rows;
     const facts_drawn = on_edge or facts_rows == 1;
@@ -379,6 +380,8 @@ test "InputArea footer lands on the box's bottom edge with or without a card, an
     const facts: vxfw.RichText = .{ .text = &.{.{ .text = "facts" }}, .softwrap = false, .width_basis = .parent };
     var status: vxfw.RichText = .{ .text = &.{.{ .text = "" }}, .softwrap = false, .width_basis = .parent };
     var input: Self = .{ .composer = .{ .editor = &editor }, .facts = facts.widget(), .status = status.widget() };
+    var bottom: @import("draft_layout.zig").FixedBottom = undefined;
+    input.bottom = &bottom;
     const layout = @import("draft_layout.zig");
     const statuses = [_][]const u8{ "", "enter sends", "Configured.\n! label saved locally only" };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -394,7 +397,7 @@ test "InputArea footer lands on the box's bottom edge with or without a card, an
             .{ .footer_rows = 0, .status_rows = status_rows, .rule = height - status_rows - layout.min_rule_height }
         else
             layout.fixedBottom(height, status_rows, .chat);
-        try std.testing.expectEqualDeep(expected, input.drawn_bottom);
+        try std.testing.expectEqualDeep(expected, bottom);
         const box = drawn.children[0].surface.size.height;
         try std.testing.expectEqual(box + expected.footer_rows + expected.status_rows, drawn.size.height);
         const facts_drawn = on_edge or expected.footer_rows == 1;
