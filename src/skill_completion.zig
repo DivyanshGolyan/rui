@@ -80,7 +80,6 @@ pub const Prefix = struct {
 };
 
 /// One skill read to start: its number and the prefix it asks about, owned by the value.
-/// A read to start: the name typed so far, and which read it is.
 pub const Ask = struct {
     read: u64,
     prefix: Prefix,
