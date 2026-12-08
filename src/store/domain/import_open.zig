@@ -1,8 +1,8 @@
 //! Opening an imported assistant item's Operation (#2081). The importer lands an assistant item in
 //! several commits, all at the item's step: this one opens its Operation, in flight; the item's
 //! settlement resolves it; then each call's result resolves that call (import_result.zig). The
-//! commit that finishes the item counts it: the settlement of an item without calls, or the result
-//! of its last call. The Session's unsealed import keeps the scheduler off the Operation and its
+//! commit that finishes the item counts it: the first after which none of its calls waits on a
+//! result, so the settlement when no call was kept, or else the result of its last call. The Session's unsealed import keeps the scheduler off the Operation and its
 //! calls between commits.
 //!
 //! After a crash the importer re-sends the item at `next_ordinal` from its start, and each commit
