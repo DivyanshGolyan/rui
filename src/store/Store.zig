@@ -1472,7 +1472,7 @@ pub const Store = struct {
         const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
         const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation);
         if (preparation.phase == .weighing) return null;
-        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, if (preparation.pending()) outcome else idleUnlessAdmitted(&entry, outcome)) catch |err| {
+        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
                 mapped.value.deinit();
@@ -1533,13 +1533,6 @@ pub const Store = struct {
             return err;
         };
         ready.settle(queued, store.servedSet());
-    }
-
-    noinline fn idleUnlessAdmitted(entry: *const Entry, outcome: anytype) !?AttemptAdmission {
-        if (try outcome) |selected| return selected;
-        var checks: model_admission_domain.CheckIdle = .{};
-        try transition.run(entry, model_admission_domain.CheckIdle, &checks, .{});
-        return null;
     }
 
     noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
