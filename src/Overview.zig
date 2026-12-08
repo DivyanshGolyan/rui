@@ -394,7 +394,6 @@ search: overview_search.Search = .{},
 search_editor: @import("DraftEditor.zig") = .init(&.{}),
 search_bytes: [@typeInfo(@FieldType(overview_search.Query, "bytes")).array.len]u8 = undefined,
 search_worker: ?SearchWorker = null,
-/// Whether the last defaults save wrote them; null before the first one finishes.
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
 /// How the last finished Host restart went; a queued or running one shows as running instead.
 restarted: ?@import("host_activation.zig").Category = null,
