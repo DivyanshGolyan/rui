@@ -449,7 +449,7 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
     try std.testing.expectEqual(@as(u64, 2), try landedCount(&storage, session.slice()));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND rejection_code IS NULL", .{opened.operation_id}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND authorized=1", .{opened.operation_id}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE target_ref=?1", .{session.slice()}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE target_ref=?1", .{session.slice()}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE app_wait_ms IS NOT NULL", .{}));
     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
     try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);

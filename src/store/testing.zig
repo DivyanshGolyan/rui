@@ -848,7 +848,7 @@ fn sqliteField(statement: *sqlite.c.sqlite3_stmt, column: c_int, arena: std.mem.
     };
 }
 
-pub fn logicalDigest(storage: *Store, mask_forward_id: bool) ![32]u8 {
+pub fn logicalDigest(storage: *Store, mask_link_id: bool) ![32]u8 {
     const schema = @import("schema.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -866,7 +866,7 @@ pub fn logicalDigest(storage: *Store, mask_forward_id: bool) ![32]u8 {
         const table = try tableRows(storage, arena, object.name);
         const kept = comptime sqliteColumns(object.sql);
         var encoded: std.ArrayList([]const u8) = .empty;
-        for (table.rows) |row| try encoded.append(arena, try logicalRow(arena, &ordinals, &content_digests, object.name, table.names, row, kept, mask_forward_id));
+        for (table.rows) |row| try encoded.append(arena, try logicalRow(arena, &ordinals, &content_digests, object.name, table.names, row, kept, mask_link_id));
         std.mem.sort([]const u8, encoded.items, {}, lessBytes);
         hasher.update(object.name);
         hashLength(&hasher, encoded.items.len);
@@ -958,7 +958,7 @@ pub const ReplyDigest = struct {
                         self.put(&.{@intFromBool(field_value.len != 0)});
                         continue;
                     }
-                    if (comptime std.mem.eql(u8, field_name, "forward_id")) {
+                    if (comptime std.mem.eql(u8, field_name, "link_id")) {
                         self.writeForward(field_value);
                     } else if (comptime isClockField(field_name)) {
                         self.put(&.{@intFromBool(clockSet(field_value))});
@@ -1208,7 +1208,7 @@ fn canonicalText(arena: std.mem.Allocator, ordinals: *const Ordinals, bytes: []c
     return out.toOwnedSlice(arena);
 }
 
-fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, table: []const u8, names: []const []const u8, row: []const ?[]const u8, kept: []const []const u8, mask_forward_id: bool) ![]const u8 {
+fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, table: []const u8, names: []const []const u8, row: []const ?[]const u8, kept: []const []const u8, mask_link_id: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const is_content = std.mem.eql(u8, table, "content");
     for (names, row) |name, field| {
@@ -1226,7 +1226,7 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
                 if (content_digests.get(copy[at + 8 ..][0..32].*)) |canonical| @memcpy(copy[at + 8 ..][0..32], &canonical);
             }
             value = copy;
-        } else if (masked(table, name, mask_forward_id)) {
+        } else if (masked(table, name, mask_link_id)) {
             value = if (field == null) null else "masked";
         } else if (field) |bytes| {
             value = try canonicalText(arena, ordinals, bytes);
@@ -1277,9 +1277,9 @@ const clock_columns = [_][]const u8{
     "stopped_at",  "obligation_since",
 };
 
-fn masked(table: []const u8, name: []const u8, mask_forward_id: bool) bool {
+fn masked(table: []const u8, name: []const u8, mask_link_id: bool) bool {
     if (std.mem.eql(u8, table, "command") and std.mem.eql(u8, name, "input_digest")) return true;
-    if (mask_forward_id and std.mem.eql(u8, table, "session_forward") and std.mem.eql(u8, name, "forward_id")) return true;
+    if (mask_link_id and std.mem.eql(u8, table, "session_link") and std.mem.eql(u8, name, "link_id")) return true;
     if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
     for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;
     // Each Store has its own identity, and only MySQL fences its owner.

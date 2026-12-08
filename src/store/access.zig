@@ -799,7 +799,7 @@ fn NamedErrors(comptime named: anytype) type {
 
 test "a Positions ending queues its forward from the session ref to the Turn" {
     const Recorder = struct {
-        forward_id: u64 = 0,
+        link_id: u64 = 0,
         child: []const u8 = "",
         kind: u8 = 0,
         source_id: u64 = 0,
@@ -812,7 +812,7 @@ test "a Positions ending queues its forward from the session ref to the Turn" {
         }
 
         pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
-            self.forward_id = args.forward_id;
+            self.link_id = args.link_id;
             self.child = args.child;
             self.kind = args.kind;
             self.source_id = args.source_id;
@@ -824,7 +824,7 @@ test "a Positions ending queues its forward from the session ref to the Turn" {
     var recorder: Recorder = .{};
     try positions.queueEnding(&recorder, 42);
 
-    try std.testing.expectEqual(@as(u64, 7), recorder.forward_id);
+    try std.testing.expectEqual(@as(u64, 7), recorder.link_id);
     try std.testing.expectEqualStrings("abc123", recorder.child);
     try std.testing.expectEqualStrings("abc123", recorder.from);
     try std.testing.expectEqual(@as(u8, 2), recorder.kind);

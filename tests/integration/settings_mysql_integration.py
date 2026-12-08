@@ -110,7 +110,7 @@ def main():
         assert "CREATE TABLE store(" in ddl
         sql(f"USE {database};" + ddl)
         marks = ("turn_id", "operation_id", "action_id", "content_id", "created_seq", "command_seq",
-                 "admission_id", "tool_record_id", "tool_set_id", "forward_id")
+                 "admission_id", "tool_record_id", "tool_set_id", "link_id")
         saved_id = secrets.token_hex(16)
         sql(f"INSERT INTO {database}.store(slot,format,store_id,store_selector,epoch,commit_seq,"
             + ",".join(f"{mark}_mark" for mark in marks)
