@@ -6,14 +6,13 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Caps = @import("terminal.zig").Caps;
 const Dialog = @import("Dialog.zig");
-const image_viewer = @import("image_viewer.zig");
 const Self = @This();
 
 pub const Props = struct {
     /// The shown image as the terminal holds it; null when the terminal has none for it, so its label stands in.
     image: ?vaxis.Image,
-    at: u8,
-    count: u8,
+    at: usize,
+    count: usize,
     caps: Caps,
 };
 
@@ -40,7 +39,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (room.width != 0 and room.height != 0) {
         if (self.props.image != null and ctx.cell_size.width != 0 and ctx.cell_size.height != 0) {
             const image = self.props.image.?;
-            const fit = image_viewer.fitted(image, ctx.cell_size, room);
+            const fit = fitted(image, ctx.cell_size, room);
             const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
             placement.* = .{ .img_id = image.id, .options = .{ .size = .{ .cols = fit.width, .rows = fit.height } } };
             content.writeCell((room.width - fit.width) / 2, (room.height - fit.height) / 2, .{ .image = placement, .style = look.ground });
@@ -122,4 +121,20 @@ test "the viewer's box names the image and its keys, and shows the label when th
     var last: std.ArrayList(u8) = .empty;
     for (0..bottom.size.width) |col| try last.appendSlice(allocator, bottom.readCell(@intCast(col), bottom.size.height - 1).char.grapheme);
     try std.testing.expect(std.mem.indexOf(u8, last.items, "← →") == null and std.mem.indexOf(u8, last.items, "⌫ remove · esc") != null);
+}
+
+/// The cells `image` takes inside `slot` cells, keeping its shape, given the terminal's `cell` size in pixels.
+pub fn fitted(image: vaxis.Image, cell: vxfw.Size, slot: vxfw.Size) vxfw.Size {
+    std.debug.assert(cell.width != 0 and cell.height != 0 and slot.width != 0 and slot.height != 0);
+    const cell_width: f64 = @floatFromInt(cell.width);
+    const cell_height: f64 = @floatFromInt(cell.height);
+    const width: f64 = @floatFromInt(@max(1, image.width));
+    const height: f64 = @floatFromInt(@max(1, image.height));
+    const slot_cols: f64 = @floatFromInt(slot.width);
+    const slot_rows: f64 = @floatFromInt(slot.height);
+    const scale = @min(slot_cols * cell_width / width, slot_rows * cell_height / height);
+    return .{
+        .width = @intFromFloat(std.math.clamp(@round(width * scale / cell_width), 1, slot_cols)),
+        .height = @intFromFloat(std.math.clamp(@round(height * scale / cell_height), 1, slot_rows)),
+    };
 }

@@ -6210,7 +6210,9 @@ test "transport cancellation returns before silent peer release and retains pinn
     var wire: [4096]u8 = undefined;
     var used: usize = 0;
     while (true) {
-        used += try std.posix.read(peer.socket.handle, wire[used..]);
+        const count = try std.posix.read(peer.socket.handle, wire[used..]);
+        if (count == 0) return error.EndOfStream;
+        used += count;
         if (std.mem.indexOf(u8, wire[0..used], "\r\n\r\n")) |end| {
             if (used == end + 4 + captured.length) break;
         }
@@ -6359,7 +6361,9 @@ test "transport cancellation retains synchronous sink loans and respects deliver
         var wire: [4096]u8 = undefined;
         var used: usize = 0;
         while (true) {
-            used += try std.posix.read(peer.socket.handle, wire[used..]);
+            const count = try std.posix.read(peer.socket.handle, wire[used..]);
+            if (count == 0) return error.EndOfStream;
+            used += count;
             if (std.mem.indexOf(u8, wire[0..used], "\r\n\r\n")) |end| {
                 const start = std.mem.indexOf(u8, wire[0..end], "Content-Length: ").? + "Content-Length: ".len;
                 const finish = std.mem.indexOf(u8, wire[start..end], "\r\n").? + start;

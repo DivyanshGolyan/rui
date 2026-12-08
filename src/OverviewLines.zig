@@ -258,8 +258,8 @@ fn sui45TabsGeometry() !void {
         const width: u16 = switch (raw_width) {
             25 => 46,
             26 => 140,
-            27 => 38,
-            28 => 39,
+            27 => 40,
+            28 => 41,
             else => @intCast(raw_width),
         };
         state.conversing = if (sidebar) "aaaaaa".* else null;
@@ -272,8 +272,8 @@ fn sui45TabsGeometry() !void {
         var screen: vaxis.Screen = try .init(arena.allocator(), .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
         try shown.render(window, controls.widget());
-        // Beside a chat, or under 39 columns, the buttons keep their icons alone; otherwise each word follows its icon.
-        const worded = !sidebar and width >= 39;
+        // Beside a chat, or under 41 columns, the buttons keep their icons alone; otherwise each word follows its icon.
+        const worded = !sidebar and width >= 41;
         const new_col: ?usize = if (worded) width - 8 else if (width >= 26) width - 4 else null;
         const search_col: ?usize = if (worded) width - 19 else if (width >= 29) width - 7 else null;
         if (height >= 1) for (0..width) |col| {
@@ -445,9 +445,11 @@ fn sui45TabsTint() !void {
     var clicks: Clicks = .{};
     var controls: SessionControls = .{ .state = &state, .userdata = &clicks, .on_click = Clicks.take };
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    for ([_]u16{ 46, 140 }) |width| for ([_]overview_view.ArchiveFilter{ .active, .archived }) |filter| for ([_]overview_view.Selection{ .sessions, .archived, .new_session, .settings }) |focus| for ([_]i16{ 4, 5, 9, 10, 11, 12, 19, 20, 30, -8, -7, -6, -5, -4, -3 }) |offset| {
+    for ([_]u16{ 46, 140 }) |width| for ([_]overview_view.ArchiveFilter{ .active, .archived }) |filter| for ([_]overview_view.Selection{ .sessions, .archived, .new_session, .settings }) |focus| for ([_]i16{ 4, 5, 9, 10, 11, 12, 19, 20, 30, -20, -19, -12, -11, -9, -8, -4, -3 }) |offset| {
         const pointer: i16 = if (offset < 0) @as(i16, @intCast(width)) + offset else offset;
-        const new_col = width - 4;
+        // The full list shows each icon with its word: "⌕ Search" at width - 19, "✚ New" at width - 8.
+        const new_col = width - 8;
+        const search_col = width - 19;
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 2 }, .cell_size = .{} };
         state.archive = filter;
         state.cursor.selected = focus;
@@ -460,15 +462,15 @@ fn sui45TabsTint() !void {
         for (0..width) |column| {
             const chat = column >= 5 and column < 10;
             const archived = column >= 12 and column < 20;
-            const new = column == new_col;
-            const search = column == new_col - 3;
+            const new = column >= new_col and column < new_col + 5;
+            const search = column >= search_col and column < search_col + 8;
             const cursor = switch (focus) {
                 .sessions => chat,
                 .archived => archived,
-                .new_session => new,
+                .new_session => new and column != new_col + 1,
                 else => false,
             };
-            const hovered = (chat and pointer >= 5 and pointer < 10) or (archived and pointer >= 12 and pointer < 20) or (new and pointer == new_col) or (search and pointer == new_col - 3);
+            const hovered = (chat and pointer >= 5 and pointer < 10) or (archived and pointer >= 12 and pointer < 20) or (new and pointer >= new_col and pointer < new_col + 5) or (search and pointer >= search_col and pointer < search_col + 8);
             const ground: overview_view.Background = if (hovered) .hover else .ground;
             const cell = screen.readCell(@intCast(column), 0).?.style;
             try std.testing.expectEqual(widget_style.of(.{}, .{ .background = ground }).bg, cell.bg);
@@ -476,7 +478,8 @@ fn sui45TabsTint() !void {
         }
         try std.testing.expectEqual(filter == .active, screen.readCell(5, 0).?.style.bold);
         try std.testing.expectEqual(filter == .archived, screen.readCell(15, 0).?.style.bold);
-        try std.testing.expect(!screen.readCell(new_col, 0).?.style.bold);
+        try std.testing.expect(screen.readCell(new_col, 0).?.style.bold);
+        try std.testing.expect(!screen.readCell(new_col + 2, 0).?.style.bold);
         try std.testing.expectEqual(focus, state.cursor.selected);
         try std.testing.expectEqual(filter, state.archive);
     };

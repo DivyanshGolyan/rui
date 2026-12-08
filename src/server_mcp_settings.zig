@@ -2,8 +2,9 @@ const std = @import("std");
 const hs = @import("host_settings.zig");
 const protocol = @import("protocol.zig");
 const secret_value = @import("secret_value.zig");
-const http = @import("http1").request;
+const http = @import("http");
 const post = @import("mcp/post.zig");
+const Transport = @import("mcp/Transport.zig");
 const system_path = @import("os/system_path.zig");
 const Connection = @import("mcp/Connection.zig");
 const reconnect = @import("mcp/reconnect.zig");
@@ -27,24 +28,36 @@ pub const Server = struct {
     } = .{ .http = .{} },
 
     const Http = struct {
-        url: protocol.Bounded(http.max_url_bytes) = .{},
+        url: protocol.Bounded(hs.Url.max_bytes) = .{},
         token: secret_value.Key = .{},
+        /// Set once the Host's MCP client has this server as an endpoint.
+        route: ?Route = null,
     };
+
+    const Route = struct { transport: *Transport, endpoint: http.Endpoint };
 
     pub fn name(self: *const Server) []const u8 {
         return self.label.slice();
     }
 
-    pub fn httpTarget(self: *const Server) ?post.Server {
+    pub fn httpTarget(self: *const Server) ?Transport.Server {
         const connection = switch (self.transport) {
             .http => |*value| value,
             .stdio => return null,
         };
+        const route = connection.route orelse return null;
         return .{
-            .target = http.parseTarget(connection.url.slice()) catch return null,
+            .transport = route.transport,
+            .endpoint = route.endpoint,
             .bearer_token = connection.token.slice(),
             .label = self.name(),
         };
+    }
+
+    /// Makes this HTTP server an endpoint of the Host's MCP client.
+    pub fn attach(self: *Server, transport: *Transport) http.EndpointError!void {
+        const connection = &self.transport.http;
+        connection.route = .{ .transport = transport, .endpoint = try transport.addServer(connection.url.slice()) };
     }
 
     pub const Link = union(enum) { http, probing, connected: *Connection, unavailable };
@@ -83,7 +96,7 @@ pub const Server = struct {
         };
     }
 
-    pub fn testingHttp(name_: []const u8, url: []const u8, token: []const u8, timeout_ms: u64) !Server {
+    pub fn testingHttp(transport: *Transport, name_: []const u8, url: []const u8, token: []const u8, timeout_ms: u64) !Server {
         if (!@import("builtin").is_test) @compileError("test-only MCP fixture");
         var server: Server = .{ .timeout_ms = timeout_ms, .background_after_ms = hs.default_background_after_ms };
         try server.label.set(name_);
@@ -91,6 +104,7 @@ pub const Server = struct {
         if (token.len > secret_value.max_key_bytes) return error.NoRoom;
         @memcpy(server.transport.http.token.bytes[0..token.len], token);
         server.transport.http.token.len = token.len;
+        try server.attach(transport);
         return server;
     }
 };
@@ -185,13 +199,17 @@ const StdioLaunch = struct {
 
 pub const Connections = struct {
     servers: []Server = &.{},
+    /// The Host's MCP client, present when any server is reached over HTTP.
+    http_client: ?*Transport = null,
 
-    pub fn init(gpa: std.mem.Allocator, settings: *const hs.Settings, host_directory: []const u8) !Connections {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8) !Connections {
         const servers = try gpa.alloc(Server, settings.tools.mcp.len);
         var made: usize = 0;
+        var http_client: ?*Transport = null;
         errdefer {
             for (servers[0..made]) |*server| freeServer(gpa, server);
             gpa.free(servers);
+            if (http_client) |owned| destroyClient(gpa, owned);
         }
         for (servers, settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice(), 1..) |*dest, *name, *source, generation| {
             dest.* = .{ .timeout_ms = source.call_timeout_ms.value, .background_after_ms = backgroundAfter(settings, source) };
@@ -201,15 +219,33 @@ pub const Connections = struct {
             } else {
                 dest.transport.http.url.set(source.url.slice()) catch unreachable;
                 dest.transport.http.token = source.bearer_token.bytes;
+                if (http_client == null) http_client = try createClient(gpa, io, settings);
+                try dest.attach(http_client.?);
             }
             made += 1;
         }
-        return .{ .servers = servers };
+        return .{ .servers = servers, .http_client = http_client };
+    }
+
+    fn createClient(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings) !*Transport {
+        const made = try gpa.create(Transport);
+        errdefer gpa.destroy(made);
+        try made.init(gpa, io, .{
+            .trust = if (settings.network.ca_file) |*path| .{ .ca_file = path.slice() } else .system,
+            .proxy = http.proxyFromEnvironment(),
+        });
+        return made;
+    }
+
+    fn destroyClient(gpa: std.mem.Allocator, owned: *Transport) void {
+        owned.deinit();
+        gpa.destroy(owned);
     }
 
     pub fn deinit(self: *Connections, gpa: std.mem.Allocator) void {
         for (self.servers) |*server| freeServer(gpa, server);
         gpa.free(self.servers);
+        if (self.http_client) |owned| destroyClient(gpa, owned);
         self.* = .{};
     }
 
@@ -288,11 +324,12 @@ test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
         }.none,
     }, &failure);
     try hs.anchor(settings, "/host");
-    var runtime = try Connections.init(gpa, (try hs.seal(settings, &failure)).get(), "/host");
+    var runtime = try Connections.init(gpa, std.testing.io, (try hs.seal(settings, &failure)).get(), "/host");
     defer runtime.deinit(gpa);
     settings.deinit();
     const web = runtime.find("web").?.httpTarget().?;
-    try std.testing.expectEqualStrings("127.0.0.1:9", web.target.authority);
+    try std.testing.expectEqual(runtime.http_client.?, web.transport);
+    try std.testing.expect(web.endpoint != runtime.find("slow").?.httpTarget().?.endpoint);
     try std.testing.expectEqualStrings("web-key", web.bearer_token);
     const local = runtime.find("local").?;
     const launch = &local.transport.stdio.launch;

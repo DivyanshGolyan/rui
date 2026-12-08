@@ -87,7 +87,7 @@ test "message admissions remain queued in order and retain bounded canonical con
     try std.testing.expect(accepted_observation.state == .queued);
 
     var reader: ContentReader = undefined;
-    reader.open(try storage.openContent(observed.kind.message.?.content.text));
+    reader.open(try storage.openContent(observed.kind.message.?.content.value.text));
     var actual: [first_text.len]u8 = undefined;
     var offset: usize = 0;
     while (offset < actual.len) {

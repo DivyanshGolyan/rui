@@ -1,5 +1,6 @@
 const std = @import("std");
 const Request = @import("Request.zig");
+const Transport = @import("Transport.zig");
 const post = @import("post.zig");
 const reply = @import("reply.zig");
 const arguments = @import("arguments.zig");
@@ -16,7 +17,7 @@ current: Request,
 description: ?[]const u8,
 
 pub const Input = struct {
-    server: post.Server,
+    server: Transport.Server,
     client: post.Client,
     id: u64,
     prepared: Prepared,
@@ -36,16 +37,16 @@ pub fn prepare(input: post.Call, scratch: []u8) error{NoRoom}!Prepared {
 
 pub fn init(self: *Call, input: Input) Error!void {
     var writer: std.Io.Writer = .fixed(input.request);
-    post.writeCall(&writer, input.server, input.client, input.id, input.prepared.call) catch |err| switch (err) {
+    const request = post.writeCall(&writer, input.server.bearer_token, input.client, input.id, input.prepared.call) catch |err| switch (err) {
         error.WriteFailed => return error.NoRoom,
         else => |other| return other,
     };
     self.description = input.prepared.description;
-    try self.current.init(input.server.target, writer.buffered(), input.id, input.answer);
+    try self.current.init(input.server, request, input.id, input.answer);
 }
 
 pub const TaskInput = struct {
-    server: post.Server,
+    server: Transport.Server,
     client: post.Client,
     id: u64,
     method: @import("message.zig").Task.Method,
@@ -57,24 +58,20 @@ pub const TaskInput = struct {
 /// A `tasks/get` or `tasks/cancel` about a task the server holds; it carries no tool arguments.
 pub fn initTask(self: *Call, input: TaskInput) Error!void {
     var writer: std.Io.Writer = .fixed(input.request);
-    post.writeTask(&writer, input.server, input.client, input.id, input.method, input.task_id) catch |err| switch (err) {
+    const request = post.writeTask(&writer, input.server.bearer_token, input.client, input.id, input.method, input.task_id) catch |err| switch (err) {
         error.WriteFailed => return error.NoRoom,
         else => |other| return other,
     };
     self.description = null;
-    try self.current.init(input.server.target, writer.buffered(), input.id, input.answer);
+    try self.current.init(input.server, request, input.id, input.answer);
 }
 
 pub fn deinit(self: *Call) void {
     self.current.deinit();
 }
 
-pub fn fd(self: *const Call) std.posix.fd_t {
-    return self.current.fd();
-}
-
-pub fn events(self: *const Call) i16 {
-    return self.current.events();
+pub fn launched(self: *const Call) bool {
+    return self.current.launched();
 }
 
 pub fn requestSent(self: *const Call) bool {
@@ -93,7 +90,6 @@ pub fn advance(self: *Call) Error!?reply.Answer {
 }
 
 const Script = @import("test_server.zig");
-const http1 = @import("http1").request;
 
 const caller: post.Caller = .{ .session_id = "s1", .parent_session_id = null, .root_session_id = "s1", .turn_id = "t1" };
 const saved_schema = "{\"properties\":{\"q\":{},\"rui_call_description\":{}}}";
@@ -101,13 +97,14 @@ const saved_schema = "{\"properties\":{\"q\":{},\"rui_call_description\":{}}}";
 fn run(script: *Script, call: *Call, sent: *bool) !Outcome {
     try script.start();
     defer script.stop();
-    var url: [64]u8 = undefined;
-    const target = try http1.parseTarget(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
     var scratch: [512]u8 = undefined;
     var wire: [2048]u8 = undefined;
     var answer: [1024]u8 = undefined;
     try call.init(.{
-        .server = .{ .target = target, .bearer_token = "t" },
+        .server = try transport.testingServer(script.port, "t"),
         .client = .{ .name = "rui", .version = "test" },
         .id = 7,
         .prepared = try prepare(.{
@@ -120,16 +117,16 @@ fn run(script: *Script, call: *Call, sent: *bool) !Outcome {
         .answer = &answer,
     });
     defer call.deinit();
-    while (true) {
+    for (0..1000) |_| {
         const outcome = call.advance() catch |err| {
             sent.* = call.requestSent();
             return err;
         };
         sent.* = call.requestSent();
         if (outcome) |answer_evidence| return keep(reply.readCallAnswer(answer_evidence));
-        var poll_fd = [_]std.c.pollfd{.{ .fd = call.fd(), .events = call.events(), .revents = 0 }};
-        if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
+        transport.wait(10);
     }
+    return error.ConnectionLost;
 }
 
 var kept: [1024]u8 = undefined;
@@ -200,6 +197,6 @@ test "a connection that dies after the request left is an unknown outcome" {
     var script: Script = .{ .reply = "" };
     var call: Call = undefined;
     var sent = false;
-    try std.testing.expectError(error.TruncatedResponse, run(&script, &call, &sent));
+    try std.testing.expectError(error.ConnectionLost, run(&script, &call, &sent));
     try std.testing.expect(sent);
 }

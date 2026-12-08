@@ -42,6 +42,25 @@ pub const Entry = struct {
     message_key: ?[36]u8 = null,
     at: u64 = 0,
     joins_group: bool = false,
+    images: Images = .{},
+};
+
+/// Most image parts a row holds for the draft image store; a row's further images are counted by the read, not kept.
+pub const max_row_images = 8;
+/// The digests of a row's shown images: the feed holds them so the draft image store keeps their bytes.
+pub const Images = struct {
+    digests: [max_row_images][32]u8 = undefined,
+    count: u8 = 0,
+
+    pub fn add(self: *Images, digest: [32]u8) void {
+        std.debug.assert(self.count < max_row_images);
+        self.digests[self.count] = digest;
+        self.count += 1;
+    }
+
+    pub fn slice(self: *const Images) []const [32]u8 {
+        return self.digests[0..self.count];
+    }
 };
 
 pub const row_capacity = 32 * 1024;
@@ -150,6 +169,7 @@ pub const Window = struct {
         message_key: ?[36]u8 = null,
         at: u64 = 0,
         joins_group: bool = false,
+        images: Images = .{},
     };
 
     document: Document = .{ .escaped = .{}, .quotes = true },
@@ -171,6 +191,30 @@ pub const Window = struct {
     line_rows: [byte_capacity]u32 = undefined,
 
     pub const Error = error{WindowFull};
+
+    /// Each image digest the held rows keep, in row order.
+    pub const HeldImages = struct {
+        entries: []const Stored,
+        row: usize = 0,
+        image: usize = 0,
+
+        pub fn next(self: *HeldImages) ?[32]u8 {
+            while (self.row < self.entries.len) {
+                const images = self.entries[self.row].images;
+                if (self.image < images.count) {
+                    defer self.image += 1;
+                    return images.digests[self.image];
+                }
+                self.row += 1;
+                self.image = 0;
+            }
+            return null;
+        }
+    };
+
+    pub fn heldImages(self: *const Window) HeldImages {
+        return .{ .entries = self.entries[0..self.count] };
+    }
 
     pub fn edges(self: *const Window) Feed.Edges {
         return .{ .start = self.at_start, .end = self.at_end };
@@ -223,7 +267,7 @@ pub const Window = struct {
     pub fn replace(self: *Window, key: Key, new_text: Text) Error!void {
         const index = self.indexOf(key) orelse unreachable;
         const old = self.entries[index];
-        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group }});
+        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group, .images = old.images }});
     }
 
     pub fn replaceFrom(self: *Window, first: Key, entries: []const Entry) Error!void {
@@ -964,7 +1008,7 @@ pub const Window = struct {
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
             const p = entryPlan(entry);
-            self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .provisional = entry.provisional, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .joins_group = entry.joins_group };
+            self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .provisional = entry.provisional, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
                 self.targets[self.target_count] = .{ .point = .{ .key = entry.key, .offset = target.offset }, .target = target.target };
@@ -1051,6 +1095,24 @@ test "feed_window replace clamps through Feed and suffix replacement can remove 
     try testing.expectEqual(@as(usize, 1), window.count);
     try testing.expectEqualSlices(u32, &.{1}, window.heights(test_layout)[0].lines);
     try testing.expectEqualStrings("x\n", window.text(.{ .position = 20 }).bytes);
+}
+
+test "feed_window keeps each held row's image digests through append and replace" {
+    var window: Window = .{};
+    var pictured = testEntry(20, "a\nb");
+    pictured.images.add(@splat(1));
+    pictured.images.add(@splat(2));
+    try window.append(&.{ testEntry(10, "text"), pictured });
+    var held = window.heldImages();
+    try testing.expectEqual(@as(usize, 0), held.row);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(1)), &held.next().?);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(2)), &held.next().?);
+    try testing.expectEqual(@as(?[32]u8, null), held.next());
+    try window.replace(.{ .position = 20 }, .{ .bytes = "x" });
+    var replaced = window.heldImages();
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(1)), &replaced.next().?);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(2)), &replaced.next().?);
+    try testing.expectEqual(@as(?[32]u8, null), replaced.next());
 }
 
 test "feed_window caps oversized rows at their head and counts omitted lines" {

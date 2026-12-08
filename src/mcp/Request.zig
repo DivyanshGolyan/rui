@@ -1,12 +1,16 @@
 const std = @import("std");
 const Exchange = @import("Exchange.zig");
-const http1 = @import("http1").request;
+const Transport = @import("Transport.zig");
+const post = @import("post.zig");
 const EventStream = @import("EventStream.zig");
 const reply = @import("reply.zig");
+const Challenge = @import("../oauth/challenge.zig").Challenge;
 
 const Request = @This();
 
 pub const Error = Exchange.Error || reply.Invalid || @import("../codecs/json_document.zig").Error || error{
+    OutOfMemory,
+    InvalidRequest,
     AnswerTooLarge,
     NoAnswer,
 };
@@ -14,7 +18,14 @@ pub const Error = Exchange.Error || reply.Invalid || @import("../codecs/json_doc
 pub const Outcome = union(enum) {
     waiting,
     answered: reply.Message,
-    failed: struct { status: u16, body: []const u8 },
+    failed: Failed,
+};
+
+pub const Failed = struct {
+    status: u16,
+    body: []const u8,
+    /// A 401 or 403's Bearer challenge, valid while the Request lives.
+    challenge: ?Challenge,
 };
 
 const Reading = union(enum) {
@@ -27,28 +38,26 @@ exchange: Exchange,
 id: u64,
 reading: Reading,
 stream: EventStream,
+challenge: ?Challenge,
 answer: std.Io.Writer,
 overflowed: bool,
 
-pub fn init(self: *Request, target: http1.Target, bytes: []const u8, id: u64, buffer: []u8) error{ LocalFailure, ConnectFailed }!void {
+pub fn init(self: *Request, server: Transport.Server, request: post.Request, id: u64, buffer: []u8) error{ OutOfMemory, InvalidRequest }!void {
     self.id = id;
     self.reading = .head;
     self.stream = .{};
+    self.challenge = null;
     self.answer = .fixed(buffer);
     self.overflowed = false;
-    try self.exchange.init(target, bytes);
+    try self.exchange.init(server, request);
 }
 
 pub fn deinit(self: *Request) void {
     self.exchange.deinit();
 }
 
-pub fn fd(self: *const Request) std.posix.fd_t {
-    return self.exchange.fd;
-}
-
-pub fn events(self: *const Request) i16 {
-    return self.exchange.events();
+pub fn launched(self: *const Request) bool {
+    return self.exchange.launched();
 }
 
 pub fn requestSent(self: *const Request) bool {
@@ -67,9 +76,9 @@ pub fn advance(self: *Request) Error!Outcome {
     return self.advanceInner() catch |err| {
         if (err == error.AnswerTooLarge) return err;
         return switch (self.reading) {
-            .failed => |status| .{ .failed = .{ .status = status, .body = self.answer.buffered() } },
+            .failed => |status| .{ .failed = self.failed(status) },
             .body => |body| if (body.status >= 400)
-                .{ .failed = .{ .status = body.status, .body = self.answer.buffered() } }
+                .{ .failed = self.failed(body.status) }
             else
                 return err,
             .head => return err,
@@ -81,9 +90,12 @@ fn advanceInner(self: *Request) Error!Outcome {
     while (true) {
         switch (try self.exchange.advance()) {
             .waiting => return .waiting,
-            .head => |head| self.reading = switch (reply.reading(head.status, head.field("Content-Type"))) {
-                .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
-                .failed => |status| .{ .failed = status },
+            .head => |head| {
+                self.challenge = head.challenge;
+                self.reading = switch (reply.reading(head.status, head.content_type)) {
+                    .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
+                    .failed => |status| .{ .failed = status },
+                };
             },
             .body => |bytes| if (try self.take(bytes)) |outcome| {
                 self.exchange.deinit();
@@ -127,10 +139,14 @@ fn take(self: *Request, bytes: []const u8) Error!?Outcome {
     }
 }
 
+fn failed(self: *const Request, status: u16) Failed {
+    return .{ .status = status, .body = self.answer.buffered(), .challenge = self.challenge };
+}
+
 fn ended(self: *Request) Error!Outcome {
     return switch (self.reading) {
         .head => unreachable,
-        .failed => |status| .{ .failed = .{ .status = status, .body = self.answer.buffered() } },
+        .failed => |status| .{ .failed = self.failed(status) },
         .body => |body| switch (body.kind) {
             .json => json: {
                 break :json switch (try reply.readMessage(self.answer.buffered(), self.id)) {
@@ -145,26 +161,36 @@ fn ended(self: *Request) Error!Outcome {
 
 const Script = @import("test_server.zig");
 
-const post = @import("post.zig");
-
 fn run(script: *Script, buffer: []u8) !Outcome {
+    return runChecking(script, buffer, struct {
+        fn check(_: Outcome) !void {}
+    }.check);
+}
+
+/// Runs one tools/list against `script`; `check` sees the outcome while the Request lives.
+fn runChecking(script: *Script, buffer: []u8, comptime check: fn (Outcome) anyerror!void) !Outcome {
     try script.start();
     defer script.stop();
-    var url: [64]u8 = undefined;
-    const target = http1.parseTarget(std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}) catch unreachable) catch unreachable;
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    const server = try transport.testingServer(script.port, "t");
     var bytes: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&bytes);
-    post.writeList(&writer, .{ .target = target, .bearer_token = "t" }, .{ .name = "rui", .version = "test" }, 5, null) catch unreachable;
+    const request = post.writeList(&writer, server.bearer_token, .{ .name = "rui", .version = "test" }, 5, null) catch unreachable;
     const self = std.testing.allocator.create(Request) catch unreachable;
     defer std.testing.allocator.destroy(self);
-    try self.init(target, writer.buffered(), 5, buffer);
+    try self.init(server, request, 5, buffer);
     defer self.deinit();
-    while (true) {
+    for (0..1000) |_| {
         const outcome = try self.advance();
-        if (outcome != .waiting) return outcome;
-        var poll_fd = [_]std.c.pollfd{.{ .fd = self.fd(), .events = self.events(), .revents = 0 }};
-        if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
+        if (outcome != .waiting) {
+            try check(outcome);
+            return outcome;
+        }
+        transport.wait(10);
     }
+    return error.ConnectionLost;
 }
 
 const tools_result = "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"tools\":[]}}";
@@ -174,7 +200,7 @@ test "a JSON reply is read whole as the answer" {
     var buffer: [256]u8 = undefined;
     const outcome = try run(&script, &buffer);
     try std.testing.expectEqualStrings("{\"tools\":[]}", outcome.answered.result);
-    try std.testing.expect(std.mem.indexOf(u8, script.seen[0..script.seen_len], "\r\nMcp-Method: tools/list\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script.seen[0..script.seen_len], "\r\nmcp-method: tools/list\r\n") != null);
 }
 
 test "a JSON body of only a notification is not an answer" {
@@ -225,8 +251,84 @@ test "HTTP refusals keep body bytes and signal overflow" {
     }
 }
 
+test "a refusal carries the Bearer challenge from every WWW-Authenticate line" {
+    const Check = struct {
+        const metadata = "https://mcp.example.test/.well-known/oauth-protected-resource/mcp";
+
+        fn challenged(outcome: Outcome) !void {
+            const got = outcome.failed.challenge orelse return error.TestExpectedChallenge;
+            try std.testing.expectEqualStrings(metadata, got.resource_metadata.?);
+            try std.testing.expectEqualStrings("files:read", got.scope.?);
+            try std.testing.expectEqual(.insufficient_scope, got.refusal.?);
+        }
+
+        fn unchallenged(outcome: Outcome) !void {
+            try std.testing.expect(outcome.failed.challenge == null);
+        }
+    };
+    const Case = struct { status: []const u8, check: fn (Outcome) anyerror!void };
+    inline for ([_]Case{
+        .{ .status = "401 Unauthorized", .check = Check.challenged },
+        .{ .status = "403 Forbidden", .check = Check.challenged },
+        .{ .status = "500 Internal Server Error", .check = Check.unchallenged },
+    }) |case| {
+        var script: Script = .{ .reply = "HTTP/1.1 " ++ case.status ++ "\r\nWWW-Authenticate: Basic realm=\"mcp\"\r\n" ++
+            "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"files:read\", resource_metadata=\"" ++ Check.metadata ++ "\"\r\n" ++
+            "Content-Type: text/plain\r\nContent-Length: 2\r\n\r\nno" };
+        var buffer: [256]u8 = undefined;
+        try std.testing.expectEqualStrings("no", (try runChecking(&script, &buffer, case.check)).failed.body);
+    }
+}
+
 test "an answer larger than the buffer is refused" {
     var script: Script = .{ .reply = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{tools_result.len}) ++ tools_result };
     var buffer: [16]u8 = undefined;
     try std.testing.expectError(error.AnswerTooLarge, run(&script, &buffer));
+}
+
+test "a request reaches an HTTPS server over HTTP/2 or HTTP/1.1 only when the Host trusts it" {
+    const Peer = @import("http").testing.Peer;
+    const Fixture = struct {
+        fn answer(peer: *Peer, stream: *Peer.Stream) void {
+            peer.respondHeaders(stream, 200, tools_result, &.{.{ .name = "content-type", .value = "application/json" }});
+        }
+    };
+    const http1_reply = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{tools_result.len}) ++ tools_result;
+    const Case = struct { tls: @FieldType(Peer.Options, "tls"), trusted: bool };
+    for ([_]Case{
+        .{ .tls = .h2, .trusted = true },
+        .{ .tls = .http1, .trusted = true },
+        .{ .tls = .h2, .trusted = false },
+    }) |case| {
+        const peer = try Peer.start(std.testing.allocator, .{ .tls = case.tls, .on_request = Fixture.answer, .http1_reply = if (case.tls == .http1) http1_reply else null });
+        defer peer.stop();
+        var transport: Transport = undefined;
+        try transport.init(std.testing.allocator, std.testing.io, .{ .trust = if (case.trusted) .{ .ca_file = peer.caPath() } else .system });
+        defer transport.deinit();
+        var url: [64]u8 = undefined;
+        const server: Transport.Server = .{ .transport = &transport, .endpoint = try transport.addServer(try std.fmt.bufPrint(&url, "https://127.0.0.1:{d}/mcp", .{peer.port})), .bearer_token = "t" };
+        var bytes: [1024]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&bytes);
+        const request = post.writeList(&writer, server.bearer_token, .{ .name = "rui", .version = "test" }, 5, null) catch unreachable;
+        const self = try std.testing.allocator.create(Request);
+        defer std.testing.allocator.destroy(self);
+        var buffer: [256]u8 = undefined;
+        try self.init(server, request, 5, &buffer);
+        defer self.deinit();
+        const outcome: Error!Outcome = for (0..1000) |_| {
+            try peer.pump();
+            const step = self.advance() catch |err| break err;
+            if (step != .waiting) break step;
+            transport.wait(10);
+        } else error.ConnectionLost;
+        if (!case.trusted) {
+            try std.testing.expectError(error.UntrustedPeer, outcome);
+            continue;
+        }
+        try std.testing.expectEqualStrings("{\"tools\":[]}", (try outcome).answered.result);
+        if (case.tls == .h2) {
+            try std.testing.expectEqualStrings("/mcp", peer.streams.items[0].path.items);
+            try std.testing.expectEqualStrings("Bearer t", peer.streams.items[0].authorization.items);
+        }
+    }
 }

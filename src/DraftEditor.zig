@@ -51,6 +51,11 @@ pub fn cursor(self: *const Editor) usize {
     return self.area.byteOffsetToCursor();
 }
 
+/// Whether the caret is on the draft's first drawn row, where a plain up arrow has no row above to move to.
+pub fn onFirstLine(self: *const Editor) bool {
+    return self.area.onFirstRow();
+}
+
 pub fn setCursor(self: *Editor, at: usize) void {
     std.debug.assert(self.area.setCursor(at).failure == null);
 }
@@ -915,6 +920,31 @@ test "deleting a separator does not leave the caret inside a joined grapheme" {
     try std.testing.expectEqual(editor.text().len, editor.cursor());
     try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, &.{0x7f}));
     try std.testing.expectEqual(@as(usize, 0), editor.text().len);
+}
+
+test "the caret is on the first line until a newline precedes it" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .init(&storage);
+    var stream: Typing = .{};
+    try std.testing.expect(editor.onFirstLine());
+    _ = stream.send(&editor, "\x1b[200~one\ntwo\x1b[201~");
+    try std.testing.expect(!editor.onFirstLine());
+    _ = stream.send(&editor, "\x1b[A");
+    try std.testing.expect(editor.onFirstLine());
+    _ = stream.send(&editor, "\x1b[B");
+    try std.testing.expect(!editor.onFirstLine());
+}
+
+test "a wrapped first line's second row is not the first line, so Up stays in the draft" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .initText(&storage, "abcdef", 6);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vaxis.vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 4, .height = 10 }, .cell_size = .{} };
+    _ = try editor.draw(ctx, .{}, .unicode);
+    try std.testing.expect(!editor.onFirstLine());
+    editor.setCursor(2);
+    try std.testing.expect(editor.onFirstLine());
 }
 
 test "arrows beyond the draft's lines are the screen's keys, not caret moves" {

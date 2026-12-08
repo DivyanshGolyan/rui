@@ -240,12 +240,8 @@ pub const Pending = struct {
         return self.listing.ttlMs();
     }
 
-    pub fn fd(self: *const Pending) std.posix.fd_t {
-        return self.listing.fd();
-    }
-
-    pub fn events(self: *const Pending) i16 {
-        return self.listing.events();
+    pub fn overHttp(self: *const Pending) bool {
+        return self.listing.overHttp();
     }
 
     pub fn expired(self: *const Pending, now_ms: u64) bool {
