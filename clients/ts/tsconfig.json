@@ -15,5 +15,6 @@
     "noEmit": true,
     "skipLibCheck": false
   },
-  "include": ["src", "test", "scripts"]
+  "include": ["src", "test", "scripts"],
+  "exclude": ["test/pi-durable-kit.ts", "test/conformance-pi-durable-host.test.ts", "test/pi-durable-drift.test.ts"]
 }

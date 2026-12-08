@@ -3,10 +3,12 @@
 //! source, `Importer.landItem` lands one item, and `Importer.seal` ends the import.
 //!
 //! Lowering one item onto the Store's import calls is this file's whole job. A user item is the
-//! Session's next Message. An assistant item lands over several commits, all at its step: its
-//! distinct call names become an imported tool set, that set opens its Operation, the Host frames
-//! the item as the response stream its Session's codec would have received and settles it through
-//! the live decoder, then each call's recorded result resolves that call in order.
+//! Session's next Message. An instructions item is the Session's next instructions revision, so the
+//! last one landed is the system prompt it holds. An assistant item lands over several commits, all
+//! at its step: its distinct call names become an imported tool set, that set opens its Operation,
+//! the Host frames the item as the response stream its Session's codec would have received and
+//! settles it through the live decoder, then each call's recorded result resolves that call in
+//! order.
 //!
 //! Every refusal answers under the name of the rule that refused it: the hub's own reasons
 //! (`import_transcript.Refusal`), the Store's (`history_import`, `import_open`, `import_result`,
@@ -37,8 +39,6 @@ pub const Refusal = enum {
     unsupported_transcript_version,
     /// The source names the Store keys an import by are empty or too long.
     invalid_source,
-    /// A per-item system prompt has no Store door yet.
-    instructions_unsupported,
     /// Where the model's context starts has no Store door yet.
     head_unsupported,
     /// An imported image has no Store door yet: a Message's parts and an Action's result parts
@@ -129,8 +129,8 @@ pub const Importer = struct {
         const session = command.session.slice();
         return switch (item) {
             .user => |parts| self.landUser(arena, session, step, parts),
+            .instructions => |text| self.landInstructions(session, step, text),
             .assistant => self.landAssistant(arena, session, step, &item.assistant),
-            .instructions => .{ .refused = @tagName(Refusal.instructions_unsupported) },
             .head => .{ .refused = @tagName(Refusal.head_unsupported) },
         };
     }
@@ -145,6 +145,29 @@ pub const Importer = struct {
         command.session.set(session) catch return error.InvalidSession;
         command.key.set(step.key(&key_buffer)) catch unreachable;
         return switch (self.store.appendImportedMessage(&command, step, self.faults)) {
+            .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
+            .rejected => |rejected| .{ .refused = @tagName(rejected.code) },
+            .conflict => .{ .refused = @tagName(Refusal.conflict) },
+            .infrastructure_failure => error.CanonicalStoreFailure,
+        };
+    }
+
+    /// An instructions item is the Session's next instructions revision, keyed by its step: a
+    /// repeat replays it, and the last one landed is the system prompt the Session holds. The
+    /// revision is projected into the history at the next item that opens an Operation, in the
+    /// order native Rui gives a pending configuration.
+    fn landInstructions(self: *Importer, session: []const u8, step: Step, text: []const u8) !Answer(Landed) {
+        var key_buffer: [Step.max_key_bytes]u8 = undefined;
+        var command: wire_request.ConfigureCommand = .{};
+        command.session.set(session) catch return error.InvalidSession;
+        command.key.set(step.key(&key_buffer)) catch unreachable;
+        command.configuration.instructions = .{
+            .state = .value,
+            .borrowed = text.ptr,
+            .length = text.len,
+            .digest = protocol.contentDigest(text),
+        };
+        return switch (try self.store.configureImported(&command, step, self.faults)) {
             .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
             .rejected => |rejected| .{ .refused = @tagName(rejected.code) },
             .conflict => .{ .refused = @tagName(Refusal.conflict) },
