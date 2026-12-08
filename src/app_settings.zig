@@ -58,7 +58,7 @@ pub const Backend = struct {
     seconds: ?*const fn (*anyopaque) u64 = null,
 };
 
-pub const DetailRequest = struct { ticket: u64, target: ConnectionEditor.Target };
+pub const DetailRequest = struct { ticket: u64, target: @import("connection_form.zig").Target };
 pub const DetailRead = union(enum) { found: ?host_settings.SavedConnectionDetail, failed: connection_edit_job.EditError };
 pub const ConnectionUpdate = union(enum) {
     saved: ?host_settings.SavedConnections,
@@ -617,7 +617,7 @@ fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) voi
                 self.connection_notice = "Connection changed. Reopen it to edit.";
                 return;
             }
-            const base_url = @FieldType(@FieldType(ConnectionEditor.Screen, "edit"), "base_url").from(detail.base_url) catch {
+            const base_url = @FieldType(@FieldType(@import("connection_form.zig").Screen, "edit"), "base_url").from(detail.base_url) catch {
                 self.connection_notice = "Could not open the saved base URL.";
                 return;
             };
@@ -658,7 +658,7 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
     if (refusal) |failure| form.reject(failure) else self.closeConnectionEditor();
 }
 
-fn openConnectionEditor(self: *Self, screen: ConnectionEditor.Screen) void {
+fn openConnectionEditor(self: *Self, screen: @import("connection_form.zig").Screen) void {
     const backend = self.backend.?;
     const edit = backend.edit_connections.?;
     const caps = backend.caps(backend.context);
@@ -754,7 +754,7 @@ fn editorAction(self: *Self, action: EditorAction) void {
     if (self.reference_list.selected >= self.drawn.saved.len) return;
     const saved = self.drawn.saved[self.reference_list.selected] orelse return;
     if (saved.credential == .sign_in) return;
-    const target: ConnectionEditor.Target = .{ .name = saved.name, .label = saved.label, .revision = saved.revision };
+    const target: @import("connection_form.zig").Target = .{ .name = saved.name, .label = saved.label, .revision = saved.revision };
     if (action == .remove) return self.openConnectionEditor(.{ .remove = target });
     self.connection_detail_ticket +%= 1;
     const request: DetailRequest = .{ .ticket = self.connection_detail_ticket, .target = target };
