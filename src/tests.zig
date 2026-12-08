@@ -96,6 +96,10 @@ test {
     _ = @import("codex_credentials.zig");
     _ = @import("mcp/auth_file.zig");
     _ = @import("mcp/auth_refresh.zig");
+    _ = @import("mcp/sign_in_flow.zig");
+    _ = @import("server_mcp_auth.zig");
+    _ = @import("oauth/loopback.zig");
+    _ = @import("mcp_commands.zig");
     _ = @import("model_adapter.zig");
     _ = @import("model_capability.zig");
     _ = @import("model_catalog.zig");

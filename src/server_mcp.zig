@@ -36,6 +36,8 @@ pub const Active = struct {
     arena: std.heap.ArenaAllocator,
     running: ?Running = null,
     profile: @import("tool_record.zig").Profile = undefined,
+    /// The sign-in generation whose token the request carries, so a 401 reaches it.
+    sign_in_generation: ?u64 = null,
 
     fn freeLocal(self: *Active, allocator: std.mem.Allocator) void {
         self.arena.deinit();
@@ -166,7 +168,10 @@ pub const Calls = struct {
                 .progress => progress = true,
                 .ended => |ended| {
                     switch (ended) {
-                        .answer => |answer| finishAnswer(self, results, active, answer),
+                        .answer => |answer| {
+                            reportRefusal(servers, active, answer);
+                            finishAnswer(self, results, active, answer);
+                        },
                         .stopped => |sent| settleStop(active, sent),
                     }
                     active.destroy(results);
@@ -189,6 +194,18 @@ pub const Calls = struct {
 
 /// A call's answer: a task the server started is handed to it and polled; any other
 /// answer, or a task the server already cancelled, settles through the result route.
+/// A 401 to a request that carried a sign-in's token tells the sign-in, so the
+/// next request refreshes or asks the person to sign in again.
+fn reportRefusal(servers: Servers, active: *const Active, answer: @import("mcp/result_text.zig").Ended) void {
+    const generation = active.sign_in_generation orelse return;
+    const outcome = if (answer.ended == .outcome) answer.ended.outcome else return;
+    const refused = if (outcome == .refused) outcome.refused else return;
+    if (refused.status != 401) return;
+    const server = servers.find(answer.server_name) orelse return;
+    const signed = if (server.transport == .http) server.transport.http.sign_in orelse return else return;
+    signed.refused(generation, .unauthorized);
+}
+
 fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: @import("mcp/result_text.zig").Ended) void {
     const outcome = if (answer.ended == .outcome) answer.ended.outcome else return complete(results, &active.attempt, active.profile, answer);
     const task = if (outcome == .task) outcome.task else return complete(results, &active.attempt, active.profile, answer);
@@ -258,7 +275,27 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         },
     };
     const target: Running.Target = switch (config.link()) {
-        .http => .{ .http = config.httpTarget() orelse return error.ServerUnavailable },
+        .http => switch (config.httpTarget() orelse return error.ServerUnavailable) {
+            .ready => |ready| target: {
+                active.sign_in_generation = ready.generation;
+                break :target .{ .http = ready.server };
+            },
+            .hold => {
+                const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} is renewing its sign-in; try again shortly (mcp_sign_in_renewing).", .{config.name()});
+                settle(active, .spawn_failed, text);
+                return;
+            },
+            .sign_in => |reason| {
+                const why = switch (reason) {
+                    .none, .refused => "it refused the saved sign-in",
+                    .expired => "the saved sign-in expired",
+                    .more_scope => "it needs more access than the saved sign-in grants",
+                };
+                const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} needs a new sign-in: {s}. The person signs in again with rui mcp sign-in {s} (mcp_sign_in_required).", .{ config.name(), why, config.name() });
+                settle(active, .spawn_failed, text);
+                return;
+            },
+        },
         .connected => |connection| .{ .stdio = connection },
         .probing, .unavailable => {
             const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{config.name()});
@@ -417,7 +454,9 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
     }
 }
 
-test "MCP call of a prefixed tool sends the name its server listed" {
+/// Runs one call of `docs__fetch_page` against a local server that answers
+/// `reply`, and returns what the server received.
+fn runDocsCall(reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn, sent: []u8) ![]const u8 {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
@@ -431,7 +470,6 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     var digests: [records.len][32]u8 = undefined;
     for (&records, &digests) |*record, *digest| digest.* = tools.recordDigest(record);
     const host_tool_set: tools.HostToolSet = .{ .records = &records, .digests = &digests };
-    const reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store.Store = undefined;
@@ -453,7 +491,8 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     defer script.stop();
     var url_buffer: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
-    var configs = [_]Server{try Server.testingHttp(&mcp_client, "docs", url, "t", 10_000)};
+    var configs = [_]Server{try Server.testingHttp(&mcp_client, "docs", url, token, 10_000)};
+    configs[0].transport.http.sign_in = sign_in;
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
@@ -484,9 +523,48 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
     try std.testing.expect(script.request_received.load(.acquire));
-    const sent = script.seen[0..script.seen_len];
+    const seen = script.seen[0..script.seen_len];
+    @memcpy(sent[0..seen.len], seen);
+    return sent[0..seen.len];
+}
+
+test "MCP call of a prefixed tool sends the name its server listed" {
+    const Script = @import("mcp/test_server.zig");
+    var buffer: [4096]u8 = undefined;
+    const sent = try runDocsCall(Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"), "t", null, &buffer);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"name\":\"fetch_page\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent, "docs__fetch_page") == null);
+}
+
+test "an MCP call carries the sign-in's token, and a 401 to it leaves the next call unsent until a new sign-in" {
+    const auth_file = @import("mcp/auth_file.zig");
+    const auth_record = @import("mcp/auth_record.zig");
+    const gpa = std.testing.allocator;
+    const scratch = try gpa.create(auth_file.Scratch);
+    defer gpa.destroy(scratch);
+    var signed: Server.SignedIn = .{ .state = undefined, .scratch = scratch, .io = std.testing.io };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(std.testing.io, "mcp", .{ .permissions = .fromMode(0o700) });
+    private.close(std.testing.io);
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root);
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try signed.state.init(try std.fmt.bufPrint(&directory, "{s}/mcp", .{root[0..root_len]}), "https://mcp.example.test/mcp");
+    defer signed.state.deinit();
+    // A sign-in with no refresh token: a refusal leaves only a new sign-in.
+    var record: auth_record.Record = .{ .generation = 0 };
+    try record.resource.set("https://mcp.example.test/mcp");
+    try record.issuer.set("https://auth.example.test");
+    try record.client_id.set("rui-test");
+    try record.token_endpoint.set("https://auth.example.test/token");
+    try record.access_token.set("access.one");
+    _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
+
+    var buffer: [4096]u8 = undefined;
+    const sent = try runDocsCall("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "", &signed, &buffer);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer access.one") != null);
+    try std.testing.expectEqual(@import("server_mcp_auth.zig").Bearer{ .refused = .refused }, signed.state.bearer(0));
 }
 
 test "MCP ordinary custody covers preparation failure init failure stop shutdown and settlement failure" {

@@ -301,7 +301,7 @@ test "agents md a reload appends a replacement for each changed file, nothing fo
     }.run);
 }
 
-test "an AGENTS.md file or bound skill a database team deleted reaches the model as its stand-in and an AGENTS.md file is captured again, and a private one fences" {
+test "an AGENTS.md file or bound skill a database team deleted reaches the model as its stand-in and an AGENTS.md file is captured again, and a private one answers SessionDamaged to the next request without fencing, and fences the capture reads and writes" {
     try store_testing.forEachEngine(struct {
         const Target = enum { agents_md, skill };
         const Damage = enum { deleted, private };
@@ -361,7 +361,12 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
             switch (reader) {
                 .projected => {
                     const request = shared_fixtures.renderTestingRequest(&storage, projected, &rendered);
-                    if (damage == .private) return expectFenced(&storage, request);
+                    // The next request's history preparation answers SessionDamaged and leaves the Store open (#3221).
+                    if (damage == .private) {
+                        try std.testing.expectError(error.SessionDamaged, request);
+                        try std.testing.expect(!storage.isFenced());
+                        return;
+                    }
                     try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, arena.allocator(), before, text(target), ""), try request);
                 },
                 .latest => {

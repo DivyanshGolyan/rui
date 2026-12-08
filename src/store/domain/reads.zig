@@ -2077,14 +2077,11 @@ pub const ActivityBody = union(enum) {
 pub fn openActivityBody(a: *ReadAccess, request: *const activity_read.ReadActivityContent) !ActivityBody {
     var guard: activity_sequence_guard.Result = undefined;
     a.read(activity_sequence_guard, .{ .session = request.session.slice() }, &guard);
-    a.run() catch |err| return store_core.fence(a.store, if (err == error.StatementFailed) error.CorruptStore else err);
-    if (guard != null) return store_core.fence(a.store, error.CorruptStore);
+    try a.run();
+    if (guard != null) return error.CorruptStore;
     var item: activity_facts.Item = undefined;
     var projection: ItemProjection = undefined;
-    readItems(1, a, request.session.slice(), std.math.maxInt(i64), &.{.{ .position = request.position, .ordinal = request.ordinal, .field = request.field }}, (&item)[0..1], null, &projection) catch |err| switch (err) {
-        error.ContentNotFound => return err,
-        else => return store_core.fence(a.store, err),
-    };
+    try readItems(1, a, request.session.slice(), std.math.maxInt(i64), &.{.{ .position = request.position, .ordinal = request.ordinal, .field = request.field }}, (&item)[0..1], null, &projection);
     if (request.field != 0 and item.value != .hosted_call) return error.ContentNotFound;
     if (item.value == .model_call) return .{ .tool_set = item.value.model_call.tools orelse return error.ContentNotFound };
     const content = projection.content orelse return error.ContentNotFound;

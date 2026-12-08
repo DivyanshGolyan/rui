@@ -67,7 +67,7 @@ class NavigationTests(unittest.TestCase):
         for persistent in ([], ["Opening…"], ["held line 1", "held line 2", "held line 3"]):
             for draft in ("", "kept draft"):
                 for split in (False, True):
-                    for right in ("alt+i info", "! Unknown command /nosuch"):
+                    for right in ("details", "! Unknown command /nosuch"):
                         with self.subTest(persistent=persistent, draft=draft, split=split, right=right):
                             feed = 24 - len(persistent) - 3
                             # The open line box: a top rule ending in ╮, the text row with │ at the right edge, and the
@@ -131,7 +131,7 @@ class NavigationTests(unittest.TestCase):
             "key-up-csi", "key-up-ss3", "key-end-csi-f", "key-end-ss3-f",
             "key-end-csi-4", "key-esc", "wheel-alt-scroll", "chat-info"})
         self.assertTrue(navigation["chat-info"]["chat_info"])
-        self.assertEqual(navigation["chat-info"]["chunks"][0]["hex"], b"\x1bi".hex())
+        self.assertEqual(navigation["chat-info"]["chunks"][0]["hex"], "")
         self.assertEqual(navigation["chat-info"]["return_chunks"][0]["hex"], b"\x1b".hex())
         for name, encoded in (("key-end-csi-f", b"\x1b[F"),
                               ("key-end-ss3-f", b"\x1bOF"),

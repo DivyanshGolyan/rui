@@ -5,15 +5,12 @@ pub const Key = enum {
     escape,
     ctrl_c,
     ctrl_d,
-    ctrl_g,
     ctrl_n,
     ctrl_o,
     ctrl_p,
     ctrl_r,
     ctrl_s,
     ctrl_x,
-    alt_a,
-    alt_question,
     alt_up,
     alt_down,
     up,
@@ -131,7 +128,7 @@ pub const Reference = struct {
 
 pub const list = [_]Reference{
     .{ .key = "enter", .meaning = "open / send", .keys = &.{.enter} },
-    .{ .key = "esc", .meaning = "back", .keys = &.{.{ .key = .escape }}, .aliases = &.{.ctrl_g} },
+    .{ .key = "esc", .meaning = "back", .keys = &.{.{ .key = .escape }} },
     .{ .key = "⇧enter", .meaning = "new line", .keys = &.{.newline} },
     .{ .key = "tab", .meaning = "next focus", .keys = &.{.{ .key = .tab }} },
     .{ .key = "⇧tab", .meaning = "previous focus", .keys = &.{.{ .key = .shift_tab }} },
@@ -146,8 +143,6 @@ pub const list = [_]Reference{
     .{ .key = "ctrl+v", .meaning = "paste image", .keys = &.{.paste_image} },
     .{ .key = "/", .meaning = "skills", .keys = &.{.slash} },
     .{ .key = "alt+↑↓", .meaning = "switch chat", .keys = &.{ .{ .key = .alt_up }, .{ .key = .alt_down } } },
-    .{ .key = "alt+a", .meaning = "archive", .keys = &.{.{ .key = .alt_a }} },
-    .{ .key = "alt+?", .meaning = "next question", .keys = &.{.{ .key = .alt_question }} },
     .{ .key = "ctrl+c", .meaning = "leave", .keys = &.{.{ .key = .ctrl_c }}, .aliases = &.{.ctrl_d} },
 };
 
@@ -220,7 +215,6 @@ test "keys reference gives Enter both its list and chat meanings" {
 
 test "keys reference aliases are explicit under their listed rows" {
     for ([_]struct { key: Key, row: []const u8 }{
-        .{ .key = .ctrl_g, .row = "esc" },
         .{ .key = .ctrl_d, .row = "ctrl+c" },
         .{ .key = .ctrl_n, .row = "ctrl+p" },
         .{ .key = .shift_up, .row = "↑↓" },
@@ -239,15 +233,15 @@ test "keys reference aliases are explicit under their listed rows" {
         try std.testing.expect(found);
     }
     var missing_alias = list;
-    missing_alias[1].aliases = &.{};
+    missing_alias[list.len - 1].aliases = &.{};
     try std.testing.expectEqual(@as(?ListError, .missing_bound_key), referenceError(&missing_alias, .{bindable}));
     var duplicate = list;
-    duplicate[1].aliases = &.{ .ctrl_g, .escape };
+    duplicate[1].aliases = &.{.escape};
     try std.testing.expectEqual(@as(?ListError, .duplicate_key), referenceError(&duplicate, .{bindable}));
-    duplicate[1].aliases = &.{ .ctrl_g, .ctrl_g };
+    duplicate[1].aliases = &.{ .ctrl_d, .ctrl_d };
     try std.testing.expectEqual(@as(?ListError, .duplicate_key), referenceError(&duplicate, .{bindable}));
     var unbound = bindable;
-    unbound.meanings.set(.ctrl_g, null);
+    unbound.meanings.set(.ctrl_d, null);
     try std.testing.expectEqual(@as(?ListError, .unbound_row), referenceError(&list, .{unbound}));
 }
 

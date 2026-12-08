@@ -25,6 +25,14 @@ pub const Readiness = struct {
     retrying: bool = false,
     retry_waiting: bool = false,
 
+    /// The row without its retry bits, which the set keeps apart from Slots.
+    fn keyed(row: Readiness) Readiness {
+        var out = row;
+        out.retrying = false;
+        out.retry_waiting = false;
+        return out;
+    }
+
     pub fn empty(row: *const Readiness) bool {
         if (row.message != null or row.open_turn_message != null or row.continuation != null) return false;
         if (row.declined != null or row.retrying or row.retry_waiting) return false;
@@ -43,19 +51,26 @@ pub const ReadySet = struct {
     models: [model_count][max_providers]Vec(Entry) = @splat(@as([max_providers]Vec(Entry), @splat(Vec(Entry){}))),
     declined: Vec(Entry) = .{},
     lanes: [lane_count]Vec(Entry) = @splat(Vec(Entry){}),
-    retrying_count: usize = 0,
-    retry_waiting_count: usize = 0,
+    /// Sessions whose open Turn may retry, and those waiting for a scheduled retry, kept apart from Slots: every
+    /// running Turn may retry, so most Sessions hold only these bits.
+    retrying_ids: Vec(Id) = .{},
+    retry_waiting_ids: Vec(Id) = .{},
 
     pub const empty: ReadySet = .{};
 
     pub fn deinit(set: *ReadySet, gpa: std.mem.Allocator) void {
+        set.deinitSlots(gpa);
+        set.retrying_ids.deinit(gpa);
+        set.retry_waiting_ids.deinit(gpa);
+    }
+
+    fn deinitSlots(set: *ReadySet, gpa: std.mem.Allocator) void {
         set.slots.deinit(gpa);
         set.free.deinit(gpa);
         set.sessions.deinit(gpa);
         set.declined.deinit(gpa);
         for (&set.models) |*row| for (row) |*vec| vec.deinit(gpa);
         for (&set.lanes) |*vec| vec.deinit(gpa);
-        set.* = .{};
     }
 
     /// Replaces `session`'s readiness; null or an empty row frees its Slot. On error.OutOfMemory the set is
@@ -66,7 +81,10 @@ pub const ReadySet = struct {
             set.sessions.items[at].slot
         else
             null;
-        const next: ?Readiness = if (row) |r| if (r.empty()) null else r else null;
+        const keyed: ?Readiness = if (row) |r| r.keyed() else null;
+        const next: ?Readiness = if (keyed) |r| if (r.empty()) null else r else null;
+        const retries: Membership = .of(&set.retrying_ids, session, if (row) |r| r.retrying else false);
+        const waits: Membership = .of(&set.retry_waiting_ids, session, if (row) |r| r.retry_waiting else false);
 
         if (next) |r| {
             if (existing == null) {
@@ -77,6 +95,10 @@ pub const ReadySet = struct {
         } else if (existing != null) {
             try set.free.reserve(gpa, 1);
         }
+        try retries.reserve(gpa);
+        try waits.reserve(gpa);
+        retries.apply(session);
+        waits.apply(session);
 
         if (existing) |slot| set.unindexRow(&set.slots.items[slot].row, slot);
         if (next) |r| {
@@ -88,6 +110,19 @@ pub const ReadySet = struct {
             set.slots.items[slot].row = .{ .provider = null };
             set.free.insertAt(set.free.len, slot);
         }
+        set.trim(gpa);
+    }
+
+    /// Gives back what a busy spell grew: with no Session holding keyed work no Slot is kept, and every index keeps
+    /// at most four times what it holds. Slots stay while any is taken, as indexes name them by position.
+    fn trim(set: *ReadySet, gpa: std.mem.Allocator) void {
+        set.retrying_ids.trim(gpa);
+        set.retry_waiting_ids.trim(gpa);
+        if (set.sessions.len == 0) return set.deinitSlots(gpa);
+        set.sessions.trim(gpa);
+        set.declined.trim(gpa);
+        for (&set.models) |*row| for (row) |*vec| vec.trim(gpa);
+        for (&set.lanes) |*vec| vec.trim(gpa);
     }
 
     pub fn clear(set: *ReadySet) void {
@@ -99,8 +134,8 @@ pub const ReadySet = struct {
             vec.len = 0;
         };
         for (&set.lanes) |*vec| vec.len = 0;
-        set.retrying_count = 0;
-        set.retry_waiting_count = 0;
+        set.retrying_ids.len = 0;
+        set.retry_waiting_ids.len = 0;
     }
 
     pub fn pickModel(set: *const ReadySet, kind: ModelKind, admitted: Providers) ?Pick {
@@ -139,15 +174,19 @@ pub const ReadySet = struct {
     }
 
     pub fn retrying(set: *const ReadySet) bool {
-        return set.retrying_count > 0;
+        return set.retrying_ids.len > 0;
     }
 
     pub fn retryWaiting(set: *const ReadySet) bool {
-        return set.retry_waiting_count > 0;
+        return set.retry_waiting_ids.len > 0;
     }
 
+    /// How many Sessions hold keyed work or a retry bit.
     pub fn len(set: *const ReadySet) usize {
-        return set.sessions.len;
+        var count = set.sessions.len;
+        for (set.retrying_ids.slice()) |id| count += @intFromBool(set.rowOf(id) == null);
+        for (set.retry_waiting_ids.slice()) |id| count += @intFromBool(set.rowOf(id) == null and !sorted(set.retrying_ids.slice(), id));
+        return count;
     }
 
     /// Whether `kept` equals `fresh`, except that a Session in `stale` may hold more in `kept` than in `fresh`:
@@ -170,9 +209,9 @@ pub const ReadySet = struct {
                 const held = have.actions.get(lane) orelse return false;
                 if (held.key != call.key or held.gone != call.gone) return false;
             };
-            if ((want.retrying and !have.retrying) or (want.retry_waiting and !have.retry_waiting)) return false;
         }
-        return true;
+        return idsMatch(kept.retrying_ids.slice(), fresh.retrying_ids.slice(), stale) and
+            idsMatch(kept.retry_waiting_ids.slice(), fresh.retry_waiting_ids.slice(), stale);
     }
 
     fn rowOf(set: *const ReadySet, session: Id) ?*const Readiness {
@@ -204,8 +243,6 @@ pub const ReadySet = struct {
         for (targets.items[0..targets.len]) |target| {
             target.vec.insertAt(lowerEntry(target.vec.slice(), target.entry), target.entry);
         }
-        set.retrying_count += @intFromBool(row.retrying);
-        set.retry_waiting_count += @intFromBool(row.retry_waiting);
     }
 
     fn unindexRow(set: *ReadySet, row: *const Readiness, slot: u32) void {
@@ -215,8 +252,50 @@ pub const ReadySet = struct {
             std.debug.assert(at < target.vec.len and entryOrder(target.vec.items[at], target.entry) == .eq);
             target.vec.removeAt(at);
         }
-        set.retrying_count -= @intFromBool(row.retrying);
-        set.retry_waiting_count -= @intFromBool(row.retry_waiting);
+    }
+};
+
+/// Whether `kept` holds every Id `fresh` does, and more only for Ids in `stale`.
+fn idsMatch(kept: []const Id, fresh: []const Id, stale: []const Id) bool {
+    for (fresh) |id| if (!sorted(kept, id)) return false;
+    for (kept) |id| if (!sorted(fresh, id) and !contains(stale, id)) return false;
+    return true;
+}
+
+fn lowerId(ids: []const Id, id: Id) usize {
+    var low: usize = 0;
+    var high = ids.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (std.mem.order(u8, &ids[middle], &id) == .lt) low = middle + 1 else high = middle;
+    }
+    return low;
+}
+
+fn sorted(ids: []const Id, id: Id) bool {
+    const at = lowerId(ids, id);
+    return at < ids.len and std.mem.eql(u8, &ids[at], &id);
+}
+
+/// Whether one Session belongs in a sorted Id list, and the change `apply` makes to bring it there.
+const Membership = struct {
+    ids: *Vec(Id),
+    at: usize,
+    member: bool,
+    wanted: bool,
+
+    fn of(ids: *Vec(Id), session: Id, wanted: bool) Membership {
+        const at = lowerId(ids.slice(), session);
+        return .{ .ids = ids, .at = at, .member = at < ids.len and std.mem.eql(u8, &ids.items[at], &session), .wanted = wanted };
+    }
+
+    fn reserve(change: *const Membership, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+        if (change.wanted and !change.member) try change.ids.reserve(gpa, 1);
+    }
+
+    fn apply(change: *const Membership, session: Id) void {
+        if (change.wanted and !change.member) change.ids.insertAt(change.at, session);
+        if (!change.wanted and change.member) change.ids.removeAt(change.at);
     }
 };
 
@@ -323,6 +402,20 @@ fn Vec(comptime T: type) type {
             std.mem.copyBackwards(T, self.items[index + 1 .. self.len + 1], self.items[index..self.len]);
             self.items[index] = value;
             self.len += 1;
+        }
+
+        /// Halves the capacity while a quarter or less of it is used.
+        fn trim(self: *Self, gpa: std.mem.Allocator) void {
+            if (self.items.len <= 8 or self.len * 4 > self.items.len) return;
+            const half = self.items.len / 2;
+            if (gpa.resize(self.items, half)) {
+                self.items = self.items[0..half];
+                return;
+            }
+            const smaller = gpa.alloc(T, half) catch return;
+            @memcpy(smaller[0..self.len], self.items[0..self.len]);
+            gpa.free(self.items);
+            self.items = smaller;
         }
 
         fn removeAt(self: *Self, index: usize) void {
@@ -568,4 +661,21 @@ test "ready_set apply leaves the picks unchanged when an allocation fails" {
         model.rows[index] = normalized(row);
         try expectSameState(&set, &model, &rng);
     }
+}
+
+test "ready_set keeps no Slot for retry bits and gives back what a busy spell grew" {
+    var set: ReadySet = .empty;
+    defer set.deinit(std.testing.allocator);
+    const busy = 200;
+    for (0..busy) |index| try set.apply(std.testing.allocator, .{ 'b', 'u', 's', 'y', @intCast(index / 256), @intCast(index % 256) }, .{ .provider = 0, .message = index + 1 });
+    for (0..busy - 2) |index| try set.apply(std.testing.allocator, .{ 'b', 'u', 's', 'y', @intCast(index / 256), @intCast(index % 256) }, null);
+    try std.testing.expect(set.sessions.items.len <= 4 * 8);
+    try std.testing.expect(set.models[@backingInt(ModelKind.message)][0].items.len <= 4 * 8);
+    for (busy - 2..busy) |index| try set.apply(std.testing.allocator, .{ 'b', 'u', 's', 'y', @intCast(index / 256), @intCast(index % 256) }, null);
+    try std.testing.expectEqual(@as(usize, 0), set.slots.items.len + set.free.items.len + set.sessions.items.len);
+    try std.testing.expect(set.pickModel(.message, Providers.full) == null);
+    for (0..busy) |index| try set.apply(std.testing.allocator, .{ 'b', 'u', 's', 'y', @intCast(index / 256), @intCast(index % 256) }, .{ .provider = 0, .retrying = true });
+    try std.testing.expectEqual(@as(usize, 0), set.slots.items.len);
+    try std.testing.expect(set.retrying() and !set.retryWaiting());
+    try std.testing.expectEqual(@as(usize, busy), set.len());
 }

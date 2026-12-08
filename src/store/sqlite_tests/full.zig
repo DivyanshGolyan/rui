@@ -459,7 +459,8 @@ test "Full history refuses a decision or interruption command without the ids it
         try std.testing.expect(storage.interruptModel(&interruption, .{}) == .rejected);
         if (fault) |sql| {
             try sqlite.exec(storage.sqliteDatabase(), sql);
-            try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+            try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+            try std.testing.expect(!storage.isFenced());
         } else std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
     }
 }
@@ -538,7 +539,7 @@ test "Full history's step faults keep main's names, and its content and stop rea
     }
 }
 
-test "INS-12 Full capture rejects an invalid canonical form and fences" {
+test "INS-12 Full capture rejects an invalid canonical form as damage to its Session" {
     for ([_]i64{ 2, -1 }) |form| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -554,7 +555,7 @@ test "INS-12 Full capture rejects an invalid canonical form and fences" {
         try store_testing.sqlite_only.exec(&storage, "UPDATE content SET form=?1 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='invalid-form-full-message')", .{form});
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
         std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current));
-        try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
-        try std.testing.expect(storage.isFenced());
+        try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
+        try std.testing.expect(!storage.isFenced());
     }
 }

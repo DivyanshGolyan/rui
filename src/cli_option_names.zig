@@ -2,11 +2,11 @@ const std = @import("std");
 
 pub const names = [_][]const u8{
     "action",
+    "arg",
     "admission",
     "after",
     "check",
     "paths",
-    "server",
     "set",
     "all",
     "archived",
