@@ -595,7 +595,7 @@ fn closeStandaloneChoice(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn openFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
     const field = self.footer.update(.{ .settle = .{
-        .info_read = self.prospective != null or self.app_info.ready,
+        .info_read = self.prospective != null or self.app_info.hasRead(),
         .busy = self.firstPending(),
         .models_ready = if (self.lender.models) |snapshot| snapshot(self.lender.context).ready else true,
     } }) orelse return;
@@ -1092,7 +1092,13 @@ fn appDecision(raw: *anyopaque, ctx: *vxfw.EventContext, decision: ConsentPolicy
 }
 
 pub fn hostStartKey(key: vaxis.Key) bool {
-    return key.matchExact('r', .{});
+    return key.matchExact(keymap.letter(.start_host), .{});
+}
+
+test "the Host start key is the letter the Keys page shows for Chat with Host stopped" {
+    try std.testing.expect(hostStartKey(.{ .codepoint = keymap.letter(.start_host) }));
+    try std.testing.expect(!hostStartKey(.{ .codepoint = 'R' }));
+    try std.testing.expect(!hostStartKey(.{ .codepoint = keymap.letter(.check) }));
 }
 
 fn hostHeld(self: *const Self) bool {
@@ -6966,7 +6972,7 @@ test "chat info opens from the chat line above the input at 140 and 46 columns a
         try held.keys("\x1b");
         try std.testing.expect(held.self.panel.open and !held.self.app_info.hasChoice());
         try held.keys("\x1b[B\x1b[B\x1b[B\r");
-        try std.testing.expect(held.self.app_info.model_choice.active);
+        try std.testing.expect(held.self.app_info.model_choice.state.active);
         try std.testing.expect((try rowWith(held, "gpt-5.5")) != null);
         try held.keys("\x1b");
         try held.keys("\x1b");
@@ -7019,7 +7025,7 @@ test "chat footer background click and the status click share natural panel open
         const footer_row: i16 = @intCast(draft.origin.row + draft.surface.children[1].origin.row);
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, clicked, .{ .row = footer_row, .col = col, .button = .left, .mods = .{}, .type = kind });
         try std.testing.expect(held.self.panel.open and !held.self.app_info.hasChoice());
-        try std.testing.expectEqual(@as(usize, 0), held.self.app_info.panel.selected);
+        try std.testing.expectEqual(@as(usize, 0), held.self.app_info.panel.cursor.selected);
         try held.keys("\x1b");
         try std.testing.expect(!held.self.panel.open and held.left == null);
         try held.clickStatus();
@@ -7028,7 +7034,7 @@ test "chat footer background click and the status click share natural panel open
         const keyed_panel = try held.drawnPanel(keyed.children[0].surface);
         try std.testing.expectEqual(panel.origin, keyed_panel.origin);
         try std.testing.expectEqual(panel.surface.size, keyed_panel.surface.size);
-        held.self.app_info.panel.selected = 4;
+        held.self.app_info.panel.cursor.selected = 4;
         held.self.app_info.model_choice.open(&menu, provider_route.nameOf(.codex), "model-2");
         const expanded_frame = try held.draw();
         const expanded_input = try held.drawnInput(expanded_frame.children[0].surface);
@@ -7089,7 +7095,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
         defer held.self.app_hooks.host = null;
         try held.clickStatus();
         const page = &held.self.app_info;
-        page.panel.selected = switch (mode) {
+        page.panel.cursor.selected = switch (mode) {
             .rows, .effort => 0,
             .permissions => 1,
             .tools => 2,
@@ -7097,27 +7103,27 @@ test "chat info owns typed keys before Host restart across every modal editor an
             .rename => 7,
         };
         if (mode != .rows) try held.keys("\r");
-        const selected = page.panel.selected;
+        const selected = page.panel.cursor.selected;
         for ("rra") |key| {
             try held.keys(&.{key});
             try std.testing.expectEqual(@as(usize, 0), host.starts);
             try std.testing.expectEqual(stopped, host.stopped);
             try std.testing.expect(held.self.panel.open and held.left == null);
             try std.testing.expect(held.self.submission.core.intent == null and held.self.pending.edit() == null);
-            try std.testing.expectEqual(selected, page.panel.selected);
+            try std.testing.expectEqual(selected, page.panel.cursor.selected);
             try std.testing.expectEqualStrings(if (draft) "kept draft" else "", held.self.input.composition().bytes);
         }
         switch (mode) {
             .rename => {
-                try std.testing.expect(page.renaming);
+                try std.testing.expect(page.editing.isRenaming());
                 try std.testing.expectEqualStrings("Beforerra", page.rename_editor.text());
             },
             .model => {
-                try std.testing.expect(page.model_choice.active);
+                try std.testing.expect(page.model_choice.state.active);
                 try std.testing.expectEqualStrings("rra", page.model_choice.editor.text());
             },
             .rows => try std.testing.expect(!page.hasChoice()),
-            .effort, .permissions, .tools => try std.testing.expect(page.panel.choice != null),
+            .effort, .permissions, .tools => try std.testing.expect(page.panel.cursor.choice != null),
         }
         page.cancelChoice();
         try held.keys("\x1b");
@@ -11261,7 +11267,7 @@ test "chat info Archive delegates once and settles only its exact Session answer
         try held.keys("draft");
         try held.clickStatus();
         _ = try held.draw();
-        held.self.app_info.panel.selected = 8;
+        held.self.app_info.panel.cursor.selected = 8;
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
         try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
@@ -11316,7 +11322,7 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         try held.keys("kept draft");
         try held.clickStatus();
         _ = try held.draw();
-        held.self.app_info.panel.selected = 8;
+        held.self.app_info.panel.cursor.selected = 8;
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, @intFromBool(!refused)), overview.archives);
         try std.testing.expectEqual(before + @intFromBool(!refused), overview.state.request_count);
@@ -11327,12 +11333,12 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         try held.clickStatus();
         _ = try held.draw();
         if (refused) {
-            held.self.app_info.panel.selected = 7;
+            held.self.app_info.panel.cursor.selected = 7;
             try held.keys("\r");
-            try std.testing.expect(held.self.app_info.renaming);
+            try std.testing.expect(held.self.app_info.editing.isRenaming());
             try held.keys("\x1b");
             overview.state.request_count = 0;
-            held.self.app_info.panel.selected = 8;
+            held.self.app_info.panel.cursor.selected = 8;
             try held.keys("\r");
             try std.testing.expectEqual(@as(usize, 1), overview.archives);
             try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
@@ -11368,7 +11374,7 @@ test "chat info archive owner errors propagate instead of becoming ordinary admi
     try held.clickStatus();
     _ = try held.draw();
     held.self.lender.step = Failed.step;
-    held.self.app_info.panel.selected = 8;
+    held.self.app_info.panel.cursor.selected = 8;
     try std.testing.expectError(error.TestArchiveDispatchFailed, held.keys("\r"));
     try std.testing.expect(held.self.app_info.rows.saving == null);
     try std.testing.expect(held.self.app_info.rows.notes[8] == null);
@@ -11709,7 +11715,7 @@ test "chat info retains Session detach keys with full-page and standalone choice
         } else try held.clickStatus();
         _ = try held.draw();
         if (choice != 0 and choice < 4) {
-            held.self.app_info.panel.selected = switch (choice) {
+            held.self.app_info.panel.cursor.selected = switch (choice) {
                 1 => 0,
                 2 => 4,
                 else => 7,
@@ -12062,7 +12068,7 @@ test "chat info supplies the one bottom footer after the input and both dividers
         _ = try held.draw();
         if (choice) {
             try held.keys("\x1b[B\x1b[B\x1b[B\r");
-            try std.testing.expect(held.self.app_info.model_choice.active);
+            try std.testing.expect(held.self.app_info.model_choice.state.active);
         }
         const surface = try held.draw();
         const base = surface.children[0].surface;
@@ -12438,7 +12444,7 @@ test "chat footer navigation opens existing standalone choices and preserves dra
         try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
         try std.testing.expect(held.left == null);
         try held.keys("\t\t\r");
-        try std.testing.expect(!self.panel.open and self.app_info.standaloneOpen() and self.app_info.model_choice.active);
+        try std.testing.expect(!self.panel.open and self.app_info.standaloneOpen() and self.app_info.model_choice.state.active);
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         try held.keys("\x1b");
         try std.testing.expect(!self.app_info.standaloneOpen());
@@ -12446,8 +12452,8 @@ test "chat footer navigation opens existing standalone choices and preserves dra
         if (effort != null) {
             try held.frame();
             try held.keys("\t\t\t\r");
-            try std.testing.expect(self.app_info.standaloneOpen() and self.app_info.panel.choice != null);
-            try std.testing.expectEqual(@as(usize, 0), self.app_info.panel.choice.?.field);
+            try std.testing.expect(self.app_info.standaloneOpen() and self.app_info.panel.cursor.choice != null);
+            try std.testing.expectEqual(@as(usize, 0), self.app_info.panel.cursor.choice.?.field);
             try held.keys("\x1b");
         }
         try held.keys("\t!");
@@ -12478,7 +12484,7 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
         try std.testing.expect(self.pending.edit() == null);
         if (field == .model) {
-            try std.testing.expect(self.app_info.model_choice.active);
+            try std.testing.expect(self.app_info.model_choice.state.active);
             try held.keys("gpt-5.5\r");
             try std.testing.expectEqualStrings("gpt-5.5", self.pending.edit().?.model);
         } else {
@@ -12575,14 +12581,14 @@ test "a deferred footer choice opens when the footer settles it, and Escape canc
         try self.openFooterChoice(&ctx);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, .model), self.footer.pending);
         try std.testing.expect(self.panel.status.owed and !self.panel.open);
-        try std.testing.expect(!self.app_info.standaloneOpen() and !self.app_info.model_choice.active);
+        try std.testing.expect(!self.app_info.standaloneOpen() and !self.app_info.model_choice.state.active);
         if (cancel) try held.keys("\x1b");
         if (!read_first) try captureInfo(held, "Chat");
         source.ready = true;
         try self.openFooterChoice(&ctx);
         try std.testing.expect(held.left == null);
         try std.testing.expectEqual(!cancel, self.app_info.standaloneOpen());
-        try std.testing.expectEqual(!cancel, self.app_info.model_choice.active);
+        try std.testing.expectEqual(!cancel, self.app_info.model_choice.state.active);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, null), self.footer.pending);
         try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
@@ -12610,15 +12616,15 @@ test "chat footer enter pick hint clicks the existing choice without opening Cha
     const cursor = self.input.composition().cursor;
     var ctx = held.context();
     try chromeClick(.{ .footer = .effort })(self, &ctx);
-    const low = for (self.app_info.panel.choice.?.labels, 0..) |label, index| {
+    const low = for (self.app_info.panel.cursor.choice.?.list.labels, 0..) |label, index| {
         if (std.mem.eql(u8, label, "low")) break index;
     } else return error.TestExpectedLowChoice;
-    for (0..self.app_info.panel.choice.?.labels.len) |_| {
-        const selected = self.app_info.panel.choice.?.selected;
+    for (0..self.app_info.panel.cursor.choice.?.list.labels.len) |_| {
+        const selected = self.app_info.panel.cursor.choice.?.selected;
         if (selected == low) break;
         try held.keys(if (selected < low) "\x1b[B" else "\x1b[A");
     }
-    try std.testing.expectEqual(low, self.app_info.panel.choice.?.selected);
+    try std.testing.expectEqual(low, self.app_info.panel.cursor.choice.?.selected);
     try chromeClick(.footer_pick)(self, &ctx);
     try std.testing.expectEqual(ChatInfo.Edit{ .effort = .low }, self.pending.edit().?);
     try std.testing.expectEqual(.configure, self.panel.saveEffect());
@@ -13121,11 +13127,11 @@ test "App Session Tab projection visits only drawn input and chrome controls at 
         try chromeClick(.status)(&held.self, &events);
         _ = try held.root.widget().draw(ctx);
         try std.testing.expect(held.root.focus_frame.modal);
-        const selected = held.self.app_info.panel.selected;
+        const selected = held.self.app_info.panel.cursor.selected;
         try held.keys("\t");
-        try std.testing.expect(selected != held.self.app_info.panel.selected);
+        try std.testing.expect(selected != held.self.app_info.panel.cursor.selected);
         try held.keys("\x1b[Z");
-        try std.testing.expectEqual(selected, held.self.app_info.panel.selected);
+        try std.testing.expectEqual(selected, held.self.app_info.panel.cursor.selected);
         try std.testing.expectEqualStrings("draft", held.self.input.composition().bytes);
     }
 }

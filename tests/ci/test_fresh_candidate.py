@@ -1,4 +1,5 @@
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -134,6 +135,38 @@ class LocalCandidateTest(unittest.TestCase):
             restore(bundle, ref=receipt['ref'], tree=self.old_base, base=self.main,
                     head=self.head, checksum=receipt['bundle'])
         self.assertEqual(git('rev-parse', 'HEAD'), self.main)
+
+    def stacked(self, below, behind=0):
+        def api(method, path):
+            if path.endswith('/pulls/1'):
+                return {'state': 'open', 'base': {'ref': 'lower', 'sha': 'l', 'repo': {'full_name': REPO}},
+                        'mergeable': True, 'merge_commit_sha': self.old_base, 'head': {'sha': self.head}}
+            if '/pulls?state=open&head=o:lower' in path:
+                return below
+            if '/compare/lh...' in path:
+                return {} if behind is None else {'behind_by': behind}
+            return self.api(method, path)
+        self.clone('planner')
+        return prepare(api, REPO, '1', self.head, self.root / 'candidate.bundle')
+
+    def test_a_stacked_pr_is_checked_merged_onto_main(self):
+        lower = {'state': 'open', 'base': {'ref': 'main', 'repo': {'full_name': REPO}}, 'head': {'sha': 'lh'}}
+        receipt = self.stacked([lower])
+        self.assertEqual(git('show', '-s', '--format=%P', receipt['ref']), f'{self.main} {self.head}')
+
+    def test_a_stack_must_reach_main_through_open_prs_it_contains(self):
+        lower = {'state': 'open', 'base': {'ref': 'main', 'repo': {'full_name': REPO}}, 'head': {'sha': 'lh'}}
+        with self.assertRaisesRegex(Stale, 'neither main nor'):
+            self.stacked([])
+        os.chdir(self.root)
+        shutil.rmtree(self.root / 'planner')
+        with self.assertRaisesRegex(Stale, 'behind lower'):
+            self.stacked([lower], behind=1)
+
+    def test_a_stacked_pr_fails_at_once_without_a_local_merge(self):
+        lower = {'state': 'open', 'base': {'ref': 'main', 'repo': {'full_name': REPO}}, 'head': {'sha': 'lh'}}
+        with self.assertRaisesRegex(Stale, 'stacked PR onto main locally'):
+            self.stacked([lower], behind=None)
 
     def test_fetched_head_must_match_the_pr(self):
         self.head = self.conflict
