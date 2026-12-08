@@ -141,6 +141,12 @@ pub const Caps = struct {
 
     pub const Depth = enum { none, indexed, direct };
 
+    /// Takes what the terminal answered: the width method it measures graphemes with, and whether it places images.
+    pub fn answered(self: *Caps, width: gwidth.Method, images: bool) void {
+        self.width = width;
+        self.images = images;
+    }
+
     /// How the terminal measures a character's width, which every text measure must match.
     pub fn measure(self: Caps) gwidth.Method {
         return self.width;

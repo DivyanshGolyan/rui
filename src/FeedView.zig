@@ -63,6 +63,8 @@ size: vxfw.Size = .{},
 handler: ?Handler = null,
 selection: ?Selection = null,
 retry_press: ?struct { cell: Cell, offer: u64 } = null,
+/// Where the chat screen last drew the feed, so a mouse event in screen cells lands on feed cells.
+screen_origin: Origin = .{},
 tile_press: ?struct { cell: Cell, opened: Opened } = null,
 reveal: Reveal.State = .{},
 drawn: Drawn = .{},
@@ -128,6 +130,28 @@ const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
 const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
 const RetryHit = union(enum) { link: u64, padding };
 const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
+
+pub const Origin = struct { row: i32 = 0, col: i32 = 0 };
+
+/// Finds where `target` was drawn in `surface`, in the surface's own cells.
+pub fn originIn(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32) ?Origin {
+    if (surface.widget.eql(target)) return .{ .row = row, .col = col };
+    for (surface.children) |child| if (originIn(child.surface, target, row + child.origin.row, col + child.origin.col)) |found| return found;
+    return null;
+}
+
+/// Finds the feed in the chat screen's drawn frame, so later mouse events land on feed cells.
+pub fn findOnScreen(self: *Self, frame: vxfw.Surface) void {
+    self.screen_origin = originIn(frame, self.widget(), 0, 0) orelse .{};
+}
+
+/// Takes a mouse event in screen cells and handles it in the feed's own cells.
+pub fn screenMouse(self: *Self, ctx: *vxfw.EventContext, at: vaxis.Mouse) !void {
+    var local = at;
+    local.col -= @intCast(self.screen_origin.col);
+    local.row -= @intCast(self.screen_origin.row);
+    try self.widget().handleEvent(ctx, .{ .mouse = local });
+}
 
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
