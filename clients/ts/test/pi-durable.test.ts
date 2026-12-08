@@ -65,6 +65,19 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 		}],
 	},
 	{
+		name: "Anthropic thinking whose signature or redacted payload never arrived is counted, not sent",
+		entries: [assistantEntry(1, {
+			role: "assistant", api: "anthropic-messages", model: "claude",
+			content: [
+				{ type: "thinking", thinking: "cut off" },
+				{ type: "thinking", thinking: "[Reasoning redacted]", thinkingSignature: "", redacted: true },
+				{ type: "text", text: "Here is the plan." },
+			],
+		})],
+		items: [{ kind: "assistant", dialect: "anthropic_messages", model: "claude", replies: [{ kind: "text", text: "Here is the plan." }] }],
+		skipped: { reasoning: 2 },
+	},
+	{
 		name: "an api Rui does not serve keeps its own dialect name, and thinking with nothing to replay is counted",
 		entries: [assistantEntry(1, {
 			role: "assistant", api: "google-generative-ai", model: "gemini",

@@ -349,13 +349,15 @@ function textOf(content: string | readonly { readonly type: string; readonly tex
  */
 function bagOf(dialect: string, block: PiThinkingContent): string | undefined {
 	const signature = block.thinkingSignature ?? "";
+	// Every dialect replays only what the provider gave back: without it there is nothing to send.
+	if (signature.length === 0) return undefined;
 	if (dialect === "anthropic_messages") {
 		return block.redacted === true
 			? JSON.stringify({ type: "redacted_thinking", data: signature })
 			: JSON.stringify({ type: "thinking", thinking: block.thinking, signature });
 	}
-	// Every other dialect, served or not, replays only what the provider gave back verbatim.
-	return signature.length === 0 ? undefined : signature;
+	// Every other dialect, served or not, replays that verbatim.
+	return signature;
 }
 
 /** A call with its result still to come. The hub needs one, so an outstanding call carries the
