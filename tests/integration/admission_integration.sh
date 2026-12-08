@@ -961,8 +961,8 @@ if "$rui" session inspect --store "$store" --session "$main_session" >"$state/co
     echo "canonical corruption produced a successful observation" >&2
     exit 1
 fi
-contains "$(cat "$state/corrupt-read.out")" '"code":"canonical_store_failure"'
-wait_host_failure
+contains "$(cat "$state/corrupt-read.out")" '"code":"SessionDamaged"'
+stop_host
 
 PYTHONPATH="$root/tests/integration" python3 - "$store/rui.sqlite3" <<'PY'
 import sqlite3, sys
