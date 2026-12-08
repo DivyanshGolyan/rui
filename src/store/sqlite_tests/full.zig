@@ -46,9 +46,7 @@ test "Full Message projection work does not multiply Messages by stops" {
 
             for (1..message_count + 1) |index| {
                 const insert = try std.testing.allocator.printSentinel(
-                    "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                        "VALUES({0},'{1s}','message-{0}',NULL,1); " ++
-                        "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,admission_position,source_kind) " ++
+                    "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admitted_at,admission_position,source_kind) " ++
                         "VALUES({0},'{1s}','message-{0}',1,1,{2},1)",
                     .{ index, session.slice(), 1000 + index },
                     0,
@@ -415,9 +413,9 @@ test "a Full list keeps the rows whose content it shows whole for after their ch
 
 test "Full Messages refuse a position that leaves one out or lists one before an earlier admission" {
     const faults = [_][:0]const u8{
-        "UPDATE message_admission SET admission_position=NULL WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='ordered-message-1')",
-        "UPDATE message_admission SET admission_position=1000000 WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='ordered-message-0')",
-        "UPDATE message_admission SET admission_position=(SELECT m.admission_position FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='ordered-message-0') WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='ordered-message-1')",
+        "UPDATE admission SET admission_position=NULL WHERE command_key='ordered-message-1'",
+        "UPDATE admission SET admission_position=1000000 WHERE command_key='ordered-message-0'",
+        "UPDATE admission SET admission_position=(SELECT m.admission_position FROM admission m WHERE m.command_key='ordered-message-0') WHERE command_key='ordered-message-1'",
     };
     for ([_]?[:0]const u8{null} ++ faults) |fault| {
         var tmp = std.testing.tmpDir(.{});
@@ -473,7 +471,7 @@ test "Full history reads a payload's declared bytes: a short one fails, a longer
         defer storage.close() catch unreachable;
         const session = try configureTestSessionAsk(&storage, "payload-config");
         try submitTestMessage(&storage, &tmp, "payload-message", "payload-message", session.slice(), "payload");
-        const id = "(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='payload-message')";
+        const id = "(SELECT m.content_id FROM admission m WHERE m.command_key='payload-message')";
         if (std.mem.eql(u8, case, "short")) {
             try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON; UPDATE content SET payload=CAST('pay' AS BLOB) WHERE content_id=" ++ id ++ "; PRAGMA ignore_check_constraints=OFF");
             try std.testing.expectError(error.ContentReadFailed, testingFullHistory(&storage, &tmp, session.slice(), null));
@@ -501,11 +499,11 @@ test "Full history answers a later row's failure before a kept row's content, wh
         try submitTestMessage(&storage, &tmp, "double-fault-1", "double-fault-1", session.slice(), "second");
         try submitTestMessage(&storage, &tmp, "double-fault-2", "double-fault-2", session.slice(), "third");
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON; UPDATE content SET payload=CAST('fi' AS BLOB) " ++
-            "WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='double-fault-0'); PRAGMA ignore_check_constraints=OFF");
+            "WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='double-fault-0'); PRAGMA ignore_check_constraints=OFF");
         if (later_fails) {
-            try store_testing.sqlite_only.exec(&storage, "UPDATE message_admission SET admission_position=(SELECT m.admission_position FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='double-fault-0') " ++
-                "WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='double-fault-2'); " ++
-                "UPDATE message_admission SET admission_position=admission_position+10 WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='double-fault-1')", .{});
+            try store_testing.sqlite_only.exec(&storage, "UPDATE admission SET admission_position=(SELECT m.admission_position FROM admission m WHERE m.command_key='double-fault-0') " ++
+                "WHERE command_key='double-fault-2'; " ++
+                "UPDATE admission SET admission_position=admission_position+10 WHERE command_key='double-fault-1'", .{});
             try std.testing.expectError(error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
         } else try std.testing.expectError(error.ContentReadFailed, testingFullHistory(&storage, &tmp, session.slice(), null));
     }
@@ -551,7 +549,7 @@ test "INS-12 Full capture rejects an invalid canonical form and fences" {
         var stop = try completeSessionStop("invalid-form-full-stop", session.slice());
         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-        try store_testing.sqlite_only.exec(&storage, "UPDATE content SET form=?1 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='invalid-form-full-message')", .{form});
+        try store_testing.sqlite_only.exec(&storage, "UPDATE content SET form=?1 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='invalid-form-full-message')", .{form});
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
         std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current));
         try std.testing.expectError(error.CorruptStore, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));

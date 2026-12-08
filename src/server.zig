@@ -4004,10 +4004,10 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
     const head = "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"";
     const Read = struct { path: []const u8, body: []const u8, status: []const u8 = "200", has: ?[]const u8 = null };
     const result_position = try store_module.testing.queryU64(&storage, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{selected.action_id});
-    const text_admission = try store_module.testing.queryU64(&storage, "SELECT admission_id FROM message_admission WHERE command_key=?1", .{"parts-task"});
+    const text_admission = try store_module.testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"parts-task"});
     const action_owner = try std.fmt.allocPrint(arena, "\"owner\":{{\"action\":\"{d}\"}}", .{selected.action_id});
-    const parts_admission = try store_module.testing.queryU64(&storage, "SELECT admission_id FROM message_admission WHERE command_key=?1", .{"parts-message"});
-    const admission_position = try store_module.testing.queryU64(&storage, "SELECT admission_position FROM message_admission WHERE admission_id=?1", .{parts_admission});
+    const parts_admission = try store_module.testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"parts-message"});
+    const admission_position = try store_module.testing.queryU64(&storage, "SELECT admission_position FROM admission WHERE admission_id=?1", .{parts_admission});
     const message_position = try store_module.testing.queryU64(&storage, "SELECT session_position FROM conversation_entry WHERE source_admission_id=?1", .{parts_admission});
     const message_owner = try std.fmt.allocPrint(arena, "\"owner\":{{\"message\":\"{d}\"}}", .{parts_admission});
     const reads = [_]Read{
@@ -4126,8 +4126,8 @@ test "INS-11 public part content windows" {
         .{ .bytes = &text }, .{ .bytes = png, .kind = .{ .image = .{ .assertion = .png, .name = name } } },
     });
     try store_module.testing.submitTestMessageParts(&storage, &tmp, "parts-text", own.slice(), &.{.{ .bytes = "only text" }});
-    const mixed = try store_module.testing.queryU64(&storage, "SELECT admission_id FROM message_admission WHERE command_key=?1", .{"parts-mixed"});
-    const only_text = try store_module.testing.queryU64(&storage, "SELECT admission_id FROM message_admission WHERE command_key=?1", .{"parts-text"});
+    const mixed = try store_module.testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"parts-mixed"});
+    const only_text = try store_module.testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"parts-text"});
     const manifest = manifest: {
         var reader = try store_module.PublicParts.Reader.init(own, .{ .message = mixed });
         defer reader.deinit();

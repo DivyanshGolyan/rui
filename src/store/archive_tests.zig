@@ -811,7 +811,7 @@ test "Archived window reads a first Message whose content a database team delete
             try std.testing.expectEqual(@as(u64, "deleted words".len), was.content.value.text.length);
             try std.testing.expectEqualStrings("deleted words", was.prefix_buf[0 .. was.prefix_len orelse return error.TestUnexpectedResult]);
 
-            try testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission WHERE session_ref=?1 ORDER BY admission_id LIMIT 1)", .{session.slice()});
+            try testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1 ORDER BY admission_id LIMIT 1)", .{session.slice()});
             var after: WindowVisitor = .{};
             try readWindow(&storage, .head, &after);
             try std.testing.expect(!storage.isFenced());
@@ -1088,7 +1088,7 @@ test "SL-11: an Archived window row's first Message is its list row's first Mess
                     .none => {},
                     .peer => {
                         const peer = try testing.configureTestSession(&storage, "sl11-peer-sender");
-                        try testing.exec(&storage, "UPDATE message_admission SET source_kind=2,sender_session_ref=?1 WHERE session_ref=?2", .{ peer.slice(), session.slice() });
+                        try testing.exec(&storage, "UPDATE admission SET source_kind=2,sender_session_ref=?1 WHERE session_ref=?2", .{ peer.slice(), session.slice() });
                     },
                 }
                 var archive_key: [64]u8 = undefined;
@@ -1214,7 +1214,7 @@ test "Archived window equals the Archived membership over the archive's edge cas
             for (after_restore.rowsSlice()) |row| try std.testing.expect(!std.mem.eql(u8, &row.reference, &anchor.reference));
             const private = try testing.configureTestSession(&storage, "edge-private-session");
             try testing.submitTestMessage(&storage, &tmp, "edge-private-file", "edge-private-message", private.slice(), "private first line");
-            try testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM message_admission m WHERE m.session_ref=?1 AND EXISTS(SELECT 1 FROM session_admission a WHERE a.admission_id=m.admission_id AND a.turn_id IS NULL))", .{private.slice()});
+            try testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.session_ref=?1 AND EXISTS(SELECT 1 FROM admission a WHERE a.admission_id=m.admission_id AND a.turn_id IS NULL))", .{private.slice()});
             var private_archive = try archiveCommand("edge-private-archive", private.slice(), true);
             try std.testing.expectEqual(protocol.SessionStopCompletion.completed, storage.archiveSession(&private_archive, .{}).accepted.completion);
             var private_page: WindowVisitor = .{};
@@ -1319,7 +1319,7 @@ fn expectFirstMessageSeek(plan: []const u8) !void {
     var previous: []const u8 = "";
     var lines = std.mem.splitScalar(u8, plan, '\n');
     while (lines.next()) |line| {
-        if (std.mem.indexOf(u8, line, "Covering index lookup on m using message_admission_session_id (session_ref=") != null) {
+        if (std.mem.indexOf(u8, line, "Covering index lookup on m using admission_session_id (session_ref=") != null) {
             try std.testing.expect(std.mem.indexOf(u8, previous, "-> Limit: 1 row(s)") != null);
             return;
         }
@@ -1380,7 +1380,7 @@ test "MySQL plans a page's settings rows through the Session key, with no base-t
                 try expectNoScan(plan, &.{});
                 try std.testing.expect(std.mem.indexOf(u8, plan, "-> Sort") == null);
                 try std.testing.expect(std.mem.startsWith(u8, plan, "-> Limit: 1 row(s)"));
-                try std.testing.expect(std.mem.indexOf(u8, plan, "on first_pick using message_admission_session_id (session_ref=") != null);
+                try std.testing.expect(std.mem.indexOf(u8, plan, "on first_pick using admission_session_id (session_ref=") != null);
             }
         }
     }.run);
@@ -1405,7 +1405,7 @@ test "MySQL plans a page's work rows through the Session key and keyed probes" {
             try expectNoScan(plan, &.{});
             try expectKeyedOn(plan, "work_session", "session_ref");
             try std.testing.expect(std.mem.indexOf(u8, plan, "turn_session_latest") != null);
-            try expectKeyedOn(plan, "session_admission", "session_ref=");
+            try expectKeyedOn(plan, "admission", "session_ref=");
             try std.testing.expect(std.mem.indexOf(u8, plan, "command_stop_exclusion") != null);
         }
     }.run);
@@ -1432,7 +1432,7 @@ test "MySQL plans the creator subtree's work through keyed probes" {
             try expectNoScan(plan, &.{ "member", "parent", "descendants" });
             for ([_][]const u8{ "session_creator", "turn_session_latest" }) |index|
                 try std.testing.expect(std.mem.indexOf(u8, plan, index) != null);
-            try expectKeyedOn(plan, "session_admission", "session_ref=");
+            try expectKeyedOn(plan, "admission", "session_ref=");
         }
     }.run);
 }

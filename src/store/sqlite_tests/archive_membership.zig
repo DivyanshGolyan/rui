@@ -183,7 +183,7 @@ test "the Archived window pages read session_tab in key order with no sort and n
             try std.testing.expect(std.mem.indexOf(u8, detail, "TEMP B-TREE") == null);
             try std.testing.expect(std.mem.indexOf(u8, detail, "SCAN") == null);
             if (std.mem.indexOf(u8, detail, "session_tab") != null) uses_tab = true;
-            if (std.mem.indexOf(u8, detail, "message_admission_session_id (session_ref=?)") != null) uses_first_message = true;
+            if (std.mem.indexOf(u8, detail, "admission_session_id (session_ref=?)") != null) uses_first_message = true;
         }
         try std.testing.expect(uses_tab);
         try std.testing.expect(uses_first_message);

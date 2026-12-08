@@ -664,7 +664,7 @@ const approval_message_domains = [_][]const ?i64{ &consistent_ref_domain, &consi
 const ApprovalWorld = rule_agreement.World(.{
     .approval = rule_agreement.Relation("outer_approval", &.{ "authorized", "resolution_code", "background_position", "session_ref", "approval_position" }, 1),
     .turn = rule_agreement.Relation("outer_turn", &.{"outcome_code"}, 1),
-    .message = rule_agreement.Relation("message_admission", &.{ "session_ref", "source_kind", "admission_position" }, 1),
+    .message = rule_agreement.Relation("admission", &.{ "session_ref", "source_kind", "admission_position" }, 1),
 });
 
 /// The Approval conjuncts the Message does not touch: unauthorized, unresolved, and its Turn open or the Action backgrounded.
@@ -688,7 +688,7 @@ test "SH-180 the external-decision rule answers every small world as SQLite does
     defer world.close();
     const rule = comptime action_domain.externalDecisionEligible("a", "t");
     // The SQLite side strips the hint, so first prove the hint is present, exactly once, for the strip to remove.
-    if (comptime std.mem.count(u8, rules.render(rule), " @index(message_admission_position)") != 1) @compileError("the external-decision rule should carry its message_admission_position hint exactly once");
+    if (comptime std.mem.count(u8, rules.render(rule), " @index(admission_position)") != 1) @compileError("the external-decision rule should carry its admission_position hint exactly once");
     const Probe = rule_agreement.RuleProbe("outer_approval a LEFT JOIN outer_turn t ON 1=1", rule);
     var probe = try Probe.open(database);
     defer probe.close();

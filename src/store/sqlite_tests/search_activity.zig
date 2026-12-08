@@ -126,8 +126,8 @@ fn privateProviderExtrasAreNotSearched() !void {
 fn corruptContentFences() !void {
     const Case = struct { config: []const u8, key: []const u8, text: []const u8, query: []const u8, damage: [:0]const u8 };
     const cases = [_]Case{
-        .{ .config = "search-corruption", .key = "search-corrupt-message", .text = "secret", .query = "secret", .damage = "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='search-corrupt-message')" },
-        .{ .config = "search-digest", .key = "search-digest-message", .text = "correct", .query = "absent", .damage = "UPDATE content SET payload=CAST('damaged' AS BLOB) WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='search-digest-message')" },
+        .{ .config = "search-corruption", .key = "search-corrupt-message", .text = "secret", .query = "secret", .damage = "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='search-corrupt-message')" },
+        .{ .config = "search-digest", .key = "search-digest-message", .text = "correct", .query = "absent", .damage = "UPDATE content SET payload=CAST('damaged' AS BLOB) WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='search-digest-message')" },
     };
     for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});

@@ -146,11 +146,11 @@ fn build(world: *World, case: *testing.Case, tmp: *std.testing.TmpDir, value: Va
     try testing.settleTestActionParts(storage, tmp, binding, parts);
     try testing.submitTestMessageParts(storage, tmp, "public-received", world.own.slice(), parts);
     try testing.submitTestMessageParts(storage, tmp, "public-sent", world.peer.slice(), parts);
-    world.received = try testing.queryU64(storage, "SELECT admission_id FROM session_admission WHERE command_key=?1", .{"public-received"});
-    world.sent = try testing.queryU64(storage, "SELECT admission_id FROM session_admission WHERE command_key=?1", .{"public-sent"});
-    try testing.exec(storage, "UPDATE message_admission SET source_kind=2,sender_session_ref=?1 WHERE admission_id=?2", .{ world.own.slice(), world.sent });
-    world.content = try testing.queryU64(storage, "SELECT content_id FROM message_admission WHERE admission_id=?1", .{world.received});
-    try std.testing.expectEqual(world.content, try testing.queryU64(storage, "SELECT content_id FROM message_admission WHERE admission_id=?1", .{world.sent}));
+    world.received = try testing.queryU64(storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"public-received"});
+    world.sent = try testing.queryU64(storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"public-sent"});
+    try testing.exec(storage, "UPDATE admission SET source_kind=2,sender_session_ref=?1 WHERE admission_id=?2", .{ world.own.slice(), world.sent });
+    world.content = try testing.queryU64(storage, "SELECT content_id FROM admission WHERE admission_id=?1", .{world.received});
+    try std.testing.expectEqual(world.content, try testing.queryU64(storage, "SELECT content_id FROM admission WHERE admission_id=?1", .{world.sent}));
     try std.testing.expectEqual(world.content, try testing.queryU64(storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{world.action}));
 }
 
@@ -159,7 +159,7 @@ fn damage(world: *World, kind: Damage) !void {
     const last = 4;
     switch (kind) {
         .none => {},
-        .manifest_bytes => try testing.zeroContent(storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='public-received'"),
+        .manifest_bytes => try testing.zeroContent(storage, "SELECT m.content_id FROM admission m WHERE m.command_key='public-received'"),
         .missing_last => try testing.exec(storage, "DELETE FROM content_part WHERE content_id=?1 AND ordinal=?2", .{ world.content, last }),
         .extra_index_row => try testing.exec(storage, "INSERT INTO content_part(content_id,ordinal,part_content_id) SELECT content_id,5,part_content_id FROM content_part WHERE content_id=?1 AND ordinal=0", .{world.content}),
         .wrong_identity => {
@@ -237,8 +237,8 @@ test "seed CLI mixed parts fixture" {
     try testing.settleTestActionParts(&storage, &tmp, binding, &mixed);
     try testing.submitTestMessageParts(&storage, &tmp, "cli-mixed-message", session.slice(), &mixed);
     try testing.submitTestMessageParts(&storage, &tmp, "cli-text-message", session.slice(), &.{.{ .bytes = "only text" }});
-    const admission = try testing.queryU64(&storage, "SELECT admission_id FROM session_admission WHERE command_key=?1", .{"cli-mixed-message"});
-    const text_admission = try testing.queryU64(&storage, "SELECT admission_id FROM session_admission WHERE command_key=?1", .{"cli-text-message"});
+    const admission = try testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"cli-mixed-message"});
+    const text_admission = try testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"cli-text-message"});
     var output: [256]u8 = undefined;
     const receipt = try std.fmt.bufPrint(&output, "{{\"session\":\"{s}\",\"foreign\":\"{s}\",\"admission\":\"{d}\",\"text_admission\":\"{d}\",\"action\":\"{d}\"}}\n", .{ session.slice(), foreign.slice(), admission, text_admission, selected.action_id });
     try storage.close();

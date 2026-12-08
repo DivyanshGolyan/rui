@@ -307,16 +307,14 @@ test "Current pending count skips excluded Message history by indexed cutoff" {
 
     var costs: [2]i32 = undefined;
     for ([_]usize{ 100, 10_000 }, 0..) |history, index| {
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM command WHERE session_ref IS NOT NULL", .{});
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                "SELECT value,'{1s}',printf('excluded-%d',value),NULL,1 FROM sequence UNION ALL " ++
-                "SELECT value+{0},'{1s}',printf('bound-%d',value),1,1 FROM sequence UNION ALL " ++
-                "SELECT 2*{0}+1,'{1s}','eligible',NULL,1; " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
-                "SELECT admission_id,session_ref,command_key,1,admitted_at,1 FROM session_admission; " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at,retry_turn_id) " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,admitted_at,content_id,source_kind) " ++
+                "SELECT value,'{1s}',printf('excluded-%d',value),NULL,1,1,1 FROM sequence UNION ALL " ++
+                "SELECT value+{0},'{1s}',printf('bound-%d',value),1,1,1,1 FROM sequence UNION ALL " ++
+                "SELECT 2*{0}+1,'{1s}','eligible',NULL,1,1,1; " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,admitted_at,retry_turn_id) " ++
                 "VALUES(2*{0}+2,'{1s}','queued-retry',1,1); " ++
                 "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
                 "VALUES('history-stop',3,'{1s}',zeroblob(32),1,'',0,0,1000000,'{1s}',NULL,{0},0,NULL,1,0)",

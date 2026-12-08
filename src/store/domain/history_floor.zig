@@ -128,7 +128,7 @@ pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length
 
 const units = rsql.Read(.{
     // A message or skill body a database team deleted (#2371) weighs nothing, as its empty stand-in does.
-    .sql = "SELECT e.session_position AS start,input.content_id,input.form,input.digest,input.byte_length,coalesce(input.byte_length,0)+coalesce((SELECT sum(body.byte_length) FROM message_skill skill " ++
+    .sql = "SELECT e.session_position AS start,input.content_id,input.form,input.digest,input.byte_length,coalesce(input.byte_length,0)+coalesce((SELECT sum(body.byte_length) FROM context_capture skill " ++
         content_domain.Field.join("body", "skill.content_id") ++ "WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_operation current " ++
         "JOIN conversation_entry e @index(conversation_entry_history) ON e.session_ref=current.session_ref " ++
         content_domain.Field.join("input", "e.content_id") ++

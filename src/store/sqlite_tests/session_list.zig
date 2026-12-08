@@ -234,12 +234,12 @@ test "a person's Message next to a position is a one-row page of admission rows,
     {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
-        try store_testing.sqlite_only.exec(&storage, "UPDATE message_admission SET sender_session_ref=?1,source_kind=2 WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='from-peer')", .{peer.slice()});
+        try store_testing.sqlite_only.exec(&storage, "UPDATE admission SET sender_session_ref=?1,source_kind=2 WHERE command_key='from-peer'", .{peer.slice()});
         try touchForTesting(&storage, session.slice());
         try touchForTesting(&storage, peer.slice());
     }
     var positions: [3]u64 = undefined;
-    inline for (0..3) |index| positions[index] = try store_testing.sqliteQueryU64(storage.sqliteDatabase(), std.fmt.comptimePrint("SELECT admission_position FROM message_admission WHERE sender_session_ref IS NULL ORDER BY admission_id LIMIT 1 OFFSET {d}", .{index}), .{});
+    inline for (0..3) |index| positions[index] = try store_testing.sqliteQueryU64(storage.sqliteDatabase(), std.fmt.comptimePrint("SELECT admission_position FROM admission WHERE sender_session_ref IS NULL ORDER BY admission_id LIMIT 1 OFFSET {d}", .{index}), .{});
     const page = try store_core.activityPageForTesting(&storage, request);
     try std.testing.expect(page.more);
     try std.testing.expectEqual(positions[2], page.items[0].position);
@@ -350,7 +350,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         try submitTestMessage(&storage, &tmp, "render-order-input", "render-order-message", second.slice(), "q");
         _ = (try storage.admitNextModelAttempt(.{})).?;
         // A deleted first Message reads as unavailable (#2371); private content stays a corrupt row.
-        try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)", .{second.slice()});
+        try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{second.slice()});
         var used = std.atomic.Value(u64).init(0);
         if (!armed) {
             try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 4));
@@ -373,7 +373,7 @@ test "a list row whose first Message's content is private is CorruptStore" {
     const session = try configureTestSession(&storage, "private-first-config");
     try submitTestMessage(&storage, &tmp, "private-first-input", "private-first-message", session.slice(), "q");
     _ = (try storage.admitNextModelAttempt(.{})).?;
-    try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)", .{session.slice()});
+    try store_testing.sqlite_only.exec(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{session.slice()});
     var used = std.atomic.Value(u64).init(0);
     try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{}, &used, 5));
 }
@@ -772,7 +772,7 @@ fn damaged(storage: *Store, tmp: *std.testing.TmpDir, damage: anytype) !protocol
         .queued_with_zero_admission_time => {
             const session = try configureTestSession(storage, "sl7-queued");
             try submitTestMessage(storage, tmp, "sl7-queued-file", "sl7-queued-message", session.slice(), "queued");
-            try store_testing.sqlite_only.exec(storage, "UPDATE session_admission SET admitted_at=0 WHERE session_ref=?1", .{session.slice()});
+            try store_testing.sqlite_only.exec(storage, "UPDATE admission SET admitted_at=0 WHERE session_ref=?1", .{session.slice()});
             return session;
         },
         .owed_zero_behind_queued => {

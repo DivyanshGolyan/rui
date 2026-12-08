@@ -91,7 +91,7 @@ test "a first Message whose content a database team deleted reads as unavailable
             var before: [3][]u8 = undefined;
             try read(&storage, &tmp, session.slice(), &before, 1);
             defer for (before) |bytes| std.testing.allocator.free(bytes);
-            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission WHERE session_ref=?1 ORDER BY admission_id LIMIT 1)", .{session.slice()});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1 ORDER BY admission_id LIMIT 1)", .{session.slice()});
             var after: [3][]u8 = undefined;
             try read(&storage, &tmp, session.slice(), &after, 2);
             defer for (after) |bytes| std.testing.allocator.free(bytes);

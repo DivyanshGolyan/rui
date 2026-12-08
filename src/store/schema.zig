@@ -70,6 +70,7 @@ pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
 
 fn mysqlMigrations() MysqlMigrations {
     return comptime blk: {
+        @setEvalBranchQuota(100_000);
         if (rsql.generatedSchema()) |generated| break :blk .{
             .script = generated.mysql_migration,
             .starts = generated.mysql_migration_starts,
@@ -1528,12 +1529,13 @@ test "MySQL sessions read literals as rsql copies them, and strictly" {
     }
 }
 
-/// Whether a historical step's statement creates or references a table the command fold (#2369) retired, so the
-/// current catalog no longer holds its text.
-fn retiredByCommandFold(statement: []const u8) bool {
+/// Whether a historical step's statement creates or references a table a fold (#2369) retired, so the current catalog
+/// no longer holds its text.
+fn retiredByFold(statement: []const u8) bool {
     const retired = [_][]const u8{
         "core_command",        "session_stop(",               "session_pin_command",        "action_control_command",
         "action_stop_command", "permission_decision_command", "model_interruption_command", "session_archive_command",
+        "session_admission",   "message_admission",           "message_skill",              "agents_md_capture",
     };
     for (retired) |name| if (std.mem.indexOf(u8, statement, name) != null) return true;
     return false;
@@ -1548,7 +1550,7 @@ test "schema 76 migration creates canonical promotion objects on SQLite and MySQ
         var matched: usize = 0;
         for (statements) |statement| {
             if (!std.mem.startsWith(u8, statement, "CREATE ")) continue;
-            if (retiredByCommandFold(statement)) {
+            if (retiredByFold(statement)) {
                 matched += 1;
                 continue;
             }
@@ -1577,7 +1579,7 @@ test "schema 75 migration creates canonical pin objects on SQLite and MySQL" {
         var matched: usize = 0;
         for (statements) |statement| {
             if (!std.mem.startsWith(u8, statement, "CREATE ")) continue;
-            if (retiredByCommandFold(statement)) {
+            if (retiredByFold(statement)) {
                 matched += 1;
                 continue;
             }
@@ -1717,7 +1719,7 @@ test "schema 57 migration creates the canonical archive objects on SQLite and My
                         matched += 1;
                         break;
                     }
-                } else if (retiredByCommandFold(statement)) {
+                } else if (retiredByFold(statement)) {
                     matched += 1;
                 } else return error.NoncanonicalMigrationObject;
             }
@@ -2295,6 +2297,18 @@ pub const unfold_command_for_testing =
     "ALTER TABLE action_stop ADD COLUMN source_command_key TEXT;" ++
     "DROP TABLE command;";
 
+/// Splits a current Store's admission and context_capture rows back into the four tables format 118 held.
+pub const unfold_admission_for_testing =
+    "CREATE TABLE session_admission(admission_id INTEGER PRIMARY KEY NOT NULL, session_ref TEXT NOT NULL, command_key TEXT NOT NULL UNIQUE, turn_id INTEGER, admitted_at INTEGER NOT NULL, retry_turn_id INTEGER UNIQUE) STRICT;" ++
+    "INSERT INTO session_admission SELECT admission_id,session_ref,command_key,turn_id,admitted_at,retry_turn_id FROM admission;" ++
+    "CREATE TABLE message_admission(admission_id INTEGER PRIMARY KEY NOT NULL, session_ref TEXT NOT NULL, command_key TEXT NOT NULL UNIQUE, content_id INTEGER NOT NULL, admission_position INTEGER, turn_id INTEGER, admitted_at INTEGER NOT NULL, sender_session_ref TEXT, source_action_id INTEGER UNIQUE, source_kind INTEGER NOT NULL) STRICT;" ++
+    "INSERT INTO message_admission SELECT admission_id,session_ref,command_key,content_id,admission_position,turn_id,admitted_at,sender_session_ref,source_action_id,source_kind FROM admission WHERE source_kind IS NOT NULL;" ++
+    "CREATE TABLE message_skill(admission_id INTEGER NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, content_id INTEGER NOT NULL, PRIMARY KEY(admission_id,position)) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO message_skill SELECT admission_id,position,name,content_id FROM context_capture WHERE kind='skill';" ++
+    "CREATE TABLE agents_md_capture(session_ref TEXT NOT NULL, sequence INTEGER NOT NULL, directory TEXT NOT NULL, directory_digest BLOB NOT NULL, content_id INTEGER NOT NULL, recorded_at INTEGER NOT NULL, PRIMARY KEY(session_ref,sequence)) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO agents_md_capture SELECT session_ref,sequence,directory,directory_digest,content_id,recorded_at FROM context_capture WHERE kind='agents_md';" ++
+    "DROP TABLE context_capture;DROP TABLE admission;";
+
 test "schema 107 migration preserves the SQLite Store's CHECK form" {
     inline for (.{ Form.strict, Form.plain }) |form| {
         var tmp = std.testing.tmpDir(.{});
@@ -2310,7 +2324,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2333,7 +2347,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2346,9 +2360,11 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
 
 test "schema migrations rebuild canonical admission and conversation tables" {
     const rebuilt = [_]struct { name: []const u8, step: u32, form: Form }{
-        .{ .name = "message_admission", .step = 99, .form = .plain },
-        .{ .name = "session_admission", .step = 105, .form = .plain },
-        .{ .name = "conversation_entry", .step = 102, .form = .plain },
+        .{ .name = "admission", .step = 118, .form = .strict },
+        .{ .name = "context_capture", .step = 118, .form = .strict },
+        .{ .name = "turn", .step = 118, .form = .strict },
+        .{ .name = "action_value", .step = 118, .form = .strict },
+        .{ .name = "conversation_entry", .step = 118, .form = .strict },
     };
     inline for (rebuilt) |table| {
         const object = for (comptime objectsIn(.sqlite, table.form)) |object| {
@@ -2361,13 +2377,51 @@ test "schema migrations rebuild canonical admission and conversation tables" {
     }
 }
 
-test "schema 83 migration creates the canonical SQLite action value table" {
-    for (comptime objects(.sqlite)) |object| {
-        if (!std.mem.eql(u8, object.name, "action_value")) continue;
-        try std.testing.expectEqualStrings(object.sql, migrations[82 - migration_baseline].sqlite[0]);
-        return;
+test "the admission fold keeps each input demand's id and gives a Message's skills capture sequences after its Session's AGENTS.md" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    for (migrations) |step| {
+        if (step.from >= 118) break;
+        try applySqliteStep(database, step);
     }
-    return error.MissingActionValue;
+    try sqlite.exec(database, "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at,retry_turn_id) VALUES" ++
+        "(3,'d8mv7p','fixture-stop',NULL,1793781730,1),(4,'rhvzwc','fixture-stop-config',NULL,1793781740,NULL)");
+    try sqlite.exec(database, "INSERT INTO agents_md_capture(session_ref,sequence,directory,directory_digest,content_id,recorded_at) VALUES" ++
+        "('d8mv7p',1,'/w',zeroblob(32),1,1793781700),('d8mv7p',2,'/w/a',randomblob(32),1,1793781710)");
+    try sqlite.exec(database, "INSERT INTO message_skill(admission_id,position,name,content_id) VALUES(2,1,'alpha',1),(1,2,'beta',1),(1,1,'gamma',1),(9,1,'gone',1)");
+    try sqlite.exec(database, "CREATE TEMP TABLE old_admissions AS SELECT a.admission_id,a.session_ref,a.command_key,a.turn_id,a.admitted_at,a.retry_turn_id,m.source_kind,m.content_id,m.admission_position,m.sender_session_ref,m.source_action_id " ++
+        "FROM session_admission a LEFT JOIN message_admission m ON m.admission_id=a.admission_id WHERE a.admission_id<>4");
+    try applySqliteStep(database, migrations[118 - migration_baseline]);
+    try std.testing.expectEqual(@as(u32, 3), try sqlite.pragmaInt(database, "SELECT count(*) FROM admission"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM old_admissions EXCEPT SELECT admission_id,session_ref,command_key,turn_id,admitted_at,retry_turn_id,source_kind,content_id,admission_position,sender_session_ref,source_action_id FROM admission)"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM admission WHERE admission_id=3 AND retry_turn_id=1 AND source_kind IS NULL AND content_id IS NULL"));
+    const captures = try sqlite.prepare(database, "SELECT session_ref||':'||sequence||':'||kind||':'||coalesce(admission_id,'')||':'||coalesce(position,'')||':'||coalesce(name,directory)||':'||recorded_at FROM context_capture ORDER BY session_ref,sequence");
+    defer _ = c.sqlite3_finalize(captures);
+    const expected = [_][]const u8{
+        "brhkcj:1:skill:2:1:alpha:1793781720",
+        "d8mv7p:1:agents_md:::/w:1793781700",
+        "d8mv7p:2:agents_md:::/w/a:1793781710",
+        "d8mv7p:3:skill:1:1:gamma:1793781720",
+        "d8mv7p:4:skill:1:2:beta:1793781720",
+    };
+    for (expected) |row| {
+        try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(captures));
+        try std.testing.expectEqualStrings(row, std.mem.span(c.sqlite3_column_text(captures, 0)));
+    }
+    try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(captures));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name IN ('session_admission','message_admission','message_skill','agents_md_capture')"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=ON;PRAGMA legacy_alter_table=OFF");
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
+}
+
+test "schema 83 migration creates the SQLite action value table the admission fold later rebuilds" {
+    try std.testing.expect(std.mem.startsWith(u8, migrations[82 - migration_baseline].sqlite[0], "CREATE TABLE action_value("));
+    try std.testing.expect(retiredByFold(migrations[82 - migration_baseline].sqlite[0]));
 }
 
 test "schema 83 migration creates constrained action values" {

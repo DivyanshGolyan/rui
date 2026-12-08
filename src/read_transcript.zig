@@ -895,7 +895,7 @@ test "read_transcript reads a Message a database team deleted as its outline, ma
             const arena = memory.allocator();
             const session = try storage.testing.configureTestSession(&database, "gone-transcript");
             try storage.testingSubmitMessage(&database, &tmp, "gone-transcript-input", "gone-transcript-input", session.slice(), "deleted words");
-            try storage.testing.withoutForeignKeys(&database, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission)", .{});
+            try storage.testing.withoutForeignKeys(&database, "DELETE FROM content WHERE content_id=(SELECT content_id FROM admission)", .{});
             const page = try arena.create(protocol.ActivityFacts);
             try database.activityPage(&.{ .session = session, .kinds = .initOne(.admission) }, page);
             try std.testing.expectEqual(@as(usize, 1), page.count);

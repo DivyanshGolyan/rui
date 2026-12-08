@@ -107,9 +107,9 @@ fn readHeadWithPressure(a: *ReadAccess, session_ref: []const u8, profile: cli_va
 
 const selected_active = rsql.Read(.{
     .sql = "SELECT CASE WHEN first.retry_turn_id IS NULL THEN first.command_key ELSE " ++
-        "(SELECT m.command_key FROM session_admission m @index(session_admission_session_order) " ++
+        "(SELECT m.command_key FROM admission m @index(admission_session_order) " ++
         "WHERE m.session_ref=t.session_ref AND m.turn_id=t.turn_id AND m.retry_turn_id IS NULL ORDER BY m.admission_id LIMIT 1) END AS command_key " ++
-        "FROM turn t @index(turn_one_active_per_session) JOIN session_admission first ON first.admission_id=t.first_admission_id " ++
+        "FROM turn t @index(turn_one_active_per_session) JOIN admission first ON first.admission_id=t.first_admission_id " ++
         "WHERE t.session_ref=?1 AND t.outcome_code IS NULL",
     .Args = struct { session: []const u8 },
     .Row = SelectedRow,
@@ -119,7 +119,7 @@ const selected_active = rsql.Read(.{
 const SelectedRow = struct { command_key: ?Bounded(idempotency_key.max_bytes) };
 
 const selected_queued = rsql.Read(.{
-    .sql = "SELECT CASE WHEN retry_turn_id IS NULL THEN command_key END AS command_key FROM session_admission @index(session_admission_session_pending) " ++
+    .sql = "SELECT CASE WHEN retry_turn_id IS NULL THEN command_key END AS command_key FROM admission @index(admission_session_pending) " ++
         "WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>?2 ORDER BY admission_id LIMIT 1",
     .Args = struct { session: []const u8, cutoff: u64 },
     .Row = SelectedRow,
@@ -128,7 +128,7 @@ const selected_queued = rsql.Read(.{
 
 const recent_messages = rsql.Read(.{
     .sql = "SELECT t.turn_id,m.command_key,t.outcome_code FROM turn t @index(turn_session_latest) " ++
-        "CROSS JOIN session_admission m @index(session_admission_session_order) " ++
+        "CROSS JOIN admission m @index(admission_session_order) " ++
         "WHERE t.session_ref=?1 AND t.outcome_code IS NOT NULL AND m.session_ref=t.session_ref AND m.turn_id=t.turn_id AND m.retry_turn_id IS NULL " ++
         "ORDER BY t.turn_id DESC,m.admission_id DESC LIMIT 10",
     .Args = struct { session: []const u8 },

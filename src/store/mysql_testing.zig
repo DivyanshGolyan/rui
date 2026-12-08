@@ -1014,8 +1014,8 @@ fn storeHistoryReads(storage: *Store) !HistoryReads {
     try observer.query(try std.fmt.bufPrint(
         &buffer,
         "SELECT COALESCE(SUM(CASE WHEN OBJECT_NAME='turn' THEN COUNT_READ END),0) AS turns," ++
-            "COALESCE(SUM(CASE WHEN OBJECT_NAME='session_admission' THEN COUNT_READ END),0) AS admissions " ++
-            "FROM performance_schema.table_io_waits_summary_by_table WHERE OBJECT_SCHEMA='{s}' AND OBJECT_NAME IN ('turn','session_admission')",
+            "COALESCE(SUM(CASE WHEN OBJECT_NAME='admission' THEN COUNT_READ END),0) AS admissions " ++
+            "FROM performance_schema.table_io_waits_summary_by_table WHERE OBJECT_SCHEMA='{s}' AND OBJECT_NAME IN ('turn','admission')",
         .{database(storage)},
     ));
     var columns: rows.Columns(HistoryReads) = undefined;
@@ -1054,18 +1054,15 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             const seed = try std.fmt.bufPrint(&buffer, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_at,outcome_position,outcome_content_id) " ++
                 "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<{d}) " ++
                 "SELECT 100000+value,CASE WHEN value<={d} THEN '{s}' ELSE '{s}' END,100000+value,100000+value,1,'completed',1,1,1 FROM sequence;" ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
                 "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<{d}) " ++
-                "SELECT 100000+value,CASE WHEN value<={d} THEN '{s}' ELSE '{s}' END,CONCAT('frontier-history-',value),100000+value,1 FROM sequence;" ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
-                "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<{d}) " ++
-                "SELECT 100000+value,CASE WHEN value<={d} THEN '{s}' ELSE '{s}' END,CONCAT('frontier-history-',value),1,100000+value,1,1 FROM sequence", .{ 2 * history, history, child.slice(), parent.slice(), 2 * history, history, child.slice(), parent.slice(), 2 * history, history, child.slice(), parent.slice() });
+                "SELECT 100000+value,CASE WHEN value<={d} THEN '{s}' ELSE '{s}' END,CONCAT('frontier-history-',value),100000+value,1,100000+value,1,1 FROM sequence", .{ 2 * history, history, child.slice(), parent.slice(), 2 * history, history, child.slice(), parent.slice() });
             try rawExec(&storage, "SET SESSION foreign_key_checks=0");
             {
                 defer rawExec(&storage, "SET SESSION foreign_key_checks=1") catch @panic("foreign keys stayed off");
                 try rawExec(&storage, seed);
             }
-            try rawExec(&storage, "ANALYZE TABLE turn,session_admission,message_admission,session");
+            try rawExec(&storage, "ANALYZE TABLE turn,admission,admission,session");
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
             const before = try storeHistoryReads(&storage);
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
@@ -1073,7 +1070,7 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             // Both counters must observe a real scan of their full history.
             const scan_before = try storeHistoryReads(&storage);
             try rawExec(&storage, "SELECT SUM(turn_id) FROM turn FORCE INDEX(PRIMARY);" ++
-                "SELECT SUM(admission_id) FROM session_admission FORCE INDEX(PRIMARY)");
+                "SELECT SUM(admission_id) FROM admission FORCE INDEX(PRIMARY)");
             const scan = (try storeHistoryReads(&storage)).since(scan_before);
             try std.testing.expect(scan.turns >= 2 * history);
             try std.testing.expect(scan.admissions >= 2 * history);

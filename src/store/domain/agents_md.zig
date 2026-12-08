@@ -40,7 +40,7 @@ pub const workspace = rsql.Read(.{
 
 /// Whether the Session captured a directory: the touch doors' pre-filter before they open a file.
 pub const captured = rsql.Read(.{
-    .sql = "SELECT 1 AS captured FROM agents_md_capture c WHERE c.session_ref=?1 AND c.directory_digest=?2 LIMIT 1",
+    .sql = "SELECT 1 AS captured FROM context_capture c WHERE c.session_ref=?1 AND c.directory_digest=?2 LIMIT 1",
     .Args = struct { session: []const u8, directory_digest: [32]u8 },
     .Row = struct { captured: bool },
     .cardinality = .optional,
@@ -50,7 +50,7 @@ pub const captured = rsql.Read(.{
 /// text a database team deleted (#2371) holds none; `private` lets a private row fence. The row stays two flags, since
 /// a Message's transition holds it.
 const holds = rsql.Read(.{
-    .sql = "SELECT coalesce(body.digest=?3 AND body.byte_length=?4,0) AS same,body.private FROM agents_md_capture c " ++ content.Field.join("body", "c.content_id") ++
+    .sql = "SELECT coalesce(body.digest=?3 AND body.byte_length=?4,0) AS same,body.private FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++
         "WHERE c.session_ref=?1 AND c.directory_digest=?2 ORDER BY c.sequence DESC LIMIT 1",
     .Args = struct { session: []const u8, directory_digest: [32]u8, digest: [32]u8, length: u64 },
     .Row = struct { same: bool, private: ?bool },
@@ -74,8 +74,8 @@ fn same(text: content_value.Available, length: u64, digest: *const [32]u8) bool 
 
 /// Each captured directory's latest capture, oldest first, with its text's metadata: what a reload re-reads and compares.
 pub const latest = rsql.Read(.{
-    .sql = "SELECT c.directory," ++ content.Field.columns("body", "c.content_id") ++ " FROM agents_md_capture c " ++ content.Field.join("body", "c.content_id") ++
-        "WHERE c.session_ref=?1 AND c.sequence=(SELECT max(x.sequence) FROM agents_md_capture x WHERE x.session_ref=c.session_ref AND x.directory_digest=c.directory_digest) " ++
+    .sql = "SELECT c.directory," ++ content.Field.columns("body", "c.content_id") ++ " FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++
+        "WHERE c.session_ref=?1 AND c.kind='agents_md' AND c.sequence=(SELECT max(x.sequence) FROM context_capture x WHERE x.session_ref=c.session_ref AND x.directory_digest=c.directory_digest) " ++
         "ORDER BY c.sequence",
     .Args = struct { session: []const u8 },
     .Row = struct { directory: Bounded(workspace_path.max_bytes), body_ref: rsql.Positive, body_length: ?u64, body_digest: ?[32]u8, body_private: ?bool, body_form: ?u8 },
@@ -120,9 +120,12 @@ pub const LatestList = struct {
     }
 };
 
+/// The Session's next capture sequence, which its skill and AGENTS.md captures share, for an INSERT ... SELECT from `session s`.
+pub const next_sequence_sql = "coalesce((SELECT max(c.sequence) FROM context_capture c WHERE c.session_ref=s.session_ref),0)+1";
+
 const insert_capture = rsql.Write(.{
-    .sql = "INSERT INTO agents_md_capture(session_ref,sequence,directory,directory_digest,content_id,recorded_at) " ++
-        "SELECT s.session_ref,coalesce((SELECT max(c.sequence) FROM agents_md_capture c WHERE c.session_ref=s.session_ref),0)+1,?2,?3,?4,@now FROM session s WHERE s.session_ref=@session(?1)",
+    .sql = "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id,recorded_at) " ++
+        "SELECT s.session_ref," ++ next_sequence_sql ++ ",'agents_md',?2,?3,?4,@now FROM session s WHERE s.session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, directory: []const u8, directory_digest: [32]u8, content_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -177,13 +180,13 @@ fn projectedSql(comptime session: []const u8) []const u8 {
 
 /// Captures not yet in the Conversation, counted for the admission facts.
 pub fn pendingCountSql(comptime session: []const u8) []const u8 {
-    return "(SELECT count(*) FROM agents_md_capture c WHERE c.session_ref=" ++ session ++ " AND c.sequence>" ++ projectedSql(session) ++ ")";
+    return "(SELECT count(*) FROM context_capture c WHERE c.session_ref=" ++ session ++ " AND c.kind='agents_md' AND c.sequence>" ++ projectedSql(session) ++ ")";
 }
 
 /// Bytes of captures not yet in the Conversation, for context pressure.
 pub fn pendingBytesSql(comptime session: []const u8) []const u8 {
-    return "(SELECT coalesce(sum(body.byte_length),0) FROM agents_md_capture c " ++ content.Field.join("body", "c.content_id") ++
-        "WHERE c.session_ref=" ++ session ++ " AND c.sequence>" ++ projectedSql(session) ++ ")";
+    return "(SELECT coalesce(sum(body.byte_length),0) FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++
+        "WHERE c.session_ref=" ++ session ++ " AND c.kind='agents_md' AND c.sequence>" ++ projectedSql(session) ++ ")";
 }
 
 /// Projects every pending capture as its own `agents_md` entry at `position_base` onward, in capture order.
@@ -191,12 +194,12 @@ pub fn project(comptime last_ordinal: []const u8) type {
     return rsql.Write(.{
         .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_capture_sequence,content_id,recorded_at) " ++
             "SELECT c.session_ref," ++ last_ordinal ++ "+row_number() OVER (ORDER BY c.sequence),?3+row_number() OVER (ORDER BY c.sequence)-1,5,?2,c.sequence,c.content_id,@now " ++
-            "FROM agents_md_capture c WHERE c.session_ref=@session(?1) AND c.sequence>" ++ projectedSql("@session(?1)") ++ " ORDER BY c.sequence",
+            "FROM context_capture c WHERE c.session_ref=@session(?1) AND c.kind='agents_md' AND c.sequence>" ++ projectedSql("@session(?1)") ++ " ORDER BY c.sequence",
         .Args = struct { session: rsql.SessionHead, turn_id: u64, position_base: u64 },
         .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
     });
 }
 
 /// An `agents_md` entry shows exactly its capture's text in a Turn of the capture's Session.
-pub const entry_consistent_sql = "(e.entry_kind=5 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM agents_md_capture capture " ++
-    "WHERE capture.session_ref=e.session_ref AND capture.sequence=e.source_capture_sequence AND capture.content_id=e.content_id)) OR ";
+pub const entry_consistent_sql = "(e.entry_kind=5 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM context_capture capture " ++
+    "WHERE capture.session_ref=e.session_ref AND capture.sequence=e.source_capture_sequence AND capture.kind='agents_md' AND capture.content_id=e.content_id)) OR ";

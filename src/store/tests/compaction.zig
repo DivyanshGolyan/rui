@@ -1340,10 +1340,10 @@ test "canonical compound pressure fences a missing complete index before a pendi
                     try patch.configuration.compaction_trigger.value.set("2000");
                     try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
                 }
-                const manifest_bytes = try store_testing.queryU64(&storage, "SELECT c.byte_length FROM message_admission m JOIN content c ON c.content_id=m.content_id WHERE m.session_ref=?1 AND c.form=1", .{session.slice()});
+                const manifest_bytes = try store_testing.queryU64(&storage, "SELECT c.byte_length FROM admission m JOIN content c ON c.content_id=m.content_id WHERE m.session_ref=?1 AND c.form=1", .{session.slice()});
                 const byte_limit: u64 = if (under_limit) 4040 else 40;
                 try std.testing.expectEqual(under_limit, manifest_bytes < byte_limit);
-                try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)", .{session.slice()});
+                try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{session.slice()});
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part", .{}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE session_ref=?1", .{session.slice()}));
                 try std.testing.expectError(error.CorruptStore, storage.admitModelAttempt(.message, .{}));

@@ -211,7 +211,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             assert settings["loaded_tools"] == ["bash"] and settings["permission_mode"] == "bypass", settings
             expect_count(f"SELECT count(*) FROM session WHERE session_ref='{child}' AND parent_ref='{parent}'", 1)
             expected_messages = int(door == "start")
-            expect_count(f"SELECT count(*) FROM message_admission WHERE session_ref='{child}'", expected_messages)
+            expect_count(f"SELECT count(*) FROM admission WHERE session_ref='{child}' AND source_kind IS NOT NULL", expected_messages)
             expect_count(f"SELECT count(*) FROM command WHERE target='{child}'", 1)
             if door == "configure":
                 assert current["first_message"] is None and current["pending_messages"] == "0", current
@@ -227,7 +227,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
                 offered = {tool["name"] for item in child_requests[0]["input"]
                            if item.get("type") == "additional_tools" for tool in item["tools"]}
                 assert offered == {"bash"}, child_requests[0]
-                expect_count(f"SELECT count(*) FROM message_admission WHERE session_ref='{child}'", 1)
+                expect_count(f"SELECT count(*) FROM admission WHERE session_ref='{child}' AND source_kind IS NOT NULL", 1)
             assert record.read_bytes() == original and routing.read_bytes() == route
             records.append((handle, child, original, route, record, routing, expected_messages))
 
@@ -244,7 +244,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
                                 input=TASK + "changed", expect=3)
                 assert changed["answer"]["status"] == "conflict", changed
             assert session_refs() == before
-            expect_count(f"SELECT count(*) FROM message_admission WHERE session_ref='{child}'", messages)
+            expect_count(f"SELECT count(*) FROM admission WHERE session_ref='{child}' AND source_kind IS NOT NULL", messages)
 
         direct = value("session", "start", "--store", directory, "--parent", parent,
                        *spec, input="attached start receipt evidence")
@@ -252,7 +252,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         direct_child = direct["context"]["session"]
         wait(direct["context"]["key"])
         assert configuration(direct_child)["parent"] == parent
-        expect_count(f"SELECT count(*) FROM message_admission WHERE session_ref='{direct_child}'", 1)
+        expect_count(f"SELECT count(*) FROM admission WHERE session_ref='{direct_child}' AND source_kind IS NOT NULL", 1)
         asking_spec = list(spec)
         asking_spec[asking_spec.index("bypass")] = "ask"
         narrow = value("session", "configure", "--store", directory, "--parent", parent, *asking_spec)
@@ -291,7 +291,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
                 replay = value("request", "recover", handle, expect=3)["answer"]
                 assert replay["status"] == "rejected" and replay["code"] == code and replay["replayed"], replay
                 assert session_refs() == before
-                expect_count(f"SELECT count(*) FROM session_admission WHERE command_key='{handle}'", 0)
+                expect_count(f"SELECT count(*) FROM admission WHERE command_key='{handle}'", 0)
                 rejected_records.append((handle, code))
         refused_update = invoke("session", "configure", "--store", directory, "--session", parent,
                                 "--parent", parent, "--permission-mode", "ask", expect=3)
@@ -328,7 +328,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
                                        without_home=mode == "no-home", expect=3)["answer"]
                         assert replay["code"] == code and replay["replayed"], replay
                         assert session_refs() == before
-                        expect_count(f"SELECT count(*) FROM session_admission WHERE command_key='{key}'", 0)
+                        expect_count(f"SELECT count(*) FROM admission WHERE command_key='{key}'", 0)
         finally:
             preferences.write_bytes(saved_preferences)
 
@@ -341,7 +341,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             assert replay["context"]["session"] == child and replay["answer"]["replayed"], replay
             settings = inspect(child)["session"]
             assert settings["parent"] == parent and settings["tools"] == ["bash"], settings
-            expect_count(f"SELECT count(*) FROM message_admission WHERE session_ref='{child}'", messages)
+            expect_count(f"SELECT count(*) FROM admission WHERE session_ref='{child}' AND source_kind IS NOT NULL", messages)
             assert record.read_bytes() == original and routing.read_bytes() == route
         for handle, code in rejected_records:
             replay = value("request", "recover", handle, expect=3)["answer"]

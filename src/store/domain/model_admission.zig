@@ -72,7 +72,7 @@ fn queuedInput(comptime message: []const u8) rules.Expr {
 }
 const queued_input_sql = rules.render(queuedInput("m"));
 // A retry that starts with compaction still owes its first response to the saved Conversation.
-const takes_later_input_sql = "NOT EXISTS(SELECT 1 FROM session_admission initial WHERE initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref AND initial.retry_turn_id IS NOT NULL " ++
+const takes_later_input_sql = "NOT EXISTS(SELECT 1 FROM admission initial WHERE initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref AND initial.retry_turn_id IS NOT NULL " ++
     "AND active.continuation_operation_id=active.operation_id AND NOT EXISTS(SELECT 1 FROM model_operation response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0))";
 const open_turn_takes_input_sql =
     "EXISTS(" ++
@@ -104,7 +104,7 @@ fn admitsSql(comptime session_ref: []const u8, comptime provider: []const u8) []
 }
 
 fn runnableCandidateSql(comptime eligibility: []const u8) []const u8 {
-    return "SELECT m.session_ref," ++ batch_end ++ " AS batch_end FROM session_admission m @index(session_admission_pending) WHERE " ++
+    return "SELECT m.session_ref," ++ batch_end ++ " AS batch_end FROM admission m @index(admission_pending) WHERE " ++
         admitsSql("m.session_ref", "(SELECT provider FROM session WHERE session_ref=m.session_ref)") ++ " AND " ++ eligibility ++
         " ORDER BY m.admission_id LIMIT 1";
 }
@@ -113,11 +113,11 @@ fn RunnableSelection(comptime eligibility: []const u8) type {
     return rsql.Read(.{
         .sql = "WITH candidate AS (" ++ runnableCandidateSql(eligibility) ++ ") " ++
             "SELECT " ++ rsql.session_head_columns ++ ",min(m.admission_id) AS first_admission,max(m.admission_id) AS cutoff,count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
-            "coalesce(sum((SELECT count(*) FROM message_skill k WHERE k.admission_id=m.admission_id)),0) AS skills," ++
+            "coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skills," ++
             "(SELECT active.turn_id FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
             "WHERE active.session_ref=m.session_ref AND active.outcome_code IS NULL " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
-            "FROM candidate chosen JOIN session_admission m @index(session_admission_session_order) " ++
+            "FROM candidate chosen JOIN admission m @index(admission_session_order) " ++
             "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end JOIN session s ON s.session_ref=m.session_ref " ++
             "WHERE " ++ runnable_eligibility_sql ++
             " GROUP BY m.session_ref",
@@ -141,7 +141,7 @@ pub fn openTurnMessageSql(comptime session: []const u8) []const u8 {
 }
 
 fn oldestInputSql(comptime session: []const u8, comptime eligibility: []const u8) []const u8 {
-    return "(SELECT min(m.admission_id) FROM session_admission m WHERE m.session_ref=" ++ session ++ " AND NOT " ++
+    return "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=" ++ session ++ " AND NOT " ++
         history_import_domain.importingSql(session) ++ " AND " ++ eligibility ++ ")";
 }
 
@@ -153,7 +153,7 @@ pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
 
 const continuation_ready_sql = "active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id" ++
     " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
-    " AND NOT EXISTS(SELECT 1 FROM session_admission m " ++
+    " AND NOT EXISTS(SELECT 1 FROM admission m " ++
     "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
 
 /// Whether the Session's open Turn waits to retry its current Operation, and whether that retry is scheduled.
@@ -215,7 +215,7 @@ const latest_turn = rsql.Read(.{
 });
 
 const first_runnable = rsql.Read(.{
-    .sql = "SELECT coalesce(min(m.admission_id),0) AS first FROM session_admission m WHERE m.session_ref=?1 AND " ++ runnable_eligibility_sql,
+    .sql = "SELECT coalesce(min(m.admission_id),0) AS first FROM admission m WHERE m.session_ref=?1 AND " ++ runnable_eligibility_sql,
     .Args = struct { session: []const u8 },
     .Row = struct { first: u64 },
     .cardinality = .one,
@@ -406,9 +406,9 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position>" ++ later ++ ") + " ++
             "(SELECT " ++ aggregate ++ " FROM action_operation a " ++ content_domain.Field.joinStored("c", "a.resolution_content_id") ++
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position IS NULL AND a.acceptance_position>" ++ later ++ "))",
-        pending orelse "(SELECT " ++ aggregate ++ " FROM session_admission m JOIN message_admission input ON input.admission_id=m.admission_id AND input.session_ref=m.session_ref " ++ content_domain.Field.joinStored("c", "input.content_id") ++
-            "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ")",
-        "(SELECT coalesce(sum(c.byte_length),0) FROM session_admission m JOIN message_skill k ON k.admission_id=m.admission_id " ++
+        pending orelse "(SELECT " ++ aggregate ++ " FROM admission m " ++ content_domain.Field.joinStored("c", "m.content_id") ++
+            "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND m.source_kind IS NOT NULL AND " ++ runnable_eligibility_sql ++ ")",
+        "(SELECT coalesce(sum(c.byte_length),0) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
             content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ") + " ++
             agents_md_domain.pendingBytesSql(session),
         "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
@@ -662,7 +662,7 @@ pub const selected_context_sql = selected_context.sql;
 const open_turn_context = SelectedContext(runnableCandidateSql(queued_input_sql ++ " AND " ++ open_turn_takes_input_sql));
 const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql);
 
-const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM session_admission m @index(session_admission_session_pending) " ++
+const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM admission m @index(admission_session_pending) " ++
     "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>coalesce(" ++ rules.render(@import("command.zig").newestStopCutoff(rules.of("?1", .{}))) ++ ",0) ORDER BY m.admission_id LIMIT 1) ";
 const report_cutoff = "(SELECT cutoff FROM batch)";
 
@@ -683,7 +683,7 @@ const context_compound_bytes = rsql.Read(.{
 pub const context_compound_bytes_sql = context_compound_bytes.sql;
 
 const pressure_pending_bound = rsql.Read(.{
-    .sql = report_batch ++ "SELECT coalesce(max(m.admission_id),0) AS cutoff FROM session_admission m @index(session_admission_session_pending) WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id<=" ++ report_cutoff,
+    .sql = report_batch ++ "SELECT coalesce(max(m.admission_id),0) AS cutoff FROM admission m @index(admission_session_pending) WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id<=" ++ report_cutoff,
     .Args = struct { session: []const u8 },
     .Row = struct { cutoff: u64 },
     .cardinality = .one,
@@ -691,9 +691,9 @@ const pressure_pending_bound = rsql.Read(.{
 
 const PressurePart = struct { position: u64, c_ref: ?rsql.Positive, c_length: ?u64, c_digest: ?[32]u8, c_private: ?bool, c_form: ?u8, eligible: bool };
 const pressure_pending = rsql.Read(.{
-    .sql = "SELECT m.admission_id AS position," ++ content_domain.Field.columns("c", "input.content_id") ++ ",(" ++ runnable_eligibility_sql ++ ") AS eligible " ++
-        "FROM session_admission m @index(session_admission_session_pending) JOIN message_admission input ON input.admission_id=m.admission_id AND input.session_ref=m.session_ref " ++ content_domain.Field.join("c", "input.content_id") ++
-        "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>?2 AND m.admission_id<=?3 ORDER BY m.admission_id LIMIT 16",
+    .sql = "SELECT m.admission_id AS position," ++ content_domain.Field.columns("c", "m.content_id") ++ ",(" ++ runnable_eligibility_sql ++ ") AS eligible " ++
+        "FROM admission m @index(admission_session_pending) " ++ content_domain.Field.join("c", "m.content_id") ++
+        "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>?2 AND m.admission_id<=?3 AND m.source_kind IS NOT NULL ORDER BY m.admission_id LIMIT 16",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = PressurePart,
     .cardinality = .{ .at_most = 16 },
@@ -980,7 +980,7 @@ const continue_turn = rsql.Write(.{
 });
 
 const bind_admissions = rsql.Write(.{
-    .sql = "UPDATE session_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND admission_id<=?3 AND " ++ rules.render(queuedInput("session_admission")),
+    .sql = "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND admission_id<=?3 AND " ++ rules.render(queuedInput("admission")),
     .Args = struct { turn_id: u64, session: rsql.SessionHead, cutoff: u64 },
     .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
 });
@@ -995,17 +995,17 @@ fn selectedBefore(comptime ahead: []const u8) rules.Expr {
 
 const project_messages = rsql.Write(.{
     .sql = entry_columns ++ "SELECT m.session_ref," ++ lastOrdinalSql("@session(?1)") ++ "+row_number() OVER (ORDER BY m.admission_id)+" ++ prior_skills_sql ++ "," ++
-        "?3+row_number() OVER (ORDER BY m.admission_id)-1+" ++ prior_skills_sql ++ ",1,?2,m.admission_id,input.source_kind,NULL,NULL,input.content_id,@now " ++
-        "FROM session_admission m JOIN message_admission input ON input.admission_id=m.admission_id AND input.session_ref=m.session_ref WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?4 ORDER BY m.admission_id",
+        "?3+row_number() OVER (ORDER BY m.admission_id)-1+" ++ prior_skills_sql ++ ",1,?2,m.admission_id,m.source_kind,NULL,NULL,m.content_id,@now " ++
+        "FROM admission m WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?4 AND m.source_kind IS NOT NULL ORDER BY m.admission_id",
     .Args = struct { session: rsql.SessionHead, turn_id: u64, position_base: u64, first_admission: u64 },
     .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
-const prior_skills_sql = "(SELECT count(*) FROM session_admission prior JOIN message_skill k ON k.admission_id=prior.admission_id WHERE " ++ rules.render(selectedBefore("m")) ++ ")";
+const prior_skills_sql = "(SELECT count(*) FROM admission prior JOIN context_capture k ON k.admission_id=prior.admission_id AND k.session_ref=prior.session_ref WHERE " ++ rules.render(selectedBefore("m")) ++ ")";
 
 const project_skills = rsql.Write(.{
     .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_skill_admission_id,source_skill_position,content_id,recorded_at) " ++
         "SELECT owner.session_ref,owner.entry_ordinal+k.position,owner.session_position+k.position,4,?2,k.admission_id,k.position,k.content_id,@now " ++
-        "FROM session_admission m JOIN conversation_entry owner ON owner.session_ref=m.session_ref AND owner.source_admission_id=m.admission_id JOIN message_skill k ON k.admission_id=m.admission_id " ++
+        "FROM admission m JOIN conversation_entry owner ON owner.session_ref=m.session_ref AND owner.source_admission_id=m.admission_id JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
         "WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?3 ORDER BY m.admission_id,k.position",
     .Args = struct { session: rsql.SessionHead, turn_id: u64, first_admission: u64 },
     .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
@@ -1062,14 +1062,14 @@ pub const imported_opening = rsql.Read(.{
         compaction_writer.instructionsSql("s.session_ref", "s.revision") ++ " IS NOT NULL AS host_compacts," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
-        "(SELECT min(m.admission_id) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
-        "(SELECT max(m.admission_id) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
-        "(SELECT count(*) FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
-        "(SELECT count(*) FROM session_admission m JOIN message_skill k ON k.admission_id=m.admission_id WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
+        "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
+        "(SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
+        "(SELECT count(*) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
+        "(SELECT count(*) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
         // The live selectors' rule: queued input continues a Turn whose current Operation `continues_with_input_sql`
         // (`open_turn_selection`); with none queued, only a tool continuation does (`tool_continuation_selection`).
-        "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM session_admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
+        "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
         "THEN (CASE WHEN " ++ continues_with_input_sql ++ " THEN 1 ELSE 0 END) " ++
         "WHEN active.continuation_operation_id=active.operation_id THEN 1 ELSE 0 END " ++
         "FROM model_operation current WHERE current.operation_id=active.operation_id AND current.session_ref=active.session_ref),0) AS open_continues," ++

@@ -6717,7 +6717,7 @@ test "canonical ordered Message rejects invalid forms behind warm and cold Text 
         try std.testing.expect(replay.copied > 0);
         try std.testing.expectEqualStrings(initial.bytes, replay.bytes);
         try sqlite.exec(setup.storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-        try store.testing.sqlite_only.exec(&setup.storage, "UPDATE content SET form=?1 WHERE content_id=(SELECT content_id FROM message_admission WHERE command_key='invalid-memo-first')", .{form});
+        try store.testing.sqlite_only.exec(&setup.storage, "UPDATE content SET form=?1 WHERE content_id=(SELECT content_id FROM admission WHERE command_key='invalid-memo-first')", .{form});
         try sqlite.exec(setup.storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
         try std.testing.expectError(error.CorruptStore, prepareMemoForTesting(&setup, binding, if (warm) &memos else null, .{}));
         try std.testing.expect(setup.storage.isFenced());

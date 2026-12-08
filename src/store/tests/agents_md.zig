@@ -42,7 +42,7 @@ const Captured = struct {
 };
 
 fn captures(storage: *Store, session: []const u8) !u64 {
-    return store_testing.queryU64(storage, "SELECT count(*) FROM agents_md_capture WHERE session_ref=?1", .{session});
+    return store_testing.queryU64(storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{session});
 }
 
 test "agents md captures save once per directory and show ahead of the next request's Messages" {
@@ -73,7 +73,7 @@ test "agents md captures save once per directory and show ahead of the next requ
             try submit(&storage, &tmp, session.slice(), .{ .key = "agents-second", .text = "second", .capture = .{ .bound = .{
                 .agents_md = &.{ .{ .directory = "/repo/sub", .text = sub }, .{ .directory = "/repo/sub/deeper", .text = deeper } },
             } } });
-            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM agents_md_capture WHERE session_ref=?1", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{session.slice()}));
 
             var after: Captured = .{};
             try after.read(&storage, session.slice(), &asked);
@@ -112,7 +112,7 @@ test "agents md a capture made after a request starts waits for the next request
             _ = (try storage.admitNextModelAttempt(.{})).?;
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=5", .{session.slice()}));
             try submit(&storage, &tmp, session.slice(), .{ .key = "agents-later-second", .text = "second", .capture = .{ .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} } } });
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM agents_md_capture c LEFT JOIN conversation_entry e ON e.session_ref=c.session_ref AND e.source_capture_sequence=c.sequence WHERE c.session_ref=?1 AND e.entry_ordinal IS NULL", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture c LEFT JOIN conversation_entry e ON e.session_ref=c.session_ref AND e.source_capture_sequence=c.sequence WHERE c.session_ref=?1 AND e.entry_ordinal IS NULL", .{session.slice()}));
         }
     }.run);
 }
@@ -144,7 +144,7 @@ test "agents md files read beside a skill that failed are saved only where the M
             try store_testing.settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"use /demo\"}]}"}, "use /demo");
             try std.testing.expect(try storage.deliverChildEndingBound(model.turn_id, &failed, .{}));
             try std.testing.expectEqual(@as(u64, 1), try captures(&storage, parent.slice()));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill s JOIN message_admission m ON m.admission_id=s.admission_id WHERE m.session_ref=?1", .{parent.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture s JOIN admission m ON m.admission_id=s.admission_id WHERE m.session_ref=?1", .{parent.slice()}));
         }
     }.run);
 }
@@ -346,8 +346,8 @@ test "an AGENTS.md file or bound skill a database team deleted reaches the model
                 .agents_md = &.{.{ .directory = "/repo", .text = root }},
             } } });
             const content_id = switch (target) {
-                .agents_md => try store_testing.queryU64(&storage, "SELECT content_id FROM agents_md_capture WHERE session_ref=?1", .{session.slice()}),
-                .skill => try store_testing.queryU64(&storage, "SELECT content_id FROM message_skill", .{}),
+                .agents_md => try store_testing.queryU64(&storage, "SELECT content_id FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{session.slice()}),
+                .skill => try store_testing.queryU64(&storage, "SELECT content_id FROM context_capture WHERE kind='skill'", .{}),
             };
             var before_buffer: [1024]u8 = undefined;
             const projected = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -415,7 +415,7 @@ test "a content row a database team deleted keeps its identity when the Store re
             const later = "a later Message's text";
             try submit(&storage, &tmp, session.slice(), .{ .key = "agents-reissue-first", .text = "first", .capture = .{ .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} } } });
             // The capture is the newest content row, so deleting it lowers the content table's highest identity.
-            const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM agents_md_capture WHERE session_ref=?1", .{session.slice()});
+            const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{session.slice()});
             try std.testing.expectEqual(content_id, try store_testing.queryU64(&storage, "SELECT max(content_id) FROM content", .{}));
             var before_buffer: [1024]u8 = undefined;
             const projected = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

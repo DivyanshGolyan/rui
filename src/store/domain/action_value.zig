@@ -22,7 +22,7 @@ const replay = rsql.Read(.{
     .cardinality = .optional,
 });
 const facts = rsql.Read(.{
-    .sql = "SELECT coalesce((SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=?1),0) AS last_ordinal,(SELECT count(*) FROM action_value v JOIN session_admission m ON m.admission_id=v.admission_id WHERE v.action_id=?1 AND m.turn_id IS NULL) AS pending",
+    .sql = "SELECT coalesce((SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=?1),0) AS last_ordinal,(SELECT count(*) FROM action_value v JOIN admission m ON m.admission_id=v.admission_id WHERE v.action_id=?1 AND m.turn_id IS NULL) AS pending",
     .Args = struct { action_id: u64 },
     .Row = struct { last_ordinal: u64, pending: u64 },
     .cardinality = .one,

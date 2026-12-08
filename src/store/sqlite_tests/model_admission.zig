@@ -640,9 +640,9 @@ test "runnable selection finds age through pending index then groups one session
             if (length < 0) return error.InvalidQueryPlan;
             const text = detail[0..@intCast(length)];
             uses_pending_index = uses_pending_index or
-                std.mem.indexOf(u8, text, "session_admission_pending") != null;
+                std.mem.indexOf(u8, text, "admission_pending") != null;
             uses_session_index = uses_session_index or
-                std.mem.indexOf(u8, text, "session_admission_session_order") != null;
+                std.mem.indexOf(u8, text, "admission_session_order") != null;
         },
         c.SQLITE_DONE => break,
         else => return error.InvalidQueryPlan,
@@ -666,7 +666,7 @@ test "runnable discovery measures eligible ineligible and history populations in
         };
 
         fn reset(database: *c.sqlite3, eligible: usize, ineligible: usize, history: usize) !void {
-            try sqlite.exec(database, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM model_operation; DELETE FROM turn; DELETE FROM session_revision; DELETE FROM session");
+            try sqlite.exec(database, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM model_operation; DELETE FROM turn; DELETE FROM session_revision; DELETE FROM session");
             if (ineligible != 0) {
                 try sqlite.exec(
                     database,
@@ -676,11 +676,8 @@ test "runnable discovery measures eligible ineligible and history populations in
                 );
                 const insert = try std.testing.allocator.printSentinel(
                     "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                        "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                        "SELECT value,'st0ped',printf('stopped-%d',value),NULL,1 FROM sequence; " ++
-                        "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                        "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
-                        "SELECT value,'st0ped',printf('stopped-%d',value),1,1,1 FROM sequence; " ++
+                        "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admitted_at,source_kind) " ++
+                        "SELECT value,'st0ped',printf('stopped-%d',value),NULL,1,1,1 FROM sequence; " ++
                         "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
                         "VALUES('stop',3,'st0ped',zeroblob(32),1,'',0,0,1000000,'st0ped',NULL,{0},0,NULL,1,0)",
                     .{ineligible},
@@ -695,11 +692,8 @@ test "runnable discovery measures eligible ineligible and history populations in
                     "output_schema_content_id,revision,next_position,created_at,created_seq,workspace_digest,workspace_key) " ++
                     "SELECT printf('%06d',value),'/','codex','model-a',1,1,0,NULL,1,1,1,value+1,zeroblob(32),value+1 FROM sequence; " ++
                     "WITH RECURSIVE sequence(value) AS (VALUES(0) UNION ALL SELECT value+1 FROM sequence WHERE value+1<{0}) " ++
-                    "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                    "SELECT {1}+value,printf('%06d',value),printf('eligible-%d',value),NULL,1 FROM sequence; " ++
-                    "WITH RECURSIVE sequence(value) AS (VALUES(0) UNION ALL SELECT value+1 FROM sequence WHERE value+1<{0}) " ++
-                    "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
-                    "SELECT {1}+value,printf('%06d',value),printf('eligible-%d',value),1,1,1 FROM sequence",
+                    "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admitted_at,source_kind) " ++
+                    "SELECT {1}+value,printf('%06d',value),printf('eligible-%d',value),NULL,1,1,1 FROM sequence",
                 .{ eligible, ineligible + 1 },
                 0,
             );
@@ -709,11 +703,8 @@ test "runnable discovery measures eligible ineligible and history populations in
             if (history != 0) {
                 const history_insert = try std.testing.allocator.printSentinel(
                     "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                        "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                        "SELECT {1}+value,'h1st0r',printf('history-%d',value),value,1 FROM sequence; " ++
-                        "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                        "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
-                        "SELECT {1}+value,'h1st0r',printf('history-%d',value),1,1,1 FROM sequence",
+                        "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admitted_at,source_kind) " ++
+                        "SELECT {1}+value,'h1st0r',printf('history-%d',value),value,1,1,1 FROM sequence",
                     .{ history, ineligible + eligible },
                     0,
                 );
@@ -738,7 +729,7 @@ test "runnable discovery measures eligible ineligible and history populations in
         }
 
         fn measureDrain(database: *c.sqlite3, eligible: usize) !i64 {
-            const mark = try sqlite.prepare(database, "UPDATE session_admission SET turn_id=admission_id WHERE admission_id=?1");
+            const mark = try sqlite.prepare(database, "UPDATE admission SET turn_id=admission_id WHERE admission_id=?1");
             defer _ = c.sqlite3_finalize(mark);
             var total_steps: i64 = 0;
             for (0..eligible) |index| {
@@ -1019,7 +1010,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
 test "admission fails before COMMIT when a counted write changes other than its selection's rows" {
     const Case = struct { trigger: [:0]const u8, expected: anyerror };
     for ([_]Case{
-        .{ .trigger = "CREATE TEMP TRIGGER skip_bind BEFORE UPDATE OF turn_id ON main.session_admission BEGIN SELECT RAISE(IGNORE); END", .expected = error.SelectionChanged },
+        .{ .trigger = "CREATE TEMP TRIGGER skip_bind BEFORE UPDATE OF turn_id ON main.admission BEGIN SELECT RAISE(IGNORE); END", .expected = error.SelectionChanged },
         .{ .trigger = "CREATE TEMP TRIGGER skip_message BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=1 BEGIN SELECT RAISE(IGNORE); END", .expected = error.ProjectionFailed },
         .{ .trigger = "CREATE TEMP TRIGGER skip_instruction BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=2 BEGIN SELECT RAISE(IGNORE); END", .expected = error.InstructionSelectionFailed },
     }) |case| {
@@ -1041,7 +1032,7 @@ test "admission fails before COMMIT when a counted write changes other than its 
         try std.testing.expect(storage.isFenced());
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry", .{}));
-        try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_admission WHERE turn_id IS NOT NULL", .{}));
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NOT NULL", .{}));
     }
 }
 
@@ -1112,7 +1103,7 @@ test "a model admission whose Session moves between its selection and its facts 
     try std.testing.expectError(error.SelectionChanged, admitted);
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_operation", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_admission WHERE turn_id IS NOT NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NOT NULL", .{}));
 }
 
 test "a model admission selects outside its transaction, and one that selects nothing opens none" {

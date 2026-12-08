@@ -272,7 +272,7 @@ test "initial Message atomically allocates its Session and replays its original 
                 try std.testing.expectEqual(first.admission_id, replay.admission_id);
                 try std.testing.expectEqualDeep(expected_input, replay.content);
                 try std.testing.expectEqualStrings(first.session.slice(), replay.session.slice());
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission", .{}));
                 var failed = message;
                 try failed.key.set("failed-start-commit");
                 try std.testing.expect(storage.submitMessageWithModel(&failed, null, .{ .before_commit = true }) == .infrastructure_failure);
@@ -284,7 +284,7 @@ test "initial Message atomically allocates its Session and replays its original 
                 defer storage.close() catch unreachable;
                 try std.testing.expectEqual(.absent, (try store_testing.observeCommandForTesting(&storage, "failed-start-commit")).status);
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission", .{}));
             }
         }
     }.run);
@@ -452,7 +452,7 @@ test "refused creation and addressed sends keep their command identity and repla
 
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1 AND target='' AND kind=2 AND accepted=0 AND code='unsupported_reasoning_effort'", .{message.key.slice()}));
             const observed = try store_testing.observeCommandForTesting(&storage, message.key.slice());
             try std.testing.expect(observed.status == .rejected);
@@ -478,7 +478,7 @@ test "refused creation and addressed sends keep their command identity and repla
             try std.testing.expectEqual(@as(usize, 0), commits.count);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission", .{}));
 
             var unknown = message;
             unknown.configuration = null;
@@ -498,7 +498,7 @@ test "refused creation and addressed sends keep their command identity and repla
             try std.testing.expect(!commits.calls[0].from_peer);
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{}));
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission", .{}));
 
             var changed = message;
             try changed.configuration.?.reasoning_effort.value.set("low");
@@ -581,7 +581,7 @@ test "ADM-31 Message replay fences when stored content disagrees with the accept
                 try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
                 try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}).accepted.replayed);
 
-                const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{message.key.slice()});
+                const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{message.key.slice()});
                 switch (corruption) {
                     .form => try store_testing.exec(&storage, "UPDATE content SET form=1 WHERE content_id=?1", .{content_id}),
                     .private => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id}),
@@ -613,7 +613,7 @@ test "a Message replay whose input a database team deleted answers with the acce
             defer message.removeTemporaryContent(std.testing.io) catch unreachable;
             try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
 
-            const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{message.key.slice()});
+            const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{message.key.slice()});
             if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
             const replay = storage.submitMessageWithModel(&message, null, .{});
@@ -639,7 +639,7 @@ test "an observed Message whose input and answer a database team deleted reads b
             try store_testing.settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"deleted answer #2371\"}]}"}, "deleted answer #2371");
             _ = try storage.commandResult("observe-deleted");
 
-            const input = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{"observe-deleted"});
+            const input = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{"observe-deleted"});
             const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
             for ([_]u64{ input, answer }) |content_id| {
                 if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
@@ -666,7 +666,7 @@ test "ADM-32 accepted Message observation leaves manifest certification to the p
             const key = "observe-damaged-parts";
             try store_testing.submitTestMessageParts(&storage, &tmp, key, session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
             const before = try store_testing.observeCommandForTesting(&storage, key);
-            const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{key});
+            const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{key});
             try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id=?1 AND ordinal=1", .{content_id});
 
             const after = try store_testing.observeCommandForTesting(&storage, key);
@@ -747,12 +747,12 @@ test "message observation validates accepted admission references independently"
                 try std.testing.expect(storage.submitMessageWithModel(&other_message, null, .{}) == .accepted);
 
                 switch (corruption) {
-                    .session => try store_testing.withoutForeignKeys(&storage, "UPDATE message_admission SET session_ref=?1 " ++
-                        "WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='reference-primary-message')", .{other_session.slice()}),
-                    .content => try store_testing.exec(&storage, "UPDATE message_admission SET content_id=?1 " ++
-                        "WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='reference-primary-message')", .{try store_testing.queryU64(
+                    .session => try store_testing.withoutForeignKeys(&storage, "UPDATE admission SET session_ref=?1 " ++
+                        "WHERE command_key='reference-primary-message'", .{other_session.slice()}),
+                    .content => try store_testing.exec(&storage, "UPDATE admission SET content_id=?1 " ++
+                        "WHERE command_key='reference-primary-message'", .{try store_testing.queryU64(
                         &storage,
-                        "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='reference-other-message'",
+                        "SELECT m.content_id FROM admission m WHERE m.command_key='reference-other-message'",
                         .{},
                     )}),
                 }
@@ -799,7 +799,7 @@ test "message observation rejects an answer attached to processing durable facts
             try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
             _ = (try storage.admitNextModelAttempt(.{})).?;
             try store_testing.exec(&storage, "UPDATE turn SET outcome_content_id=(" ++
-                "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='corrupt-observation-message')", .{});
+                "SELECT m.content_id FROM admission m WHERE m.command_key='corrupt-observation-message')", .{});
 
             try std.testing.expectError(
                 error.CorruptStore,
@@ -894,7 +894,7 @@ test "INS-12 every public reader projects parts with their owner" {
     comptime {
         const expected = [_][]const u8{
             "command.primary_content_id",
-            "message_admission.content_id",
+            "admission.content_id",
             "conversation_entry.content_id",
             "action_operation.resolution_content_id",
             "action_operation.background_content_id",
@@ -933,7 +933,7 @@ test "INS-12 every public reader projects parts with their owner" {
                 .{ .bytes = "look" },
                 .{ .bytes = "again" },
             });
-            const query = "SELECT m.{s} FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='deleted-parts-message'";
+            const query = "SELECT m.{s} FROM admission m WHERE m.command_key='deleted-parts-message'";
             const owner: content_value.Owner = .{ .message = try store_testing.queryU64(&storage, std.fmt.comptimePrint(query, .{"admission_id"}), .{}) };
             const message = try store_testing.queryU64(&storage, std.fmt.comptimePrint(query, .{"content_id"}), .{});
             const first = try store_testing.queryU64(&storage, "SELECT part_content_id FROM content_part WHERE content_id=?1 AND ordinal=0", .{message});
@@ -1077,7 +1077,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expect(refused_replay.replayed);
             try std.testing.expectEqual(.parts, refused_replay.form);
             try std.testing.expectEqualDeep(manifest, refused_replay.content);
-            try std.testing.expectEqual(id, try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='compound-message'", .{}));
+            try std.testing.expectEqual(id, try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key='compound-message'", .{}));
             try std.testing.expectEqual(id, try store_testing.queryU64(&storage, "SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{session.slice()}));
             {
                 var listed = try testingListRow(&storage, &tmp, session.slice());
@@ -1176,7 +1176,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try command.session.set(second_session.slice());
             const second = try storage.submitMessageParts(&command, loan, null, .{});
             try std.testing.expect(second == .accepted and !second.accepted.replayed);
-            try std.testing.expectEqual(id, try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{command.key.slice()}));
+            try std.testing.expectEqual(id, try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{command.key.slice()}));
             const second_admission = second.accepted.admission_id;
             try std.testing.expect(admission != second_admission);
             const owners = [_]content_value.Owner{ .{ .message = admission }, .{ .message = second_admission } };
@@ -1228,7 +1228,7 @@ test "INS-12 every public reader projects parts with their owner" {
                 .{ .bytes = "look" },
                 .{ .bytes = @embedFile("../../testing/fixtures/input-baseline.jpg"), .kind = .{ .image = .{ .assertion = .jpeg } } },
             });
-            const content = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='ownerless-parts-message'", .{});
+            const content = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key='ownerless-parts-message'", .{});
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             switch (source) {
                 .assistant => {
@@ -1298,7 +1298,7 @@ test "background Action publication replay fences on compound content" {
                 .{ .bytes = "look" },
                 .{ .bytes = @embedFile("../../testing/fixtures/input-baseline.jpg"), .kind = .{ .image = .{ .assertion = .jpeg } } },
             });
-            const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{parts_key});
+            const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{parts_key});
 
             const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
             var input: ActionExecutionInput = undefined;

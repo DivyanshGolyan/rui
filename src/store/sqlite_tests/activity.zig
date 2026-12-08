@@ -35,14 +35,11 @@ test "activity revalidation takes the same steps however long a Session's histor
 
     var steps: [2]i32 = undefined;
     for ([_]usize{ 10, 10_000 }, &steps) |history, *cost| {
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM turn", .{});
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM turn", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                "SELECT value,'h1st0r',printf('history-%d',value),value,1 FROM sequence; " ++
-                "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
-                "SELECT value,'h1st0r',printf('history-%d',value),1,3*value,1,1 FROM sequence; " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
+                "SELECT value,'h1st0r',printf('history-%d',value),value,1,3*value,1,1 FROM sequence; " ++
                 "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 "SELECT value,'h1st0r',value,value,value,'cancelled',3*value+1,1 FROM sequence; " ++
@@ -109,9 +106,9 @@ test "public proposal structural corruption fences the activity page" {
 
 test "public activity admission corruption fences page and content independently" {
     const faults = [_][:0]const u8{
-        "UPDATE message_admission SET admission_position=NULL WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key='message')",
+        "UPDATE admission SET admission_position=NULL WHERE command_key='message'",
         "UPDATE command SET target='f0re1g' WHERE command_key='message'",
-        "DELETE FROM conversation_entry WHERE source_admission_id=(SELECT admission_id FROM session_admission WHERE command_key='message')",
+        "DELETE FROM conversation_entry WHERE source_admission_id=(SELECT admission_id FROM admission WHERE command_key='message')",
     };
     for (faults) |fault| {
         for ([_]bool{ false, true }) |content_route| {
@@ -159,13 +156,10 @@ test "the queued Messages cost the queue, not the history after a page's end" {
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     var steps: [2][2]i32 = undefined;
     for ([_]usize{ 10, 10_000 }, &steps) |history, *cost| {
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM message_admission; DELETE FROM session_admission; DELETE FROM command WHERE session_ref IS NOT NULL", .{});
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                "SELECT value,'qu3u3d',printf('queued-%d',value),NULL,1 FROM sequence; " ++
-                "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
                 "SELECT value,'qu3u3d',printf('queued-%d',value),1,2*value,1,1 FROM sequence; " ++
                 "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) VALUES('stop',3,'qu3u3d',zeroblob(32),1,'',0,0,1000000,'qu3u3d',NULL,{0}-1,0,2*{0}+1,1,0)",
             .{history},
@@ -326,10 +320,8 @@ test "an Activity page costs the same steps after 32 or 10,000 earlier rows" {
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "SELECT value,next_position+4*(value-1) AS position,instructions_content_id AS content FROM sequence,session; " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                "SELECT value,'{1s}',printf('history-%d',value),value,1 FROM history; " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
-                "SELECT value,'{1s}',printf('history-%d',value),content,position,1,1 FROM history; " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
+                "SELECT value,'{1s}',printf('history-%d',value),value,content,position,1,1 FROM history; " ++
                 "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT value,value,'{1s}',1,value,position,0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref='{1s}'),0 FROM history; " ++
                 "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
@@ -389,9 +381,7 @@ test "a one-row page of a person's Messages costs the same steps after 10 or 10,
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "SELECT value,next_position+value-1 AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                "SELECT 1000+value,'{1s}',printf('received-%d',value),NULL,1 FROM history; " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind) " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind) " ++
                 "SELECT 1000+value,'{1s}',printf('received-%d',value),content,position,1,'{2s}',2 FROM history; " ++
                 "UPDATE session SET next_position=next_position+{0} WHERE session_ref='{1s}'; DROP TABLE history",
             .{ history, session.slice(), peer.slice() },
@@ -421,7 +411,7 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
         const session = try configureTestSession(&storage, "forward-config");
         try submitTestMessage(&storage, &tmp, "forward-first", "first", session.slice(), "first");
         try submitTestMessage(&storage, &tmp, "forward-second", "second", session.slice(), "second");
-        const first = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(admission_position) FROM message_admission", .{});
+        const first = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(admission_position) FROM admission", .{});
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
@@ -465,9 +455,7 @@ test "a one-row page of a person's Messages costs the same steps past 100 or 10,
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "SELECT value,next_position+value-1 AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                "SELECT 1000+value,'{1s}',printf('waiting-%d',value),NULL,1 FROM history; " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
                 "SELECT 1000+value,'{1s}',printf('waiting-%d',value),content,position,1,1 FROM history; " ++
                 "UPDATE session SET next_position=next_position+{0} WHERE session_ref='{1s}'; DROP TABLE history",
             .{ history, session.slice() },
@@ -684,9 +672,7 @@ test "a one-row page of a person's Messages costs the same steps after 10 or 10,
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "SELECT value,next_position+value-1 AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                "SELECT 1000+value,'{1s}',printf('received-%d',value),NULL,1 FROM history; " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_action_id,source_kind) " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_action_id,source_kind) " ++
                 "SELECT 1000+value,'{1s}',printf('received-%d',value),content,position,1,1000+value,3 FROM history; " ++
                 "UPDATE session SET next_position=next_position+{0} WHERE session_ref='{1s}'; DROP TABLE history",
             .{ history, session.slice() },
@@ -722,10 +708,8 @@ test "a long history of Action values does not increase one-row Activity page wo
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) VALUES(1,'{1s}',1001,1001,1,'cancelled',1,1); " ++
                 "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,primary_content_id) " ++
                 "SELECT printf('value-%d',value),2,'{1s}',zeroblob(32),1,'',0,0,(SELECT max(command_seq) FROM command)+value,content FROM value_history; " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                "SELECT 1000+value,'{1s}',printf('value-%d',value),1,1 FROM value_history; " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
-                "SELECT 1000+value,'{1s}',printf('value-%d',value),content,position,1,4 FROM value_history; " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
+                "SELECT 1000+value,'{1s}',printf('value-%d',value),1,content,position,1,4 FROM value_history; " ++
                 "INSERT INTO action_value(action_id,ordinal,handle,publication_key,content_id,admission_id,published_at) " ++
                 "SELECT 5000,value,printf('%032x',value),printf('value-%d',value),content,1000+value,1 FROM value_history; " ++
                 "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind,content_id,recorded_at) " ++

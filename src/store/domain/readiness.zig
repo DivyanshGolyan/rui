@@ -53,7 +53,7 @@ const session_readiness = rsql.Read(.{
 const open_readiness = rsql.Read(.{
     .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref IN (" ++
         "SELECT session_ref FROM turn WHERE outcome_code IS NULL UNION " ++
-        "SELECT session_ref FROM session_admission WHERE turn_id IS NULL UNION " ++
+        "SELECT session_ref FROM admission WHERE turn_id IS NULL UNION " ++
         "SELECT session_ref FROM action_operation WHERE resolution_code IS NULL)",
     .Args = struct {},
     .Row = Row,

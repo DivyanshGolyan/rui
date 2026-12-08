@@ -334,9 +334,12 @@ pub const Failed = struct {
     bound: Bound = .{},
 };
 
+/// A skill a Message invokes, captured beside its admission. It takes the next capture sequence of the Session, which
+/// its AGENTS.md captures share.
 const insert_message_skill = rsql.Write(.{
-    .sql = "INSERT INTO message_skill(admission_id,position,name,content_id) VALUES(?1,?2,?3,?4)",
-    .Args = struct { admission_id: u64, position: u64, name: []const u8, content_id: u64 },
+    .sql = "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id,recorded_at) " ++
+        "SELECT s.session_ref," ++ agents_md.next_sequence_sql ++ ",'skill',?2,?3,?4,?5,@now FROM session s WHERE s.session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, admission_id: u64, position: u64, name: []const u8, content_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -366,7 +369,7 @@ pub const SavingBound = struct {
         const skill = saving.skills[saving.saved];
         saving.saved += 1;
         const content_id = try content.importSequential(a, &saving.body, skill.bytes);
-        a.write(insert_message_skill, .{ .admission_id = saving.admission_id, .position = saving.saved, .name = skill.name, .content_id = content_id });
+        a.write(insert_message_skill, .{ .session = saving.agents_md.session, .admission_id = saving.admission_id, .position = saving.saved, .name = skill.name, .content_id = content_id });
     }
 };
 

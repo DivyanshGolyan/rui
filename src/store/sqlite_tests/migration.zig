@@ -803,9 +803,9 @@ test "schema 88 creator migration names the Session that sent each Session's fir
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session s JOIN before_creators b ON b.session_ref=s.session_ref WHERE b.creator_ref IS NOT NULL AND s.creator_ref IS NOT b.creator_ref"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_foreign_key_check"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM sqlite_schema WHERE name IN ('sent_rejection','message_admission_sent')"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('message_admission') WHERE name='sender_position'"));
-    try std.testing.expect(try sqlite.pragmaInt(raw, "SELECT count(*) FROM message_admission WHERE source_kind=2 AND sender_session_ref IS NOT NULL") > 0);
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM message_admission WHERE (source_kind=2)<>(sender_session_ref IS NOT NULL)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('admission') WHERE name='sender_position'"));
+    try std.testing.expect(try sqlite.pragmaInt(raw, "SELECT count(*) FROM admission WHERE source_kind=2 AND sender_session_ref IS NOT NULL") > 0);
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM admission WHERE source_kind IS NOT NULL AND (source_kind=2)<>(sender_session_ref IS NOT NULL)"));
     try store_schema.openExisting(std.testing.io, raw, root, null, null);
 }
 

@@ -1374,7 +1374,7 @@ test "a Session retry resumes its saved peer task and tool result before later i
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
                 try std.testing.expect(first.turn_id != failed.turn_id);
-                try std.testing.expectEqual(first.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM session_admission WHERE command_key='retry'", .{}));
+                try std.testing.expectEqual(first.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE command_key='retry'", .{}));
                 const response = if (compact) response: {
                     try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(first));
                     try settleCompactionForTesting(&storage, &tmp, first, &.{.compaction});

@@ -147,7 +147,7 @@ fn frozenWindowHistory(storage: *Store, tmp: *std.testing.TmpDir, session: []con
 }
 
 fn expectFrozenFloor(storage: *Store, binding: AttemptBinding, level: u64, oldest: []const u8, dropped: u64) !void {
-    const position = try store_testing.queryU64(storage, "SELECT entry.session_position FROM conversation_entry entry JOIN session_admission msg ON msg.admission_id=entry.source_admission_id WHERE msg.command_key=?1 AND entry.entry_kind=1", .{oldest});
+    const position = try store_testing.queryU64(storage, "SELECT entry.session_position FROM conversation_entry entry JOIN admission msg ON msg.admission_id=entry.source_admission_id WHERE msg.command_key=?1 AND entry.entry_kind=1", .{oldest});
     try std.testing.expectEqual(position - 1, try store_testing.queryU64(storage, "SELECT history_floor FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
     try std.testing.expectEqual(level, try store_testing.queryU64(storage, "SELECT history_level FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
     try std.testing.expectEqual(dropped, try store_testing.queryU64(storage, "SELECT history_dropped FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));

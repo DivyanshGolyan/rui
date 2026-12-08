@@ -44,11 +44,11 @@ test "obligation projection recomputes a dirty forest together in either head or
                 try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref IN (?2,?3)", .{ root.slice(), left.slice(), right.slice() });
                 try submitTestMessage(&storage, &tmp, "forest-left", "forest-left-task", left.slice(), "left");
                 try submitTestMessage(&storage, &tmp, "forest-right", "forest-right-task", right.slice(), "right");
-                try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=?1 WHERE session_ref=?2", .{ @as(u64, 100), left.slice() });
-                try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=?1 WHERE session_ref=?2", .{ @as(u64, 50), right.slice() });
+                try store_testing.exec(&storage, "UPDATE admission SET admitted_at=?1 WHERE session_ref=?2", .{ @as(u64, 100), left.slice() });
+                try store_testing.exec(&storage, "UPDATE admission SET admitted_at=?1 WHERE session_ref=?2", .{ @as(u64, 50), right.slice() });
                 try refreshFrontiersForTesting(&storage, &.{ left.slice(), right.slice() });
-                try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=?1 WHERE session_ref=?2", .{ @as(u64, 300), left.slice() });
-                try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=?1 WHERE session_ref=?2", .{ @as(u64, 200), right.slice() });
+                try store_testing.exec(&storage, "UPDATE admission SET admitted_at=?1 WHERE session_ref=?2", .{ @as(u64, 300), left.slice() });
+                try store_testing.exec(&storage, "UPDATE admission SET admitted_at=?1 WHERE session_ref=?2", .{ @as(u64, 200), right.slice() });
                 const before = storage.testing_content_work.rounds;
                 if (reverse) {
                     try refreshFrontiersForTesting(&storage, &.{ separate.slice(), root.slice(), right.slice(), left.slice() });
@@ -511,15 +511,15 @@ test "obligation frontier preserves eligible admission times when clocks step ba
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
             try submitTestMessage(&storage, &tmp, "seed-first-file", "seed-first", child.slice(), "first");
             try submitTestMessage(&storage, &tmp, "seed-later-file", "seed-later", child.slice(), "later");
-            try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=17 WHERE command_key='seed-first'", .{});
-            try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=9 WHERE command_key='seed-later'", .{});
+            try store_testing.exec(&storage, "UPDATE admission SET admitted_at=17 WHERE command_key='seed-first'", .{});
+            try store_testing.exec(&storage, "UPDATE admission SET admitted_at=9 WHERE command_key='seed-later'", .{});
             try refreshFrontierForTesting(&storage, child.slice());
             try expectSeed(&storage, root.slice(), 9);
             var stop = try completeSessionStop("seed-stop", child.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try expectSeed(&storage, root.slice(), null);
             try submitTestMessage(&storage, &tmp, "seed-after-file", "seed-after", child.slice(), "after stop");
-            try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=23 WHERE command_key='seed-after'", .{});
+            try store_testing.exec(&storage, "UPDATE admission SET admitted_at=23 WHERE command_key='seed-after'", .{});
             try refreshFrontierForTesting(&storage, child.slice());
             try expectSeed(&storage, root.slice(), 23);
             try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);

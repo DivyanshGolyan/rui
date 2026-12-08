@@ -33,10 +33,7 @@ fn expectDescendantHistoryCost(kind: DescendantHistory) !void {
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         const seed = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,turn_id,admitted_at) " ++
-                "SELECT value,'{1s}',printf('excluded-%d',value),NULL,1 FROM sequence; " ++
-                "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
                 "SELECT value,'{1s}',printf('excluded-%d',value),1,value+1,1,1 FROM sequence; " ++
                 "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) VALUES('history-stop',3,'{1s}',zeroblob(32),1,'',0,0,1000000,'{1s}',NULL,{0},0,{0}+2,1,0); " ++
                 "UPDATE session SET next_position={0}+3 WHERE session_ref='{1s}'",
@@ -52,8 +49,8 @@ fn expectDescendantHistoryCost(kind: DescendantHistory) !void {
         if (kind != .settled) {
             try submitTestMessage(&storage, &tmp, "descendant-eligible-file", "descendant-eligible", child.slice(), "live work");
             try submitTestMessage(&storage, &tmp, "descendant-later-file", "descendant-later", child.slice(), "later input");
-            try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=17 WHERE command_key='descendant-eligible'", .{});
-            try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=9 WHERE command_key='descendant-later'", .{});
+            try store_testing.exec(&storage, "UPDATE admission SET admitted_at=17 WHERE command_key='descendant-eligible'", .{});
+            try store_testing.exec(&storage, "UPDATE admission SET admitted_at=9 WHERE command_key='descendant-later'", .{});
             expected_since = if (kind == .active) 17 else 9;
             if (kind == .active) try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
             try tests.refreshFrontierForTesting(&storage, child.slice());
@@ -171,7 +168,7 @@ test "obligation reconciliation cost is flat in completed background Actions" {
         defer storage.close() catch unreachable;
         const root = try configureTestSessionAsk(&storage, "background-frontier-root");
         try submitTestMessage(&storage, &tmp, "background-cost-file", "background-cost-message", root.slice(), "work");
-        try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=9 WHERE command_key='background-cost-message'", .{});
+        try store_testing.exec(&storage, "UPDATE admission SET admitted_at=9 WHERE command_key='background-cost-message'", .{});
         const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try settleTwoActionsForTesting(&storage, &tmp, binding, "background-cost-calls");
         const first = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});

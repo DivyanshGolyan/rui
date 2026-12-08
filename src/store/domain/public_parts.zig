@@ -105,11 +105,11 @@ fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content
 const message = rsql.Read(.{
     .sql = "SELECT " ++ content.Field.columns("message", "m.content_id") ++ ",CASE WHEN " ++
         rules.render(sourced_input.consistent("m", "command")) ++
-        " AND (admitted.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
-        "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=admitted.turn_id AND e.content_id=m.content_id))) " ++
-        "THEN 1 ELSE 0 END AS consistent FROM message_admission m JOIN session_admission admitted ON admitted.admission_id=m.admission_id " ++
-        content.Field.join("message", "m.content_id") ++ "LEFT JOIN command command ON command.command_key=admitted.command_key LEFT JOIN turn t ON t.turn_id=admitted.turn_id " ++
-        "WHERE m.admission_id=?2 AND (m.session_ref=?1 OR m.sender_session_ref=?1)",
+        " AND (m.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
+        "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=m.turn_id AND e.content_id=m.content_id))) " ++
+        "THEN 1 ELSE 0 END AS consistent FROM admission m " ++
+        content.Field.join("message", "m.content_id") ++ "LEFT JOIN command command ON command.command_key=m.command_key LEFT JOIN turn t ON t.turn_id=m.turn_id " ++
+        "WHERE m.admission_id=?2 AND m.source_kind IS NOT NULL AND (m.session_ref=?1 OR m.sender_session_ref=?1)",
     .Args = struct { session: []const u8, admission: u64 },
     .Row = struct { message_ref: rsql.Positive, message_length: ?u64, message_digest: ?[32]u8, message_private: ?bool, message_form: ?u8, consistent: bool },
     .cardinality = .optional,
