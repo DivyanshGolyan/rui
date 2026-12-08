@@ -39,6 +39,7 @@ const test_poll = @import("test_poll");
 const app_events = @import("testing/app_events.zig");
 const view = @import("overview_view.zig");
 const overview_search = @import("overview_search.zig");
+const tui_keys = @import("tui_keys.zig");
 const SearchWorker = @import("overview_search_worker.zig");
 const configure_outcome = @import("configure_outcome.zig");
 const say_text = @import("testing/say_text.zig");
@@ -769,7 +770,7 @@ fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bo
         .edit => |command| if (command == .tab or command == .newline) return false,
         else => {},
     };
-    const outcome = self.search_editor.appEvent(overview_search.keys, input, pasted);
+    const outcome = self.search_editor.appEvent(tui_keys.search, input, pasted);
     var flat: @TypeOf(self.search_bytes) = undefined;
     const text = flat[0..self.search_editor.text().len];
     @memcpy(text, self.search_editor.text());
@@ -860,9 +861,9 @@ fn listKey(input: vxfw.Event, delivery: @import("app_input.zig").Effects.Deliver
             },
             else => null,
         };
-        if (alias) |key| if (view.keys.get(key)) |action| return .{ .action = action };
+        if (alias) |key| if (tui_keys.overview.get(key)) |action| return .{ .action = action };
     }
-    return switch (keypress.selectEvent(view.keys, input, delivery.pasted)) {
+    return switch (keypress.selectEvent(tui_keys.overview, input, delivery.pasted)) {
         .action => |action| .{ .action = action },
         .enter => .enter,
         .left => .left,
@@ -8409,7 +8410,7 @@ fn sui4ModelKeys() !void {
         try std.testing.expect(page.hasChoice());
         const selected = overview.state.cursor.selected;
         try app_events.send(&ctx, bytes, overview.root.widget(), page.widget());
-        const action = view.keys.get(key);
+        const action = tui_keys.overview.get(key);
         try std.testing.expectEqual(action == .exit, ctx.quit);
         try std.testing.expectEqual(selected, overview.state.cursor.selected);
         try std.testing.expect(overview.root.input.layer.settingsOpen());

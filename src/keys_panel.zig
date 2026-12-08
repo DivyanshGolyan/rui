@@ -4,6 +4,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Panel = @import("widgets/Panel.zig");
 const keymap = @import("keymap.zig");
+const tui_keys = @import("tui_keys.zig");
 const view = @import("overview_view.zig");
 const Dialog = @import("Dialog.zig");
 
@@ -17,7 +18,7 @@ pub const fields: []const Panel.Field = blk: {
     for (std.enums.values(keymap.Screen)) |screen| {
         if (rows.len % 2 == 1) rows = rows ++ [_]Panel.Field{.{ .label = "", .value = "", .selectable = false }};
         rows = rows ++ [_]Panel.Field{
-            .{ .label = "", .value = keymap.screenTitle(screen), .selectable = false },
+            .{ .label = "", .value = tui_keys.screenTitle(screen), .selectable = false },
             .{ .label = "", .value = "", .selectable = false },
         };
         for (keymap.screen_rows) |row| {
@@ -70,7 +71,7 @@ test "Keys panel lists each screen's letter keys under its heading, in table ord
     const reference = panel(.{});
     for (std.enums.values(keymap.Screen)) |screen| {
         const heading = for (reference.fields, 0..) |field, index| {
-            if (std.mem.eql(u8, field.value, keymap.screenTitle(screen))) break index;
+            if (std.mem.eql(u8, field.value, tui_keys.screenTitle(screen))) break index;
         } else return error.TestUnexpectedResult;
         var at = heading + 2;
         try std.testing.expectEqualStrings("", reference.fields[heading + 1].value);
