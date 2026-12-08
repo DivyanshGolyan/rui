@@ -124,7 +124,7 @@ fn openTurn(resolution: readiness_rule.Resolution) Turn {
         .selected = false,
         .retry_start = false,
         .responded = true,
-        .current = .{ .own = true, .resolution = resolution, .retry_due_at_ms = null, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0 },
+        .current = .{ .own = true, .resolution = resolution, .retry_due_at_ms = null, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 },
     } };
 }
 

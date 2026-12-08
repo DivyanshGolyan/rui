@@ -417,6 +417,8 @@ pub const Event = union(enum) {
     model_refresh: struct { work: Refresh.Work, at_ns: i128, reply: ?ModelRefreshAnswer },
 
     defaults_saved: ?Default,
+    /// A defaults save ended: true when it wrote everything, false when any part failed.
+    defaults_written: bool,
     remember_chat_failed: RememberChatFailure,
     startup_model_picked: Default,
     composer_admitted: Reference,
@@ -1250,6 +1252,11 @@ pub const Default = struct {
         return binding;
     }
 
+    /// The connection and model a confirmed chat saved as the defaults.
+    pub fn confirmed(chat: configure_outcome.Confirmed) Default {
+        return .{ .provider = chat.accepted.choice.connection, .model = chat.accepted.choice.model };
+    }
+
     pub fn needsModel(self: Default) bool {
         return self.model.len == 0;
     }
@@ -1534,6 +1541,8 @@ pub const State = struct {
     upgrade: session_upgrade.Upgrade = .{},
 
     default: ?Default = null,
+    /// How the person's last defaults save ended; null before any.
+    defaults_written: ?bool = null,
 
     size: Size = .{},
     card: bool = false,
@@ -1804,9 +1813,29 @@ pub const State = struct {
         return self.presentation_revision;
     }
 
+    /// How the person's last defaults save ended; null before any.
+    pub fn defaultsWritten(self: *const State) ?bool {
+        return self.defaults_written;
+    }
+
     /// The upgrade as the overview tracks it.
     pub fn upgradeFacts(self: *const State) session_upgrade.Upgrade {
         return self.upgrade;
+    }
+
+    /// Where the running or last Upgrade stands; null before the person starts one.
+    pub fn upgradeRun(self: *const State) ?upgrade_status.Run {
+        return self.upgrade.run;
+    }
+
+    /// The newer release the release watch last found, if any.
+    pub fn availableUpgrade(self: *const State) ?upgrade_status.Version {
+        return self.upgrade.available;
+    }
+
+    /// Whether an ended Upgrade blocks every chat; only another Upgrade or a changed Rui lifts it, not a new Host read.
+    pub fn upgradeBlocks(self: *const State) bool {
+        return self.upgrade.after == .blocked;
     }
 
     /// The row the person is on.
@@ -2635,6 +2664,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .defaults_saved => |saved| {
             if (saved) |binding| state.default = binding;
         },
+        .defaults_written => |written| state.defaults_written = written,
         .signed_in => |signed| {
             if (signed.binding) |binding| state.default = binding;
             state.login_at = signed.at_s;
@@ -12127,6 +12157,16 @@ test "a layout event decides the reserved rows and a later one replaces them who
         try std.testing.expectEqual(@intFromBool(case.host), rows.host.len());
     }
     try std.testing.expectEqual(revision, state.presentation_revision);
+}
+
+test "a defaults save keeps how it ended until the next one ends" {
+    var state = try opened(&.{});
+    defer state.deinit();
+    try std.testing.expectEqual(null, state.defaultsWritten());
+    for ([_]bool{ true, false, true }) |written| {
+        try expectEffects(&.{}, try step(&state, .{ .defaults_written = written }));
+        try std.testing.expectEqual(@as(?bool, written), state.defaultsWritten());
+    }
 }
 
 test "signing in records the login, schedules a walk and says only a failed default save" {

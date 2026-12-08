@@ -1,7 +1,8 @@
 //! The Host's ready set: which Sessions have dispatch work, kept from the Sessions each commit touched instead of
 //! scanning every open agent. Plain reads of a batch of Sessions' own rows give the facts `readiness_rule` decides
-//! from; the `readiness` statement derives the same answer in SQL, rebuilds the set over every Session with open work
-//! when the touched record cannot be trusted, and is the rule's test oracle.
+//! from, and the same facts tell whether each read Session's open Turn agrees with itself (`readiness_rule.consistent`);
+//! the `readiness` statement derives the same answer in SQL, rebuilds the set over every Session with open work when
+//! the touched record cannot be trusted, and is the rule's test oracle.
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
@@ -150,6 +151,12 @@ const Found = struct {
     provider: connection.Name = undefined,
     session: ?readiness_rule.Session = null,
     work: readiness_rule.Work = .{},
+
+    /// Whether the Session's open Turn, if any, states facts that agree (`readiness_rule.consistent`).
+    fn consistent(found: *const Found) bool {
+        const session = found.session orelse return true;
+        return readiness_rule.consistent(session.turn orelse return true);
+    }
 
     fn readiness(found: *const Found, served: *const provider_route.Served) ?ready_set.Readiness {
         var session = found.session orelse return null;
@@ -337,7 +344,7 @@ pub const Ready = struct {
     fn scope(ready: *Ready, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
         const since = ready.through orelse return null;
         if (!changes.covers(since)) return null;
-        var sessions: model_admission.IdleScope.Collector = .{ .room = &ready.reading.sessions };
+        var sessions: Collector = .{ .room = &ready.reading.sessions };
         var newer = changes.newer(since);
         while (newer.next()) |visit| if (!sessions.add(&visit.session)) return null;
         if (touched) |commit| {
@@ -346,6 +353,21 @@ pub const Ready = struct {
         }
         return sessions.room[0..sessions.len];
     }
+
+    /// Gathers distinct Sessions into room the set owns.
+    const Collector = struct {
+        room: []change_ring.Id,
+        len: usize = 0,
+
+        /// Adds `id` unless it is already there; false when the room is full.
+        fn add(self: *Collector, id: *const change_ring.Id) bool {
+            for (self.room[0..self.len]) |*kept| if (std.mem.eql(u8, kept, id)) return true;
+            if (self.len == self.room.len) return false;
+            self.room[self.len] = id.*;
+            self.len += 1;
+            return true;
+        }
+    };
 
     fn queue(ready: *Ready, reader: anytype, scope_sessions: []const change_ring.Id, through: u64) Queued {
         std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &ready.reading.sessions));
@@ -414,11 +436,16 @@ pub const Ready = struct {
     }
 
     /// Applies what the queued reads found, once they ran and any commit they rode with landed. A Session that has
-    /// no row any more leaves the set.
-    pub fn settle(ready: *Ready, queued: ?Queued, served: *const provider_route.Served) void {
+    /// no row any more leaves the set. A Session whose open Turn's facts disagree is damage: the set forgets itself
+    /// and the caller fences the Store.
+    pub fn settle(ready: *Ready, queued: ?Queued, served: *const provider_route.Served) error{CorruptStore}!void {
         const reading = &ready.reading;
         switch (queued orelse return) {
             .sessions => |read| {
+                for (reading.found[0..read.len]) |*found| if (!found.consistent()) {
+                    ready.distrust();
+                    return error.CorruptStore;
+                };
                 for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
                     ready.set.apply(allocator, id, found.readiness(served)) catch return ready.distrust();
                 }
@@ -455,9 +482,15 @@ pub const Probe = if (@import("builtin").is_test) struct {
     found: [batch]Found = undefined,
     plain: Batch = undefined,
     statement: [batch]StatementRow = undefined,
+    checks: [batch]model_admission.ScopedIdleCheck = undefined,
 
-    /// Each Session's answers, plain and from the statement; null when the Session has no row.
-    pub const Answers = struct { plain: ?ready_set.Readiness, statement: ?ready_set.Readiness };
+    /// Each Session's answers, plain and from the statement (null when the Session has no row), and whether its open
+    /// Turn's facts agree, by the rule and by the scoped idle statements.
+    pub const Answers = struct {
+        plain: ?ready_set.Readiness,
+        statement: ?ready_set.Readiness,
+        consistent: struct { plain: bool, statement: bool },
+    };
 
     pub fn queue(probe: *Probe, reader: anytype, sessions: []const change_ring.Id) void {
         @memcpy(probe.ids[0..sessions.len], sessions);
@@ -467,12 +500,14 @@ pub const Probe = if (@import("builtin").is_test) struct {
             row.* = .{ .session = id.* };
             reader.readEach(readiness, .{ .from = id, .every = true, .limit = 1 }, 1, row);
         }
+        for (probe.plain.sessions, probe.checks[0..sessions.len]) |*id, *check| check.queue(reader, id);
     }
 
     pub fn answers(probe: *const Probe, at: usize, served: *const provider_route.Served) Answers {
         return .{
             .plain = probe.found[at].readiness(served),
             .statement = if (probe.statement[at].row) |*row| readinessOf(row, served) else null,
+            .consistent = .{ .plain = probe.found[at].consistent(), .statement = probe.checks[at].consistent() },
         };
     }
 
@@ -519,6 +554,9 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     paused: bool = false,
     calls: action_domain.CoreSelection = .{},
     retry: retrying_attempt.Result = null,
+    /// The scoped idle statements' verdict on each Session the set reads this round.
+    checks: [Ready.scope_room]model_admission.ScopedIdleCheck = undefined,
+    checked: usize = 0,
 
     const Owed = struct {
         ids: [64]change_ring.Id = undefined,
@@ -542,6 +580,26 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         reader.readEach(owed_children, .{}, std.math.maxInt(u64), &oracle.owed);
         reader.read(model_admission.tool_continuation_selection, .{}, &oracle.continuation);
         reader.read(retrying_attempt, .{}, &oracle.retry);
+    }
+
+    /// Queues the scoped idle statements for each Session `queued` reads, in the same round.
+    pub fn queueChecks(oracle: *Oracle, reader: anytype, ready: *const Ready, queued: ?Ready.Queued) void {
+        const read = switch (queued orelse return) {
+            .sessions => |read| read,
+            .everything => return,
+        };
+        for (ready.reading.sessions[0..read.len], oracle.checks[0..read.len]) |*id, *check| check.queue(reader, id);
+        oracle.checked = read.len;
+    }
+
+    /// Each Session the set read agrees by `readiness_rule.consistent` exactly when the scoped statements find it so.
+    pub fn expectConsistent(oracle: *const Oracle, ready: *const Ready) !void {
+        for (ready.reading.sessions[0..oracle.checked], ready.reading.found[0..oracle.checked], oracle.checks[0..oracle.checked]) |*id, *found, *check| {
+            std.testing.expectEqual(check.consistent(), found.consistent()) catch |err| {
+                std.debug.print("Session {s}: statements {}, facts {}\n", .{ id, check.consistent(), found.consistent() });
+                return err;
+            };
+        }
     }
 
     /// The survey's retry answer is what the full retry read finds.

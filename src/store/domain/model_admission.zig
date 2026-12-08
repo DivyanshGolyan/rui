@@ -552,39 +552,14 @@ const disagreeing_continuation = rsql.Read(.{
     .cardinality = .optional,
 });
 
+/// Test builds: the scoped statement the dispatch survey ran for each Session a commit wrote, before the ready set's
+/// facts and `readiness_rule.consistent` decided it; the rule's oracle, with `blocked_tool_calls_in`.
 const disagreeing_continuation_in = rsql.Read(.{
     .sql = disagreeingContinuationSql("active.session_ref=?1 AND "),
     .Args = struct { session: []const u8 },
     .Row = Disagrees,
     .cardinality = .each,
 });
-
-/// The open Turns an idle check reads: every one, or only those of the Sessions a commit touched since the last clean check.
-/// A marker can only start to disagree in a commit that changes its Session's rows, and every such commit touches the Session.
-pub const IdleScope = union(enum) {
-    all,
-    /// Borrowed from the Store: stays put until the survey's reads have run.
-    sessions: []const change_ring.Id,
-
-    /// Gathers distinct Sessions into room the caller owns.
-    pub const Collector = struct {
-        room: []change_ring.Id,
-        len: usize = 0,
-
-        /// Adds `id` unless it is already there; false when the room is full.
-        pub fn add(self: *Collector, id: *const change_ring.Id) bool {
-            for (self.room[0..self.len]) |*kept| if (std.mem.eql(u8, kept, id)) return true;
-            if (self.len == self.room.len) return false;
-            self.room[self.len] = id.*;
-            self.len += 1;
-            return true;
-        }
-
-        pub fn scope(self: *const Collector) IdleScope {
-            return .{ .sessions = self.room[0..self.len] };
-        }
-    };
-};
 
 fn appliedFrontierSql(comptime session: []const u8) []const u8 {
     return "coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1)";
@@ -1340,47 +1315,27 @@ fn queueSelection(reader: anytype, kind: ModelAdmissionKind, found: *runnable_se
     }
 }
 
-const IdleChecks = struct {
-    scope: IdleScope = .all,
-    whole: ?Disagrees = null,
-    scoped: reads_domain.First(Disagrees) = .{},
+/// Every open Turn checked in SQL, when a survey rebuilds the ready set instead of reading the Sessions written since:
+/// no continuation marker disagrees, and the tool calls of each Turn waiting on them are whole. The ready set checks
+/// each Session it reads with `readiness_rule.consistent` over its own facts instead.
+const WholeCheck = struct {
+    disagrees: ?Disagrees = null,
     blocked: reads_domain.First(blocked_operation.Row) = .{},
-    /// A scoped check also validates the scope's blocked tool calls, so a clean one can advance the checkpoint.
-    outcomes: reads_domain.ToolOutcomeCheck = .{},
 
-    /// `checks` must stay put until the reads run.
-    fn queue(checks: *IdleChecks, reader: anytype, scope: IdleScope) void {
-        checks.scope = scope;
-        switch (scope) {
-            .all => reader.read(disagreeing_continuation, .{}, &checks.whole),
-            .sessions => |sessions| for (sessions) |*id| {
-                reader.readEach(disagreeing_continuation_in, .{ .session = id }, 1, &checks.scoped);
-                reader.readEach(blocked_tool_calls_in, .{ .session = id }, std.math.maxInt(u64), &checks.outcomes);
-            },
-        }
-        reader.readEach(blocked_operation, .{}, 1, &checks.blocked);
+    /// `check` must stay put until the reads run.
+    fn queue(check: *WholeCheck, reader: anytype) void {
+        reader.read(disagreeing_continuation, .{}, &check.disagrees);
+        reader.readEach(blocked_operation, .{}, 1, &check.blocked);
     }
 
-    /// Whether the scope's checks all ran clean, so the next survey may read only Sessions written after this one:
-    /// no continuation marker disagrees, and either no Turn waits on tool calls or the scope's blocked calls were validated:
-    /// a scoped check validates its own (`finish`), and a whole check only when the caller ran `validateBlockedToolCalls`.
-    pub fn clean(checks: *const IdleChecks, whole_validated: bool) bool {
-        const validated = checks.scope == .sessions or whole_validated;
-        return checks.markersAgree() and (checks.blocked.row == null or validated);
-    }
-
-    fn markersAgree(checks: *const IdleChecks) bool {
-        return checks.whole == null and checks.scoped.row == null;
-    }
-
-    /// Runs after the queued reads: a scoped check's tool calls are validated by then.
-    fn finish(checks: *IdleChecks) error{CorruptStore}!void {
-        if (checks.scope == .sessions) try checks.outcomes.finish();
-    }
-
-    fn settled(checks: *const IdleChecks) error{CorruptStore}!bool {
-        if (!checks.markersAgree()) return error.CorruptStore;
-        return checks.blocked.row == null;
+    /// Runs after the queued reads; a Turn waiting on tool calls has them validated in a round of their own.
+    fn settle(check: *const WholeCheck, reader: anytype) !void {
+        if (check.disagrees != null) return error.CorruptStore;
+        if (check.blocked.row == null) return;
+        var outcomes: reads_domain.ToolOutcomeCheck = .{};
+        reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), &outcomes);
+        try store_access.runAs(reader, error.CallReadFailed);
+        try outcomes.finish();
     }
 };
 
@@ -1724,25 +1679,17 @@ pub const Kept = struct {
 
 pub const DispatchSurvey = struct {
     actions: action_domain.WorkProbe = .{},
-    idle: IdleChecks = .{},
+    /// Read only when the survey rebuilds the ready set.
+    whole: ?WholeCheck = null,
 
     pub const named = .{.{ blocked_operation, error.CallReadFailed }};
 
-    pub fn queue(survey: *DispatchSurvey, reader: anytype, scope: IdleScope) void {
+    /// `whole` when the ready set rebuilds from every Session with work, which no fact it reads checks.
+    pub fn queue(survey: *DispatchSurvey, reader: anytype, whole: bool) void {
         survey.actions.queue(reader);
-        survey.idle.queue(reader, scope);
-    }
-
-    /// `kept` is what the ready set answers; the survey reads none of it itself.
-    fn unsettled(survey: *DispatchSurvey, kept: Kept) error{CorruptStore}!bool {
-        try survey.idle.finish();
-        if (kept.message and kept.continuation) return false;
-        return !try survey.idle.settled();
-    }
-
-    pub fn work(survey: *DispatchSurvey, kept: Kept) error{CorruptStore}!?DispatchWork {
-        if (try survey.unsettled(kept)) return null;
-        return survey.found(kept);
+        if (!whole) return;
+        survey.whole = .{};
+        survey.whole.?.queue(reader);
     }
 
     /// Runs the queued reads.
@@ -1750,15 +1697,14 @@ pub const DispatchSurvey = struct {
         try store_access.runNamed(reader, DispatchSurvey.named, error.TurnReadFailed);
     }
 
-    /// The work the survey found once its reads ran, validating every blocked tool call when its whole idle check
-    /// was unsettled.
-    pub fn conclude(survey: *DispatchSurvey, reader: anytype, kept: Kept) !Surveyed {
-        const whole_validated = try survey.unsettled(kept) and survey.idle.scope == .all;
-        if (whole_validated) try validateBlockedToolCalls(reader, &survey.idle.scope);
-        return .{ .work = survey.found(kept), .clean = survey.idle.clean(whole_validated) };
+    /// The work the survey found once its reads ran, after checking every open Turn when it rebuilt the set.
+    pub fn conclude(survey: *const DispatchSurvey, reader: anytype, kept: Kept) !DispatchWork {
+        if (survey.whole) |*check| try check.settle(reader);
+        return survey.work(kept);
     }
 
-    fn found(survey: *const DispatchSurvey, kept: Kept) DispatchWork {
+    /// `kept` is what the ready set answers; the survey reads none of it itself.
+    pub fn work(survey: *const DispatchSurvey, kept: Kept) DispatchWork {
         return .{
             .core = survey.actions.linked() or kept.core_call,
             .mcp = kept.mcp,
@@ -1770,9 +1716,6 @@ pub const DispatchSurvey = struct {
         };
     }
 };
-
-/// The work a survey found, and whether its idle check read its whole scope clean.
-pub const Surveyed = struct { work: DispatchWork, clean: bool };
 
 const due_retries = rsql.Read(.{
     .sql = retry_admission_select_text,
@@ -1909,45 +1852,33 @@ const blocked_operation = rsql.Read(.{
 const blocked_tool_calls = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
     reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blocked_operations_sql, struct {}, false);
 
+/// Test builds: the scoped tool-call read the dispatch survey ran for each Session a commit wrote; see
+/// `disagreeing_continuation_in`.
 const blocked_tool_calls_in = reads_domain.ToolOutcome("", "SELECT DISTINCT operation.operation_id," ++
     reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ blockedOperationsSql("active.session_ref=?1 AND "), struct { session: []const u8 }, false);
 
-pub const idle_statements = .{ disagreeing_continuation, blocked_operation, blocked_tool_calls, disagreeing_continuation_in, blocked_tool_calls_in };
+/// The statements a survey that rebuilds the ready set checks every open Turn with.
+pub const idle_statements = .{ disagreeing_continuation, blocked_operation, blocked_tool_calls };
 
-/// Reads the blocked tool calls of the idle check's scope: a call's outcome rows change only in a commit that touches its Session.
-fn validateBlockedToolCalls(reader: anytype, scope: *const IdleScope) !void {
-    var check: reads_domain.ToolOutcomeCheck = .{};
-    queueBlockedToolCalls(reader, scope, &check);
-    try store_access.runAs(reader, error.CallReadFailed);
-    try check.finish();
-}
+/// Test builds: one Session's open Turn checked by the scoped statements, for `readiness_rule.consistent` to agree with.
+pub const ScopedIdleCheck = if (@import("builtin").is_test) struct {
+    disagrees: reads_domain.First(Disagrees) = .{},
+    outcomes: reads_domain.ToolOutcomeCheck = .{},
 
-/// `scope` must stay put until the reads run: they bind its Sessions.
-fn queueBlockedToolCalls(reader: anytype, scope: *const IdleScope, check: *reads_domain.ToolOutcomeCheck) void {
-    switch (scope.*) {
-        .all => reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), check),
-        .sessions => |sessions| for (sessions) |*id|
-            reader.readEach(blocked_tool_calls_in, .{ .session = id }, std.math.maxInt(u64), check),
+    /// `check` and `session` must stay put until the reads run.
+    pub fn queue(check: *ScopedIdleCheck, reader: anytype, session: *const change_ring.Id) void {
+        check.* = .{};
+        reader.readEach(disagreeing_continuation_in, .{ .session = session }, 1, &check.disagrees);
+        reader.readEach(blocked_tool_calls_in, .{ .session = session }, std.math.maxInt(u64), &check.outcomes);
     }
-}
 
-test "an idle check is clean only when markers agree and any blocked tool calls were validated" {
-    const Case = struct { scoped: bool, disagrees: bool, blocked: bool, whole_validated: bool, clean: bool };
-    for ([_]Case{
-        .{ .scoped = false, .disagrees = false, .blocked = false, .whole_validated = false, .clean = true },
-        .{ .scoped = false, .disagrees = false, .blocked = true, .whole_validated = false, .clean = false },
-        .{ .scoped = false, .disagrees = false, .blocked = true, .whole_validated = true, .clean = true },
-        .{ .scoped = false, .disagrees = true, .blocked = false, .whole_validated = false, .clean = false },
-        .{ .scoped = false, .disagrees = true, .blocked = true, .whole_validated = true, .clean = false },
-        .{ .scoped = true, .disagrees = false, .blocked = true, .whole_validated = false, .clean = true },
-        .{ .scoped = true, .disagrees = true, .blocked = true, .whole_validated = false, .clean = false },
-    }) |case| {
-        var checks: IdleChecks = .{ .scope = if (case.scoped) .{ .sessions = &.{} } else .all };
-        if (case.disagrees) checks.whole = std.mem.zeroes(Disagrees);
-        if (case.blocked) checks.blocked.row = .{ .operation_id = .of(1) };
-        try std.testing.expectEqual(case.clean, checks.clean(case.whole_validated));
+    /// Whether the statements find the Session's open Turn, if any, consistent.
+    pub fn consistent(check: *const ScopedIdleCheck) bool {
+        var outcomes = check.outcomes;
+        outcomes.finish() catch return false;
+        return check.disagrees.row == null;
     }
-}
+} else struct {};
 
 test "queued-input rules render the text the admission statements were built from" {
     try std.testing.expectEqualStrings("m.turn_id IS NULL AND NOT (EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=m.session_ref AND owed.settled=0))", comptime rules.render(queuedInput("m")));
