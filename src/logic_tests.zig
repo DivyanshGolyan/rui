@@ -446,16 +446,14 @@ test "functional cores stay within the core boundary" {
 }
 
 // Which key means what belongs to the terminal client alone (src/tui_keys.zig), so another client binds its own keys to the
-// same actions. Cores may name only an empty `Keymap(void)`, the editor's "no screen keys".
+// same actions. The cores that decide what a key does take intents and actions and cannot name a key at all.
 test "only tui_keys binds keys to actions" {
-    inline for (cores) |core| {
-        if (comptime std.mem.eql(u8, core[0], "tui_keys.zig") or std.mem.eql(u8, core[0], "keymap.zig")) continue;
-        const source = @embedFile(core[0]);
-        var at: usize = 0;
-        while (std.mem.indexOfPos(u8, source, at, "Keymap(")) |found| : (at = found + 1) {
-            if (!std.mem.startsWith(u8, source[found + "Keymap(".len ..], "void)")) {
-                std.debug.print("{s}:{d}: a key table outside src/tui_keys.zig\n", .{ core[0], 1 + std.mem.count(u8, source[0..found], "\n") });
-                return error.KeyTableOutsideTui;
+    inline for (.{ "session_keys.zig", "app_input.zig", "overview_view.zig", "overview_search.zig" }) |core| {
+        const source = @embedFile(core);
+        inline for (.{ "keymap.zig", "keypress.zig", "tui_keys.zig", "vaxis" }) |banned| {
+            if (std.mem.indexOf(u8, source, "@import(\"" ++ banned ++ "\")")) |found| {
+                std.debug.print("{s}:{d}: imports {s}; key names belong in src/tui_keys.zig\n", .{ core, 1 + std.mem.count(u8, source[0..found], "\n"), banned });
+                return error.KeyNamesInCore;
             }
         }
     }

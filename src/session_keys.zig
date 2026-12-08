@@ -1,5 +1,4 @@
 const std = @import("std");
-const keymap = @import("keymap.zig");
 const ConsentPolicy = @import("session_consent.zig");
 const ActionConsent = @import("ActionConsent.zig");
 const session_chrome = @import("session_chrome.zig");
@@ -25,12 +24,9 @@ pub const Action = enum {
     new_chat,
 };
 
-pub const Selection = keymap.Selection(Action);
-
-pub fn panelAction(selected: Selection) ?Action {
-    if (selected != .action) return null;
-    return switch (selected.action) {
-        .detach, .recover, .stop => selected.action,
+pub fn panelAction(action: Action) ?Action {
+    return switch (action) {
+        .detach, .recover, .stop => action,
         else => null,
     };
 }
@@ -41,10 +37,8 @@ test "chat info leaves Session-wide actions with the conversation owner" {
             .detach, .recover, .stop => action,
             else => null,
         };
-        try std.testing.expectEqual(expected, panelAction(.{ .action = action }));
+        try std.testing.expectEqual(expected, panelAction(action));
     }
-    try std.testing.expectEqual(@as(?Action, null), panelAction(.none));
-    try std.testing.expectEqual(@as(?Action, null), panelAction(.enter));
 }
 
 pub const AtChoice = union(enum) {
@@ -55,6 +49,9 @@ pub const AtChoice = union(enum) {
     confirm,
     draft,
 };
+
+/// A key at a permission choice, as the shell classified it.
+pub const Selection = union(enum) { none, action: Action, left, right, enter, text, refused };
 
 pub fn atChoice(selected: Selection, command_holds: bool) AtChoice {
     return switch (selected) {
@@ -294,7 +291,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
     };
     if (!facts.info_open and facts.choice != .closed and input.closes()) return .close_choice;
     if (facts.info_open or facts.choice == .shown) {
-        if (action) |name| if (panelAction(.{ .action = name })) |panel| return .{ .perform = panel };
+        if (action) |name| if (panelAction(name)) |panel| return .{ .perform = panel };
         if (input.closes()) return if (facts.info_choice) .cancel_panel_choice else .close_info;
         return .panel;
     }
