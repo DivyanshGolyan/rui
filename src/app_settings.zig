@@ -331,7 +331,7 @@ fn bind(self: *Self) void {
         .quiet = look.quiet,
     });
     self.panel.present(.{
-        .title = if (startup_choice) self.model_choice.providerName() else "Rui",
+        .title = if (startup_choice) self.model_choice.pickProvider().slice() else "Rui",
         .top_rule = false,
         .natural_height = true,
         .unicode = caps.unicode,
@@ -441,12 +441,12 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
 
 fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.model_choice.startup()) {
+    if (self.model_choice.pickedForStartup()) {
         const backend = self.backend.?;
-        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.pickedProvider(), id);
+        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.pickProvider().*, id);
     }
     try self.save(ctx, .model, .{
-        .provider = .{ .set = self.model_choice.providerName() },
+        .provider = .{ .set = self.model_choice.pickProvider().slice() },
         .model = .{ .set = id },
     });
 }

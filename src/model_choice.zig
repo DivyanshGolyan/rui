@@ -207,17 +207,14 @@ fn drawInput(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     return surface;
 }
 
-pub fn providerName(self: *const Self) []const u8 {
-    return self.state.provider.slice();
+/// The provider the picker opens on and picks for; it stays readable after a pick closes the picker.
+pub fn pickProvider(self: *const Self) *const connection.Name {
+    return &self.state.provider;
 }
 
-pub fn pickedProvider(self: *const Self) connection.Name {
-    return self.state.provider;
-}
-
-/// Whether the last picker opened was the startup one, which takes a typed model ID.
-pub fn startup(self: *const Self) bool {
-    return self.state.accept_typed;
+/// Whether the picker that closed with a pick was the startup one, which takes a typed model ID.
+pub fn pickedForStartup(self: *const Self) bool {
+    return !self.state.active and self.state.accept_typed;
 }
 
 fn row(self: *const Self, entry: picker.Entry) ?picker.Row {
@@ -300,7 +297,9 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     defer if (input == .paste_end) {
         self.pasting = false;
     };
-    const outcome = panel_editor.event(&self.editor, input, self.pasting, &self.state.failure);
+    var note = self.state.failure;
+    const outcome = panel_editor.event(&self.editor, input, self.pasting, &note);
+    _ = self.state.update(.{ .noted = note });
     if (outcome != .submit) switch (input) {
         .key_press, .paste_start, .paste_end => _ = self.state.update(.edited),
         else => {},

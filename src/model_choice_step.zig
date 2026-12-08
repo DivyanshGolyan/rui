@@ -134,6 +134,8 @@ pub const State = struct {
         tab: struct { hits: []const usize, filter_drawn: bool, reverse: bool },
         /// A click on the row at entry index.
         click: usize,
+        /// The filter editor set or cleared its note, such as a refused paste.
+        noted: ?[]const u8,
     };
 
     /// `.revert` asks the widget to undo the edit: a picker that takes no typed ID would match nothing.
@@ -170,6 +172,7 @@ pub const State = struct {
                 if (app_input.tabNextValue(usize, tab.hits, current, tab.reverse)) |next| self.focus = .{ .row = next };
             },
             .click => |at| self.focus = .{ .row = at },
+            .noted => |note| self.failure = note,
         }
         return .none;
     }
@@ -194,7 +197,7 @@ pub const State = struct {
         const use_input = self.accept_typed and filter_drawn and self.focus == .filter and (query.len != 0 or self.focus.selected() == null);
         if (use_input) {
             if (!capability.validModelSyntax(query)) {
-                self.failure = " · enter a model ID";
+                _ = self.update(.{ .noted = " · enter a model ID" });
                 return .refused;
             }
             return .typed;
@@ -393,4 +396,26 @@ test "Model choice state picks the typed ID only from a drawn startup filter, an
         try std.testing.expectEqualDeep(case.pick, state.pick(case.query, case.drawn));
         try std.testing.expectEqual(case.failure, state.failure != null);
     }
+}
+
+test "Model choice state moves past an entry the filter hides, and a bind sets both match states" {
+    // "alpha-one" sits between the two rows the filter "old" shows.
+    const entries = [_]picker.Entry{ Fixture.old[0], Fixture.alpha[0], Fixture.old[1] };
+    var state: State = .{ .active = true, .focus = .{ .row = 0 } };
+    _ = state.update(.{ .move = .{ .entries = &entries, .query = "old", .hits = &.{ 0, 2 }, .down = true } });
+    try std.testing.expectEqual(@as(?usize, 2), state.focus.selected());
+    _ = state.update(.{ .move = .{ .entries = &entries, .query = "old", .hits = &.{ 0, 2 }, .down = false } });
+    try std.testing.expectEqual(@as(?usize, 0), state.focus.selected());
+
+    for ([_]Bound{ .{ .focus = null, .no_match = true }, .{ .focus = 1, .no_match = false } }) |bound| {
+        state.no_match = !bound.no_match;
+        _ = state.update(.{ .bind = bound });
+        try std.testing.expectEqual(bound.no_match, state.no_match);
+        try std.testing.expectEqual(bound.focus, state.focus.selected());
+    }
+
+    _ = state.update(.{ .noted = " · text couldn't be entered" });
+    try std.testing.expect(state.failure != null);
+    _ = state.update(.{ .noted = null });
+    try std.testing.expect(state.failure == null);
 }
