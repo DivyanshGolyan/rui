@@ -214,7 +214,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
-        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.tilesAllowed(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.tilesAllowed(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openRows() },
     };
 
     const job = &self.job;
@@ -8219,7 +8219,7 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
             try self.settleReader();
             try std.testing.expectEqual(round + 1, fault.lost);
             try std.testing.expect(self.asks.reading == null);
-            try std.testing.expect(!fixture.screen.feed.opened.has(key));
+            try std.testing.expect(!fixture.screen.feed.tools.isOpen(key));
         }
     }
     var fenced: Fault = .{ .failure = error.HostInvocationFailed, .fenced = true };
@@ -10155,7 +10155,7 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     _ = try held.draw();
     _ = try held.self.expand();
     try std.testing.expectEqualDeep(target, held.self.asks.queued.ready.target.message);
-    held.screen.feed.opened = try held.screen.feed.opened.update(.{ .toggle = .{ .position = 40 } });
+    held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
     held.screen.feed.trim(1, 0);
     held.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 50 } } };
     try fixture.page(.fill_above, &.{.{ .key = 40, .text = summary, .target = target }}, true, false);
@@ -10163,7 +10163,7 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     _ = try held.draw();
     _ = try held.self.expand();
     try std.testing.expectEqualDeep(target, held.self.asks.queued.ready.target.message);
-    try std.testing.expect(held.screen.feed.opened.has(.{ .position = 40 }));
+    try std.testing.expect(held.screen.feed.tools.isOpen(.{ .position = 40 }));
     try fixture.page(.scan, &.{ .{ .key = 60, .text = "provisional\n", .provisional = true }, .{ .key = 61, .text = "between\n" } }, false, true);
     try fixture.page(.scan, &.{ .{ .key = 61, .text = "between\n" }, .{ .key = 62, .text = "applied\n" } }, false, true);
     try std.testing.expect(held.screen.feed.firstProvisional() == null);
@@ -10551,18 +10551,18 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try held.keys("\x0f");
     try held.settle();
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
     const resident = try std.testing.allocator.dupe(u8, window.text(key).bytes);
     defer std.testing.allocator.free(resident);
     var corrupt = saved.*;
     corrupt[corrupt.len - 1] ^= 1;
     try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = &corrupt });
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expectEqualStrings(resident, window.text(key).bytes);
     try held.keys("\x0f");
     try held.settle();
     try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = saved });
-    try std.testing.expect(window.opened.has(key));
+    try std.testing.expect(window.tools.isOpen(key));
     try std.testing.expect(window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     const opened = try std.testing.allocator.dupe(u8, try held.shown());
     defer std.testing.allocator.free(opened);
@@ -10579,7 +10579,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try held.settle();
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = false } }, self.asks.queued.ready.target);
     try Step.toggle(self, &listener, row.buffered(), null);
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expectEqualStrings(closed, try held.shown());
     try held.keys("\x0f");
     try held.settle();
@@ -10594,14 +10594,14 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", saved_extra, saved);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, FakeHost.completed);
     try self.settleReader();
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expect(!window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     var position: u64 = 100;
-    while (!window.opened.full()) : (position += 1) window.opened = try window.opened.update(.{ .toggle = .{ .position = position } });
+    while (!window.tools.openFull()) : (position += 1) window.tools.setOpen(.{ .position = position }, true);
     try held.keys("\x0f");
     try held.settle();
     try std.testing.expect(self.asks.queued == .none);
-    try std.testing.expect(!window.opened.has(key));
+    try std.testing.expect(!window.tools.isOpen(key));
 }
 
 test "SessionFrontend history physical feed geometry" {

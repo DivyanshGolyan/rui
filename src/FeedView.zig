@@ -1654,7 +1654,7 @@ test "FeedView open grouped step row keeps its selection background under the po
             .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
-        window.opened = try window.opened.update(.{ .toggle = .{ .position = 30 } });
+        window.tools.setOpen(.{ .position = 30 }, true);
         var anchor: Feed = .{};
         var unused: u8 = 0;
         var view: Self = .{
@@ -1748,7 +1748,7 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
                 .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
             });
             try window.toggleGroup(.{ .position = 20 });
-            if (open) window.opened = try window.opened.update(.{ .toggle = .{ .position = 20 } });
+            if (open) window.tools.setOpen(.{ .position = 20 }, true);
             var anchor: Feed = .{};
             var unused: u8 = 0;
             var view: Self = .{
@@ -1886,7 +1886,7 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
         .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     });
     try window.toggleGroup(.{ .position = 20 });
-    window.opened = try window.opened.update(.{ .toggle = .{ .position = 30 } });
+    window.tools.setOpen(.{ .position = 30 }, true);
     const input = try gpa.create(SessionInput);
     defer gpa.destroy(input);
     var anchor: Feed = .{};
