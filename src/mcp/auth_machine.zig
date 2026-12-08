@@ -180,16 +180,21 @@ fn refreshIfDue(slot: *Slot, now_seconds: i64) Effect {
 }
 
 fn claim(slot: *Slot) Effect {
-    slot.phase = .claimed;
-    slot.own_claim = true;
-    return .refresh;
+    return enter(slot, .claimed, .none);
 }
 
 fn needsSignIn(slot: *Slot, reason: Reason) Effect {
-    slot.phase = .needs_sign_in;
+    return enter(slot, .needs_sign_in, reason);
+}
+
+/// The one move this Host makes on its own (a record read replaces the whole
+/// slot): a claim entered here is always this Host's, and it is the only one
+/// that sends a refresh.
+fn enter(slot: *Slot, phase: Phase, reason: Reason) Effect {
+    slot.phase = phase;
     slot.reason = reason;
-    slot.own_claim = false;
-    return .none;
+    slot.own_claim = phase == .claimed;
+    return if (phase == .claimed) .refresh else .none;
 }
 
 fn testLoaded(generation: u64, state: auth_record.State, expires_at: i64, has_refresh_token: bool) Loaded {

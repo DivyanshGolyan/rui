@@ -2270,7 +2270,7 @@ test "EXR-10 an Action read projects a compound Resolution as its owned parts va
     }.run);
 }
 
-test "an Action Resolution or value a database team deleted reads as unavailable on every route, and a private one reads as a damaged Session, fencing only a Turn or a write" {
+test "an Action Resolution or value a database team deleted reads as unavailable on every route, and a private one reads as a damaged Session without fencing, fencing only a write" {
     try store_testing.forEachEngine(struct {
         const action_read = @import("../../action_read.zig");
         const Route = enum { resolution_read, resolution_history, resolution_part, value_page, value_replay };
@@ -2339,13 +2339,13 @@ test "an Action Resolution or value a database team deleted reads as unavailable
                     } else |err| err,
                 };
                 if (private) switch (route) {
-                    // Reads of one Session answer SessionDamaged and leave the Store open.
-                    .resolution_read, .resolution_part, .value_page => {
+                    // Reads of one Session, and a Turn's history preparation, answer SessionDamaged and leave the Store open (#3221).
+                    .resolution_read, .resolution_part, .value_page, .resolution_history => {
                         try std.testing.expectError(error.SessionDamaged, outcome);
                         try std.testing.expect(!storage.isFenced());
                     },
-                    // A Turn's history preparation and a value write still fence.
-                    .resolution_history, .value_replay => {
+                    // A value write still fences.
+                    .value_replay => {
                         try std.testing.expectError(error.CorruptStore, outcome);
                         try std.testing.expect(storage.isFenced());
                     },

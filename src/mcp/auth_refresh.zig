@@ -115,14 +115,7 @@ const Script = @import("test_server.zig");
 const io_for_tests = std.Io.Threaded.global_single_threaded.io();
 
 fn testRecord(token_endpoint: []const u8) !auth_record.Record {
-    var record: auth_record.Record = .{ .generation = 0 };
-    try record.resource.set("https://mcp.example.test/mcp");
-    try record.issuer.set("https://auth.example.test");
-    try record.client_id.set("rui-test");
-    try record.token_endpoint.set(token_endpoint);
-    try record.access_token.set("access.one");
-    try record.refresh_token.set("refresh-one");
-    return record;
+    return auth_record.testing("access.one", "refresh-one", 0, token_endpoint);
 }
 
 fn testPath(tmp: *std.testing.TmpDir, buffer: []u8) ![]const u8 {

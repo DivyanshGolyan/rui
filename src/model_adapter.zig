@@ -492,6 +492,7 @@ pub fn preparationFailureCode(err: anyerror) []const u8 {
         error.CodecDeclined => "provider_codec_failed",
         error.InjectedFirstPreparationFailure => "request_preparation_failed",
         error.RequestScratchExhausted => "request_scratch_exhausted",
+        error.SessionDamaged => "session_damaged",
         error.InjectedRequestWriteFailure => "request_write_failed",
         error.InjectedRequestSealFailure, error.RequestSealFailed => "request_seal_failed",
         else => "request_preparation_failed",
@@ -1012,7 +1013,7 @@ pub const Preparation = struct {
                             self.state.stage = .input_open;
                             return .pending;
                         }
-                        if (entry.kind == .user and entry.content == null) return error.CorruptStore;
+                        if (entry.kind == .user and entry.content == null) return error.SessionDamaged;
                         var handles: u8 = 0;
                         if (entry.content) |content| {
                             self.handles[0] = .{ .content = content };
@@ -1038,7 +1039,7 @@ pub const Preparation = struct {
                     .tool_results => self.state.stage = if (covered) .covered_tool_results else .tool_results,
                     .operation => if (!covered) {
                         if (entry.declares and codecs.declaresTools(self.settings.codec)) self.declare(.{ .tool_set_id = entry.tool_set_id, .position = entry.position }, .history);
-                        const producer = entry.producerBinding() orelse return error.CorruptStore;
+                        const producer = entry.producerBinding() orelse return error.SessionDamaged;
                         if (producer.eql(store.historicalRequestBinding(&self.settings)))
                             return self.loadItemHeader(.{ .operation = effortOf(entry.effort) }, 0);
                     },
@@ -1130,7 +1131,7 @@ pub const Preparation = struct {
                     self.state.stage = .input_parts;
                     return self.loadItemHeader(.image_tool_open, 0b1);
                 }
-                self.handles[1] = .{ .content = result.output orelse return error.CorruptStore };
+                self.handles[1] = .{ .content = result.output orelse return error.SessionDamaged };
                 return self.loadItemHeader(.tool_result, 0b11);
             },
             .covered_tool_results => {
@@ -1140,7 +1141,7 @@ pub const Preparation = struct {
                 self.state.stage = .compaction_trigger;
                 if (codecs.declaresTools(self.settings.codec)) self.declare(self.page.currentDeclaration(), .compaction_trigger);
                 return self.loadItemHeader(if (self.settings.effort_update)
-                    .{ .effort_update = effortOf(self.settings.reasoning_effort) orelse return error.CorruptStore }
+                    .{ .effort_update = effortOf(self.settings.reasoning_effort) orelse return error.SessionDamaged }
                 else
                     .{ .operation = effortOf(self.settings.reasoning_effort) }, 0);
             },
@@ -1226,7 +1227,7 @@ pub const Preparation = struct {
     }
 
     fn loadProviderTool(self: *Preparation) !Next {
-        if (!self.tool.name.eql(tools.web_search_record.name)) return error.CorruptStore;
+        if (!self.tool.name.eql(tools.web_search_record.name)) return error.SessionDamaged;
         return self.loadItemHeader(.web_search, 0);
     }
 
@@ -5594,7 +5595,7 @@ test "skills native conversation is append-only across invoke reload replay and 
     try std.testing.expect(std.mem.indexOf(u8, report, "\"turn\":null") != null);
 }
 
-test "historical accepted assistant output completeness and provenance fence reads" {
+test "historical accepted assistant output damage answers SessionDamaged or CorruptStore" {
     const Store = store.Store;
     const testingStore = store.testing.testingSqliteStore;
     const configureTestSession = store.testing.configureTestSession;
@@ -5603,7 +5604,7 @@ test "historical accepted assistant output completeness and provenance fence rea
     const sqlite = store.testingSqlite;
     const OutputMetadataWriter = output_format.OutputMetadataWriter;
     const Incompatibility = enum { none, model };
-    for ([_]struct { fault: ?[:0]const u8 = null, incompatible: Incompatibility = .none, tied_owners: bool = false, failure: ?anyerror = error.CorruptStore }{
+    for ([_]struct { fault: ?[:0]const u8 = null, incompatible: Incompatibility = .none, tied_owners: bool = false, failure: ?anyerror = error.SessionDamaged }{
         .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
         .{ .tied_owners = true, .fault = "UPDATE model_operation SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
         .{ .tied_owners = true, .fault = "UPDATE model_operation SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
@@ -5618,8 +5619,8 @@ test "historical accepted assistant output completeness and provenance fence rea
             "UPDATE model_output_item SET session_position=session_position-99-2*item_ordinal WHERE item_ordinal IN (0,1)" },
         .{ .fault = "UPDATE model_output_item SET attempt_ordinal=attempt_ordinal+1" },
         .{ .fault = "UPDATE model_output_item SET session_ref='f0re1g'" },
-        .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1" },
-        .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)" },
+        .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1", .failure = error.CorruptStore },
+        .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)", .failure = error.CorruptStore },
         .{ .incompatible = .model, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=0)", .failure = null },
         .{ .fault = "UPDATE model_operation SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
         .{ .fault = "UPDATE model_operation SET resolution_code='future' WHERE output_item_count IS NOT NULL" },
@@ -5718,7 +5719,7 @@ test "historical accepted assistant output completeness and provenance fence rea
     }
 }
 
-test "historical preparation fences a served call that does not match its certificate" {
+test "historical preparation rejects a served call that does not match its certificate" {
     const Store = store.Store;
     const testingStore = store.testing.testingSqliteStore;
     const configureTestSession = store.testing.configureTestSession;
@@ -5726,14 +5727,14 @@ test "historical preparation fences a served call that does not match its certif
     const TestingCall = store.TestingCall;
     const settleCallsForTesting = store.settleCallsForTesting;
     const sqlite = store.testingSqlite;
-    for ([_][:0]const u8{
-        "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1",
-        "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)",
-        "UPDATE model_tool_call SET arguments_content_id=name_content_id",
-        "UPDATE model_operation SET resolution_code='answer' WHERE output_item_count IS NOT NULL",
-        "UPDATE model_operation SET resolution_code='compacted' WHERE output_item_count IS NOT NULL",
-        "UPDATE model_operation SET resolution_code='failed' WHERE output_item_count IS NOT NULL",
-    }) |fault| {
+    for ([_]struct { fault: [:0]const u8, failure: anyerror = error.SessionDamaged }{
+        .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1" },
+        .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)" },
+        .{ .fault = "UPDATE model_tool_call SET arguments_content_id=name_content_id" },
+        .{ .fault = "UPDATE model_operation SET resolution_code='answer' WHERE output_item_count IS NOT NULL" },
+        .{ .fault = "UPDATE model_operation SET resolution_code='compacted' WHERE output_item_count IS NOT NULL" },
+        .{ .fault = "UPDATE model_operation SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
+    }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var database: Store = undefined;
@@ -5748,7 +5749,7 @@ test "historical preparation fences a served call that does not match its certif
         };
         try settleCallsForTesting(&database, &tmp, source, "incompatible-output", &calls);
         const binding = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-        try sqlite.exec(database.sqliteDatabase(), fault);
+        try sqlite.exec(database.sqliteDatabase(), case.fault);
         var root: [protocol.max_store_bytes]u8 = undefined;
         const length = try tmp.dir.realPath(std.testing.io, &root);
         var used: std.atomic.Value(u64) = .init(0);
@@ -5763,7 +5764,7 @@ test "historical preparation fences a served call that does not match its certif
                 .read => unreachable,
                 .pending => {},
                 .failed => |err| {
-                    try std.testing.expectEqual(error.CorruptStore, err);
+                    try std.testing.expectEqual(case.failure, err);
                     break;
                 },
                 .prepared => |request| {
@@ -5772,7 +5773,7 @@ test "historical preparation fences a served call that does not match its certif
                 },
             }
         }
-        try std.testing.expect(database.isFenced());
+        try std.testing.expectEqual(case.failure == error.CorruptStore, database.isFenced());
         preparation.cancel();
         try std.testing.expectEqual(@as(usize, 0), preparation.page.outstandingReaders());
         try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
@@ -6719,8 +6720,8 @@ test "canonical ordered Message rejects invalid forms behind warm and cold Text 
         try sqlite.exec(setup.storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
         try store.testing.sqlite_only.exec(&setup.storage, "UPDATE content SET form=?1 WHERE content_id=(SELECT content_id FROM message_admission WHERE command_key='invalid-memo-first')", .{form});
         try sqlite.exec(setup.storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
-        try std.testing.expectError(error.CorruptStore, prepareMemoForTesting(&setup, binding, if (warm) &memos else null, .{}));
-        try std.testing.expect(setup.storage.isFenced());
+        try std.testing.expectError(error.SessionDamaged, prepareMemoForTesting(&setup, binding, if (warm) &memos else null, .{}));
+        try std.testing.expect(!setup.storage.isFenced());
     };
 }
 

@@ -77,14 +77,7 @@ pub fn signIn(file_path: []const u8, scratch: *Scratch, fresh: *Record) !Publica
 const io = std.Io.Threaded.global_single_threaded.io();
 
 fn testRecord(access_token: []const u8) !Record {
-    var record: Record = .{ .generation = 0 };
-    try record.resource.set("https://mcp.example.test/mcp");
-    try record.issuer.set("https://auth.example.test");
-    try record.client_id.set("rui-test");
-    try record.token_endpoint.set("https://auth.example.test/token");
-    try record.access_token.set(access_token);
-    try record.refresh_token.set("refresh-one");
-    return record;
+    return auth_record.testing(access_token, "refresh-one", 0, "https://auth.example.test/token");
 }
 
 fn testDirectory(tmp: *std.testing.TmpDir, buffer: []u8) ![]const u8 {
