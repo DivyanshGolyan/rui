@@ -12,7 +12,7 @@ const tui_settle = @import("tui_settle.zig");
 const ticket_ledger = @import("ticket_ledger.zig");
 const Input = @import("SessionInput.zig");
 const Self = @This();
-const FocusRect = struct { row: i32, col: i32, width: i32, height: i32 };
+const focus_place = @import("focus_place.zig");
 
 pub const list_width = 40;
 pub const split_at = 100;
@@ -48,12 +48,14 @@ pub const MainPresentation = struct {
     context: *anyopaque,
     close: *const fn (*anyopaque) void,
 };
-clipboard_target: ?ClipboardTarget = null,
+clipboard_target: ?Input.PasteTarget = null,
 tickets: ticket_ledger.Ledger = .{},
 
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
 pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
+/// Hears each frame the root draws, so widgets retired before it may be freed.
+frame_drawn: ?struct { context: *anyopaque, drawn: *const fn (*anyopaque) void } = null,
 /// Hears every move of the keyboard into the list, so the list can give it a row.
 list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque) anyerror!void } = null,
 /// Set only in test runs: fence keys are taken here and each settled fence is reported.
@@ -68,7 +70,7 @@ settings_activate: ?Activate = null,
 settings_activate_context: ?*anyopaque = null,
 focus_frame: app_input.Frame = .{},
 drawn_focus: [std.enums.values(app_input.Target).len]Candidate = undefined,
-focus_rects: [std.enums.values(app_input.Target).len]?FocusRect = @splat(null),
+focus_rects: [std.enums.values(app_input.Target).len]?focus_place.Rect = @splat(null),
 list: vxfw.Widget,
 sidebar: SplitView = .{
     .lhs = undefined,
@@ -82,15 +84,9 @@ session_keys: ?Keys = null,
 settings_page: AppSettings = .{},
 sign_in: ?vxfw.Widget = null,
 input: app_input.State = .{},
-frames: u64 = 0,
 size: vxfw.Size = .{},
 
-const ClipboardTarget = struct {
-    generation: u64,
-    insertion: Input.Insertion,
-};
-
-fn clipboardTarget(self: *const Self) ?ClipboardTarget {
+fn clipboardTarget(self: *const Self) ?Input.PasteTarget {
     if (self.session == null) return null;
     const generation = self.input.clipboardDestination() orelse return null;
     const owner = self.session_focus orelse return null;
@@ -174,7 +170,7 @@ fn chooseLayout(self: *const Self) Layout {
     return app_input.layout(self.input, self.session != null, self.size.width >= split_at);
 }
 
-pub fn closeMainPresentation(self: *Self) void {
+fn closeMainPresentation(self: *Self) void {
     if (self.main_presentation) |owner| owner.close(owner.context);
 }
 
@@ -192,10 +188,6 @@ pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, first_com
         kept += 1;
     }
     ctx.cmds.items.len = kept;
-}
-
-pub fn tickHiddenSettings(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (!self.input.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
 }
 
 pub fn openSession(self: *Self, ctx: *vxfw.EventContext, session: vxfw.Widget, keys: ?Keys) !void {
@@ -383,7 +375,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     var input_facts = self.facts(key);
     if (routed == .mouse and input.mouse != .divider_press and routed.mouse.button == .left and routed.mouse.type == .press and !routed.mouse.mods.alt) {
         for (self.focus_frame.slice(), 0..) |target, i| if (self.focus_rects[i]) |rect| {
-            if (routed.mouse.row >= rect.row and routed.mouse.row < rect.row + rect.height and routed.mouse.col >= rect.col and routed.mouse.col < rect.col + rect.width) {
+            if (rect.contains(routed.mouse.row, routed.mouse.col)) {
                 if (target == .settings_row) {
                     input_facts.mouse_target = null;
                     input = .{ .mouse = .click };
@@ -450,7 +442,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.session) |session| try session.handleEvent(ctx, .tick);
             if (ctx.quit) return;
             self.keepBackgroundFocus(ctx, first_command);
-            if (self.input.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
+            // Settings ticks open or hidden, so a save or check in flight resolves either way.
+            try self.settings_page.widget().handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.sign_in) |page| try page.handleEvent(ctx, .tick);
             if (ctx.quit) return;
@@ -474,8 +467,8 @@ fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
     self.focus_rects = @splat(null);
     if (layout.split or layout.pane == .overview) {
         const list = if (layout.split) self.list else self.overview;
-        if (focusRect(surface, list, 0, 0, surface.size.width, surface.size.height) != null) self.appendFocus(.{ .target = .list, .widget = list });
-        if (self.settings_control) |control| if (focusRect(surface, control, 0, 0, surface.size.width, surface.size.height) != null) self.appendFocus(.{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context });
+        if (focus_place.find(surface, list) != null) self.appendFocus(.{ .target = .list, .widget = list });
+        if (self.settings_control) |control| if (focus_place.find(surface, control) != null) self.appendFocus(.{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context });
     }
     if (self.focusOwner()) |owner| {
         var candidates: [std.enums.values(app_input.Target).len]Candidate = undefined;
@@ -484,7 +477,7 @@ fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
         const Placed = struct { candidate: Candidate, row: i32, col: i32 };
         var placed: [std.enums.values(app_input.Target).len]Placed = undefined;
         var count: usize = 0;
-        for (candidates[0..projection.len]) |candidate| if (focusRect(surface, candidate.widget, 0, 0, surface.size.width, surface.size.height)) |rect| {
+        for (candidates[0..projection.len]) |candidate| if (focus_place.find(surface, candidate.widget)) |rect| {
             placed[count] = .{ .candidate = candidate, .row = rect.row, .col = rect.col };
             count += 1;
         };
@@ -496,25 +489,7 @@ fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
         std.mem.sort(Placed, placed[0..count], {}, Order.less);
         for (placed[0..count]) |item| self.appendFocus(item.candidate);
     }
-    for (self.drawn_focus[0..self.focus_frame.count()], 0..) |candidate, i| self.focus_rects[i] = focusRect(surface, candidate.widget, 0, 0, surface.size.width, surface.size.height);
-}
-
-fn focusRect(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32, width: i32, height: i32) ?FocusRect {
-    return clippedFocusRect(surface, target, row, col, .{ .row = row, .col = col, .width = width, .height = height });
-}
-
-fn clippedFocusRect(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32, clip: FocusRect) ?FocusRect {
-    const top = @max(row, clip.row);
-    const left = @max(col, clip.col);
-    const bottom = @min(row + surface.size.height, clip.row + clip.height);
-    const right = @min(col + surface.size.width, clip.col + clip.width);
-    if (bottom <= top or right <= left) return null;
-    const rect: FocusRect = .{ .row = top, .col = left, .width = right - left, .height = bottom - top };
-    if (surface.widget.eql(target)) return rect;
-    for (surface.children) |child| {
-        if (clippedFocusRect(child.surface, target, row + child.origin.row, col + child.origin.col, rect)) |found| return found;
-    }
-    return null;
+    for (self.drawn_focus[0..self.focus_frame.count()], 0..) |candidate, i| self.focus_rects[i] = focus_place.find(surface, candidate.widget);
 }
 
 fn appendFocus(self: *Self, candidate: Candidate) void {
@@ -645,7 +620,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const chat_cover: ?vxfw.Widget = if (covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
     session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
-    self.frames += 1;
+    if (self.frame_drawn) |hook| hook.drawn(hook.context);
     // The list has no widget of its own to focus, so Root holds focus for it and shows the caret a list field drew.
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret };
@@ -1443,7 +1418,7 @@ test "Sign-in captures every mouse action above settings without background acti
     try std.testing.expect(root.input.layer.signInOpen() and root.input.layer.settingsOpen());
 }
 
-test "SUI-240 Root closes presentations and ticks hidden settings through its own owners" {
+test "SUI-240 Root closes presentations and ticks settings, open or hidden, through its own owners" {
     const Backend = struct {
         fn read(_: *anyopaque) !@import("preferences.zig").Values {
             return .{};
@@ -1483,19 +1458,15 @@ test "SUI-240 Root closes presentations and ticks hidden settings through its ow
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
-    // Hidden settings: the tick resolves the save in flight.
-    root.settings_page.saving_row = .notifications;
-    try root.tickHiddenSettings(&ctx);
-    try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, null), root.settings_page.saving_row);
-    try std.testing.expect(ctx.redraw);
-
-    // Open settings: the hidden-page tick does nothing.
-    try root.openSettings(&ctx);
-    root.settings_page.saving_row = .notifications;
-    ctx.redraw = false;
-    try root.tickHiddenSettings(&ctx);
-    try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, .notifications), root.settings_page.saving_row);
-    try std.testing.expect(!ctx.redraw);
+    // The root's tick resolves the save in flight, with settings hidden and with settings open.
+    for ([_]bool{ false, true }) |open| {
+        if (open) try root.openSettings(&ctx);
+        root.settings_page.saving_row = .notifications;
+        ctx.redraw = false;
+        try root.widget().handleEvent(&ctx, .tick);
+        try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, null), root.settings_page.saving_row);
+        try std.testing.expect(ctx.redraw);
+    }
 
     // Closing presentations closes the main one and cancels the settings choice.
     root.settings_page.saving_row = null;
@@ -1671,7 +1642,7 @@ test "Root focus projection excludes nested clipped controls and clips negative 
     const surface: vxfw.Surface = .{ .widget = root.widget(), .size = root.size, .buffer = &.{}, .children = &parents };
     root.projectFocus(surface, .{ .split = false, .pane = .session });
     try std.testing.expectEqualSlices(app_input.Target, &.{.effort}, root.focus_frame.slice());
-    try std.testing.expectEqual(FocusRect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.focus_rects[0].?);
+    try std.testing.expectEqual(focus_place.Rect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.focus_rects[0].?);
     root.list = fixtures[2].widget();
     root.settings_control = fixtures[3].widget();
     root.session_focus = null;
