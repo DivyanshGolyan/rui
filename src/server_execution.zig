@@ -5928,7 +5928,7 @@ test "Host fences dispose admitted preparation without touching canonical state"
     }
 }
 
-test "an encode failure settles unanswered and releases request scratch" {
+test "an encode failure or a damaged Session history settles unanswered and releases request scratch" {
     const CountedEndpoint = struct {
         peer: *http.testing.Peer,
         reactor: provider.Reactor,
@@ -6019,7 +6019,10 @@ test "an encode failure settles unanswered and releases request scratch" {
             try std.testing.expect(retained == null);
         }
     };
-    for ([_]bool{ false, true }) |ordered_limit| {
+    for ([_]enum { codec_declined, ordered_limit, damaged }{ .codec_declined, .ordered_limit, .damaged }) |case| {
+        const ordered_limit = case == .ordered_limit;
+        // Damaged history fails this Turn as session_damaged and leaves the Store open (#3221).
+        const damaged = case == .damaged;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -6095,6 +6098,11 @@ test "an encode failure settles unanswered and releases request scratch" {
             }
         } else try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
         var admitted = (try storage.admitNextModelAttempt(.{})).?;
+        if (damaged) try store_module.testing.exec(
+            &storage,
+            "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)",
+            .{configured.accepted.session.slice()},
+        );
 
         var paths: platform.Paths = .{};
         try paths.scratch.set(root);
@@ -6143,7 +6151,7 @@ test "an encode failure settles unanswered and releases request scratch" {
             .{ .used = &host.scratch_used, .limit = if (ordered_limit) 2 * 1024 * 1024 else 1024 * 1024 },
             protocol.servedBuiltIns(.endpoint),
             null,
-            if (ordered_limit) .{} else .{ .codec_declines = .request_end },
+            if (case == .codec_declined) .{ .codec_declines = .request_end } else .{},
             &retained,
         );
         defer if (preparation.state.active) preparation.cancel();
@@ -6159,7 +6167,7 @@ test "an encode failure settles unanswered and releases request scratch" {
             try std.testing.expect(advanceModelPreparation(&run, if (ordered_limit) &counted.reactor else null, &preparation, &listings, 64, 4));
             scratch_written = scratch_written or host.scratch_used.load(.acquire) != 0;
         }
-        try std.testing.expect(advances > 1 and scratch_written);
+        if (!damaged) try std.testing.expect(advances > 1 and scratch_written);
         try std.testing.expect(retained == null);
         try std.testing.expect(!preparation.state.active and !preparation.page.active);
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
@@ -6189,7 +6197,7 @@ test "an encode failure settles unanswered and releases request scratch" {
         }
         try storage.observeCommand("encode-failure-key", null, &observed);
         const failed = observed.full.observation.kind.message.?.queue.?.state.failed;
-        try std.testing.expectEqualStrings("provider_codec_failed", failed.code.slice());
+        try std.testing.expectEqualStrings(if (damaged) "session_damaged" else "provider_codec_failed", failed.code.slice());
         try std.testing.expectEqual(binding.attempt_ordinal, failed.binding.attempt_ordinal);
     }
 }
