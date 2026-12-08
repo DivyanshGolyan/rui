@@ -1035,14 +1035,11 @@ fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
 fn openComposer(self: *Self, ctx: *vxfw.EventContext, binding: ?view.Default) !void {
     if (self.prospect) |retained| return self.attachSession(ctx, null, retained.creation);
     const served = servedConnections(self);
-    const selected = binding orelse if (served.len != 0)
-        view.Default{ .provider = served.slice()[0], .model = .{} }
-    else
-        return error.HostModelUnavailable;
+    const selected = view.Default.orFirstServed(binding, &served) orelse return error.HostModelUnavailable;
     const saved: preferences.Values = if (self.options.home.len == 0) .{} else try preferences.load(self.options.home);
     const paths = client.resolveClientPaths(self.init.io, self.options.store) catch null;
     const store: ?[]const u8 = if (paths) |*found| found.store_identity.slice() else null;
-    try self.attachSession(ctx, null, try SessionFrontend.FirstCreation.first(selected.provider, selected.model, &saved, store, self.options.workspace));
+    try self.attachSession(ctx, null, try selected.firstCreation(&saved, store, self.options.workspace));
 }
 
 fn servedConnections(raw: *anyopaque) connection_names.NameSet {
@@ -1066,7 +1063,7 @@ fn sessionCreated(raw: *anyopaque, created: SessionFrontend.Created) !void {
 
 fn defaultsRevision(raw: *anyopaque) !u64 {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return (try preferences.load(self.options.home)).defaults_revision;
+    return (try preferences.load(self.options.home)).revision();
 }
 
 fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void {
@@ -2096,7 +2093,7 @@ fn sendStatuses(self: *Self) void {
     if (self.state.hasLeft()) return;
     const out = self.attention;
     if (!self.state.statusesOwed()) return;
-    if (!(preferences.load(self.options.home) catch preferences.Values{}).notifications) {
+    if (!(preferences.load(self.options.home) catch preferences.Values{}).notifies()) {
         if (self.state.statusesShown()) out.clear() catch return;
         self.state.statusesCleared();
         return;
@@ -2399,26 +2396,11 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
     return null;
 }
 
-fn servedNames(connections: protocol.Connections) connection_names.NameSet {
-    var served: connection_names.NameSet = .{};
-    for (connections.slice()) |fact| {
-        if (fact.route != .unserved) served.insert(fact.name) catch break;
-    }
-    return served;
-}
-
 fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
-    if (edit.provider == .keep and edit.model == .keep) return null;
-    if (!self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
-    var snapshot: new_session_selection.Snapshot = .{
-        .intent = self.options.selectors,
-        .defaults = preferences.load(self.options.home) catch return null,
-    };
-    snapshot.intent.provider = self.state.savedProvider(snapshot.intent.provider, if (snapshot.defaults.provider.len != 0) snapshot.defaults.provider.slice() else null);
+    if (!edit.movesStart() or !self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
+    const defaults = preferences.load(self.options.home) catch return null;
     const served = self.state.served();
-    var usable: provider_selection.Readinesses = if (served == null) .initFill(.configured) else .{};
-    if (served) |names| for (names.slice()) |name| usable.set(name, .configured);
-    const binding = (snapshot.resolve(&usable) catch return null) orelse return null;
+    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, if (served) |*names| names.slice() else null) orelse return null;
     return view.Default.of(binding.provider.slice(), binding.model.slice());
 }
 
@@ -2870,7 +2852,7 @@ fn hostFacts(self: *Self) HostRead {
     const seen: ?@TypeOf(status.ready) = if (status == .ready) status.ready else null;
     const observation: host_facts.Observation = switch (status) {
         .ready => |host| .{ .ready = .{
-            .facts = .{ .instance = host.instance, .started_at = host.started_at, .slots = host.active_capacity, .slots_in_use = host.custody_occupied, .served = servedNames(host.capabilities.connections), .limited = @import("connection_limits.zig").limitedNames(host.capabilities.connections.slice(), @intCast(@max(std.Io.Clock.real.now(self.init.io).toSeconds(), 0))) },
+            .facts = .{ .instance = host.instance, .started_at = host.started_at, .slots = host.active_capacity, .slots_in_use = host.custody_occupied, .served = @import("connection_limits.zig").servedNames(host.capabilities.connections.slice()), .limited = @import("connection_limits.zig").limitedNames(host.capabilities.connections.slice(), @intCast(@max(std.Io.Clock.real.now(self.init.io).toSeconds(), 0))) },
             .paused = host.paused,
         } },
         .unavailable => .{ .stopped = platform.StoreLease.lastStop(self.init.io, self.options.store) },

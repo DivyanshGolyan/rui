@@ -1283,6 +1283,19 @@ pub const Default = struct {
         return binding;
     }
 
+    /// What a new chat opens on: `binding` when given, else the first served connection with no
+    /// model chosen yet; null when the Host serves none.
+    pub fn orFirstServed(binding: ?Default, served: *const connection_names.NameSet) ?Default {
+        if (binding) |given| return given;
+        const names = served.slice();
+        return if (names.len == 0) null else .{ .provider = names[0], .model = .{} };
+    }
+
+    /// A new chat's draft on this connection and model, under the saved preferences.
+    pub fn firstCreation(self: Default, saved: *const @import("preference_document.zig").Values, store: ?[]const u8, workspace: []const u8) error{ ValueTooLong, InvalidUtf8 }!@import("chat_creation.zig").FirstCreation {
+        return .first(self.provider, self.model, saved, store, workspace);
+    }
+
     pub fn needsModel(self: Default) bool {
         return self.model.len == 0;
     }
@@ -12475,4 +12488,17 @@ test "overview search renders result lines and search control" {
     _ = search.step(.{ .page = .{ .generation = empty.generation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } });
     const empty_line = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
     try std.testing.expect((try styleOf(empty_line.segments, "No matching sessions")).colour == .quiet);
+}
+
+test "a new chat opens on the given defaults, else the first served connection, else none" {
+    const codex = connection.Name.parse("codex").?;
+    const openai = connection.Name.parse("openai").?;
+    var served: connection_names.NameSet = .{};
+    try std.testing.expectEqual(@as(?Default, null), Default.orFirstServed(null, &served));
+    try served.insert(codex);
+    try served.insert(openai);
+    const first = Default.orFirstServed(null, &served).?;
+    try std.testing.expect(first.provider.eql(codex) and first.needsModel());
+    const given = Default.of("openai", "gpt").?;
+    try std.testing.expect(std.meta.eql(given, Default.orFirstServed(given, &served).?));
 }
