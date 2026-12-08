@@ -98,6 +98,7 @@ Four rules govern each Store format step, so a database team applies few stateme
 2. Once the Host owns closed sets ([column rules](#store-format-and-upgrades)), a new enum value or command kind is a code change, not a format step.
 3. A drop or rename ships at least one release after the step that added its replacement (expand, then contract): 9 of the 46 steps before schema 97 reversed an earlier design in one breath.
    No check can judge this; a reader of the step history does.
+   Exception: the #2369 table folds before v1 drop their old tables in the step that fills the replacement (Divyansh, 2026-12-08).
 4. On MySQL a column added to a large table is nullable with no CHECK and no foreign key.
    Measured on MySQL 8.4.13 against a 2,000,000-row table, a nullable `ADD COLUMN` runs `ALGORITHM=INSTANT`, while an inline CHECK, a separate `ADD CHECK` or a foreign key refuses INSTANT (errors 1845 and 1846) and `ADD INDEX` is never instant.
 

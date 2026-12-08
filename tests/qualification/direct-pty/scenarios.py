@@ -12,7 +12,7 @@ from host_process import canonical_fixture_root, dispose_all
 import model_fixture as model
 import codex_fixture as codex
 from canonical_fixture import ReplyProxy
-from human_cli_fixture import conversation_text
+from human_cli_fixture import conversation_text, info_click
 from terminal_screen import chat_footer_row, composer_box, composer_line, composer_shown, footer_text
 
 
@@ -315,6 +315,7 @@ def navigation(fixture, row):
     generation = tty.screen.generation
     chunks(tty, row["chunks"])
     if row.get("chat_info"):
+        tty.send(info_click(tty.screen.completed))
         chat_info_ready(tty, fixture.root.name)
     else:
         tty.wait(scrolled_back, label="navigation moved feed anchor", after=generation)

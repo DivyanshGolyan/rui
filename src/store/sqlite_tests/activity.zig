@@ -60,7 +60,7 @@ test "activity revalidation takes the same steps however long a Session's histor
     try std.testing.expectEqual(steps[0], steps[1]);
 }
 
-test "public proposal structural corruption fences the activity page" {
+test "public proposal structural corruption reads the activity page as a damaged Session" {
     const faults = [_][:0]const u8{
         "UPDATE content SET private=1,payload=zeroblob(byte_length) WHERE content_id=(SELECT arguments_content_id FROM model_tool_call WHERE call_ordinal=0)",
         "DELETE FROM model_tool_call WHERE call_ordinal=0",
@@ -96,15 +96,15 @@ test "public proposal structural corruption fences the activity page" {
         try sqlite.exec(storage.sqliteDatabase(), fault);
         try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
-        try std.testing.expect(storage.isFenced());
-        try std.testing.expectError(error.StoreFenced, store_core.activityPageForTesting(&storage, request));
+        try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+        try std.testing.expect(!storage.isFenced());
+        try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
         try std.testing.expectEqual(@as(usize, 0), busyStatements(storage.sqliteDatabase()));
         try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
     }
 }
 
-test "public activity admission corruption fences page and content independently" {
+test "public activity admission corruption reads page and content as a damaged Session independently" {
     const faults = [_][:0]const u8{
         "UPDATE admission SET admission_position=NULL WHERE command_key='message'",
         "UPDATE command SET target='f0re1g' WHERE command_key='message'",
@@ -138,9 +138,9 @@ test "public activity admission corruption fences page and content independently
                     break :blk {};
                 } else |err| err
             else if (store_core.activityPageForTesting(&storage, request)) |_| {} else |err| err;
-            try std.testing.expectError(error.CorruptStore, result);
-            try std.testing.expect(storage.isFenced());
-            try std.testing.expectError(error.StoreFenced, store_core.activityPageForTesting(&storage, request));
+            try std.testing.expectError(error.SessionDamaged, result);
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
             try std.testing.expectEqual(@as(usize, 0), busyStatements(storage.sqliteDatabase()));
             try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
         }
@@ -184,7 +184,7 @@ test "the queued Messages cost the queue, not the history after a page's end" {
     try std.testing.expectEqual(steps[0], steps[1]);
 }
 
-test "a saved tool label reads as one line on every route, and only invalid UTF-8 fences" {
+test "a saved tool label reads as one line on every route, and only invalid UTF-8 reads as a damaged Session" {
     const invalid = [_]struct { sql: []const u8, words: ?[]const u8 }{
         .{ .sql = "' '", .words = "Tool call" },
         .{ .sql = "'Read' || char(10) || 'files'", .words = "Read files" },
@@ -236,9 +236,9 @@ test "a saved tool label reads as one line on every route, and only invalid UTF-
                 } else |err| err,
             };
             if (description.words == null) {
-                try std.testing.expectError(error.CorruptStore, result);
-                try std.testing.expect(storage.isFenced());
-                try std.testing.expectError(error.StoreFenced, store_core.activityPageForTesting(&storage, request));
+                try std.testing.expectError(error.SessionDamaged, result);
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
             } else {
                 try result;
                 try std.testing.expect(!storage.isFenced());
@@ -537,8 +537,8 @@ test "activity judges every candidate Operation's tool outcomes, not only its ke
         try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE (operation_id,item_ordinal)=" ++
             "(SELECT operation_id,item_ordinal FROM model_tool_call WHERE (operation_id,call_ordinal)" ++ side ++ "(?1,?2) ORDER BY operation_id DESC,call_ordinal DESC LIMIT 1)", .{ call_activity.entries[0].operation, call_activity.entries[0].ordinal });
         try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
-        try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
-        try std.testing.expect(storage.isFenced());
+        try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+        try std.testing.expect(!storage.isFenced());
     };
 }
 
@@ -588,11 +588,11 @@ test "the tool outcome rule counts an Operation's calls against its call items" 
     try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE item_kind=3 AND item_ordinal=" ++
         "(SELECT item_ordinal FROM model_tool_call WHERE call_ordinal=1)", .{});
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
-    try std.testing.expectError(error.CorruptStore, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
-    try std.testing.expect(storage.isFenced());
+    try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
+    try std.testing.expect(!storage.isFenced());
 }
 
-test "the Current report fences an unauthorized Action proposed under bypass" {
+test "the Current report reads an unauthorized Action proposed under bypass as a damaged Session" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -609,8 +609,8 @@ test "the Current report fences an unauthorized Action proposed under bypass" {
     try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "unauthorized-calls");
     try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET authorized=0,decided_at=NULL WHERE call_ordinal=1", .{});
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
-    try std.testing.expectError(error.CorruptStore, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
-    try std.testing.expect(storage.isFenced());
+    try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
+    try std.testing.expect(!storage.isFenced());
 }
 
 test "a page of approval requests costs the same however many calls ran without asking" {

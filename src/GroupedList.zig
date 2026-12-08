@@ -611,9 +611,9 @@ fn anchorStationaryCase() !void {
             }
             return null;
         }
-        fn edge(_: *const anyopaque, side: List.Edge, _: List.Range, counts: List.Counts, _: std.mem.Allocator) std.mem.Allocator.Error!?List.Line {
-            if (side == .above and counts.above > 0) return &.{.{ .text = "above" }};
-            if (side == .below and counts.below > 0) return &.{.{ .text = "below" }};
+        fn edge(_: *const anyopaque, side: List.Edge, _: List.Range, counts: List.Counts, _: std.mem.Allocator) std.mem.Allocator.Error!?List.Marker {
+            if (side == .above and counts.above > 0) return .{ .line = &.{.{ .text = "above" }} };
+            if (side == .below and counts.below > 0) return .{ .line = &.{.{ .text = "below" }} };
             return null;
         }
     };

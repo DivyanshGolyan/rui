@@ -52,22 +52,24 @@ class FixtureUserTest(unittest.TestCase):
             self.assertEqual(os.stat(copy).st_mode & needed, needed, copy)
 
     def test_export_disables_automatic_maintenance_on_every_fetch(self):
-        inputs = fixture_user.Inputs("0" * 40, self.root / "source", "origin", {}, {})
-        commands = []
+        for stacked_on, parents in (("", []), ("parent", ["+refs/remotes/origin/parent:refs/remotes/origin/parent"])):
+            inputs = fixture_user.Inputs("0" * 40, self.root / "source", "origin", {}, {}, stacked_on)
+            commands = []
 
-        def run(argv, **kwargs):
-            commands.append(argv)
-            return subprocess.CompletedProcess(argv, 0)
+            def run(argv, **kwargs):
+                commands.append(argv)
+                return subprocess.CompletedProcess(argv, 0)
 
-        with patch.object(fixture_user.subprocess, "run", side_effect=run), \
-                patch.object(fixture_user, "share"):
-            fixture_user.export(inputs, self.root / "source.git", os.getgid())
-        fetches = [command for command in commands if "fetch" in command]
-        self.assertEqual(len(fetches), len(fixture_user.EXPORTED) + 2)
-        for command in fetches:
-            with self.subTest(command=command):
-                self.assertIn("maintenance.auto=false", command[:command.index("fetch")])
-                self.assertIn("gc.auto=0", command[:command.index("fetch")])
+            with patch.object(fixture_user.subprocess, "run", side_effect=run), \
+                    patch.object(fixture_user, "share"):
+                fixture_user.export(inputs, self.root / "source.git", os.getgid())
+            fetches = [command for command in commands if "fetch" in command]
+            self.assertEqual(len(fetches), len(fixture_user.EXPORTED) + 2 + len(parents))
+            self.assertEqual([c[-1] for c in fetches if c[-1] in parents], parents, "a stacked PR's parent is exported")
+            for command in fetches:
+                with self.subTest(command=command):
+                    self.assertIn("maintenance.auto=false", command[:command.index("fetch")])
+                    self.assertIn("gc.auto=0", command[:command.index("fetch")])
 
     def test_each_lane_gets_its_own_user_and_malformed_lanes_are_refused(self):
         self.assertEqual(fixture_user.user_for("pr4"), "rui-pr4")

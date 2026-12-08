@@ -12,7 +12,7 @@ from urllib.parse import quote
 import live_engines
 import model_fixture as fixture
 from host_process import dispose_all, stop_process, wait_for
-from human_cli_fixture import admit, terminal_exit
+from human_cli_fixture import admit, info_click, terminal_exit
 from terminal_screen import composer_ready
 from overview_fixture import Screen, world
 from settings_fixture import mcp_server
@@ -101,7 +101,7 @@ def retain_frame(name, frame):
 
 
 def picker_open(screen, *, capture_prefix=None, tools_focused=False):
-    screen.keys(b"\x1bi")
+    screen.keys(info_click(screen.text))
     info = screen.wait(lambda frame: "Copy last answer" in frame and "unavailable" not in frame,
                        "Chat info loaded")
     if capture_prefix:

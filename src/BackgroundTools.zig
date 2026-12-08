@@ -11,6 +11,7 @@ const Hover = @import("widgets/Hover.zig");
 const RowInset = @import("widgets/RowInset.zig");
 const tool_fold = @import("tool_fold.zig");
 const widget_style = @import("widget_style.zig");
+const ToolsStopping = @import("overview_view.zig").ToolsStopping;
 const Self = @This();
 
 const stop_gap = 2;
@@ -19,7 +20,7 @@ state: *const background_list.State,
 rows: *const background_list.Rows,
 caps: Caps = .{ .width = .unicode },
 /// Tools whose stop is out, as the overview holds them.
-stopping: []const u64 = &.{},
+stopping: ToolsStopping = .{},
 /// Unix seconds now, for each row's age.
 now_s: u64 = 0,
 userdata: ?*anyopaque = null,
@@ -34,7 +35,7 @@ pub fn stopWords(unicode: bool) []const u8 {
 }
 
 /// The list as this frame draws it: the terminal's caps, the time each row's age counts to, and the tools whose stop is out.
-pub fn frame(self: *Self, caps: Caps, now_s: u64, stopping: []const u64) vxfw.Widget {
+pub fn frame(self: *Self, caps: Caps, now_s: u64, stopping: ToolsStopping) vxfw.Widget {
     self.caps = caps;
     self.now_s = now_s;
     self.stopping = stopping;
@@ -88,7 +89,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         // Cells keep slices of what they print, so the age lives as long as the frame.
         const age = try ctx.arena.dupe(u8, tool_fold.span(self.now_s -| row.since, &age_buffer));
         // A row offers its stop only once a click can send it.
-        const is_stopping = std.mem.indexOfScalar(u64, self.stopping, row.action) != null;
+        const is_stopping = std.mem.indexOfScalar(u64, self.stopping.slice(), row.action) != null;
         const stop = if (self.on_stop == null) "" else if (is_stopping) "stopping" else stopWords(self.caps.unicode);
         const right_width = line.gwidth(age) + (if (stop.len == 0) 0 else stop_gap + line.gwidth(stop));
         const right_col = bounds.width() -| right_width;
@@ -122,7 +123,9 @@ test "background tools list draws each tool's words, newest line, age and stop, 
     const Ignore = struct {
         fn stop(_: *anyopaque, _: *vxfw.EventContext, _: u64) !void {}
     };
-    var list: Self = .{ .state = &state, .rows = &rows, .stopping = &.{9}, .now_s = 1720, .userdata = &state, .on_stop = Ignore.stop };
+    var stopping: ToolsStopping = .{ .len = 1 };
+    stopping.actions[0] = 9;
+    var list: Self = .{ .state = &state, .rows = &rows, .stopping = stopping, .now_s = 1720, .userdata = &state, .on_stop = Ignore.stop };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 5 }, .cell_size = .{} };

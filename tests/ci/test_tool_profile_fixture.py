@@ -117,7 +117,7 @@ class LifecycleTest(unittest.TestCase):
 
         def sql(text):
             events.append(text)
-            if text.startswith("SELECT meta_value"):
+            if text.startswith("SELECT store_id"):
                 return "durable-mysql-id"
             return ""
 

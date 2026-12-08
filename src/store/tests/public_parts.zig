@@ -58,7 +58,7 @@ fn expectList(storage: *core.Store, session: Session, owner: content_value.Owner
             if (outcome != .refused) return err;
             try std.testing.expectEqual(outcome.refused, err);
             try std.testing.expect(!certified and ordinal == 0);
-            try std.testing.expectEqual(err == error.CorruptStore, storage.isFenced());
+            try std.testing.expect(!storage.isFenced());
             return;
         };
         const taken = work.taken();
@@ -191,7 +191,7 @@ test "INS-9 public parts list certifies then yields every part" {
                 };
                 const served: Outcome = switch (kind) {
                     .none => if (value == .text) .{ .refused = error.ContentIsText } else .listed,
-                    else => .{ .refused = error.CorruptStore },
+                    else => .{ .refused = error.SessionDamaged },
                 };
                 const absent: Outcome = .{ .refused = error.ContentNotFound };
                 const Read = struct { session: Session, owner: content_value.Owner, outcome: Outcome };
@@ -209,13 +209,12 @@ test "INS-9 public parts list certifies then yields every part" {
                     .{ .session = world.own, .owner = .{ .action = 0 }, .outcome = absent },
                 };
                 for (reads, 0..) |read, read_index| {
-                    if (world.storage.isFenced()) break;
                     expectList(&world.storage, read.session, read.owner, expected, read.outcome) catch |err| {
                         std.debug.print("INS-9 {t} value, {t} damage, read {d}: {t}\n", .{ value, kind, read_index, err });
                         return err;
                     };
                 }
-                try std.testing.expectEqual(kind != .none, world.storage.isFenced());
+                try std.testing.expect(!world.storage.isFenced());
             };
         }
     }.run);

@@ -10,6 +10,9 @@ const command_domain = @import("../domain/command.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const tool_record = @import("../../tool_record.zig");
 const import_open = @import("../domain/import_open.zig");
+const import_result = @import("../domain/import_result.zig");
+const content_string = @import("../../content_string.zig");
+const tool_presentation = @import("../../tool_presentation.zig");
 const model_settlement = @import("../domain/model_settlement.zig");
 const opening = @import("../opening.zig");
 
@@ -462,4 +465,77 @@ fn assistantItemsSettleOnceCounted(case: *store_testing.Case) !void {
 
 test "an imported assistant item settles once, as the next item, and its calls never run" {
     try store_testing.forEachEngine(assistantItemsSettleOnceCounted);
+}
+
+fn resolve(storage: *Store, session: []const u8, import_id: u64, ordinal: u64, call_id: []const u8, recorded: Store.ImportedResult) !import_result.Answer {
+    return storage.resolveImportedCall(session, .{ .import_id = import_id, .ordinal = ordinal }, call_id, recorded, .{});
+}
+
+fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const tools = try importedSet(&storage);
+    const session = try configure(&storage, "import-result");
+    const import = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+    const id = import.import_id;
+    const first: history_import.Step = .{ .import_id = id, .ordinal = 0 };
+    var key: [history_import.Step.max_key_bytes]u8 = undefined;
+    var request = try importedMessage(&tmp, "import-result-0", first.key(&key), session.slice(), "read them");
+    defer request.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&request, first, .{}) == .accepted);
+    const opened = (try storage.openImportedOperation(session.slice(), .{ .import_id = id, .ordinal = 1 }, tools, .{})).opened;
+    const calls = [_]fixtures.TestingCall{
+        .{ .item_id = "item-1", .name = "read_file", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        .{ .item_id = "item-2", .name = "read_file", .encoded_call_id = "call-2", .decoded_call_id = "call-2", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        .{ .item_id = "item-3", .name = "read_file", .encoded_call_id = "call-3", .decoded_call_id = "call-3", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    };
+    try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-result-calls", &calls, importedItem(session.slice(), id, 1, 0));
+    const s = session.slice();
+
+    // A result lands only as the next item, on an unresolved imported call of its Session; a refusal saves nothing.
+    try std.testing.expectEqual(import_result.Answer{ .refused = .not_next }, try resolve(&storage, s, id, 3, "call-2", .{ .failed = .{ .text = "no such file" } }));
+    try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, id, 2, "call-9", .{ .succeeded = .{ .text = "notes" } }));
+    try std.testing.expectEqual(@as(u64, 2), try landedCount(&storage, s));
+
+    try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 2, "call-1", .{ .succeeded = .{ .text = "notes" } }));
+    // A second result for the same call is no longer next, and finds its call resolved.
+    try std.testing.expectEqual(import_result.Answer{ .refused = .not_next }, try resolve(&storage, s, id, 2, "call-1", .{ .succeeded = .{ .text = "notes" } }));
+    try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, id, 3, "call-1", .{ .succeeded = .{ .text = "notes" } }));
+    // While a call waits for its result, no next Operation opens in the Turn.
+    try std.testing.expectEqual(import_open.Answer{ .refused = .nothing_to_answer }, try storage.openImportedOperation(s, .{ .import_id = id, .ordinal = 3 }, tools, .{}));
+
+    // The result refused out of order lands once it is next; a lost result counts a lost call.
+    try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 3, "call-2", .{ .failed = .{ .text = "no such file" } }));
+    try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 4, "call-3", .lost));
+    try std.testing.expectEqual(@as(u64, 5), try landedCount(&storage, s));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT lost_calls FROM history_import WHERE import_id=?1", .{id}));
+
+    // Each call reads back with its outcome and the text its result recorded: a lost call's is the imported runner's.
+    const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.tool_result) });
+    const expected = [_]struct { code: tool_presentation.ToolPresentation.Code, text: []const u8 }{
+        .{ .code = .succeeded, .text = "notes" },
+        .{ .code = .failed, .text = "no such file" },
+        .{ .code = .indeterminate, .text = tool_record.Runner.imported.indeterminateText() },
+    };
+    try std.testing.expectEqual(expected.len, page.count);
+    for (expected, page.items[0..page.count]) |want, item| {
+        const result = item.value.tool_result;
+        try std.testing.expectEqual(want.code, result.presentation.code);
+        const content = result.content.value.text;
+        try std.testing.expectEqual(want.text.len, content.length);
+        try std.testing.expectEqualSlices(u8, &content_string.digest(want.text), &content.digest);
+    }
+
+    // Every call has its result, so the Turn continues: the next assistant item opens in it. Nothing ran any call.
+    const next = (try storage.openImportedOperation(s, .{ .import_id = id, .ordinal = 5 }, tools, .{})).opened;
+    try std.testing.expectEqual(opened.turn_id, next.turn_id);
+    try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "an imported tool result resolves its call as the next item, once, and lets its Turn continue" {
+    try store_testing.forEachEngine(toolResultsResolveImportedCalls);
 }

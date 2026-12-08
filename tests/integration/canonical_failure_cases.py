@@ -344,7 +344,7 @@ def interactive_cases(state, binding=False, null_code=False):
                         status = human.chat_info_frame(master, timeout=deadline - time.monotonic())
                         assert "Original reserved request:" not in status, status
                         assert "Publication/admission may be incomplete" not in status, status
-                        return status if "alt+d details" not in status else None
+                        return status if "details" not in status else None
                     fixture.wait_for(settled_info, "frontend releases joined Admission", deadline=deadline)
                     message_records = {
                         path.name: path.read_bytes()
@@ -388,7 +388,9 @@ def interactive_cases(state, binding=False, null_code=False):
                                     timeout=deadline - time.monotonic(), composer=True)
                             else:
                                 output += human.read_terminal(master, timeout=deadline - time.monotonic())
-                        os.write(master, b"\x1bd")
+                        control = human.settled_frame(master)
+                        assert "details" in control, control
+                        os.write(master, human.footer_click(control, marker="details"))
                         diagnostic = human.read_terminal(master, f"Last submission error: {reason}", composer=True)
                         assert key in diagnostic and "Ctrl-R retries this exact original" in diagnostic, diagnostic
                         human.return_to_live(master, lambda screen: "Last submission error" not in screen)

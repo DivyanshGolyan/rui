@@ -87,18 +87,18 @@ def inventory():
         rows.append({"name": name, "scenario": "rejection", "chunks": [chunk(data)]})
     rows.append({"name": "recovery-raw", "scenario": "recovery", "chunks": [chunk(b"\x12")]})
     for name, enter, leave, pages, lines in (
-        ("key-pgup", b"\x1b[5~", b"\x07", 1, 0),
+        ("key-pgup", b"\x1b[5~", b"\x1b", 1, 0),
         ("key-pgdn", b"\x1b[5~" * 2, b"\x1b[6~", 2, 0),
-        ("key-shift-pgup", b"\x1b[5;2~", b"\x07", 1, 0),
-        ("key-shift-up", b"\x1b[1;2A", b"\x07", 1, 0),
-        ("key-up-csi", b"\x1b[A", b"\x07", 0, 1),
-        ("key-up-ss3", b"\x1bOA", b"\x07", 0, 1),
+        ("key-shift-pgup", b"\x1b[5;2~", b"\x1b", 1, 0),
+        ("key-shift-up", b"\x1b[1;2A", b"\x1b", 1, 0),
+        ("key-up-csi", b"\x1b[A", b"\x1b", 0, 1),
+        ("key-up-ss3", b"\x1bOA", b"\x1b", 0, 1),
         ("key-end-csi-f", b"\x1b[5~", b"\x1b[F", 1, 0),
         ("key-end-ss3-f", b"\x1b[5~", b"\x1bOF", 1, 0),
         ("key-end-csi-4", b"\x1b[5~", b"\x1b[4~", 1, 0),
         ("key-esc", b"\x1b[5~", b"\x1b", 1, 0),
         ("wheel-alt-scroll", b"\x1b[A" * 3, b"\x1b[B", 0, 3),
-        ("chat-info", b"\x1bi", b"\x1b", 0, 0),
+        ("chat-info", b"", b"\x1b", 0, 0),  # opened by a click on the footer, sent by the scenario
     ):
         vector = {"name": name, "scenario": "navigation", "chunks": [chunk(enter)],
                   "return_chunks": [chunk(leave)], "chat_info": name == "chat-info",
