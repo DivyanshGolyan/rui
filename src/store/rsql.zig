@@ -3273,8 +3273,8 @@ test "MySQL's INSERT leaves out the columns only other engines have, with their 
         .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
     });
     try std.testing.expectEqualStrings("INSERT INTO content(content_id,digest,byte_length,payload,private) VALUES(?1,?2,?3,zeroblob(?3),?4)", W.sql);
-    try std.testing.expectEqualStrings("INSERT INTO content(content_id,digest,byte_length,private) VALUES(?,?,?,?)", comptime W.mysql.prepared());
-    try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 1 }, .{ .argument = 2 }, .{ .argument = 3 } }), W.mysql.slots);
+    try std.testing.expectEqualStrings("INSERT INTO content(content_id,digest,byte_length,private,created_at,updated_at) VALUES(?,?,?,?,?,?)", comptime W.mysql.prepared());
+    try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 1 }, .{ .argument = 2 }, .{ .argument = 3 }, .now, .now }), W.mysql.slots);
     try std.testing.expectEqualStrings("INSERT INTO content(content_id,private) VALUES(1,0)", comptime mysqlRendering("INSERT INTO content(content_id,payload,private) VALUES(1,X'00',0)").rendered.parts[0]);
     try std.testing.expectEqualStrings("INSERT INTO content(content_id) VALUES(1)", comptime mysqlRendering("INSERT INTO content(content_id,payload) VALUES(1,X'')").rendered.parts[0]);
     try std.testing.expectEqualStrings(
@@ -3404,8 +3404,8 @@ test "SH-92: a statement or fixture serves its table entry only while its text, 
             try std.testing.expectEqualStrings("SELECT next_position FROM session WHERE session_ref=?1", R.sql);
             try std.testing.expectEqualStrings("SELECT next_position FROM session WHERE session_ref=?", comptime R.mysql.prepared());
             try std.testing.expect(!R.uses_now and R.single_row);
-            try std.testing.expectEqualStrings("UPDATE session SET prefix_seal=?2 WHERE session_ref=?1", W.sql);
-            try std.testing.expect(!W.uses_now and W.guarded);
+            try std.testing.expectEqualStrings("UPDATE session SET updated_at=?3, prefix_seal=?2 WHERE session_ref=?1", W.sql);
+            try std.testing.expect(W.uses_now and W.guarded);
         }
         try std.testing.expectEqualStrings(if (case[2]) "SERVED?FROM THE TABLE" else "UPDATE session SET next_position=? WHERE session_ref=?", comptime fixture.prepared());
     }

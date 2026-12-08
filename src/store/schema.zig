@@ -2535,9 +2535,9 @@ test "open admits a Store of either form and refuses a Store with another object
 
 test "a step from format 106 on creates each catalog table exactly as a fresh Store does" {
     @setEvalBranchQuota(4 * objects_quota);
-    const plain_mysql = comptime objectsIn(.mysql, .plain);
-    const plain_sqlite = comptime objectsIn(.sqlite, .plain);
-    const strict_sqlite = comptime objectsIn(.sqlite, .strict);
+    const plain_mysql = comptime unstampedObjects(.mysql, .plain);
+    const plain_sqlite = comptime unstampedObjects(.sqlite, .plain);
+    const strict_sqlite = comptime unstampedObjects(.sqlite, .strict);
     const steps = migrations[106 - migration_baseline ..];
     for (steps, 0..) |step, index| {
         for (step.mysql) |statement| for (plain_mysql) |object| {
@@ -2567,6 +2567,52 @@ fn recreatedAfter(later: []const Migration, engine: enum { sqlite, mysql }, name
     };
     return false;
 }
+
+/// The catalog as it stood before the stamp step: what any earlier step's CREATE TABLE must match.
+fn unstampedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const Object {
+    comptime {
+        @setEvalBranchQuota(objects_quota);
+        var unstamped = tables;
+        for (&unstamped) |*table| {
+            var columns: []const Column = &.{};
+            for (table.columns) |column| if (!column.stamp) {
+                columns = columns ++ .{column};
+            };
+            table.columns = columns;
+        }
+        var kept: []const Index = &.{};
+        for (indexes) |index| if (!isStampIndex(index)) {
+            kept = kept ++ .{index};
+        };
+        if (dialect == .mysql) return switch (mysqlObjects(&unstamped, kept, form)) {
+            .refused => |message| @compileError(message),
+            .objects => |result| result,
+        };
+        var result: []const Object = &.{};
+        for (onEngine(&unstamped, .sqlite)) |table| result = result ++ .{Object{ .kind = .table, .name = table.name, .sql = createTable(table, form) }};
+        return result;
+    }
+}
+
+fn isStampIndex(comptime index: Index) bool {
+    for (catalog.stamp_columns) |name| {
+        if (index.columns.len == 1 and std.mem.eql(u8, index.columns[0], name) and std.mem.eql(u8, index.name, index.table ++ "_" ++ name)) return true;
+    }
+    return false;
+}
+
+/// Takes the stamp step back out of a fresh SQLite Store, so a test can recreate a format from before it.
+pub const unstamp_for_testing = blk: {
+    @setEvalBranchQuota(objects_quota);
+    var sql: []const u8 = "";
+    for (indexes) |index| if (onSqlite(index) and isStampIndex(index)) {
+        sql = sql ++ "DROP INDEX " ++ index.name ++ ";";
+    };
+    for (onEngine(&tables, .sqlite)) |table| for (table.columns) |column| if (column.stamp) {
+        sql = sql ++ "ALTER TABLE " ++ table.name ++ " DROP COLUMN " ++ column.name ++ ";";
+    };
+    break :blk sql;
+};
 
 /// Turns a current SQLite Store's store row back into the tables that held it before the step that folds them, so a test
 /// can recreate an older format from a fresh Store.
@@ -2701,7 +2747,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2724,7 +2770,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            unstamp_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2751,7 +2797,7 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
         .{ .name = "session_link", .step = 122 },
         .{ .name = "store", .step = 122 },
     };
-    const canonical = comptime objectsIn(.sqlite, .strict);
+    const canonical = comptime unstampedObjects(.sqlite, .strict);
     for (rebuilt) |table| {
         const object = for (canonical) |object| {
             if (std.mem.eql(u8, object.name, table.name)) break object;
