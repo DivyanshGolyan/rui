@@ -23,155 +23,21 @@ const keymap = @import("keymap.zig");
 const Self = @This();
 const host_launch = @import("host_launch.zig");
 
-pub const Activation = struct {
-    binding: selection.Binding,
-    store: protocol.Bounded(protocol.max_store_bytes),
-    default_failed: bool = false,
-    launch: ?host_launch.Result = null,
-    pending: bool = false,
-};
+const run_entry = @import("sign_in_run.zig");
+pub const Activation = run_entry.Activation;
 pub const Activate = *const fn (std.process.Init, selection.Intent, ?*const host_start.Connection) anyerror!Activation;
 pub const Ready = *const fn (std.process.Init, []const u8) core.Readinesses;
-const Published = struct { defaults: anyerror!void, activation: anyerror!Activation, connection: ?host_start.ConnectionSave = null };
-const Outcome = union(enum) { cancelled, failed: struct { cause: anyerror, shown: ?core.Failure = null }, published: Published };
+const Published = run_entry.Published;
+const Outcome = run_entry.Outcome;
 const Presentation = Receipts.Presentation;
 const Receipts = @import("sign_in_receipts.zig");
 const max_receipt_bytes = Receipts.max_receipt_bytes;
 const max_deferred_bytes = Receipts.max_deferred_bytes;
-pub const Edit = union(enum) { append: []const u8, erase, confirm, clear };
+const browser_entry = @import("sign_in_browser.zig");
+pub const Edit = browser_entry.Edit;
+pub const Browser = browser_entry.Browser;
 
-pub const Browser = struct {
-    link: @import("bounded.zig").Bounded(plan_login.max_link_bytes),
-    entry: [authorize_core.max_request_line_bytes]u8,
-    len: usize,
-    confirmed: usize,
-    overflow: bool,
-    stray: bool,
-    checking: bool,
-    failure: ?core.Failure,
-
-    pub fn init(self: *Browser) void {
-        self.link = .{};
-        self.len = 0;
-        self.confirmed = 0;
-        self.overflow = false;
-        self.stray = false;
-        self.checking = false;
-        self.failure = null;
-    }
-
-    fn take(browser: *Browser, buffer: []u8) ?usize {
-        const moved = @min(browser.confirmed, buffer.len);
-        if (moved == 0) return null;
-        @memcpy(buffer[0..moved], browser.entry[0..moved]);
-        const rest = browser.len - moved;
-        std.mem.copyForwards(u8, browser.entry[0..rest], browser.entry[moved..browser.len]);
-        std.crypto.secureZero(u8, browser.entry[rest..browser.len]);
-        browser.len = rest;
-        browser.confirmed -= moved;
-        return moved;
-    }
-
-    pub fn edit(browser: *Browser, change: Edit) void {
-        switch (change) {
-            .append => |text| {
-                browser.stray = false;
-                browser.checking = false;
-                if (browser.overflow or text.len >= browser.entry.len - browser.len) {
-                    browser.overflow = true;
-                    return;
-                }
-                @memcpy(browser.entry[browser.len..][0..text.len], text);
-                browser.len += text.len;
-            },
-            .erase => {
-                if (browser.overflow) return browser.discard();
-                if (browser.len == browser.confirmed) return;
-                browser.len -= 1;
-                browser.entry[browser.len] = 0;
-            },
-            .confirm => {
-                if (browser.overflow) {
-                    browser.discard();
-                    browser.stray = true;
-                    return;
-                }
-                if (browser.len == browser.confirmed) return;
-                browser.entry[browser.len] = '\n';
-                browser.len += 1;
-                browser.confirmed = browser.len;
-                browser.checking = true;
-            },
-            .clear => {
-                std.crypto.secureZero(u8, browser.entry[0..browser.len]);
-                browser.len = 0;
-                browser.confirmed = 0;
-                browser.overflow = false;
-                browser.stray = false;
-                browser.checking = false;
-            },
-        }
-    }
-
-    fn discard(browser: *Browser) void {
-        std.crypto.secureZero(u8, browser.entry[browser.confirmed..browser.len]);
-        browser.len = browser.confirmed;
-        browser.overflow = false;
-    }
-};
-
-const Form = struct {
-    base_bank: [@import("endpoint_value.zig").max_endpoint_bytes]u8,
-    key_bank: [api_key.max_key_bytes]u8,
-    model_bank: [protocol.max_model_bytes]u8,
-    base: Editor,
-    key: Editor,
-    model: Editor,
-    original: host_start.ConnectionInfo,
-    initial_base: protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
-
-    fn init(self: *Form, original: host_start.ConnectionInfo, model: ?[]const u8) void {
-        self.original = original;
-        self.base = .initLocked(&self.base_bank, .pastes_only);
-        self.key = .initLocked(&self.key_bank, .pastes_only);
-        self.model = .initLocked(&self.model_bank, .pastes_only);
-        self.initial_base = .{};
-        const endpoint = original.endpoint.slice();
-        const base = if (std.mem.endsWith(u8, endpoint, "/responses")) endpoint[0 .. endpoint.len - "/responses".len] else endpoint;
-        self.initial_base.set(base) catch unreachable;
-        _ = self.base.set(base, base.len);
-        if (model) |chosen| _ = self.model.set(chosen, chosen.len);
-    }
-    fn editor(self: *Form, field: core.Field) *Editor {
-        return switch (field) {
-            .base => &self.base,
-            .key => &self.key,
-            .model => &self.model,
-        };
-    }
-    fn refusedField(self: *Form) ?core.Field {
-        for (std.enums.values(core.Field)) |field| if (self.editor(field).rejected != null) return field;
-        return null;
-    }
-    fn label(self: *Form, field: core.Field) []const u8 {
-        return switch (field) {
-            .base => if (self.endpointEdit() == .unchanged and !std.mem.endsWith(u8, self.original.endpoint.slice(), "/responses")) "Endpoint (kept)" else "Base URL",
-            .key => "API key",
-            .model => "Model ID",
-        };
-    }
-    fn wipeKey(self: *Form) void {
-        std.crypto.secureZero(u8, &self.key_bank);
-        self.key = .initLocked(&self.key_bank, .pastes_only);
-    }
-    fn endpointEdit(self: *Form) host_start.EndpointEdit {
-        return if (std.mem.eql(u8, self.initial_base.slice(), self.base.text()))
-            .{ .unchanged = self.original.endpoint.slice() }
-        else
-            .{ .base = self.base.text() };
-    }
-};
-const Frozen = struct { intent: selection.Intent, provider: core.Provider, model: []const u8, key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit };
+const Form = @import("sign_in_form.zig").Form;
 const Paste = core.Paste;
 const Layout = @import("sign_in_layout.zig");
 const Hit = Layout.Hit;
@@ -201,9 +67,8 @@ handoff: @import("sign_in_handoff.zig") = .{},
 code: core.Code = .{},
 browser: ?pages.Mapped(Browser) = null,
 attempt: core.Attempt = .existing,
-frozen: ?Frozen = null,
-saved: ?host_start.ConnectionSave = null,
-outcome: ?Outcome = null,
+/// The attempt the worker runs and how it ended.
+run: run_entry = .{},
 threadlocal var current: *Self = undefined;
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -224,8 +89,8 @@ pub fn reset(self: *Self) !void {
     self.code = .{};
     self.handoff.arm();
     self.state = .{};
-    self.saved = null;
-    self.frozen = null;
+    self.run.saved = null;
+    self.run.frozen = null;
     self.issue = null;
     self.paste = self.paste.next(.reset);
     self.layout.drawn = .{};
@@ -271,21 +136,19 @@ pub fn deinit(self: *Self) void {
     std.debug.assert(self.task.thread == null);
     self.closeForm();
     self.receipts.reset(self.init);
-    self.outcome = null;
-    self.saved = null;
-    self.frozen = null;
+    self.run = .{};
 }
 
 const ReceiptFault = Receipts.Fault;
 noinline fn stageReceipt(self: *Self, fault: ?ReceiptFault) !void {
-    if (self.outcome == null) return;
+    if (self.run.outcome == null) return;
     if (self.receipts.reported_current != 0) return self.receipts.retain(.{ .internal = error.SignInReceiptPartlyReported });
     var bytes: [max_receipt_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
     const failure = self.writeOutcome(&writer) catch |err| return self.receipts.retain(.{ .internal = err });
     const receipt = writer.buffered();
     if (receipt.len != 0) try self.receipts.stage(self.init, self.scratch, receipt, failure, fault);
-    self.outcome = null;
+    self.run.outcome = null;
 }
 
 noinline fn finishReceipts(self: *Self, presentation: Presentation) !void {
@@ -294,7 +157,7 @@ noinline fn finishReceipts(self: *Self, presentation: Presentation) !void {
     var writer = std.Io.Writer.fixed(&bytes);
     const current_failure = try self.writeOutcome(&writer);
     const failure = try self.receipts.finish(self.init, presentation, writer.buffered(), current_failure);
-    self.outcome = null;
+    self.run.outcome = null;
     if (failure) |err| return err;
 }
 
@@ -318,10 +181,9 @@ fn publishShown(shown: Shown) !void {
         .code => |code| try self.code.set(code),
         .link => |link_| try self.browser.?.value.link.set(link_),
         .stray_paste => {
-            self.browser.?.value.stray = true;
-            self.browser.?.value.checking = false;
+            self.browser.?.value.edit(.stray);
         },
-        .failed => |failure| self.browser.?.value.failure = browserFailure(failure),
+        .failed => |failure| self.browser.?.value.fail(browserFailure(failure)),
     }
     self.handoff.shown();
 }
@@ -359,25 +221,17 @@ fn browserFailure(failure: plan_login.Failure) core.Failure {
 fn work(raw: *anyopaque, _: *ClientTask) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     current = self;
-    self.outcome = if (self.runAttempt()) |published| .{ .published = published } else |err| if (err == error.LoginInterrupted and cancelled()) .cancelled else .{ .failed = .{ .cause = err } };
+    self.run.outcome = if (self.runAttempt()) |published| .{ .published = published } else |err| if (err == error.LoginInterrupted and cancelled()) .cancelled else .{ .failed = .{ .cause = err } };
 }
 fn launchSummary(self: *const Self) ?@import("host_facts.zig").Launch {
-    const outcome = self.outcome orelse return null;
+    const outcome = self.run.outcome orelse return null;
     if (outcome != .published) return null;
     const activation = outcome.published.activation catch |err| return .{ .failed = host_launch.failureOf(err) };
     return if (activation.launch) |*launch| launch.summary() else null;
 }
-fn savedConnection(self: *Self) ?*const host_start.Connection {
-    if (self.saved) |*saved_| return switch (saved_.*) {
-        .saved => &saved_.saved,
-        .uncertain => &saved_.uncertain.connection,
-        .failed => null,
-    };
-    return null;
-}
 fn runAttempt(self: *Self) !Published {
     const init_ = self.init.?;
-    const frozen = self.frozen.?;
+    const frozen = self.run.frozen.?;
     const fixture = std.mem.eql(u8, init_.environ_map.get("RUI_TEST_LOGIN") orelse "", "waiting");
     var connection: ?host_start.ConnectionSave = null;
     switch (self.attempt) {
@@ -396,7 +250,7 @@ fn runAttempt(self: *Self) !Published {
         .existing => if (!publish()) return error.LoginInterrupted,
         .recheck => {
             if (!publish()) return error.LoginInterrupted;
-            const saved_ = self.savedConnection() orelse return error.ConnectionNotActive;
+            const saved_ = self.run.savedConnection() orelse return error.ConnectionNotActive;
             connection = try host_start.confirmConnection(init_, self.target.slice(), saved_);
         },
     }
@@ -404,13 +258,13 @@ fn runAttempt(self: *Self) !Published {
 }
 fn activatePublished(self: *Self, connection: ?host_start.ConnectionSave) Published {
     const init_ = self.init.?;
-    const frozen = self.frozen.?;
+    const frozen = self.run.frozen.?;
     if (connection) |saved_| switch (saved_) {
         .uncertain, .failed => return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection },
         .saved => {},
     };
     const defaults: anyerror!void = if (frozen.provider == .openai) {} else preferences.saveProviderAfterLogin(init_.environ_map.get("HOME") orelse "", frozen.provider);
-    const intended = if (connection) |*value| &value.saved else if (frozen.provider == .openai) self.savedConnection() else null;
+    const intended = if (connection) |*value| &value.saved else if (frozen.provider == .openai) self.run.savedConnection() else null;
     return .{ .defaults = defaults, .activation = self.activate.?(init_, frozen.intent, intended), .connection = connection };
 }
 fn closeBrowser(self: *Self) ?core.Failure {
@@ -429,8 +283,8 @@ const SetupFault = enum { browser_map, worker_start };
 fn beginWithFault(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt, fault: ?SetupFault) !void {
     self.attempt = attempt;
     self.code = .{};
-    std.debug.assert(self.outcome == null);
-    if (attempt == .key or self.frozen == null or self.frozen.?.provider != .openai) self.saved = null;
+    std.debug.assert(self.run.outcome == null);
+    if (attempt == .key or self.run.frozen == null or self.run.frozen.?.provider != .openai) self.run.saved = null;
     self.handoff.arm();
     if (self.init == null) return;
     if (attempt == .browser) {
@@ -452,7 +306,7 @@ fn beginWithFault(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt, f
 }
 fn setupFailed(self: *Self, ctx: *vxfw.EventContext, cause: anyerror) !void {
     if (self.form) |mapped| mapped.value.wipeKey();
-    self.outcome = .{ .failed = .{ .cause = cause } };
+    self.run.outcome = .{ .failed = .{ .cause = cause } };
     self.issue = "Couldn't begin sign-in. Try again.";
     try self.settle(.{ .screen = ctx });
 }
@@ -477,7 +331,7 @@ fn failedKind(self: *const Self, failure: @FieldType(Outcome, "failed")) core.Fa
 
 fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
     if (self.receipts.retention_failure) |failure| try writer.print("Replacement sign-in was not started: previous report could not be retained ({s}).\n", .{@errorName(failure.cause())});
-    const outcome = self.outcome orelse return null;
+    const outcome = self.run.outcome orelse return null;
     switch (outcome) {
         .cancelled => return null,
         .failed => |failure| {
@@ -527,29 +381,29 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
         const shown = self.closeBrowser();
         defer if (self.form) |mapped| mapped.value.wipeKey();
         try joined;
-        if (self.outcome) |*outcome| {
+        if (self.run.outcome) |*outcome| {
             if (outcome.* == .failed) outcome.failed.shown = shown;
         }
     }
     if (presentation != .screen) return self.finishReceipts(presentation);
     const ctx = presentation.screen;
-    const outcome = self.outcome orelse return;
+    const outcome = self.run.outcome orelse return;
     switch (outcome) {
         .cancelled => try self.apply(ctx, self.state.step(.cancelled)),
         .failed => |failure| {
             if (failure.cause == error.ConnectionSuperseded) {
                 self.closeForm();
-                self.frozen = null;
-                self.saved = null;
+                self.run.frozen = null;
+                self.run.saved = null;
                 self.issue = "Connection settings changed. Retry to reload them before connecting.";
             }
             _ = self.state.step(.{ .failed = self.failedKind(failure) });
         },
         .published => |published| {
             if (published.connection) |connection| switch (connection) {
-                .saved => self.saved = connection,
+                .saved => self.run.saved = connection,
                 .uncertain => {
-                    self.saved = connection;
+                    self.run.saved = connection;
                     self.issue = "Settings publication unconfirmed. Recheck before using this connection.";
                     _ = self.state.step(.pending);
                     ctx.redraw = true;
@@ -564,12 +418,12 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
             };
             const default_error: ?anyerror = if (published.defaults) |_| null else |err| err;
             var activation = published.activation catch {
-                _ = self.state.step(if (self.saved != null) .pending else .{ .failed = if (default_error != null) .defaults_and_host else .host });
+                _ = self.state.step(if (self.run.saved != null) .pending else .{ .failed = if (default_error != null) .defaults_and_host else .host });
                 ctx.redraw = true;
                 return;
             };
             if (activation.launch) |launch| if (launch.outcome == .failed) {
-                _ = self.state.step(if (self.saved != null) .pending else .{ .failed = if (default_error != null) .defaults_and_host else .host });
+                _ = self.state.step(if (self.run.saved != null) .pending else .{ .failed = if (default_error != null) .defaults_and_host else .host });
                 ctx.redraw = true;
                 return;
             };
@@ -619,9 +473,9 @@ fn activeField(self: *const Self) ?core.Field {
 }
 
 fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
-    if (attempt == .recheck or (attempt == .existing and action != .reuse and self.savedConnection() != null)) {
-        if (self.frozen == null or self.frozen.?.provider != .openai or self.savedConnection() == null) return false;
-        self.frozen.?.key = .{ .provided = "" };
+    if (attempt == .recheck or (attempt == .existing and action != .reuse and self.run.savedConnection() != null)) {
+        if (self.run.frozen == null or self.run.frozen.?.provider != .openai or self.run.savedConnection() == null) return false;
+        self.run.frozen.?.key = .{ .provided = "" };
         return true;
     }
     var intent = self.selectors;
@@ -629,7 +483,7 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
         .browser => .chatgpt,
         .device => .codex,
         .key => .openai,
-        else => if (self.frozen) |frozen| frozen.provider else .chatgpt,
+        else => if (self.run.frozen) |frozen| frozen.provider else .chatgpt,
     };
     if (action == .reuse) provider = action.reuse;
     if (attempt == .key) {
@@ -648,12 +502,11 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
             },
         };
         defer if (endpoint_edit == .base) self.initAllocator().free(endpoint);
-        const using_saved = form.key.text().len == 0 and endpoint_edit == .unchanged and form.original.reusable();
-        if (!using_saved and !api_key.valid(form.key.text())) {
+        const key = form.submittedKey() orelse {
             self.issue = "Enter one API key without spaces. Pasted keys stay masked.";
             _ = self.state.step(.{ .invalid = .key });
             return false;
-        }
+        };
         const custom = !std.mem.eql(u8, endpoint, host_start.openai_endpoint);
         const model = if (form.model.text().len != 0) form.model.text() else if (!custom) @import("product_defaults.zig").recommended_model else "";
         if (!@import("model_capability.zig").validModelSyntax(model)) {
@@ -664,10 +517,10 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
         if (self.target.slice().len != 0) intent.store = self.target.slice();
         intent.provider = "openai";
         intent.model = model;
-        self.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = if (using_saved) .{ .existing = &form.original } else .{ .provided = form.key.text() }, .endpoint = endpoint_edit };
+        self.run.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = key, .endpoint = endpoint_edit };
     } else {
         intent.provider = intent.provider orelse @tagName(provider);
-        self.frozen = .{ .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+        self.run.frozen = .{ .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
     }
     self.issue = null;
     return true;
@@ -708,8 +561,8 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
     if (needs_form) {
         _ = self.ensureFormWithFault(form_fault) catch |err| {
             self.attempt = .key;
-            self.frozen = null;
-            self.saved = null;
+            self.run.frozen = null;
+            self.run.saved = null;
             return self.setupFailed(ctx, err);
         };
         self.issue = null;
@@ -958,7 +811,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         code = self.code;
         if (self.browser) |mapped| {
             browser_link = try a.dupe(u8, mapped.value.link.slice());
-            browser_typed = mapped.value.len - mapped.value.confirmed;
+            browser_typed = mapped.value.typed();
             browser_checking = mapped.value.checking;
             browser_stray = mapped.value.stray;
         }
@@ -1167,51 +1020,6 @@ fn palette(self: *const Self) Dialog.Look {
 
 const default_caps: Caps = .{};
 
-test "Sign-in paste source moves confirmed lines across reads, keeps typing, and wipes what it moved" {
-    const mapped = try pages.Mapped(Browser).map();
-    defer mapped.unmap();
-    const browser = mapped.value;
-    browser.init();
-    var buffer: [8]u8 = undefined;
-    try std.testing.expectEqual(@as(?usize, null), browser.take(&buffer));
-    browser.edit(.{ .append = "not it" });
-    try std.testing.expectEqual(@as(?usize, null), browser.take(&buffer));
-    browser.edit(.confirm);
-    browser.edit(.{ .append = "http://127.0.0.1:1455/" });
-    browser.edit(.{ .append = "auth/callback?code=c" });
-    browser.edit(.confirm);
-    browser.edit(.{ .append = "still typing" });
-    var moved: std.ArrayList(u8) = .empty;
-    defer moved.deinit(std.testing.allocator);
-    var reads: usize = 0;
-    while (browser.take(&buffer)) |count| {
-        try std.testing.expect(count != 0);
-        try moved.appendSlice(std.testing.allocator, buffer[0..count]);
-        reads += 1;
-    }
-    try std.testing.expect(reads > 1);
-    try std.testing.expectEqualStrings("not it\nhttp://127.0.0.1:1455/auth/callback?code=c\n", moved.items);
-    try std.testing.expectEqualStrings("still typing", browser.entry[0..browser.len]);
-    for (browser.entry[browser.len..]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
-    browser.edit(.erase);
-    try std.testing.expectEqualStrings("still typin", browser.entry[0..browser.len]);
-    for (0..browser.entry.len / 64 + 1) |_| browser.edit(.{ .append = &@as([64]u8, @splat('x')) });
-    try std.testing.expect(browser.overflow);
-    browser.edit(.confirm);
-    try std.testing.expect(browser.stray and !browser.overflow);
-    try std.testing.expectEqual(@as(usize, 0), browser.len);
-    try std.testing.expectEqual(@as(?usize, null), browser.take(&buffer));
-    for (browser.entry) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
-    browser.edit(.{ .append = "abc" });
-    browser.edit(.confirm);
-    try std.testing.expect(!browser.stray and browser.checking);
-    browser.edit(.{ .append = "def" });
-    browser.edit(.clear);
-    try std.testing.expectEqual(@as(usize, 0), browser.len);
-    try std.testing.expectEqual(@as(?usize, null), browser.take(&buffer));
-    for (browser.entry) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
-}
-
 const BrowserRig = struct {
     tmp: std.testing.TmpDir,
     env: std.process.Environ.Map,
@@ -1334,7 +1142,7 @@ test "SUI-134 Sign-in departure keeps a handover's unconfirmed certainty" {
         host_start.handoverFailed(&launch, row.selected);
         var page: Self = .{
             .state = .{ .page = .{ .saving = .existing } },
-            .outcome = .{ .published = .{ .defaults = {}, .activation = .{ .binding = .{}, .store = .{}, .launch = launch } } },
+            .run = .{ .outcome = .{ .published = .{ .defaults = {}, .activation = .{ .binding = .{}, .store = .{}, .launch = launch } } } },
         };
         var report: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer report.deinit();
@@ -1372,8 +1180,8 @@ test "Sign-in guided fields keep edits focus caret masking and paste authority" 
     _ = form.model.set("service-model", "service-model".len);
     form.model.release();
     try std.testing.expect(try page.freeze(.key, .connect));
-    try std.testing.expectEqualStrings("service-model", page.frozen.?.intent.model.?);
-    try std.testing.expectEqualStrings("openai", page.frozen.?.intent.provider.?);
+    try std.testing.expectEqualStrings("service-model", page.run.frozen.?.intent.model.?);
+    try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
     @memset(&form.key_bank, 'q');
     form.wipeKey();
     for (form.key_bank) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
@@ -1425,7 +1233,7 @@ test "Sign-in keyboard activation and editing require the committed focused cont
         _ = form.model.set("model-before", "model-before".len);
         _ = try testingDraw(&page, ctx.alloc, 90, 28);
         try Input.send(&page, &ctx, "\t\rchanged\x1b[200~pasted\x1b[201~");
-        try std.testing.expect(page.state.page == .api and page.state.attempt == 0 and page.frozen == null);
+        try std.testing.expect(page.state.page == .api and page.state.attempt == 0 and page.run.frozen == null);
         try std.testing.expectEqualStrings("sk-before", form.key.text());
         try std.testing.expectEqualStrings("https://before.example/v1", form.base.text());
         try std.testing.expectEqualStrings("model-before", form.model.text());
@@ -1434,7 +1242,7 @@ test "Sign-in keyboard activation and editing require the committed focused cont
         switch (field) {
             .base => try std.testing.expectEqualStrings("sk-beforeZ", form.key.text()),
             .key => try std.testing.expectEqualStrings("model-beforeZ", form.model.text()),
-            .model => try std.testing.expect(page.state.page == .saving and page.frozen != null),
+            .model => try std.testing.expect(page.state.page == .saving and page.run.frozen != null),
         }
     }
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1479,7 +1287,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             const gate: *@This() = @ptrCast(@alignCast(raw));
             gate.entered.set(task.io);
             gate.released.waitUncancelable(task.io);
-            const frozen = gate.page.frozen.?;
+            const frozen = gate.page.run.frozen.?;
             try gate.key.set(frozen.key.provided);
             try gate.base.set(frozen.endpoint.base);
             try gate.model.set(frozen.model);
@@ -1506,7 +1314,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             clicked = true;
             break;
         };
-        try std.testing.expect(clicked and page.state.page == .saving and page.frozen != null);
+        try std.testing.expect(clicked and page.state.page == .saving and page.run.frozen != null);
         var gate: Gate = .{ .page = &page };
         try page.task.start(std.testing.io, &gate, Gate.run);
         defer {
@@ -1612,7 +1420,7 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
             const message = try std.fmt.allocPrint(arena.allocator(), "Paste refused in {s}.", .{label});
             try std.testing.expect(std.mem.indexOf(u8, status, message) != null);
             try testingClickConnect(&page, &ctx);
-            try std.testing.expect(page.state.page == .api and page.task.thread == null and page.frozen == null);
+            try std.testing.expect(page.state.page == .api and page.task.thread == null and page.run.frozen == null);
             try std.testing.expectEqual(switch (field) {
                 .base => core.Control.base,
                 .key => .key,
@@ -1632,7 +1440,7 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
                 try std.testing.expect(editor.rejected != null);
                 try std.testing.expect(std.mem.indexOf(u8, after, message) != null);
                 try testingClickConnect(&page, &ctx);
-                try std.testing.expect(page.task.thread == null and page.frozen == null);
+                try std.testing.expect(page.task.thread == null and page.run.frozen == null);
             } else {
                 try std.testing.expect(editor.rejected == null);
                 try std.testing.expect(std.mem.indexOf(u8, after, "Paste refused") == null);
@@ -1683,7 +1491,7 @@ test "SUI-63 Sign-in cross-field paste refusals name the locked field and only E
         const status = try testingStatusFor(&page, &ctx);
         try std.testing.expect(std.mem.indexOf(u8, status, "Paste refused in API key.") != null);
         try testingClickConnect(&page, &ctx);
-        try std.testing.expect(page.task.thread == null and page.frozen == null);
+        try std.testing.expect(page.task.thread == null and page.run.frozen == null);
         try std.testing.expectEqual(core.Control.key, page.state.focus);
     }
 
@@ -1998,7 +1806,7 @@ test "Sign-in browser shows URL rejects stray long callback and switches only af
     try rig.wait(testingCompleted);
     try rig.page.advance(&rig.ctx);
     try std.testing.expect(rig.page.task.thread == null and rig.page.browser == null and rig.page.state.page == .method);
-    try std.testing.expect(rig.page.outcome != null and rig.page.outcome.? == .failed and rig.page.outcome.?.failed.cause == error.Reported and rig.page.outcome.?.failed.shown == .answer);
+    try std.testing.expect(rig.page.run.outcome != null and rig.page.run.outcome.? == .failed and rig.page.run.outcome.?.failed.cause == error.Reported and rig.page.run.outcome.?.failed.shown == .answer);
     try rig.send("\x1b[B\r");
     try std.testing.expect(rig.page.state.page == .device);
     try std.testing.expect(rig.page.task.thread != null and !rig.page.task.completed());
@@ -2006,11 +1814,11 @@ test "Sign-in browser shows URL rejects stray long callback and switches only af
     try rig.wait(testingCompleted);
     try rig.page.advance(&rig.ctx);
     try std.testing.expect(rig.page.task.thread == null);
-    try std.testing.expect(rig.page.outcome != null and rig.page.outcome.? == .cancelled);
+    try std.testing.expect(rig.page.run.outcome != null and rig.page.run.outcome.? == .cancelled);
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.Reported, rig.page.stopTo(&report.writer));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "Sign-in answer not valid. (Reported)"));
-    try std.testing.expect(rig.page.task.thread == null and rig.page.browser == null and rig.page.receipts.kept == null and rig.page.outcome == null);
+    try std.testing.expect(rig.page.task.thread == null and rig.page.browser == null and rig.page.receipts.kept == null and rig.page.run.outcome == null);
     try std.testing.expect(rig.page.receipts.reported_current == 0 and rig.page.receipts.retention_failure == null and rig.page.receipts.reporting_failure == null);
     const reported = report.written().len;
     try rig.page.stopTo(&report.writer);
@@ -2143,10 +1951,10 @@ test "Sign-in both OAuth methods retry published Host failures without authentic
         var page: Self = .{
             .state = .{ .page = if (method == .browser) .browser else .device, .attempt = 1 },
             .attempt = if (method == .browser) .browser else .device,
-            .outcome = .{ .published = .{
+            .run = .{ .outcome = .{ .published = .{
                 .defaults = if (defaults_failed) error.UnsupportedPreferencesVersion else {},
                 .activation = if (activation_error) error.HostReadinessUnconfirmed else activation,
-            } },
+            } } },
         };
         try page.settle(.{ .screen = &ctx });
         try std.testing.expect(page.state.page == .failed);
@@ -2194,7 +2002,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
             @memcpy(launch.startup_bytes[0..marker.len], marker);
             launch.startup_len = marker.len;
         }
-        var page: Self = .{ .init = init_, .state = .{ .page = .{ .saving = .existing } }, .outcome = .{ .published = .{ .defaults = if (defaults_failed) error.UnsupportedPreferencesVersion else {}, .activation = if (case == .activation_error) error.HostReadinessUnconfirmed else answer } } };
+        var page: Self = .{ .init = init_, .state = .{ .page = .{ .saving = .existing } }, .run = .{ .outcome = .{ .published = .{ .defaults = if (defaults_failed) error.UnsupportedPreferencesVersion else {}, .activation = if (case == .activation_error) error.HostReadinessUnconfirmed else answer } } } };
         const form = try page.ensureForm();
         @memset(&form.key_bank, 's');
         try page.task.start(init_.io, &page, Worker.finish);
@@ -2216,9 +2024,9 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
         try std.testing.expect(std.mem.indexOf(u8, page.issue.?, "cannot be cancelled") != null);
         if (screen_first) {
             try page.settle(.{ .screen = &ctx });
-            try std.testing.expect(page.task.thread == null and page.outcome.? == .published);
+            try std.testing.expect(page.task.thread == null and page.run.outcome.? == .published);
             for (form.key_bank) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
-            if (answer.launch) |launch| try std.testing.expectEqualStrings(launch.startup(), (try page.outcome.?.published.activation).launch.?.startup());
+            if (answer.launch) |launch| try std.testing.expectEqualStrings(launch.startup(), (try page.run.outcome.?.published.activation).launch.?.startup());
         }
         var report: std.Io.Writer.Allocating = .init(arena.allocator());
         const ended = page.stopTo(&report.writer);
@@ -2237,7 +2045,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
             .os_launch => try std.testing.expect(std.mem.indexOf(u8, text, "OS error 13") != null),
             .activation_error => try std.testing.expect(std.mem.indexOf(u8, text, "HostReadinessUnconfirmed") != null),
         }
-        try std.testing.expect(page.task.thread == null and page.form == null and page.outcome == null);
+        try std.testing.expect(page.task.thread == null and page.form == null and page.run.outcome == null);
         const count = text.len;
         try page.stopTo(&report.writer);
         try std.testing.expectEqual(count, report.written().len);
@@ -2249,7 +2057,7 @@ test "Sign-in cleanup failure retains original error resource identity and depar
     defer arena.deinit();
     var path: protocol.Bounded(@import("host_settings.zig").max_path_bytes) = .{};
     try path.set("/synthetic path/.openai-owned.key");
-    var page: Self = .{ .outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.DirectorySyncFailed, .cleanup = .{ .cause = error.AccessDenied, .key_file = path } } } } } };
+    var page: Self = .{ .run = .{ .outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.DirectorySyncFailed, .cleanup = .{ .cause = error.AccessDenied, .key_file = path } } } } } } };
     var report: std.Io.Writer.Allocating = .init(arena.allocator());
     try std.testing.expectError(error.DirectorySyncFailed, page.stopTo(&report.writer));
     for ([_][]const u8{ "DirectorySyncFailed", "AccessDenied", "rm -f -- $'/synthetic path/.openai-owned.key'" }) |needle| try std.testing.expect(std.mem.indexOf(u8, report.written(), needle) != null);
@@ -2263,11 +2071,11 @@ test "Sign-in API pending receipt never authorizes either later ChatGPT method" 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        var page: Self = .{ .saved = .{ .saved = .{} } };
+        var page: Self = .{ .run = .{ .saved = .{ .saved = .{} } } };
         try std.testing.expect(try page.freeze(attempt_, .{ .method = if (attempt_ == .browser) .browser else .device }));
         try page.begin(&ctx, attempt_);
-        try std.testing.expect(page.saved == null);
-        page.outcome = .{ .published = .{ .defaults = error.UnsupportedPreferencesVersion, .activation = error.HostReadinessUnconfirmed } };
+        try std.testing.expect(page.run.saved == null);
+        page.run.outcome = .{ .published = .{ .defaults = error.UnsupportedPreferencesVersion, .activation = error.HostReadinessUnconfirmed } };
         var report: std.Io.Writer.Allocating = .init(arena.allocator());
         try std.testing.expectError(error.UnsupportedPreferencesVersion, page.stopTo(&report.writer));
         try std.testing.expect(std.mem.indexOf(u8, report.written(), "UnsupportedPreferencesVersion") != null);
@@ -2290,19 +2098,18 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     try connection.key_file.set("/synthetic-host/.openai-owned.key");
     var page: Self = .{
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
-        .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .provider = .openai, .model = "custom-model", .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } },
-        .saved = .{ .saved = connection },
+        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .provider = .openai, .model = "custom-model", .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } }, .saved = .{ .saved = connection } },
     };
     for ([_]core.Attempt{ .existing, .recheck }) |attempt_| {
         try std.testing.expect(try page.freeze(attempt_, .retry));
-        try std.testing.expectEqualStrings("/selected-store", page.frozen.?.intent.store.?);
-        try std.testing.expectEqualStrings("openai", page.frozen.?.intent.provider.?);
-        try std.testing.expectEqualStrings("custom-model", page.frozen.?.intent.model.?);
-        try std.testing.expectEqualStrings("", page.frozen.?.key.provided);
-        try std.testing.expectEqualStrings(connection.key_file.slice(), page.savedConnection().?.key_file.slice());
+        try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
+        try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
+        try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
+        try std.testing.expectEqualStrings("", page.run.frozen.?.key.provided);
+        try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
     }
     try std.testing.expect(try page.freeze(.existing, .{ .reuse = .codex }));
-    try std.testing.expectEqual(core.Provider.codex, page.frozen.?.provider);
+    try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.provider);
 }
 
 test "Sign-in paste goes to the target focused at paste start; focus loss ignores its rest; paste end closes it" {
@@ -2372,7 +2179,7 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         answer.launch.?.outcome.failed.store = answer.store;
         page.attempt = .existing;
         page.state = .{ .page = .{ .saving = .existing } };
-        page.outcome = .{ .published = .{ .defaults = error.UnsupportedPreferencesVersion, .activation = answer } };
+        page.run.outcome = .{ .published = .{ .defaults = error.UnsupportedPreferencesVersion, .activation = answer } };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expect(page.state.page == .failed);
         try rig.send("\r");
@@ -2383,12 +2190,12 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         var key_file: protocol.Bounded(@import("host_settings.zig").max_path_bytes) = .{};
         try key_file.set("/synthetic owned/.openai-retained.key");
         page.state = .{ .page = .{ .saving = .key } };
-        page.outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.InjectedCredentialWriteFailure, .cleanup = .{ .cause = error.AccessDenied, .key_file = key_file } } } } };
+        page.run.outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.InjectedCredentialWriteFailure, .cleanup = .{ .cause = error.AccessDenied, .key_file = key_file } } } } };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expect(page.state.page == .failed);
         const committed = page.receipts.kept.?.committed_end;
         try page.reset();
-        try std.testing.expect(page.outcome != null and page.receipts.kept.?.committed_end == committed);
+        try std.testing.expect(page.run.outcome != null and page.receipts.kept.?.committed_end == committed);
         try rig.send("\r");
         if (later == .cancelled) {
             try rig.send("\r");
@@ -2404,7 +2211,7 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         for ([_][]const u8{ marker, "UnsupportedPreferencesVersion", "/synthetic owned/.openai-retained.key", "InjectedCredentialWriteFailure", "AccessDenied" }) |needle| {
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, needle));
         }
-        try std.testing.expect(page.receipts.kept == null and page.outcome == null);
+        try std.testing.expect(page.receipts.kept == null and page.run.outcome == null);
         try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) < 0);
         const count = text.len;
         try page.stopTo(&report.writer);
@@ -2424,29 +2231,29 @@ test "Sign-in receipt admission retains old metadata on quota create and append 
     const page = &rig.page;
     page.state = .{ .page = .method, .attempt = 7, .focus = .browser };
     page.attempt = .key;
-    page.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .provider = .openai, .model = "old-model", .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
-    page.saved = .{ .saved = .{} };
-    page.outcome = .{ .failed = .{ .cause = error.LoginDenied } };
+    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .provider = .openai, .model = "old-model", .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+    page.run.saved = .{ .saved = .{} };
+    page.run.outcome = .{ .failed = .{ .cause = error.LoginDenied } };
     page.scratch = Hooks.unavailable;
     try rig.send("\r");
     try std.testing.expect(page.receipts.retention_failure.?.unavailable == error.DiskQuota);
     try std.testing.expect(page.receipts.kept == null);
     try std.testing.expectEqual(@as(u64, 7), page.state.attempt);
     try std.testing.expect(page.state.page == .method and page.attempt == .key and page.task.thread == null);
-    try std.testing.expectEqualStrings("old-model", page.frozen.?.model);
-    try std.testing.expect(page.saved != null and page.outcome.?.failed.cause == error.LoginDenied);
+    try std.testing.expectEqualStrings("old-model", page.run.frozen.?.model);
+    try std.testing.expect(page.run.saved != null and page.run.outcome.?.failed.cause == error.LoginDenied);
     page.scratch = testingScratch;
     for ([_]ReceiptFault{ .{ .after = 0, .cause = error.NoSpaceLeft }, .{ .after = 7, .cause = error.DiskQuota } }) |fault| {
         try std.testing.expectError(fault.cause, page.stageReceipt(fault));
         try std.testing.expectEqual(@as(u64, 0), page.receipts.kept.?.committed_end);
-        try std.testing.expect(page.outcome.?.failed.cause == error.LoginDenied);
+        try std.testing.expect(page.run.outcome.?.failed.cause == error.LoginDenied);
     }
     try page.stageReceipt(null);
     const committed = page.receipts.kept.?.committed_end;
-    page.outcome = .{ .failed = .{ .cause = error.LoginExpired } };
+    page.run.outcome = .{ .failed = .{ .cause = error.LoginExpired } };
     page.receipts.kept.?.committed_end = max_deferred_bytes;
     try std.testing.expectError(error.SignInReceiptLimit, page.stageReceipt(null));
-    try std.testing.expect(page.outcome.?.failed.cause == error.LoginExpired);
+    try std.testing.expect(page.run.outcome.?.failed.cause == error.LoginExpired);
     page.receipts.kept.?.committed_end = committed;
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.LoginDenied, page.stopTo(&report.writer));
@@ -2473,7 +2280,7 @@ test "Sign-in native departure fully acknowledged successful launch remains succ
         @memcpy(answer.launch.?.startup_bytes[0..marker.len], marker);
         answer.launch.?.startup_len = marker.len;
         const outcome: Outcome = .{ .published = .{ .defaults = {}, .activation = answer } };
-        page.outcome = outcome;
+        page.run.outcome = outcome;
         var committed: usize = 0;
         const cause = switch (refusal) {
             .create => error.DiskQuota,
@@ -2493,16 +2300,16 @@ test "Sign-in native departure fully acknowledged successful launch remains succ
                 };
                 committed += 1;
                 try std.testing.expect(committed <= max_deferred_bytes / marker.len);
-                page.outcome = outcome;
+                page.run.outcome = outcome;
             },
             .append => {
                 try page.stageReceipt(null);
                 committed = 1;
-                page.outcome = outcome;
+                page.run.outcome = outcome;
                 try std.testing.expectError(cause, page.stageReceipt(.{ .after = 7, .cause = cause }));
             },
         }
-        try std.testing.expect(page.outcome != null);
+        try std.testing.expect(page.run.outcome != null);
         try std.testing.expectEqual(cause, page.receipts.retention_failure.?.unavailable);
         try std.testing.expect(page.receipts.reporting_failure == null);
         const fd: ?std.posix.fd_t = if (page.receipts.kept) |kept| kept.file.handle else null;
@@ -2524,7 +2331,7 @@ test "Sign-in native departure fully acknowledged successful launch remains succ
         try std.testing.expectEqualStrings(expected.written(), report);
         try std.testing.expectEqual(committed + 1, std.mem.count(u8, report, marker));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, "Replacement sign-in was not started"));
-        try std.testing.expect(page.receipts.kept == null and page.outcome == null and page.receipts.retention_failure == null and page.receipts.reporting_failure == null);
+        try std.testing.expect(page.receipts.kept == null and page.run.outcome == null and page.receipts.retention_failure == null and page.receipts.reporting_failure == null);
         if (fd) |handle| try std.testing.expect(std.c.fcntl(handle, std.c.F.GETFD) < 0);
         try page.stop();
         try std.testing.expectEqual(@as(u64, report.len), (try output.stat(page.init.?.io)).size);
@@ -2536,7 +2343,7 @@ test "Sign-in committed prefix excludes failed dirty tail and shorter overwrite 
     try rig.open();
     defer rig.close();
     const page = &rig.page;
-    page.outcome = .{ .failed = .{ .cause = error.FirstCommittedMarker } };
+    page.run.outcome = .{ .failed = .{ .cause = error.FirstCommittedMarker } };
     try page.stageReceipt(null);
     const prefix = page.receipts.kept.?.committed_end;
     var large = try testingActivation(page.init.?);
@@ -2545,13 +2352,13 @@ test "Sign-in committed prefix excludes failed dirty tail and shorter overwrite 
     const dirty = "LongUncommittedTailMustNotAppear";
     @memcpy(large.launch.?.startup_bytes[512..][0..dirty.len], dirty);
     large.launch.?.startup_len = large.launch.?.startup_bytes.len;
-    page.outcome = .{ .published = .{ .defaults = {}, .activation = large } };
+    page.run.outcome = .{ .published = .{ .defaults = {}, .activation = large } };
     try std.testing.expectError(error.NoSpaceLeft, page.stageReceipt(.{ .after = max_receipt_bytes, .cause = error.NoSpaceLeft }));
     try std.testing.expectEqual(prefix, page.receipts.kept.?.committed_end);
-    page.outcome = .{ .failed = .{ .cause = error.X } };
+    page.run.outcome = .{ .failed = .{ .cause = error.X } };
     try page.stageReceipt(null);
     try std.testing.expect((try page.receipts.kept.?.file.stat(page.init.?.io)).size > page.receipts.kept.?.committed_end);
-    page.outcome = .{ .failed = .{ .cause = error.FinalInMemoryMarker } };
+    page.run.outcome = .{ .failed = .{ .cause = error.FinalInMemoryMarker } };
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.FirstCommittedMarker, page.stopTo(&report.writer));
     const text = report.written();
@@ -2565,14 +2372,14 @@ test "Sign-in setup map and worker start failures retain cause and permit recove
         try rig.open();
         defer rig.close();
         const page = &rig.page;
-        page.frozen = .{ .intent = .{}, .provider = .chatgpt, .model = "fixture-model", .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+        page.run.frozen = .{ .intent = .{}, .provider = .chatgpt, .model = "fixture-model", .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
         page.state = .{ .page = .browser };
         try page.beginWithFault(&rig.ctx, .browser, fault);
         const expected = if (fault == .browser_map) error.InjectedBrowserMapFailure else error.InjectedWorkerStartFailure;
-        try std.testing.expectEqual(expected, page.outcome.?.failed.cause);
+        try std.testing.expectEqual(expected, page.run.outcome.?.failed.cause);
         try std.testing.expect(page.task.thread == null and page.browser == null and page.state.page == .failed);
         try page.stageReceipt(null);
-        page.outcome = .cancelled;
+        page.run.outcome = .cancelled;
         var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
         try std.testing.expectError(expected, page.stopTo(&report.writer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), @errorName(expected)));
@@ -2584,7 +2391,7 @@ test "Sign-in deferred read failure retains custody and teardown closes the sing
     try rig.open();
     defer rig.close();
     const page = &rig.page;
-    page.outcome = .{ .failed = .{ .cause = error.RetainedOperationFailure } };
+    page.run.outcome = .{ .failed = .{ .cause = error.RetainedOperationFailure } };
     try page.stageReceipt(null);
     const fd = page.receipts.kept.?.file.handle;
     try page.receipts.kept.?.file.setLength(page.init.?.io, 0);
@@ -2594,7 +2401,7 @@ test "Sign-in deferred read failure retains custody and teardown closes the sing
     try std.testing.expect(page.receipts.kept.?.first_failure.? == error.RetainedOperationFailure);
     try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) >= 0);
     page.deinit();
-    try std.testing.expect(page.receipts.kept == null and page.outcome == null);
+    try std.testing.expect(page.receipts.kept == null and page.run.outcome == null);
     try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) < 0);
     page.deinit();
 }
@@ -2611,7 +2418,7 @@ test "Sign-in receipt budget admits full escaped cleanup identity and refuses cu
     const retained: Outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.RetainedSaveCause, .cleanup = .{ .cause = error.RetainedCleanupCause, .key_file = path } } } } };
     var accepted: usize = 0;
     while (true) {
-        page.outcome = retained;
+        page.run.outcome = retained;
         page.stageReceipt(null) catch |err| {
             try std.testing.expectEqual(error.SignInReceiptLimit, err);
             try std.testing.expect(page.receipts.retention_failure.?.unavailable == err);
@@ -2621,7 +2428,7 @@ test "Sign-in receipt budget admits full escaped cleanup identity and refuses cu
         try std.testing.expect(accepted < 256);
     }
     try std.testing.expect(accepted >= 16);
-    try std.testing.expect(page.outcome != null);
+    try std.testing.expect(page.run.outcome != null);
     const kept = page.receipts.kept.?;
     try std.testing.expect(kept.committed_end <= max_deferred_bytes);
     try std.testing.expect((try kept.file.stat(page.init.?.io)).size <= max_deferred_bytes);
@@ -2630,7 +2437,7 @@ test "Sign-in receipt budget admits full escaped cleanup identity and refuses cu
     try std.testing.expectEqual(accepted + 1, std.mem.count(u8, report.written(), "RetainedSaveCause"));
     try std.testing.expectEqual(accepted + 1, std.mem.count(u8, report.written(), "RetainedCleanupCause"));
     try std.testing.expect(std.mem.indexOf(u8, report.written(), "SignInReceiptLimit") != null);
-    try std.testing.expect(page.receipts.kept == null and page.outcome == null);
+    try std.testing.expect(page.receipts.kept == null and page.run.outcome == null);
     try std.testing.expect(std.c.fcntl(kept.file.handle, std.c.F.GETFD) < 0);
 }
 
@@ -2656,25 +2463,25 @@ test "Sign-in departure resumes only acknowledged bytes after deferred or curren
         try rig.open();
         defer rig.close();
         const page = &rig.page;
-        page.outcome = .{ .failed = .{ .cause = error.FirstOperationCause } };
+        page.run.outcome = .{ .failed = .{ .cause = error.FirstOperationCause } };
         var expected: std.Io.Writer.Allocating = .init(rig.arena.allocator());
         _ = try page.writeOutcome(&expected.writer);
         const first_length = expected.written().len;
         try page.stageReceipt(null);
-        page.outcome = .{ .failed = .{ .cause = error.LastOperationCause } };
+        page.run.outcome = .{ .failed = .{ .cause = error.LastOperationCause } };
         _ = try page.writeOutcome(&expected.writer);
         const bytes = try rig.arena.allocator().alloc(u8, expected.written().len);
         var sink: Sink = .{ .bytes = bytes, .limit = if (fail_in_current) first_length + 7 else 7 };
         const fd = page.receipts.kept.?.file.handle;
         try std.testing.expectError(error.WriteFailed, page.stopTo(&sink.writer));
-        try std.testing.expect(page.receipts.kept != null and page.outcome != null);
+        try std.testing.expect(page.receipts.kept != null and page.run.outcome != null);
         try std.testing.expectEqual(@as(u64, if (fail_in_current) first_length else 7), page.receipts.kept.?.reported);
         try std.testing.expectEqual(@as(usize, if (fail_in_current) 7 else 0), page.receipts.reported_current);
         try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) >= 0);
         sink.limit = bytes.len;
         try std.testing.expectError(error.FirstOperationCause, page.stopTo(&sink.writer));
         try std.testing.expectEqualStrings(expected.written(), bytes[0..sink.count]);
-        try std.testing.expect(page.receipts.kept == null and page.outcome == null);
+        try std.testing.expect(page.receipts.kept == null and page.run.outcome == null);
         try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) < 0);
         try page.stopTo(&sink.writer);
         try std.testing.expectEqual(bytes.len, sink.count);
@@ -2690,12 +2497,12 @@ test "Sign-in native departure contextualizes deferred read and current output f
         const page = &rig.page;
         defer page.deinit();
         const io = page.init.?.io;
-        page.outcome = .{ .failed = .{ .cause = error.FirstOperationCause } };
+        page.run.outcome = .{ .failed = .{ .cause = error.FirstOperationCause } };
         var expected: std.Io.Writer.Allocating = .init(rig.arena.allocator());
         _ = try page.writeOutcome(&expected.writer);
         const first_length = expected.written().len;
         try page.stageReceipt(null);
-        page.outcome = .{ .failed = .{ .cause = error.LastOperationCause } };
+        page.run.outcome = .{ .failed = .{ .cause = error.LastOperationCause } };
         _ = try page.writeOutcome(&expected.writer);
         const retained_fd = page.receipts.kept.?.file.handle;
         const output = try rig.tmp.dir.createFile(io, "native-departure", .{ .read = true });
@@ -2718,10 +2525,10 @@ test "Sign-in native departure contextualizes deferred read and current output f
         try std.testing.expectError(error.SignInReportingUnavailable, page.stop());
         const cause = if (failure == .deferred_read) error.ReceiptReadFailed else error.ReceiptWriteFailed;
         try std.testing.expectEqual(cause, page.receipts.reporting_failure.?);
-        try std.testing.expect(page.receipts.kept != null and page.outcome != null);
+        try std.testing.expect(page.receipts.kept != null and page.run.outcome != null);
         try std.testing.expect(page.receipts.retention_failure == null);
         try std.testing.expectEqual(error.FirstOperationCause, page.receipts.kept.?.first_failure.?);
-        try std.testing.expectEqual(error.LastOperationCause, page.outcome.?.failed.cause);
+        try std.testing.expectEqual(error.LastOperationCause, page.run.outcome.?.failed.cause);
         const acknowledged = if (failure == .deferred_read) 7 else first_length;
         try std.testing.expectEqual(@as(u64, acknowledged), page.receipts.kept.?.reported);
         try std.testing.expectEqual(@as(usize, 0), page.receipts.reported_current);
@@ -2735,7 +2542,7 @@ test "Sign-in native departure contextualizes deferred read and current output f
         const report = bytes[0..try output.readPositionalAll(io, bytes, 0)];
         try std.testing.expectEqualStrings(expected.written(), report);
         for ([_][]const u8{ "FirstOperationCause", "LastOperationCause" }) |name| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, name));
-        try std.testing.expect(page.receipts.kept == null and page.outcome == null and page.receipts.reporting_failure == null);
+        try std.testing.expect(page.receipts.kept == null and page.run.outcome == null and page.receipts.reporting_failure == null);
         try std.testing.expectEqual(@as(usize, 0), page.receipts.reported_current);
         try std.testing.expect(std.c.fcntl(retained_fd, std.c.F.GETFD) < 0);
         try page.stop();
@@ -2854,14 +2661,14 @@ test "Sign-in pending and uncertain API receipts survive replacement by either C
         activation.pending = true;
         page.attempt = .key;
         page.state = .{ .page = .{ .saving = .key } };
-        page.outcome = .{ .published = .{ .defaults = {}, .activation = activation, .connection = if (uncertain) .{ .uncertain = .{ .connection = connection, .cause = error.DirectorySyncFailed } } else .{ .saved = connection } } };
+        page.run.outcome = .{ .published = .{ .defaults = {}, .activation = activation, .connection = if (uncertain) .{ .uncertain = .{ .connection = connection, .cause = error.DirectorySyncFailed } } else .{ .saved = connection } } };
         try page.settle(.{ .screen = &rig.ctx });
-        try std.testing.expect(page.state.page == .pending and page.saved != null);
+        try std.testing.expect(page.state.page == .pending and page.run.saved != null);
         try page.stageReceipt(null);
         try std.testing.expect(try page.freeze(next, .{ .method = if (next == .browser) .browser else .device }));
         page.state.page = if (next == .browser) .browser else .device;
         try page.beginWithFault(&rig.ctx, next, .worker_start);
-        try std.testing.expect(page.saved == null and page.state.page == .failed);
+        try std.testing.expect(page.run.saved == null and page.state.page == .failed);
         var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
         try std.testing.expectError(if (uncertain) error.DirectorySyncFailed else error.ConnectionNotActive, page.stopTo(&report.writer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "InjectedWorkerStartFailure"));
@@ -2878,12 +2685,12 @@ test "Sign-in API form setup retains inspect and map causes across recovery with
         try rig.open();
         defer rig.close();
         const page = &rig.page;
-        page.outcome = .{ .failed = .{ .cause = error.PriorOperationCause } };
+        page.run.outcome = .{ .failed = .{ .cause = error.PriorOperationCause } };
         _ = try testingDraw(page, rig.ctx.alloc, 90, 28);
         try page.activateDrawnWithFault(&rig.ctx, .{ .choose = .api_key }, fault);
         const cause = if (fault == .inspect) error.InjectedConnectionInspectFailure else error.InjectedFormMapFailure;
         try std.testing.expect(page.state.page == .failed and page.state.page.failed.retry == .key);
-        try std.testing.expect(page.form == null and page.task.thread == null and page.outcome.?.failed.cause == cause);
+        try std.testing.expect(page.form == null and page.task.thread == null and page.run.outcome.?.failed.cause == cause);
         try rig.send("\r");
         try std.testing.expect(page.state.page == .api and page.form != null and page.task.thread == null);
         var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
@@ -2934,7 +2741,7 @@ test "Sign-in stale blank key cannot activate endpoint-only or source-only super
         try rig.send("\r");
         try rig.wait(testingCompleted);
         try page.advance(&rig.ctx);
-        try std.testing.expect(page.task.thread == null and page.form == null and page.frozen == null and page.saved == null);
+        try std.testing.expect(page.task.thread == null and page.form == null and page.run.frozen == null and page.run.saved == null);
         try std.testing.expect(page.state.page == .failed and page.state.page.failed.failure == .superseded and page.state.page.failed.retry == .key);
         try std.testing.expectEqual(@as(u32, 0), Hooks.activations.load(.monotonic));
         try rig.send("\r");
@@ -2950,13 +2757,13 @@ test "Sign-in stale blank key cannot activate endpoint-only or source-only super
 
 test "Sign-in required receipt context retains original I/O causes without changing current serialized bytes" {
     for ([_]anyerror{ error.NoSpaceLeft, error.WriteFailed, error.AccessDenied, error.ReceiptReadFailed }) |cause| {
-        var page: Self = .{ .outcome = .{ .failed = .{ .cause = error.OriginalOperationFailure } } };
+        var page: Self = .{ .run = .{ .outcome = .{ .failed = .{ .cause = error.OriginalOperationFailure } } } };
         var before_bytes: [max_receipt_bytes]u8 = undefined;
         var before: std.Io.Writer = .fixed(&before_bytes);
         _ = try page.writeOutcome(&before);
         try std.testing.expectEqual(error.SignInReportingUnavailable, page.receipts.ioFailure(.native_departure, cause));
         try std.testing.expectEqual(cause, page.receipts.reporting_failure.?);
-        try std.testing.expect(page.outcome.?.failed.cause == error.OriginalOperationFailure);
+        try std.testing.expect(page.run.outcome.?.failed.cause == error.OriginalOperationFailure);
         var after_bytes: [max_receipt_bytes]u8 = undefined;
         var after: std.Io.Writer = .fixed(&after_bytes);
         _ = try page.writeOutcome(&after);
@@ -2990,9 +2797,9 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try connection.key_file.set("/synthetic retained/.private.key");
         const form = try page.ensureForm();
         _ = form.model.set("custom-model", "custom-model".len);
-        page.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .provider = .openai, .model = form.model.text(), .key = .{ .provided = "" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } };
+        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .provider = .openai, .model = form.model.text(), .key = .{ .provided = "" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } };
         page.state.page = .{ .saving = .key };
-        page.outcome = .{ .published = page.activatePublished(.{ .uncertain = .{ .connection = connection, .cause = error.DirectorySyncFailed } }) };
+        page.run.outcome = .{ .published = page.activatePublished(.{ .uncertain = .{ .connection = connection, .cause = error.DirectorySyncFailed } }) };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expect(page.state.page == .pending);
         try page.stageReceipt(null);
@@ -3000,18 +2807,18 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         page.attempt = .recheck;
         page.state.page = .{ .saving = .recheck };
         const cause = if (renamed) error.InjectedCredentialDirectorySyncFailure else error.InjectedCredentialRenameFailure;
-        page.outcome = if (renamed)
+        page.run.outcome = if (renamed)
             .{ .published = page.activatePublished(.{ .uncertain = .{ .connection = connection, .cause = cause } }) }
         else
             .{ .failed = .{ .cause = cause } };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expectEqual(@as(usize, 0), Hooks.activations);
-        try std.testing.expect(page.form.?.value == form and page.savedConnection() != null);
-        try std.testing.expectEqualStrings(connection.key_file.slice(), page.savedConnection().?.key_file.slice());
-        try std.testing.expectEqualStrings("custom-model", page.frozen.?.model);
+        try std.testing.expect(page.form.?.value == form and page.run.savedConnection() != null);
+        try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
+        try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.model);
         if (renamed) {
             try std.testing.expect(page.state.page == .pending);
-            try std.testing.expectEqual(cause, page.saved.?.uncertain.cause);
+            try std.testing.expectEqual(cause, page.run.saved.?.uncertain.cause);
         } else {
             try std.testing.expect(page.state.page == .failed);
             try std.testing.expectEqual(core.Attempt.recheck, page.state.page.failed.retry);
@@ -3042,7 +2849,7 @@ test "Sign-in unknown API settings reach typed form failure instead of a guessed
     try page.target.set(store);
     try rig.send("\t\r");
     try std.testing.expect(page.state.page == .failed and page.state.page.failed.retry == .key);
-    try std.testing.expect(page.outcome.?.failed.cause == error.SettingsInvalid);
+    try std.testing.expect(page.run.outcome.?.failed.cause == error.SettingsInvalid);
     try std.testing.expect(page.form == null and page.task.thread == null);
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.SettingsInvalid, page.stopTo(&report.writer));

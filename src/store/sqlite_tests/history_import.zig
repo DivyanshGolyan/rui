@@ -15,6 +15,13 @@ const content_string = @import("../../content_string.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const model_settlement = @import("../domain/model_settlement.zig");
 const opening = @import("../opening.zig");
+const content_value = @import("../../content_value.zig");
+const input_media = @import("../../input_media.zig");
+const input_parts = @import("../../input_parts.zig");
+const public_parts = @import("../domain/public_parts.zig");
+const InputCapture = @import("../../InputCapture.zig");
+
+const png = @embedFile("../../codecs/fixtures/image-input/pixel.png");
 
 const pi_durable_release = "1.6.0";
 const source: history_import.Source = .{ .system = "pi-durable", .version = pi_durable_release, .id = "maps/conversation-1" };
@@ -651,6 +658,97 @@ fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
 
 test "an imported tool result resolves its call once at its item step, and the last result counts the item" {
     try store_testing.forEachEngine(toolResultsResolveImportedCalls);
+}
+
+/// What an imported result's parts read back as, so the assertions name the parts and not the rows.
+const ExpectedPart = struct { bytes: []const u8, image: ?input_media.Metadata = null };
+
+fn expectResultParts(storage: *Store, session: []const u8, action_id: u64, expected: []const ExpectedPart) !void {
+    var owner_session: protocol.Bounded(protocol.max_session_bytes) = .{};
+    try owner_session.set(session);
+    const owner: content_value.Owner = .{ .action = action_id };
+    var reader = try public_parts.Reader.init(owner_session, owner);
+    defer reader.deinit();
+    var ordinal: u32 = 0;
+    var certified = false;
+    while (true) switch (try storage.readPublicParts(&reader)) {
+        .pending => {},
+        .certified => |value| {
+            try std.testing.expect(std.meta.eql(owner, value.owner));
+            certified = true;
+        },
+        .part => |part| {
+            const want = expected[ordinal];
+            try std.testing.expectEqual(ordinal, part.ordinal);
+            try std.testing.expectEqual(@as(u64, want.bytes.len), part.reference.length);
+            try std.testing.expectEqualSlices(u8, &content_string.digest(want.bytes), &part.reference.digest);
+            if (want.image) |media| {
+                try std.testing.expectEqual(media, part.kind.image.media);
+                try std.testing.expectEqual(@as(?input_parts.Name, null), part.kind.image.name);
+            } else try std.testing.expect(part.kind == .text);
+            ordinal += 1;
+        },
+        .done => break,
+    };
+    try std.testing.expect(certified);
+    try std.testing.expectEqual(expected.len, ordinal);
+}
+
+fn importedResultsHoldTheirImages(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const tools = try importedSet(&storage);
+    const session = try configure(&storage, "import-result-image");
+    const s = session.slice();
+    const import = try begun(try storage.beginHistoryImport(s, source, 1, .{}));
+    const id = import.import_id;
+    const first: history_import.Step = .{ .import_id = id, .ordinal = 0 };
+    var key: [history_import.Step.max_key_bytes]u8 = undefined;
+    var request = try importedMessage(&tmp, "import-image-0", first.key(&key), s, "show me");
+    defer request.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&request, first, .{}) == .accepted);
+    const opened = (try storage.openImportedOperation(s, .{ .import_id = id, .ordinal = 1 }, tools, .{})).opened;
+    const calls = [_]fixtures.TestingCall{
+        .{ .item_id = "item-1", .name = "read_file", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    };
+    try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-image-calls", &calls, importedItem(s, id, 1, 0));
+
+    // The result the source recorded is one text part and one image, as a live result's parts are.
+    var used: std.atomic.Value(u64) = .init(0);
+    var capture: InputCapture = undefined;
+    const recorded = [_]store_testing.MessagePart{
+        .{ .bytes = "look" },
+        .{ .bytes = png, .kind = .{ .image = .{ .assertion = .png } } },
+    };
+    const loan = try store_testing.captureTestParts(&tmp, &capture, &used, &recorded);
+    defer capture.close();
+    try std.testing.expectEqual(import_result.Answer.resolved, try resolve(&storage, s, id, 1, "call-1", .{ .succeeded = .{ .parts = loan } }));
+    // Its result was the item's last, so the item is counted and the Turn may continue.
+    try std.testing.expectEqual(@as(u64, 2), try landedCount(&storage, s));
+
+    const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{opened.operation_id});
+    const content_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{action_id});
+    // One part-list content row, one content_part row per part: the rows a native result writes.
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT form FROM content WHERE content_id=?1", .{content_id}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part WHERE content_id=?1", .{content_id}));
+
+    // The feed reads it back as a part list its own Action owns, and the parts keep their identities.
+    const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.tool_result) });
+    try std.testing.expectEqual(@as(usize, 1), page.count);
+    const value = page.items[0].value.tool_result.content.value;
+    try std.testing.expectEqualDeep(content_value.Owner{ .action = action_id }, value.parts.owner);
+    try expectResultParts(&storage, s, action_id, &.{
+        .{ .bytes = "look" },
+        .{ .bytes = png, .image = .{ .format = .png, .width = 1, .height = 1 } },
+    });
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "an imported tool result keeps its images, stored as a live result's parts are" {
+    try store_testing.forEachEngine(importedResultsHoldTheirImages);
 }
 
 fn rejectedCallsLeaveNothingToWaitOn(case: *store_testing.Case) !void {
