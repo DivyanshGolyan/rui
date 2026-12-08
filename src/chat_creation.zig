@@ -24,6 +24,19 @@ pub const FirstCreation = struct {
     preferences: ConfigureInput.Preferences,
     defaults_revision: ?u64 = null,
 
+    /// A new chat on `connection` and `model`: the effort the person last used on that same route
+    /// in this Store (`store`, null when unknown), else none; their saved effort default applies
+    /// only when nothing was remembered, and their saved permission mode always.
+    pub fn first(connection: Connection, model: @FieldType(Choice, "model"), saved: *const @import("preference_document.zig").Values, store: ?[]const u8, workspace: []const u8) error{ValueTooLong, InvalidUtf8}!FirstCreation {
+        const last = if (store) |identity| saved.lastChat(identity) else null;
+        const remembered = if (last) |chat| (if (chat.connection.eql(connection) and chat.model.eql(model.slice())) chat else null) else null;
+        return .{
+            .route = .{ .connection = connection, .model = model, .effort = if (remembered) |chat| chat.effort else null },
+            .workspace = try .from(workspace),
+            .preferences = .{ .reasoning_effort = if (remembered == null) saved.reasoning_effort else null, .permission_mode = saved.permission_mode },
+        };
+    }
+
     /// Whether the draft can be created: a model is chosen and its connection is served. `served`
     /// is null when the chat cannot tell, which counts as served.
     pub fn ready(self: *const FirstCreation, served: ?*const NameSet) bool {
@@ -186,4 +199,27 @@ test "a draft's choices refuse an unserved connection, clear what a new pick out
     try std.testing.expectEqualStrings("", draft.route.model.slice());
     // The draft's own connection stops being served: its model can no longer be picked.
     try std.testing.expectError(error.ConnectionUnavailable, draft.chooseModel("gpt", &only_codex));
+}
+
+test "a new chat takes the effort last used on its own route in its Store, else the saved default" {
+    const Values = @import("preference_document.zig").Values;
+    const work = Connection.parse("work").?;
+    const other = Connection.parse("other").?;
+    var model: @FieldType(Choice, "model") = .{};
+    try model.set("gpt-x");
+    var saved: Values = .{ .reasoning_effort = .low, .permission_mode = .ask };
+    saved.last_chat = .{ .store = try .from("/s"), .connection = work, .model = try .from("gpt-x"), .effort = .high };
+    const Case = struct { connection: Connection, store: ?[]const u8, effort: ?model_capability.ReasoningEffort, preferred: ?model_capability.ReasoningEffort };
+    for ([_]Case{
+        .{ .connection = work, .store = "/s", .effort = .high, .preferred = null },
+        .{ .connection = other, .store = "/s", .effort = null, .preferred = .low },
+        .{ .connection = work, .store = "/elsewhere", .effort = null, .preferred = .low },
+        .{ .connection = work, .store = null, .effort = null, .preferred = .low },
+    }) |case| {
+        const creation = try FirstCreation.first(case.connection, model, &saved, case.store, "/work");
+        try std.testing.expectEqual(case.effort, creation.route.effort);
+        try std.testing.expectEqual(case.preferred, creation.preferences.reasoning_effort);
+        try std.testing.expectEqual(saved.permission_mode, creation.preferences.permission_mode);
+        try std.testing.expectEqualStrings("/work", creation.workspace.slice());
+    }
 }

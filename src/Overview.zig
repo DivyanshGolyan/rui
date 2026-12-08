@@ -1040,16 +1040,9 @@ fn openComposer(self: *Self, ctx: *vxfw.EventContext, binding: ?view.Default) !v
     else
         return error.HostModelUnavailable;
     const saved: preferences.Values = if (self.options.home.len == 0) .{} else try preferences.load(self.options.home);
-    const remembered: ?preferences.LastChat = if (client.resolveClientPaths(self.init.io, self.options.store)) |paths| matched: {
-        const last = saved.lastChat(paths.store_identity.slice()) orelse break :matched null;
-        break :matched if (last.connection.eql(selected.provider) and last.model.eql(selected.model.slice())) last else null;
-    } else |_| null;
-    const creation: SessionFrontend.FirstCreation = .{
-        .route = .{ .connection = selected.provider, .model = selected.model, .effort = if (remembered) |last| last.effort else null },
-        .workspace = try protocol.Bounded(protocol.max_workspace_bytes).from(self.options.workspace),
-        .preferences = .{ .reasoning_effort = if (remembered == null) saved.reasoning_effort else null, .permission_mode = saved.permission_mode },
-    };
-    try self.attachSession(ctx, null, creation);
+    const paths = client.resolveClientPaths(self.init.io, self.options.store) catch null;
+    const store: ?[]const u8 = if (paths) |*found| found.store_identity.slice() else null;
+    try self.attachSession(ctx, null, try SessionFrontend.FirstCreation.first(selected.provider, selected.model, &saved, store, self.options.workspace));
 }
 
 fn servedConnections(raw: *anyopaque) connection_names.NameSet {
