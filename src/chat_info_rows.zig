@@ -74,10 +74,10 @@ pub fn step(state: *State, event: Event) Effect {
             } else if (settled.read_failed) " · couldn't read chat" else null;
             return effect;
         },
-        .resolved => |original| for (&state.unconfirmed, &state.notes) |*key, *note| {
+        .resolved => |original| for (&state.unconfirmed, &state.notes) |*key, *text| {
             if (key.*) |value| if (std.mem.eql(u8, &value.key, &original.key) and value.store.eql(original.store.slice())) {
                 key.* = null;
-                note.* = null;
+                text.* = null;
             };
         },
     }
@@ -111,9 +111,9 @@ fn settle(state: *State, row: usize, unconfirmed: bool) void {
 
 fn close(state: *State) void {
     state.standalone = null;
-    for (&state.unconfirmed, &state.notes) |*key, *note| if (key.* != null) {
+    for (&state.unconfirmed, &state.notes) |*key, *text| if (key.* != null) {
         key.* = null;
-        note.* = null;
+        text.* = null;
     };
 }
 
