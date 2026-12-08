@@ -728,7 +728,7 @@ fn readToolsHeld(self: *Store, view: *RequestPage, walk: Page.ToolWalk, ordinal:
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, toolsFrom(&access, view, walk, ordinal));
+    return entry.finishSessionRead(Ordinary.none, toolsFrom(&access, view, walk, ordinal));
 }
 
 fn toolsFrom(a: *ReadAccess, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
@@ -759,7 +759,7 @@ fn readProviderToolHeld(self: *Store, view: *RequestPage, out: *HistoricalTool) 
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, providerToolOf(&access, view, out));
+    return entry.finishSessionRead(Ordinary.none, providerToolOf(&access, view, out));
 }
 
 fn providerToolOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalTool) !void {
@@ -786,7 +786,7 @@ fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *Historical
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.attempt_binding, settingsOf(&access, view, out));
+    return entry.finishSessionRead(Ordinary.attempt_binding, settingsOf(&access, view, out));
 }
 
 const historical_settings = rsql.Read(.{
@@ -1067,7 +1067,8 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             break :answer .record_seal;
         },
         .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
-        .corrupt => return store_core.fence(self, error.CorruptStore),
+        // One Session's damaged history fails its Turn, not the Store (#3221).
+        .corrupt => return error.SessionDamaged,
     };
 }
 
@@ -1080,7 +1081,7 @@ fn readHistoricalEntryHeld(self: *Store, view: *RequestPage, after_position: u64
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return .{ .ready = try entry.finish(Ordinary.historical_entry, entryAfter(&access, view, after_position)) };
+    return .{ .ready = try entry.finishSessionRead(Ordinary.historical_entry, entryAfter(&access, view, after_position)) };
 }
 
 fn validateHistoricalOutputsStep(self: *Store, view: *RequestPage) !bool {
@@ -1092,7 +1093,7 @@ fn validateHistoricalOutputsStepHeld(self: *Store, view: *RequestPage) !bool {
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, checkOutputsStep(&access, view));
+    return entry.finishSessionRead(Ordinary.none, checkOutputsStep(&access, view));
 }
 
 fn readPrefixSeal(self: *Store, binding: AttemptBinding) !?PrefixSeal {
@@ -1104,7 +1105,7 @@ fn readPrefixSealHeld(self: *Store, binding: AttemptBinding) !?PrefixSeal {
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, prefixSealOf(&access, binding));
+    return entry.finishSessionRead(Ordinary.none, prefixSealOf(&access, binding));
 }
 
 const session_prefix_seal = rsql.Read(.{
@@ -2418,7 +2419,7 @@ fn readHistoricalPartsHeld(self: *Store, view: *RequestPage) !void {
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, partsFrom(&access, view));
+    return entry.finishSessionRead(Ordinary.none, partsFrom(&access, view));
 }
 
 fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
@@ -2505,7 +2506,7 @@ fn readHistoricalToolResultHeld(
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finish(Ordinary.none, nextGroupResult(&access, view));
+    return entry.finishSessionRead(Ordinary.none, nextGroupResult(&access, view));
 }
 
 const output_reference = rules.render(tool_fulfillment.content("tool_call", "action"));

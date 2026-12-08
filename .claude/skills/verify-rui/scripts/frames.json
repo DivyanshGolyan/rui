@@ -5019,7 +5019,6 @@
         "ctrl+p   earlier message",
         "ctrl+r   retry",
         "/        skills",
-        "alt+a    archive",
         "ctrl+c   leave",
         "next focus",
         "previous focus",
@@ -6066,9 +6065,10 @@
           "text": "keep this retry draft"
         },
         {
-          "keys": [
-            "M-i"
-          ]
+          "mouse": {
+            "at": "chat footer end",
+            "do": "click"
+          }
         },
         {
           "wait": "Copy last answer"
@@ -6125,9 +6125,10 @@
           "text": "keep this retry draft"
         },
         {
-          "keys": [
-            "M-i"
-          ]
+          "mouse": {
+            "at": "chat footer end",
+            "do": "click"
+          }
         },
         {
           "wait": "Copy last answer"
@@ -6179,9 +6180,10 @@
           "wait": "The retry draft is ready."
         },
         {
-          "keys": [
-            "M-i"
-          ]
+          "mouse": {
+            "at": "chat footer end",
+            "do": "click"
+          }
         },
         {
           "wait": "Copy last answer"
@@ -6248,9 +6250,10 @@
           "sleep": 2
         },
         {
-          "keys": [
-            "M-i"
-          ]
+          "mouse": {
+            "at": "chat footer end",
+            "do": "click"
+          }
         },
         {
           "wait": "Copy last answer"
@@ -7053,9 +7056,10 @@
           "wait": "The retry draft is ready."
         },
         {
-          "keys": [
-            "M-i"
-          ]
+          "mouse": {
+            "at": "chat footer end",
+            "do": "click"
+          }
         },
         {
           "wait": "Copy last answer"
@@ -7110,9 +7114,10 @@
           "wait": "The retry draft is ready."
         },
         {
-          "keys": [
-            "M-i"
-          ]
+          "mouse": {
+            "at": "chat footer end",
+            "do": "click"
+          }
         },
         {
           "wait": "Copy last answer"
@@ -7296,9 +7301,10 @@
           "wait": "The retry draft is ready."
         },
         {
-          "keys": [
-            "M-i"
-          ]
+          "mouse": {
+            "at": "chat footer end",
+            "do": "click"
+          }
         },
         {
           "wait": "Copy last answer"
@@ -8237,9 +8243,10 @@
           "text": "keep this retry draft"
         },
         {
-          "keys": [
-            "M-i"
-          ]
+          "mouse": {
+            "at": "chat footer end",
+            "do": "click"
+          }
         },
         {
           "wait": "Copy last answer"
@@ -8360,7 +8367,7 @@
     },
     {
       "name": "drag-dropped",
-      "note": "Releasing the carried chat on Archived archives it through the Alt-A request",
+      "note": "Releasing the carried chat on Archived archives it through the archive request",
       "open": "Sidebar chat",
       "sizes": [
         "140x40"

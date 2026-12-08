@@ -65,7 +65,7 @@ import codex_fixture
 import os_semantics
 from terminal_screen import (BOX_TEXT_INSET, NEW_ICON, composer_bounds, composer_box, composer_drawing, composer_ready,
                              composer_text, footer_text, overview_selected)
-from human_cli_fixture import chat_info_close, chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
+from human_cli_fixture import chat_info_close, chat_info_geometry, info_click, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
 def terminal_safe_json(text):
@@ -1387,7 +1387,7 @@ def renderer_cases():
         assert actual.encode() == text.encode(), ("renderer changed submitted bytes", actual, text)
 
     def joined(tty):
-        tty.send("\x1bi", "Copy last answer")
+        tty.send(info_click(tty.capture.completed).decode(), "Copy last answer")
         tty.send("\x1b", predicate=lambda: tty.capture.draft("", 0))
 
     try:
@@ -1603,7 +1603,7 @@ def renderer_cases():
                 assert effect.exists() == (decision == "allow"), decision
                 requests = len(endpoint.requests)
                 tty.send("\x7f", predicate=lambda: tty.capture.draft("", 0))
-                tty.send("\x1bi", "Copy last answer")
+                tty.send(info_click(tty.capture.completed).decode(), "Copy last answer")
                 assert len(endpoint.requests) == requests, endpoint.requests
                 tty.send("\x1b", predicate=lambda: tty.capture.draft("", 0))
                 assert CHOICE not in tty.capture.completed, tty.capture.completed
@@ -2470,7 +2470,7 @@ def main(selected="all"):
             app_settings = keyed_frame(master, gesture, lambda screen, x, y: "Notifications" in screen and "Version" in screen)
             assert any("Sign-in" in row and "ChatGPT" in row for row in app_settings.splitlines()), app_settings
             keys = keyed_frame(master, b"\x1b[B" * 6 + b"\r", lambda screen, x, y: "earlier message" in screen)
-            for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       scroll', 'ctrl+o   tool output', 'ctrl+p   earlier message', 'ctrl+r   retry', '/        skills', 'alt+a    archive', 'ctrl+c   leave'):
+            for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       scroll', 'ctrl+o   tool output', 'ctrl+p   earlier message', 'ctrl+r   retry', '/        skills', 'ctrl+c   leave'):
                 assert expected in keys, (expected, keys)
             for key, meaning in (('tab', 'next focus'), ('⇧tab', 'previous focus'),
                                  ('←→', 'open chat · info actions'), ('alt+←→', 'fold / expand tree')):

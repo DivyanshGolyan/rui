@@ -6381,13 +6381,139 @@
                             }
                           ],
                           "format": "credential-source",
-                          "description": "HTTP bearer-token source. Leave it unset for a server that needs no token."
+                          "description": "HTTP bearer-token source. Leave it unset for a server that needs no token, or one you sign in to with rui host sign-in."
                         },
                         {
                           "type": "null"
                         }
                       ],
                       "x-rui-kind": "secret"
+                    },
+                    "oauthClient": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "maxLength": 1024,
+                              "x-maxBytes": 1024,
+                              "description": "The registered client id."
+                            },
+                            "secret": {
+                              "anyOf": [
+                                {
+                                  "oneOf": [
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "env": {
+                                          "oneOf": [
+                                            {
+                                              "type": "string",
+                                              "maxLength": 128,
+                                              "x-maxBytes": 128
+                                            },
+                                            {
+                                              "type": "object",
+                                              "properties": {
+                                                "hex": {
+                                                  "type": "string",
+                                                  "maxLength": 256,
+                                                  "x-maxBytes": 256,
+                                                  "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                                }
+                                              },
+                                              "required": [
+                                                "hex"
+                                              ],
+                                              "additionalProperties": false
+                                            }
+                                          ],
+                                          "x-rui-kind": "bytes"
+                                        }
+                                      },
+                                      "required": [
+                                        "env"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "file": {
+                                          "oneOf": [
+                                            {
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "object",
+                                              "properties": {
+                                                "hex": {
+                                                  "type": "string",
+                                                  "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                                }
+                                              },
+                                              "required": [
+                                                "hex"
+                                              ],
+                                              "additionalProperties": false
+                                            }
+                                          ],
+                                          "x-rui-kind": "bytes",
+                                          "x-rui-native-path-limit": true
+                                        }
+                                      },
+                                      "required": [
+                                        "file"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "value": {
+                                          "type": "string",
+                                          "maxLength": 1024,
+                                          "x-maxBytes": 1024
+                                        }
+                                      },
+                                      "required": [
+                                        "value"
+                                      ],
+                                      "additionalProperties": false,
+                                      "description": "Literal secret; accepted only from a pipe, never from a settings file."
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "owner": {
+                                          "const": true
+                                        }
+                                      },
+                                      "required": [
+                                        "owner"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  ],
+                                  "format": "credential-source",
+                                  "description": "The client's secret source, if the sign-in service gave one."
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "x-rui-kind": "secret"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "description": "The OAuth client you registered with the server's sign-in service, for rui host sign-in. Leave it unset to let Rui register itself."
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     },
                     "stdio": {
                       "anyOf": [

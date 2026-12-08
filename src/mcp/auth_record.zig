@@ -46,7 +46,49 @@ pub const Record = struct {
     pub fn wipe(self: *Record) void {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
     }
+
+    /// How to revoke this sign-in's token (RFC 7009), or null when it holds none
+    /// or its server offers no revocation.
+    pub fn revocation(self: *const Record) ?Revocation {
+        if (self.state == .signed_out or self.revocation_endpoint.len == 0) return null;
+        const token = if (self.refresh_token.len != 0) self.refresh_token.slice() else self.access_token.slice();
+        if (token.len == 0) return null;
+        return .{ .endpoint = self.revocation_endpoint.slice(), .token = token, .client = self.client() };
+    }
+
+    pub fn signedOut(self: *const Record) bool {
+        return self.state == .signed_out;
+    }
 };
+
+pub const Revocation = struct { endpoint: []const u8, token: []const u8, client: grant.Client };
+
+/// Where a new sign-in's client signs in, and for what, before it holds tokens.
+pub const Registration = struct {
+    resource: []const u8,
+    issuer: []const u8,
+    client: grant.Client,
+    token_endpoint: []const u8,
+    revocation_endpoint: []const u8 = "",
+    scope: []const u8 = "",
+};
+
+/// The record of a new sign-in: `registration`'s client holding `tokens`.
+pub fn signedIn(registration: Registration, tokens: grant.Tokens, now_seconds: i64, out: *Record) Error!void {
+    out.* = .{ .generation = 0 };
+    const texts = [_]struct { *Bounded(max_url_bytes), []const u8 }{
+        .{ &out.resource, registration.resource },
+        .{ &out.issuer, registration.issuer },
+        .{ &out.token_endpoint, registration.token_endpoint },
+        .{ &out.revocation_endpoint, registration.revocation_endpoint },
+    };
+    for (texts) |field| field[0].set(field[1]) catch return error.InvalidRecord;
+    out.client_id.set(registration.client.id) catch return error.InvalidRecord;
+    out.client_secret.set(registration.client.secret orelse "") catch return error.InvalidRecord;
+    out.auth_method = registration.client.method;
+    out.scope.set(registration.scope) catch return error.InvalidRecord;
+    try apply(out, 0, .{ .signed_in = tokens }, now_seconds);
+}
 
 pub const Error = error{ InvalidRecord, UnsupportedVersion, RecordTooLarge, GenerationExhausted, SignedOut, RefreshRequiresSignIn, Superseded };
 
@@ -84,13 +126,13 @@ fn next(state: State, event: std.meta.Tag(Event)) Error!State {
 /// generation, so a writer holding an older read is refused. All or nothing: a
 /// refused event leaves every field as it was.
 /// A signed-in record for tests elsewhere, so they name no field.
-pub fn testing(access_token: []const u8, refresh_token: []const u8, expires_at: i64) !Record {
+pub fn testing(access_token: []const u8, refresh_token: []const u8, expires_at: i64, token_endpoint: []const u8) !Record {
     if (!@import("builtin").is_test) @compileError("test-only record");
     var record: Record = .{ .generation = 0, .expires_at = expires_at };
     try record.resource.set("https://mcp.example.test/mcp");
     try record.issuer.set("https://auth.example.test");
     try record.client_id.set("rui-test");
-    try record.token_endpoint.set("https://auth.example.test/token");
+    try record.token_endpoint.set(token_endpoint);
     try record.access_token.set(access_token);
     try record.refresh_token.set(refresh_token);
     return record;

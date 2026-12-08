@@ -2873,6 +2873,9 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     };
     if (survey.idle.clean(false)) self.identities().idle_checked = through;
     const found = work orelse return;
+    // An untrusted set answers `unknown`, which only the next survey's rebuild resolves; keeping it would answer
+    // every kind of work until the next commit.
+    if (!ready.trusted()) return;
     kept.core = found.core;
     kept.mcp = found.mcp;
     kept.bash = found.bash;
