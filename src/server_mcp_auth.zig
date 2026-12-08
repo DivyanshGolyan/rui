@@ -104,7 +104,7 @@ pub const SignIn = struct {
 const io = std.Io.Threaded.global_single_threaded.io();
 
 fn testRecord(access_token: []const u8, expires_at: i64) !auth_record.Record {
-    return auth_record.testing(access_token, "refresh-one", expires_at);
+    return auth_record.testing(access_token, "refresh-one", expires_at, "https://auth.example.test/token");
 }
 
 test "a server's sign-in follows its record file: token, refusal, refresh and sign-out" {
