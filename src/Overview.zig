@@ -294,7 +294,7 @@ const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests,
 
 const background_wait_ms = 200;
 
-const Line = struct { bytes: [view.max_line_read_bytes]u8 = undefined, result: enum { line, refused, unanswered } = .unanswered, len: usize = 0 };
+const Line = @import("first_line_answer.zig");
 
 const Signals = struct {
     var cancellation: client.Cancellation = .{};
@@ -367,7 +367,6 @@ scratch: ?std.Io.File = null,
 
 opened: view.Reference = @splat(0),
 opening_notice: ?@import("marks.zig").Say = null,
-lent_failed: bool = false,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
 
@@ -1969,16 +1968,8 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .lines => |reads| {
             self.answer = .{ .lines = @splat(.{}) };
-            for (reads.slice(), self.answer.lines[0..reads.len]) |read, *line| switch (try self.ops.first_line(self, requests, &read.reference, read.position, read.content, &line.bytes)) {
-                .line => |text| {
-                    line.result = .line;
-                    line.len = text.len;
-                },
-                .failure => |failure| switch (failure.err()) {
-                    error.HostInvocationFailed => line.result = .refused,
-                    error.CanonicalStoreFailure => |err| return err,
-                },
-            };
+            for (reads.slice(), self.answer.lines[0..reads.len]) |read, *line|
+                try line.record(try self.ops.first_line(self, requests, &read.reference, read.position, read.content, &line.bytes));
         },
         .stop => |*reference| {
             self.answer = .{ .reply = .refused("stop_request_failed") };
@@ -2094,8 +2085,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             return self.event(.{ .archived = .{ .read = read, .page = page } });
         },
         .lines => |reads| for (reads.slice(), answer.lines[0..reads.len]) |read, *line| {
-            const result: view.FirstLine = .{ .reference = read.reference, .admission = read.admission, .line = if (line.result == .line) line.bytes[0..line.len] else null, .unanswered = line.result == .unanswered };
-            if (try self.event(.{ .first_line = result })) |next| return next;
+            if (try self.event(.{ .first_line = line.firstLine(read) })) |next| return next;
         },
         .stop => |reference| return self.event(.{ .stop = .{ .reference = reference, .outcome = answer.reply.stop() } }),
         .stop_action => |request| {
@@ -2232,7 +2222,6 @@ fn realMs(self: *const Self) u64 {
 
 fn conversed(raw: *anyopaque, kind: view.Kind, input: view.ConversationInput) !view.IntentAdmission {
     const self: *Self = @ptrCast(@alignCast(raw));
-    errdefer self.lent_failed = true;
     const result = try self.eventResult(.{ .conversed = .{ .reference = self.opened, .work = kind, .input = input } });
     std.debug.assert(result.next == null);
     try self.dispatch(.lent);
@@ -2241,14 +2230,12 @@ fn conversed(raw: *anyopaque, kind: view.Kind, input: view.ConversationInput) !v
 
 fn observed(raw: *anyopaque, read: session_list.Snapshot, opening: bool) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    errdefer self.lent_failed = true;
     const next = try self.event(.{ .observed = .{ .reference = self.opened, .read_version = read.read_version, .work = read.work, .opening = opening } });
     std.debug.assert(next == null);
 }
 
 fn service(raw: *anyopaque) !bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    errdefer self.lent_failed = true;
     if (self.state.upgradeBlocks()) return false;
     const now_ms = self.realMs();
     if (self.state.wakeAt()) |at| if (now_ms >= at) {
@@ -2363,10 +2350,7 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !
             .returned, .new_session => unreachable,
         }
     };
-    return outcome catch |err| {
-        if (self.lent_failed) return err;
-        return self.failed(err, if (session != null) left.session else null);
-    };
+    return outcome catch |err| self.failed(err, if (session != null) left.session else null);
 }
 
 /// Applies a Host read. Only a read host_link asked for (`asked`) answers it, so a read already
