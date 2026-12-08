@@ -419,6 +419,9 @@ const Intake = struct {
                         .action_publish => protocol.shapeBytes(protocol.action_publish_request),
                         .app_call_claim => protocol.app_call_claim_request_bytes,
                         .app_call_result => protocol.shapeBytes(protocol.app_call_result_request),
+                        .history_import_begin => protocol.shapeBytes(protocol.history_import_begin_request),
+                        .history_import_item => protocol.shapeBytes(protocol.history_import_item_request),
+                        .history_import_seal => protocol.shapeBytes(protocol.history_import_seal_request),
                         inline else => |route| if (comptime route.commandKind()) |kind|
                             if (command_spec.spec(kind).is_control) command_spec.spec(kind).Request.maxBytes(protocol).? else std.math.maxInt(u64)
                         else
@@ -536,6 +539,7 @@ const Intake = struct {
                 .request = self.request.?,
                 .environment = if (self.environment) |*offer| offer else null,
                 .parts = if (self.ingress) |ingress| ingress.parts_loan else null,
+                .retained_scratch = &self.retained_scratch,
             });
         }
 
@@ -1507,6 +1511,9 @@ const Route = enum {
     action_publish,
     app_call_claim,
     app_call_result,
+    history_import_begin,
+    history_import_item,
+    history_import_seal,
     observe,
     read_result,
     read_action,
@@ -1632,6 +1639,12 @@ const HeaderReader = struct {
             .app_call_claim
         else if (std.mem.eql(u8, path, "/v1/app-call-result"))
             .app_call_result
+        else if (std.mem.eql(u8, path, "/v1/history-import-begin"))
+            .history_import_begin
+        else if (std.mem.eql(u8, path, "/v1/history-import-item"))
+            .history_import_item
+        else if (std.mem.eql(u8, path, "/v1/history-import-seal"))
+            .history_import_seal
         else if (std.mem.eql(u8, path, "/v1/observe-command"))
             .observe
         else if (std.mem.eql(u8, path, "/v1/read-result"))
@@ -3760,6 +3773,8 @@ test "MCP socket capacity is reserved beside model and Bash descriptors" {
 }
 
 fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_request.Request, offer: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
+    var retained: ?named_scratch.Owner = null;
+    defer std.debug.assert(retained == null);
     try replies.prepare(reply, .{
         .socket = -1,
         .drop = header.drop,
@@ -3770,6 +3785,7 @@ fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_
         .request = request,
         .environment = offer,
         .parts = parts,
+        .retained_scratch = &retained,
     });
 }
 
@@ -5105,7 +5121,7 @@ test "SH-65 Host wire admits image bytes in order and preserves refusal identity
             var reply: Reply = undefined;
             reply.init(std.testing.io, std.testing.allocator, null);
             defer reply.deinit();
-            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 991, .accepted_at_ns = 0, .request = request, .environment = &offer, .parts = ingress.parts_loan });
+            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 991, .accepted_at_ns = 0, .request = request, .environment = &offer, .parts = ingress.parts_loan, .retained_scratch = &retained });
             const sent = try sentBody(std.testing.allocator, &reply);
             defer std.testing.allocator.free(sent);
             try std.testing.expect(std.mem.indexOf(u8, sent, expected) != null);

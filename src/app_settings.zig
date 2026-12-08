@@ -1,6 +1,7 @@
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const connection_names = @import("connection_names.zig");
+const keymap = @import("keymap.zig");
 const provider_route = @import("provider_route.zig");
 const setting_words = @import("setting_words.zig");
 const connection = @import("connection.zig");
@@ -137,7 +138,7 @@ fn startupModelOpen(self: *const Self) bool {
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     if (self.connection_editor != null) return .{ .title = "Connections", .leave = "esc" };
-    return if (self.shown.connectionsOpen()) .{ .title = edges.title, .leave = "c check · u/d move · r restart · esc" } else edges;
+    return if (self.shown.connectionsOpen()) .{ .title = edges.title, .leave = comptime std.fmt.comptimePrint("{u} check · {u}/{u} move · {u} restart · esc", .{ keymap.letter(.check), keymap.letter(.up), keymap.letter(.down), keymap.letter(.restart) }) } else edges;
 }
 
 /// Whether a reference shows over the rows with no connection editor over it.
@@ -188,16 +189,37 @@ fn actionKey(action: EditorAction) ConnectionKey {
 /// The keys the open Connections reference acts on; the router must hand them to the page.
 fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
     if (!self.shown.connectionsOpen()) return null;
-    if (key.matches('c', .{})) return .check;
-    if (key.matches('u', .{})) return .up;
-    if (key.matches('d', .{})) return .down;
-    if (key.matches('r', .{})) return .restart;
+    if (key.matches(keymap.letter(.check), .{})) return .check;
+    if (key.matches(keymap.letter(.up), .{})) return .up;
+    if (key.matches(keymap.letter(.down), .{})) return .down;
+    if (key.matches(keymap.letter(.restart), .{})) return .restart;
     for (self.connection_toolbar.targets) |target| {
         if (target.index >= self.drawn.actions.len) continue;
         const action = self.drawn.actions[target.index];
         if (key.matches(action.shortcut(), .{})) return actionKey(action);
     }
     return null;
+}
+
+test "every Connections screen key is read by the Connections screen, and its toolbar label shows the same letter" {
+    const page: Self = .{ .shown = .{ .open = .connections } };
+    for (keymap.screen_rows) |row| {
+        if (row.screen != .connections) continue;
+        switch (row.action) {
+            .check, .up, .down, .restart => try std.testing.expect(page.connectionKey(.{ .codepoint = row.letter }) != null),
+            .add, .edit, .remove => {
+                const action: EditorAction = switch (row.action) {
+                    .add => .add,
+                    .edit => .edit,
+                    else => .remove,
+                };
+                var buf: [4]u8 = undefined;
+                const letter = buf[0..try std.unicode.utf8Encode(row.letter, &buf)];
+                try std.testing.expect(std.mem.startsWith(u8, action.label(), letter));
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }
 
 pub fn takesPaste(self: *const Self) bool {
@@ -1701,7 +1723,6 @@ test "Tab wraps only drawn selectable targets and inline choices" {
 }
 
 test "Keys scrolls every shortcut within the retained draft viewport" {
-    const keymap = @import("keymap.zig");
     for ([_]u16{ 46, 140 }) |width| for ([_]u16{ 12, 20 }) |height| for ([_][]const u8{ "", "one\ntwo\nthree\nfour\nfive\nsix" }) |draft| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -1715,21 +1736,24 @@ test "Keys scrolls every shortcut within the retained draft viewport" {
         };
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        var seen: [keymap.list.len]bool = undefined;
+        var seen: [keys_panel.fields.len]bool = undefined;
         @memset(&seen, false);
         while (true) {
             const shown = try input.widget().draw(draw_ctx);
             const surface = shown.children[0].surface.children[0].surface;
             try std.testing.expect(page.reference_list.viewport_height > 0);
-            const columns: usize = if (page.reference_list.total_rows == keymap.list.len) 1 else 2;
+            const columns: usize = if (page.reference_list.total_rows == keys_panel.fields.len) 1 else 2;
             for (0..page.reference_list.viewport_height) |row| {
                 var line: std.Io.Writer.Allocating = .init(arena.allocator());
                 for (0..surface.size.width) |col| try line.writer.writeAll(surface.readCell(@intCast(col), @intCast(row)).char.grapheme);
                 for (0..columns) |column| {
                     const index = (page.reference_list.at.row_offset + row) * columns + column;
-                    if (index >= keymap.list.len) continue;
-                    try std.testing.expect(std.mem.indexOf(u8, line.written(), keymap.list[index].key) != null);
-                    try std.testing.expect(std.mem.indexOf(u8, line.written(), keymap.list[index].meaning) != null);
+                    if (index >= keys_panel.fields.len) continue;
+                    // At 46 columns a one-column row cuts long meanings, so only the first word must show there.
+                    const meaning = keys_panel.fields[index].value;
+                    const first_word = meaning[0 .. std.mem.indexOfScalar(u8, meaning, ' ') orelse meaning.len];
+                    try std.testing.expect(std.mem.indexOf(u8, line.written(), keys_panel.fields[index].label) != null);
+                    try std.testing.expect(std.mem.indexOf(u8, line.written(), if (width == 140) meaning else first_word) != null);
                     seen[index] = true;
                 }
             }
