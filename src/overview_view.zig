@@ -180,7 +180,6 @@ pub const Listed = struct {
     subtree_state_change_at: u64,
     descendant_count: u64,
     descendant_needs_you_count: u64,
-    workspace: []const u8,
     provider: Provider,
     model: []const u8 = "",
     label: ?[]const u8 = null,
@@ -208,7 +207,6 @@ pub const Listed = struct {
             .subtree_state_change_at = row.subtree_state_change_at,
             .descendant_count = row.descendant_count,
             .descendant_needs_you_count = row.descendant_needs_you_count,
-            .workspace = row.workspace.slice(),
             .provider = row.provider,
             .model = row.model.slice(),
             .label = if (row.label) |*text| text.slice() else null,
@@ -245,7 +243,6 @@ pub const Listed = struct {
             .archive_state = .archived,
             .archive_seq = row.archive_seq,
             .label = if (row.label) |*text| text.slice() else null,
-            .workspace = "",
             .provider = pn(.codex),
             .state = .{ .stopped = .{ .since = row.stopped_at, .cause = .stop } },
             .state_change_at = 0,
@@ -4869,7 +4866,6 @@ const TestSession = struct {
     archive_seq: ?u64 = null,
     pin_order: ?@import("session_pin.zig").PinOrder = null,
     label: ?[]const u8 = null,
-    workspace: []const u8 = "/home/d/code/rui",
     provider: Provider = pn(.codex),
     model: []const u8 = "gpt-6-luna",
     first: ?First = .{ .position = 1, .admission = 4, .sender = null, .content = test_first },
@@ -4891,7 +4887,6 @@ fn session(ref: *const [6]u8, state: WorkState, options: TestSession) Listed {
         .archive_state = options.archive_state,
         .archive_seq = options.archive_seq,
         .pin_order = options.pin_order,
-        .workspace = options.workspace,
         .provider = options.provider,
         .model = options.model,
         .label = options.label,
@@ -5184,13 +5179,13 @@ const mixed = [_]Listed{
     session("c3d4e5", .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = (test_now_s + 12) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_error"), .attempt = 2 } }, .{ .label = "Audit permission paths" }),
     session("d4e5f6", .{ .pending = ago(5) }, .{ .label = "Trace Host shutdown order" }),
     session("e5f6g7", .{ .stopping = ago(8) }, .{ .label = "List unused build steps" }),
-    session("f6g7h8", .{ .working = ago(90) }, .{ .workspace = "/home/d/code/other", .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } }),
+    session("f6g7h8", .{ .working = ago(90) }, .{ .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } }),
     session("g7h8j9", .{ .idle = ago(2 * 3600) }, .{ .label = "Check macOS socket cleanup" }),
     session("m1n2p3", .{ .finished = ago(20 * 60) }, .{ .label = "Explain provider output parsing" }),
     session("n2p3q4", .{ .finished = ago(45 * 60) }, .{ .label = "Find the commit that broke WAL" }),
     session("p3q4r5", .{ .finished = ago(3600) }, .{}),
     session("q4r5s6", .{ .finished = ago(3 * 3600) }, .{ .label = "Summarize the build cache study" }),
-    session("s6t7v8", .{ .finished = ago(2 * 86400) }, .{ .label = "Check the release notes", .workspace = "/srv/work" }),
+    session("s6t7v8", .{ .finished = ago(2 * 86400) }, .{ .label = "Check the release notes" }),
     session("v8w9x0", .{ .finished = ago(3 * 86400) }, .{ .label = "Count flaky tests" }),
     session("w9x0y1", .{ .finished = ago(4 * 86400) }, .{ .label = "Map the CI shards" }),
     session("t7v8w9", .{ .failed = .{ .since = test_now_s - 15 * 60, .code = bounded(session_work.max_code_bytes, "provider_output_invalid"), .resets_at = null } }, .{ .label = "Bisect the WAL regression", .first = .{ .position = 1, .admission = 2, .sender = "k7m2qx".*, .content = test_first } }),
@@ -6491,7 +6486,7 @@ test "a first line arriving titles its unlabelled row" {
     try expectScreenLine(&state, position(&state, "h8q2mz".*).? + 1, "   summarize yesterday's CI failures                                        12m");
     try expectEffects(&.{}, try refresh(&state, .changed, testToken(2), &.{session("h8q2mz", .{ .working = ago(0) }, .{ .yours = true })}));
     try std.testing.expectEqualStrings("summarize yesterday's CI failures", state.lineOf(state.find("h8q2mz".*).?).?);
-    const f6g7h8 = session("f6g7h8", .{ .idle = ago(0) }, .{ .workspace = "/home/d/code/other", .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } });
+    const f6g7h8 = session("f6g7h8", .{ .idle = ago(0) }, .{ .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } });
     try expectEffects(&.{}, try refresh(&state, .changed, testToken(3), &.{f6g7h8}));
     var next_turn = mixed;
     next_turn[1].turn = 2;
@@ -6543,8 +6538,8 @@ test "Host facts change only the counts line, and a row from before a restart st
 
 test "a row from another Workspace keeps its title at every width" {
     var state = try opened(&.{
-        session("a1b2c3", .{ .working = ago(5) }, .{ .label = "Profile the queue", .workspace = "/srv/elsewhere/project" }),
-        session("d4e5f6", .{ .working = ago(5) }, .{ .label = "Trace the shutdown", .workspace = "/srv/elsewhere/project" }),
+        session("a1b2c3", .{ .working = ago(5) }, .{ .label = "Profile the queue" }),
+        session("d4e5f6", .{ .working = ago(5) }, .{ .label = "Trace the shutdown" }),
     });
     defer state.deinit();
     for (40..120) |width| {
@@ -8051,7 +8046,7 @@ test "archived window reads the line of a window row that has none, once, and dr
     const pending = try step(&moved, .{ .archived = .{ .read = moved_effects.slice()[0].read_archived, .page = hostPage(&host, .head, &buffer) } });
     try expectLineReads(pending, &.{"w00009".*});
     _ = try step(&moved, .{ .tick = moved.now_ms + list_interval_ms });
-    var live = [_]Listed{session("w00009", .{ .idle = ago(0) }, .{ .workspace = "/home/d/code/other" })};
+    var live = [_]Listed{session("w00009", .{ .idle = ago(0) }, .{})};
     _ = try respond(&moved, .changed, testToken(2), &live);
     try std.testing.expectEqual(ArchiveState.active, moved.find("w00009".*).?.archive_state);
     try std.testing.expectEqual(FirstLineRead.unread, moved.find("w00009".*).?.line);
@@ -9166,7 +9161,7 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
 
 test "overview long name truncates while mark and state age remain visible" {
     const name = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij";
-    const listed = session("k7m2qx", .{ .finished = ago(19) }, .{ .label = name, .workspace = "/work/drift" });
+    const listed = session("k7m2qx", .{ .finished = ago(19) }, .{ .label = name });
     var state = try opened(&.{listed});
     defer state.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -9710,7 +9705,7 @@ test "every line fits the screen as the terminal measures it" {
     const rockets = comptime repeated("🚀", 50);
     var state = try opened(&.{
         session("k7m2qx", .{ .working = ago(1) }, .{ .label = rockets[0..max_label_bytes] }),
-        session("r4t9vw", .{ .idle = ago(60) }, .{ .label = "修复存储测试在第二次运行时失败的原因并说明哪些是新问题", .workspace = "/home/d/代码/存储" }),
+        session("r4t9vw", .{ .idle = ago(60) }, .{ .label = "修复存储测试在第二次运行时失败的原因并说明哪些是新问题" }),
         session("h8q2mz", .{ .finished = ago(90) }, .{ .label = comptime repeated("👨‍👩‍👧‍👦", 4) }),
         session("m3n8pd", .{ .failed = .{ .since = test_now_s - 120, .code = bounded(session_work.max_code_bytes, "provider_output_invalid"), .resets_at = null } }, .{ .label = comptime repeated("Cafe\u{301} ", 14) }),
     });
@@ -10589,7 +10584,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
     }
     {
         for (kind_cases, 0..) |case, index| for ([_]u16{ 40, 140 }) |width| {
-            var listed = session("k7m2qx", case.state, .{ .label = "A useful Session name", .first_action = 7, .workspace = "/work/drift" });
+            var listed = session("k7m2qx", case.state, .{ .label = "A useful Session name", .first_action = 7 });
             var state = try opened(&.{listed});
             defer state.deinit();
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
