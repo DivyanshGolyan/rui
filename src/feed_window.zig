@@ -1998,7 +1998,7 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             var window: Window = .{};
             try window.append(&entries);
             if (group_open) try window.toggleGroup(.{ .position = 20 });
-            if (step_open) window.setOpen(.{ .position = 20 }, true);
+            if (step_open) window.tools.setOpen(.{ .position = 20 }, true);
             var total: u32 = 0;
             for (window.heightsWith(layout, presentation)) |entry| for (entry.lines) |rows| {
                 total += rows;
@@ -2064,11 +2064,11 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
             .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
-        if (step_open) window.setOpen(edit_key, true);
+        if (step_open) window.tools.setOpen(edit_key, true);
         // The same heading as an ordinary row, not in a run: the band an open heading draws.
         var plain: Window = .{};
         try plain.append(&.{.{ .key = edit_key, .text = edit, .tight = true }});
-        if (step_open) plain.setOpen(edit_key, true);
+        if (step_open) plain.tools.setOpen(edit_key, true);
 
         var screen: vaxis.Screen = .{ .width = width, .height = 8, .width_method = .unicode, .buf = cells[0 .. @as(usize, width) * 8] };
         const target: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 8, .screen = &screen };
