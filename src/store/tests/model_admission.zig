@@ -856,6 +856,196 @@ test "the plain reads and the readiness rule answer what the readiness statement
     }.run);
 }
 
+const Selected = @FieldType(model_admission_domain.Probe.Answers, "plain");
+
+/// One Session's selection for `kind` as the plain reads and the admission rule find it, after checking that the scoped
+/// selection statement derives the same for it.
+fn agreedSelection(storage: *Store, kind: ModelAdmissionKind, session: *const change_ring.Id) !Selected {
+    const entry = try store_core.enter(storage, .none);
+    defer entry.release();
+    var a: reads_domain.ReadAccess = .open(&entry);
+    defer a.deinit();
+    var probe: model_admission_domain.Probe = .{};
+    probe.queue(&a, kind, session);
+    try a.run();
+    const found = probe.answers(kind, .of(storage.servedSet(), storage.connectionPauses()));
+    std.testing.expectEqualDeep(found.statement, found.plain) catch |err| {
+        std.debug.print("Session {s}, {s}: plain {any}, statement {any}\n", .{ session, @tagName(kind), found.plain, found.statement });
+        return err;
+    };
+    return found.plain;
+}
+
+test "the plain reads and the admission rule select what the scoped selection statements derive, Session by Session, in every admission state" {
+    try store_testing.forEachEngine(struct {
+        const rejected = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+
+        /// A Session whose first Message opened a Turn that is now running its Operation.
+        fn running(storage: *Store, tmp: *std.testing.TmpDir, session: Session, key: []const u8) !AttemptBinding {
+            try submitTestMessage(storage, tmp, key, key, session.slice(), "start");
+            const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
+            return binding;
+        }
+
+        /// A Session whose first Turn failed, so it offers to retry that Turn.
+        const Failed = struct { session: Session, turn: u64 };
+
+        fn failed(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, start: []const u8) !Failed {
+            const session = try configureTestSession(storage, key);
+            const binding = try running(storage, tmp, session, start);
+            try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+            return .{ .session = session, .turn = binding.turn_id };
+        }
+
+        fn retry(storage: *Store, turn: Failed, key: []const u8) !void {
+            var command: protocol.SessionRetryCommand = .{ .retry_offer = turn.turn };
+            try command.session.set(turn.session.slice());
+            try command.key.set(key);
+            try std.testing.expect(storage.retrySession(&command, .{}) == .accepted);
+        }
+
+        fn stop(storage: *Store, session: Session, key: []const u8) !void {
+            var command = try completeSessionStop(key, session.slice());
+            try std.testing.expect(storage.stopSession(&command, .{}) == .accepted);
+        }
+
+        fn idOf(session: Session) change_ring.Id {
+            return session.slice()[0..change_ring.id_bytes].*;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+
+            // Open Turns, each built while no other input waits: two whose tool results are complete (one below given
+            // a Message it takes, one owed a continuation over the two Messages it took), one waiting on approvals,
+            // one running its Operation, and one owed a continuation that a stop selected by hand edit.
+            const joining = try configureTestSessionAsk(&storage, "joining");
+            const joining_turn = try running(&storage, &tmp, joining, "joining-start");
+            try settleCallsForTesting(&storage, &tmp, joining_turn, "joining-calls", &rejected);
+            const continuing = try configureTestSessionAsk(&storage, "continuing");
+            try submitTestMessage(&storage, &tmp, "continuing-first", "continuing-first", continuing.slice(), "first");
+            try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, continuing, "continuing-start"), "continuing-calls", &rejected);
+            const asking = try configureTestSessionAsk(&storage, "asking");
+            try settleTwoActionsForTesting(&storage, &tmp, try running(&storage, &tmp, asking, "asking-start"), "asking-calls");
+            const busy = try configureTestSession(&storage, "busy");
+            _ = try running(&storage, &tmp, busy, "busy-start");
+            const reselected = try configureTestSessionAsk(&storage, "reselected");
+            try stop(&storage, reselected, "reselected-stop");
+            const reselected_model = try running(&storage, &tmp, reselected, "reselected-start");
+            try settleCallsForTesting(&storage, &tmp, reselected_model, "reselected-calls", &rejected);
+            try store_testing.exec(&storage, "UPDATE command SET selected_turn_id=?1 WHERE session_ref=?2", .{ reselected_model.turn_id, reselected.slice() });
+
+            // A retry Turn that opened on compaction owes its first response before the Message queued behind it.
+            const compacting_turn = try failed(&storage, &tmp, "compacting", "compacting-start");
+            const compacting = compacting_turn.session;
+            try retry(&storage, compacting_turn, "compacting-retry");
+            var patch: wire_request.ConfigureCommand = .{};
+            try patch.key.set("compacting-threshold");
+            try patch.session.set(compacting.slice());
+            patch.configuration.compaction_trigger.state = .value;
+            try patch.configuration.compaction_trigger.value.set("1");
+            patch.configuration.output_reservation.state = .value;
+            try patch.configuration.output_reservation.value.set("1");
+            try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+            const later: [50000]u8 = @splat('x');
+            try submitTestMessage(&storage, &tmp, "compacting-later", "compacting-later", compacting.slice(), &later);
+            const compaction = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(compaction));
+            try settleCompactionForTesting(&storage, &tmp, compaction, &.{.compaction});
+
+            // Sessions whose first Turn failed: one retried before a later Message, one whose retry follows a Message.
+            const retry_first = try failed(&storage, &tmp, "retry-first", "retry-first-start");
+            const retry_later = try failed(&storage, &tmp, "retry-later", "retry-later-start");
+
+            // Input queued last, so no admission above takes it.
+            const fresh = try configureTestSession(&storage, "fresh");
+            try submitTestMessage(&storage, &tmp, "fresh-message", "fresh-message", fresh.slice(), "hello");
+            const skilled = try configureTestSession(&storage, "skilled");
+            try store_testing.submitTestMessageBound(&storage, &tmp, "skilled-first", "skilled-first", skilled.slice(), "use them", .{ .skills = &.{
+                .{ .name = "skill-a", .bytes = "skill a" }, .{ .name = "skill-b", .bytes = "skill b" },
+            } });
+            try store_testing.submitTestMessageBound(&storage, &tmp, "skilled-second", "skilled-second", skilled.slice(), "and this", .{ .skills = &.{
+                .{ .name = "skill-c", .bytes = "skill c" },
+            } });
+            try submitTestMessage(&storage, &tmp, "joining-message", "joining-message", joining.slice(), "join");
+            try submitTestMessage(&storage, &tmp, "asking-message", "asking-message", asking.slice(), "no");
+            try submitTestMessage(&storage, &tmp, "busy-message", "busy-message", busy.slice(), "wait");
+            const stopped = try configureTestSession(&storage, "stopped");
+            try submitTestMessage(&storage, &tmp, "stopped-dropped", "stopped-dropped", stopped.slice(), "dropped");
+            try stop(&storage, stopped, "stopped-stop");
+            try submitTestMessage(&storage, &tmp, "stopped-kept", "stopped-kept", stopped.slice(), "kept");
+            try retry(&storage, retry_first, "retry-first-retry");
+            try submitTestMessage(&storage, &tmp, "retry-first-message", "retry-first-message", retry_first.session.slice(), "after the retry");
+            // A retry is not on offer while input waits, so a hand edit moves the retry behind a Message.
+            try retry(&storage, retry_later, "retry-later-retry");
+            try submitTestMessage(&storage, &tmp, "retry-later-message", "retry-later-message", retry_later.session.slice(), "before the retry");
+            const retried = try store_testing.queryU64(&storage, "SELECT min(admission_id) FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
+            const behind = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
+            try store_testing.exec(&storage, "UPDATE session_admission SET retry_turn_id=NULL WHERE admission_id=?1", .{retried});
+            try store_testing.exec(&storage, "UPDATE session_admission SET retry_turn_id=?1 WHERE admission_id=?2", .{ retry_later.turn, behind });
+
+            // A child owed its parent's stop, whose queued Message waits for it.
+            const parent = try configureTestSession(&storage, "parent");
+            const child = try configureTestSession(&storage, "child");
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
+            try stop(&storage, parent, "parent-stop");
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_stop_owed WHERE child_ref=?1 AND settled=0", .{child.slice()}));
+
+            // A Session importing a history, holding the import's first Message.
+            const importing = try configureTestSession(&storage, "importing");
+            const source: history_import_domain.Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "admission/conversation" };
+            const begun = (try storage.beginHistoryImport(importing.slice(), source, 1, .{})).begun;
+            const step: history_import_domain.Step = .{ .import_id = begun.import_id, .ordinal = 0 };
+            var step_key: [history_import_domain.Step.max_key_bytes]u8 = undefined;
+            const item_file = try tmp.dir.createFile(std.testing.io, "imported-item", .{ .read = true });
+            try item_file.writeStreamingAll(std.testing.io, "imported");
+            try item_file.sync(std.testing.io);
+            var item = try store_testing.completeMessage(step.key(&step_key), importing.slice(), item_file, "imported");
+            defer item.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(storage.appendImportedMessage(&item, step, .{}) == .accepted);
+
+            const sessions = [_]change_ring.Id{
+                idOf(fresh),      idOf(skilled),             idOf(joining),             idOf(continuing), idOf(asking), idOf(busy),  idOf(reselected),
+                idOf(compacting), idOf(retry_first.session), idOf(retry_later.session), idOf(stopped),    idOf(parent), idOf(child), idOf(importing),
+                @splat('z'),
+            };
+            const kinds = std.enums.values(ModelAdmissionKind);
+            var found: [sessions.len][kinds.len]Selected = undefined;
+            for (&sessions, &found) |*session, *each| for (kinds, each) |kind, *answer| {
+                answer.* = try agreedSelection(&storage, kind, session);
+            };
+
+            const message = @backingInt(ModelAdmissionKind.message);
+            const open_turn = @backingInt(ModelAdmissionKind.open_turn_message);
+            const continuation = @backingInt(ModelAdmissionKind.tool_continuation);
+            try std.testing.expect(found[0][message].?.selected == 1 and found[0][message].?.turn_id == null and found[0][open_turn] == null);
+            try std.testing.expect(found[1][message].?.selected == 2 and found[1][message].?.skills == 3);
+            try std.testing.expectEqual(joining_turn.turn_id, found[2][open_turn].?.turn_id.?.get());
+            try std.testing.expect(found[2][message] != null and found[2][continuation] == null);
+            try std.testing.expect(found[3][continuation].?.selected == 0 and found[3][message] == null);
+            try std.testing.expect(found[3][continuation].?.first_admission.get() < found[3][continuation].?.cutoff.get());
+            for (found[4..7]) |each| for (each) |answer| try std.testing.expect(answer == null);
+            try std.testing.expect(found[7][continuation] != null and found[7][message] == null);
+            try std.testing.expect(found[8][message].?.selected == 1 and found[8][message].?.session_retry);
+            try std.testing.expect(found[9][message].?.selected == 2 and found[9][message].?.session_retry);
+            try std.testing.expect(found[10][message].?.selected == 1);
+            try std.testing.expect(found[10][message].?.first_admission.get() > try store_testing.queryU64(&storage, "SELECT max(admission_cutoff) FROM command WHERE session_ref=?1", .{stopped.slice()}));
+            for (found[11..]) |each| for (each) |answer| try std.testing.expect(answer == null);
+
+            // A paused connection admits nothing, by either path.
+            storage.connectionPauses().pause("codex", std.math.maxInt(i64));
+            for (&sessions) |*session| for (kinds) |kind| try std.testing.expect(try agreedSelection(&storage, kind, session) == null);
+            storage.connectionPauses().lift("codex");
+        }
+    }.run);
+}
+
 test "the dispatch work read fences a Store whose blocked Operations are malformed" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
