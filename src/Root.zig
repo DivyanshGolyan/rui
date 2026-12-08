@@ -170,7 +170,7 @@ fn chooseLayout(self: *const Self) Layout {
     return app_input.layout(self.input, self.session != null, self.size.width >= split_at);
 }
 
-pub fn closeMainPresentation(self: *Self) void {
+fn closeMainPresentation(self: *Self) void {
     if (self.main_presentation) |owner| owner.close(owner.context);
 }
 
@@ -188,10 +188,6 @@ pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, first_com
         kept += 1;
     }
     ctx.cmds.items.len = kept;
-}
-
-pub fn tickHiddenSettings(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (!self.input.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
 }
 
 pub fn openSession(self: *Self, ctx: *vxfw.EventContext, session: vxfw.Widget, keys: ?Keys) !void {
@@ -446,7 +442,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.session) |session| try session.handleEvent(ctx, .tick);
             if (ctx.quit) return;
             self.keepBackgroundFocus(ctx, first_command);
-            if (self.input.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
+            // Settings ticks open or hidden, so a save or check in flight resolves either way.
+            try self.settings_page.widget().handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.sign_in) |page| try page.handleEvent(ctx, .tick);
             if (ctx.quit) return;
@@ -1421,7 +1418,7 @@ test "Sign-in captures every mouse action above settings without background acti
     try std.testing.expect(root.input.layer.signInOpen() and root.input.layer.settingsOpen());
 }
 
-test "SUI-240 Root closes presentations and ticks hidden settings through its own owners" {
+test "SUI-240 Root closes presentations and ticks settings, open or hidden, through its own owners" {
     const Backend = struct {
         fn read(_: *anyopaque) !@import("preferences.zig").Values {
             return .{};
@@ -1461,19 +1458,15 @@ test "SUI-240 Root closes presentations and ticks hidden settings through its ow
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
-    // Hidden settings: the tick resolves the save in flight.
-    root.settings_page.saving_row = .notifications;
-    try root.tickHiddenSettings(&ctx);
-    try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, null), root.settings_page.saving_row);
-    try std.testing.expect(ctx.redraw);
-
-    // Open settings: the hidden-page tick does nothing.
-    try root.openSettings(&ctx);
-    root.settings_page.saving_row = .notifications;
-    ctx.redraw = false;
-    try root.tickHiddenSettings(&ctx);
-    try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, .notifications), root.settings_page.saving_row);
-    try std.testing.expect(!ctx.redraw);
+    // The root's tick resolves the save in flight, with settings hidden and with settings open.
+    for ([_]bool{ false, true }) |open| {
+        if (open) try root.openSettings(&ctx);
+        root.settings_page.saving_row = .notifications;
+        ctx.redraw = false;
+        try root.widget().handleEvent(&ctx, .tick);
+        try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, null), root.settings_page.saving_row);
+        try std.testing.expect(ctx.redraw);
+    }
 
     // Closing presentations closes the main one and cancels the settings choice.
     root.settings_page.saving_row = null;
