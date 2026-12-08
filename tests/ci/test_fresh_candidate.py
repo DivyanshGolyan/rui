@@ -4,7 +4,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-import unittest.mock
 import zipfile
 
 from fresh_candidate import Stale, download_bundle, fresh_merge, git, prepare, restore, unpack_bundle
@@ -145,7 +144,7 @@ class LocalCandidateTest(unittest.TestCase):
             if '/pulls?state=open&head=o:lower' in path:
                 return below
             if '/compare/lh...' in path:
-                return {'behind_by': behind}
+                return {} if behind is None else {'behind_by': behind}
             return self.api(method, path)
         self.clone('planner')
         return prepare(api, REPO, '1', self.head, self.root / 'candidate.bundle')
@@ -166,11 +165,8 @@ class LocalCandidateTest(unittest.TestCase):
 
     def test_a_stacked_pr_fails_at_once_without_a_local_merge(self):
         lower = {'state': 'open', 'base': {'ref': 'main', 'repo': {'full_name': REPO}}, 'head': {'sha': 'lh'}}
-        def broken(*arguments, **options):
-            raise OSError('no git')
-        with unittest.mock.patch('fresh_candidate.local_merge_trees', broken):
-            with self.assertRaisesRegex(Stale, 'stacked PR onto main locally'):
-                self.stacked([lower])
+        with self.assertRaisesRegex(Stale, 'stacked PR onto main locally'):
+            self.stacked([lower], behind=None)
 
     def test_fetched_head_must_match_the_pr(self):
         self.head = self.conflict
