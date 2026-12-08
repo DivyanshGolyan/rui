@@ -9,7 +9,15 @@ const keymap = @import("keymap.zig");
 const feed_tools = @import("feed_tools.zig");
 const Say = @import("marks.zig").Say;
 
-pub const Key = feed_tools.Key;
+pub const Key = struct {
+    position: u64,
+    ordinal: u64 = 0,
+
+    pub fn order(a: Key, b: Key) std.math.Order {
+        const primary = std.math.order(a.position, b.position);
+        return if (primary == .eq) std.math.order(a.ordinal, b.ordinal) else primary;
+    }
+};
 pub const Point = struct { key: Key, offset: usize };
 pub const MessageTarget = struct { offset: usize, target: View.Collapsed };
 pub const tail_key: Key = .{ .position = std.math.maxInt(u64), .ordinal = std.math.maxInt(u64) };
@@ -64,7 +72,9 @@ pub const Images = struct {
 pub const row_capacity = 32 * 1024;
 pub const entry_capacity = 512;
 pub const byte_capacity = 65 * 1024;
-pub const Opened = feed_tools.Opened;
+pub const Tools = feed_tools.State(Key);
+/// Open tool rows (one owner of the open-set type: tool_fold.Folds).
+pub const Opened = Tools.Opened;
 
 pub const RetryOffer = @import("session_work.zig").RetryOffer;
 
@@ -174,7 +184,7 @@ pub const Window = struct {
     count: usize = 0,
     revision: u64 = 0,
     /// What the person opened and unfolded; the window draws from it.
-    tools: feed_tools.State = .{},
+    tools: Tools = .{},
     at_start: bool = false,
     at_end: bool = false,
     forward_partial: bool = false,
