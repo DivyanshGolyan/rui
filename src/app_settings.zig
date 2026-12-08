@@ -443,7 +443,7 @@ fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.model_choice.startup()) {
         const backend = self.backend.?;
-        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.provider(), id);
+        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.pickedProvider(), id);
     }
     try self.save(ctx, .model, .{
         .provider = .{ .set = self.model_choice.providerName() },

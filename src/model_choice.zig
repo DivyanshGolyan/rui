@@ -88,7 +88,7 @@ fn bind(self: *Self, menu: *const picker.Menu, revision: u64, bound: step.Bound)
     self.revision = revision;
     self.hits = &.{};
     self.hover.targets = &.{};
-    self.state.bind(bound);
+    _ = self.state.update(.{ .bind = bound });
     self.keepFocus();
 }
 
@@ -166,7 +166,7 @@ pub fn takesKey(key: vaxis.Key) bool {
 
 pub fn cancel(self: *Self) void {
     _ = self.editor.blur();
-    self.state.cancel();
+    _ = self.state.update(.cancel);
     self.hits = &.{};
     self.hover.targets = &.{};
     self.keepFocus();
@@ -211,7 +211,7 @@ pub fn providerName(self: *const Self) []const u8 {
     return self.state.provider.slice();
 }
 
-pub fn provider(self: *const Self) connection.Name {
+pub fn pickedProvider(self: *const Self) connection.Name {
     return self.state.provider;
 }
 
@@ -225,7 +225,7 @@ fn row(self: *const Self, entry: picker.Entry) ?picker.Row {
 }
 
 fn move(self: *Self, down: bool) void {
-    self.state.move(self.menu.entries, self.editor.text(), self.hits, down);
+    _ = self.state.update(.{ .move = .{ .entries = self.menu.entries, .query = self.editor.text(), .hits = self.hits, .down = down } });
 }
 
 fn pick(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -265,7 +265,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 if (mouse.type != .press or mouse.row < 0) return;
                 const at: usize = @intCast(mouse.row);
                 if (at >= self.hits.len or !self.hover.targets[at].contains(mouse.col, mouse.row)) return;
-                self.state.focus = .{ .row = self.hits[at] };
+                _ = self.state.update(.{ .click = self.hits[at] });
                 try self.pick(ctx);
             },
             else => return,
@@ -276,7 +276,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .key_press and !self.pasting) {
         const key = input.key_press;
         if (@import("keypress.zig").named(key)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
-            self.state.tab(self.hits, self.filter_drawn, direction == .previous);
+            _ = self.state.update(.{ .tab = .{ .hits = self.hits, .filter_drawn = self.filter_drawn, .reverse = direction == .previous } });
             ctx.consumeAndRedraw();
             return;
         };
@@ -302,13 +302,13 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     };
     const outcome = panel_editor.event(&self.editor, input, self.pasting, &self.state.failure);
     if (outcome != .submit) switch (input) {
-        .key_press, .paste_start, .paste_end => self.state.focus.edit(),
+        .key_press, .paste_start, .paste_end => _ = self.state.update(.edited),
         else => {},
     };
     if (outcome == .submit) {
         try self.pick(ctx);
     } else if (outcome == .append or outcome == .redraw) {
-        if (self.state.typed(self.menu.entries, self.editor.text()) == .revert) self.editor.revert(backup[0..length], cursor);
+        if (self.state.update(.{ .typed = .{ .entries = self.menu.entries, .query = self.editor.text() } }) == .revert) self.editor.revert(backup[0..length], cursor);
     }
     ctx.redraw = true;
     if (!focus_left) ctx.consumeEvent();
