@@ -10,12 +10,12 @@ const tool_offer = @This();
 const projected = rsql.Read(.{
     .compound = true,
     .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,input_schema.digest AS input_schema," ++
-        content.Field.textColumns("description", "tool.description_content_id") ++ ",CASE WHEN intended.owner='mcp' THEN host.tool_set_id ELSE member.tool_set_id END AS source," ++
+        content.Field.textColumns("description", "tool.description_content_id") ++ ",CASE WHEN intended.owner='mcp' THEN host.host_tool_set_id ELSE member.tool_set_id END AS source," ++
         "EXISTS(SELECT 1 FROM tool_set_member lm JOIN tool_record lt ON lt.tool_record_id=lm.tool_record_id WHERE lm.tool_set_id=?2 AND lt.name=tool.name) AS loaded " ++
         "FROM tool_set_member member JOIN tool_record intended ON intended.tool_record_id=member.tool_record_id " ++
-        "JOIN host_tool_set host ON host.slot=1 " ++
+        "JOIN store host ON host.slot=1 AND host.host_tool_set_id IS NOT NULL " ++
         "JOIN tool_record tool ON tool.tool_record_id=CASE WHEN intended.owner='mcp' THEN " ++
-        "(SELECT hm.tool_record_id FROM tool_set_member hm JOIN tool_record ht ON ht.tool_record_id=hm.tool_record_id WHERE hm.tool_set_id=host.tool_set_id AND ht.name=intended.name) " ++
+        "(SELECT hm.tool_record_id FROM tool_set_member hm JOIN tool_record ht ON ht.tool_record_id=hm.tool_record_id WHERE hm.tool_set_id=host.host_tool_set_id AND ht.name=intended.name) " ++
         "ELSE intended.tool_record_id END " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
         "WHERE member.tool_set_id=?1 AND intended.owner<>'app' AND " ++ tools.sql.offered("intended.owner") ++ " AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
@@ -109,7 +109,7 @@ pub const stale_sql = "EXISTS(SELECT 1 FROM tool_set_member rm JOIN tool_record 
     "WHERE rm.tool_set_id=" ++ tool_set.offeredSetSql("s") ++ " AND " ++ tools.sql.retired("rt.owner", "rt.name") ++ ") OR " ++
     "EXISTS(SELECT 1 FROM tool_set_member tm JOIN tool_record tool ON tool.tool_record_id=tm.tool_record_id " ++
     "WHERE tm.tool_set_id=" ++ tool_set.offeredSetSql("s") ++ " AND tool.owner='mcp' AND tm.tool_record_id NOT IN " ++
-    "(SELECT hm.tool_record_id FROM host_tool_set host JOIN tool_set_member hm ON hm.tool_set_id=host.tool_set_id WHERE host.slot=1)) OR " ++
+    "(SELECT hm.tool_record_id FROM store host JOIN tool_set_member hm ON hm.tool_set_id=host.host_tool_set_id WHERE host.slot=1)) OR " ++
     "EXISTS(" ++ offeredAppSql(tool_set.offeredSetSql("s")) ++ " AND o_member.tool_record_id NOT IN (" ++ expectedAppSql("s") ++ ")) OR " ++
     "EXISTS(" ++ expectedAppSql("s") ++ " AND e_member.tool_record_id NOT IN (" ++ offeredAppSql(tool_set.offeredSetSql("s")) ++ "))";
 
