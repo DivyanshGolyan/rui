@@ -445,6 +445,22 @@ test "functional cores stay within the core boundary" {
     }
 }
 
+// Which key means what belongs to the terminal client alone (src/tui_keys.zig), so another client binds its own keys to the
+// same actions. Cores may name only an empty `Keymap(void)`, the editor's "no screen keys".
+test "only tui_keys binds keys to actions" {
+    inline for (cores) |core| {
+        if (comptime std.mem.eql(u8, core[0], "tui_keys.zig") or std.mem.eql(u8, core[0], "keymap.zig")) continue;
+        const source = @embedFile(core[0]);
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, source, at, "Keymap(")) |found| : (at = found + 1) {
+            if (!std.mem.startsWith(u8, source[found + "Keymap(".len ..], "void)")) {
+                std.debug.print("{s}:{d}: a key table outside src/tui_keys.zig\n", .{ core[0], 1 + std.mem.count(u8, source[0..found], "\n") });
+                return error.KeyTableOutsideTui;
+            }
+        }
+    }
+}
+
 test "client core values are plain" {
     inline for (plain) |T| try plain_value.expectRoundTrip(T);
 }
