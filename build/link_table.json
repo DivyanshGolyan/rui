@@ -31,6 +31,7 @@
     "dispatch-debug-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "dispatch-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "dispatch-retention-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
+    "history-import-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "host-allocator-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "host-launch-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "host-memory": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],

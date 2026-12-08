@@ -69,7 +69,6 @@ pub const keys: keymap.Keymap(Move) = .init(.{
     .ctrl_d = null,
     .ctrl_n = null,
     .ctrl_o = null,
-    .ctrl_p = null,
     .ctrl_r = null,
     .ctrl_s = null,
     .ctrl_x = null,
@@ -820,18 +819,19 @@ test "Layer answers settings and sign-in open from the one union" {
 pub const DraftKey = enum { left, other };
 pub const DraftTake = enum { edit, list };
 
-pub fn draftKey(empty: bool, key: DraftKey) DraftTake {
-    return if (empty and key == .left) .list else .edit;
+/// Left with the caret at the start of the draft goes back to the list and keeps the draft; anywhere else it moves the caret.
+pub fn draftKey(at_start: bool, key: DraftKey) DraftTake {
+    return if (at_start and key == .left) .list else .edit;
 }
 
-test "App input draft list domain distinguishes empty text from a caret at start" {
+test "App input draft list domain sends Left at the draft's start to the list" {
     for ([_]struct { bytes: []const u8, cursor: usize }{
         .{ .bytes = "", .cursor = 0 },
         .{ .bytes = "draft", .cursor = 5 },
         .{ .bytes = "draft", .cursor = 0 },
     }) |draft| {
-        try std.testing.expectEqual(DraftTake.edit, draftKey(draft.bytes.len == 0, .other));
-        try std.testing.expectEqual(if (draft.bytes.len == 0) DraftTake.list else .edit, draftKey(draft.bytes.len == 0, .left));
+        try std.testing.expectEqual(DraftTake.edit, draftKey(draft.cursor == 0, .other));
+        try std.testing.expectEqual(if (draft.cursor == 0) DraftTake.list else .edit, draftKey(draft.cursor == 0, .left));
     }
 }
 

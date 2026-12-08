@@ -78,6 +78,7 @@ cases() {
     run_case execution control python3 "$directory/control_integration.py" "$pause_binary"
     run_case callers session-list python3 "$directory/session_list_integration.py" "$release_safe" "$session_list_client"
     run_case callers conversation-page python3 "$directory/conversation_page_integration.py" "$release_safe"
+    run_case callers history-import python3 "$directory/history_import_integration.py" "$release_safe"
     run_case callers activity python3 "$directory/activity_integration.py" "$release_safe" "$activity_client"
     run_case execution descriptor-capacity python3 "$directory/descriptor_capacity_integration.py" "$pause_binary"
     run_case callers host-status python3 "$directory/host_status_integration.py" "$release_safe" "$host_status_actor" "$mysql_launch_admin"

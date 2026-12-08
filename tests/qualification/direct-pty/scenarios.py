@@ -317,6 +317,9 @@ def navigation(fixture, row):
     if row.get("chat_info"):
         tty.send(info_click(tty.screen.completed))
         chat_info_ready(tty, fixture.root.name)
+    elif row.get("recall"):
+        tty.draft(row["recall"], len(row["recall"]))
+        assert not scrolled_back(), ("recall scrolled the chat back", tty.screen.completed)
     else:
         tty.wait(scrolled_back, label="navigation moved feed anchor", after=generation)
         history(navigation_top(feed_rows, row["back"]), True)

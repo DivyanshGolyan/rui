@@ -328,11 +328,10 @@ fn copyTemplate(tmp: *std.testing.TmpDir, io: std.Io, database: []const u8, sele
     defer _ = sqlite.c.sqlite3_close(connection);
     if (sqlite.c.sqlite3_open_v2(path, &connection, sqlite.c.SQLITE_OPEN_READWRITE, null) != sqlite.c.SQLITE_OK)
         return error.SqliteOpenFailed;
-    const statement = try sqlite.prepare(connection.?, "UPDATE store_meta SET meta_value=CASE meta_key " ++
-        "WHEN 'store_selector' THEN ?1 ELSE lower(hex(randomblob(16))) END WHERE meta_key IN ('store_selector','store_id')");
+    const statement = try sqlite.prepare(connection.?, "UPDATE store SET store_selector=?1,store_id=lower(hex(randomblob(16)))");
     defer _ = sqlite.c.sqlite3_finalize(statement);
     try sqlite.bindText(statement, 1, selector);
-    if (sqlite.c.sqlite3_step(statement) != sqlite.c.SQLITE_DONE or sqlite.c.sqlite3_changes(connection) != 2)
+    if (sqlite.c.sqlite3_step(statement) != sqlite.c.SQLITE_DONE or sqlite.c.sqlite3_changes(connection) != 1)
         return error.SqliteExecFailed;
 }
 
@@ -1200,6 +1199,8 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
     for (names, row) |name, field| {
         if (!contains(kept, name)) continue;
         if (is_content and std.mem.eql(u8, name, "payload")) continue;
+        // SQLite alone keeps a search checkpoint.
+        if (std.mem.eql(u8, table, "store") and std.mem.startsWith(u8, name, "corpus_")) continue;
         var value: ?[]const u8 = field;
         if (is_content and std.mem.eql(u8, name, "digest")) {
             value = try canonicalDigest(arena, content_digests, field);
@@ -1210,7 +1211,7 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
                 if (content_digests.get(copy[at + 8 ..][0..32].*)) |canonical| @memcpy(copy[at + 8 ..][0..32], &canonical);
             }
             value = copy;
-        } else if (masked(table, name, names, row, mask_forward_id)) {
+        } else if (masked(table, name, mask_forward_id)) {
             value = if (field == null) null else "masked";
         } else if (field) |bytes| {
             value = try canonicalText(arena, ordinals, bytes);
@@ -1261,15 +1262,15 @@ const clock_columns = [_][]const u8{
     "stopped_at",  "obligation_since",
 };
 
-fn masked(table: []const u8, name: []const u8, names: []const []const u8, row: []const ?[]const u8, mask_forward_id: bool) bool {
+fn masked(table: []const u8, name: []const u8, mask_forward_id: bool) bool {
     if (std.mem.eql(u8, table, "core_command") and std.mem.eql(u8, name, "input_digest")) return true;
     if (mask_forward_id and std.mem.eql(u8, table, "session_forward") and std.mem.eql(u8, name, "forward_id")) return true;
     if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
     for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;
-    if (std.mem.eql(u8, table, "store_meta") and std.mem.eql(u8, name, "meta_value")) {
-        const key = row[columnIndex(names, "meta_key")] orelse return false;
-        return std.mem.eql(u8, key, "store_selector") or std.mem.eql(u8, key, "store_id");
-    }
+    // Each Store has its own identity, and only MySQL fences its owner.
+    if (std.mem.eql(u8, table, "store")) for ([_][]const u8{ "store_selector", "store_id", "epoch", "commit_seq", "catalog_fetched_at" }) |column| {
+        if (std.mem.eql(u8, name, column)) return true;
+    };
     return false;
 }
 
