@@ -452,10 +452,7 @@ fn tileAt(self: *const Self, at: Cell) ?Opened {
 
 /// The images a sent message's row shows, found by its first line's offset.
 fn imagesAt(self: *const Self, offset: usize) ?resident.Images {
-    for (self.window.entries[0..self.window.count]) |entry| {
-        if (entry.offset == offset) return entry.images;
-    }
-    return null;
+    return self.window.imagesAt(offset);
 }
 
 /// Whether `band` holds a history band's rows whose positions are all on screen: row 1 of the message at `offset`, then rows 2 and on.

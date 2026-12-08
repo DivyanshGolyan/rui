@@ -132,6 +132,9 @@ pub const Caps = struct {
 
     width: gwidth.Method = .wcwidth,
 
+    /// Whether the terminal places images (kitty graphics) at a known cell size, so history can draw image tiles.
+    images: bool = false,
+
     depth: Depth = .direct,
 
     background: ?Rgb = null,

@@ -367,8 +367,6 @@ pub const Lender = struct {
     chat_reads: ?*const fn (*anyopaque) overview_view.ChatReads = null,
     /// The draft image store that history reads write shown images into; null leaves tiles off.
     image_store: ?*const fn (*anyopaque) ?draft_image_store.Store = null,
-    /// Whether the terminal places images at a known cell size; null reads as no, so history keeps its image labels.
-    places_images: ?*const fn (*anyopaque) bool = null,
     /// Takes the read host_link owes this chat, for the scan starting now to answer.
     take_chat_read: ?*const fn (*anyopaque) ?host_link.Ticket = null,
 
@@ -452,11 +450,9 @@ fn viewCaps(self: *const Self) Caps {
     return self.app_hooks.caps.*;
 }
 
-/// Whether reads ask for history tiles: the terminal this chat draws on places images at a known cell size, which
-/// only its owner knows (this chat's own Vaxis is a drawing buffer, not the terminal).
+/// Whether reads ask for history tiles: the terminal places images at a known cell size, as its owner reads it into the caps.
 fn tilesAllowed(self: *const Self) bool {
-    const places = self.lender.places_images orelse return false;
-    return places(self.lender.context);
+    return self.viewCaps().images;
 }
 
 /// Drops any pointer selection; true when one was dropped.
@@ -5035,19 +5031,10 @@ test "a read asks for history tiles only when the terminal places images at a kn
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
     self.submission = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } };
 
-    const Terminal = struct {
-        var places = false;
-        fn answer(_: *anyopaque) bool {
-            return places;
-        }
-    };
-    try std.testing.expect(!self.tilesAllowed());
-    self.lender = quiet_overview;
-    self.lender.places_images = Terminal.answer;
     try std.testing.expect(!self.tilesAllowed());
     try std.testing.expect(!self.freeze(.message).request.tiles);
     self.job = .{};
-    Terminal.places = true;
+    caps.images = true;
     try std.testing.expect(self.tilesAllowed());
     try std.testing.expect(self.freeze(.message).request.tiles);
 }
