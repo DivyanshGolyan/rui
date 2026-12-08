@@ -65,6 +65,7 @@ const preferences = @import("preferences.zig");
 const marks = @import("marks.zig");
 const handoff = @import("relaunch_handoff.zig");
 const draft_image_store = @import("draft_image_store.zig");
+const feed_window = @import("feed_window.zig");
 
 const Self = @This();
 
@@ -1146,6 +1147,12 @@ fn sweepDroppedImages(self: *Self) void {
     if (count < self.images_held) self.sweepImages();
 }
 
+/// The draft image store for a chat's history reads to write shown images into.
+fn storedImageStore(raw: *anyopaque) ?draft_image_store.Store {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return self.image_store;
+}
+
 fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Image {
     const left = self.app_session orelse return .{ &.{}, &.{} };
     const frontend = left.frontend orelse return .{ &.{}, &.{} };
@@ -1160,6 +1167,10 @@ fn sweepImages(self: *Self) void {
     defer live.deinit(gpa);
     collect: {
         for (self.openHeldImages()) |images| for (images) |image| live.append(gpa, image.digest()) catch break :collect;
+        if (self.app_session) |left| if (left.frontend) |frontend| {
+            var history = frontend.heldHistoryImages();
+            while (history.next()) |digest| live.append(gpa, digest) catch break :collect;
+        };
         var drafts = self.session_drafts.iterator();
         while (drafts.next()) |entry| for (entry.images) |image| live.append(gpa, image.digest()) catch break :collect;
         if (self.prospect) |*retained| for (retained.input.images.slice()) |image| live.append(gpa, image.digest()) catch break :collect;
@@ -1191,7 +1202,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     }
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6] };
     const frontend = try self.init.gpa.create(SessionFrontend);
-    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.image_directory[0..self.image_directory_len], .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
+    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.image_directory[0..self.image_directory_len], .image_store = storedImageStore, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     if (creation) |draft| {
@@ -4954,7 +4965,7 @@ test "Host recovery availability is independent of admission pause for the whole
         rig.screen.withdrawAction();
         frontend.live.work.first_action = null;
         try app_events.send(&ctx, "another Message\r", overview.root.widget(), child);
-        try std.testing.expectEqual(reachable, frontend.submission.intent != null);
+        try std.testing.expectEqual(reachable, frontend.submission.core.intent != null);
         try std.testing.expectEqualStrings(if (reachable) "" else "another Message", frontend.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 0), HostRecovery.starts);
     }
@@ -7230,8 +7241,8 @@ test "App root navigation shows and focuses the main pane before every Session s
                             switch (guard) {
                                 .allowed => {},
                                 .pending => {
-                                    held.submission.intent = .{ .message = held.input.submitText("pending message") };
-                                    held.submission.progress.state = .submitting;
+                                    held.submission.core.intent = .{ .message = held.input.submitText("pending message") };
+                                    held.submission.core.progress.state = .submitting;
                                 },
                                 .action => held.app_consent.apply(.{ .prepared = 42 }),
                                 .command => held.inspection.busy = true,
@@ -7290,8 +7301,8 @@ test "App root navigation shows and focuses the main pane before every Session s
                             switch (guard) {
                                 .allowed => {},
                                 .pending => {
-                                    try std.testing.expectEqual(.submitting, held.submission.progress.state);
-                                    try std.testing.expectEqualStrings("pending message", try held.input.message(held.submission.intent.?.message));
+                                    try std.testing.expectEqual(.submitting, held.submission.core.progress.state);
+                                    try std.testing.expectEqualStrings("pending message", try held.input.message(held.submission.core.intent.?.message));
                                 },
                                 .action => try std.testing.expectEqual(@as(?u64, 42), held.app_consent.ready()),
                                 .command => try std.testing.expect(held.inspection.running()),
@@ -7964,13 +7975,13 @@ fn sidebarLateListing() !void {
     for ([_]u16{ 46, 140 }) |width| for ([_]enum { idle, notice, unconfirmed, rejected, info }{ .idle, .notice, .unconfirmed, .rejected, .info }) |mode| {
         errdefer std.debug.print("geometry mode={s} width={d}\n", .{ @tagName(mode), width });
         frontend.notice.update(.dismiss);
-        frontend.submission.intent = null;
+        frontend.submission.core.intent = null;
         frontend.panel.open = mode == .info;
         if (mode == .notice) frontend.notice.update(.{ .show = .{ .say = @import("marks.zig").Say.quiet("Copied 3 lines"), .now_ms = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0)) } });
         if (mode == .unconfirmed or mode == .rejected or mode == .info) {
-            frontend.submission.intent = .{ .decision = .{ .action = 19, .choice = .allow_once } };
-            frontend.submission.progress.state = if (mode == .rejected) .rejected else .unconfirmed;
-            frontend.submission.key = @splat('K');
+            frontend.submission.core.intent = .{ .decision = .{ .action = 19, .choice = .allow_once } };
+            frontend.submission.core.progress.state = if (mode == .rejected) .rejected else .unconfirmed;
+            frontend.submission.core.key = @splat('K');
         }
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
@@ -7993,9 +8004,9 @@ fn sidebarLateListing() !void {
     };
     frontend.panel.open = false;
     for ([_]bool{ false, true }) |decision| for (1..9) |h| {
-        frontend.submission.intent = if (decision) .{ .decision = .{ .action = 19, .choice = .allow_once } } else null;
-        frontend.submission.progress.state = .unconfirmed;
-        frontend.submission.key = @splat('K');
+        frontend.submission.core.intent = if (decision) .{ .decision = .{ .action = 19, .choice = .allow_once } } else null;
+        frontend.submission.core.progress.state = .unconfirmed;
+        frontend.submission.core.key = @splat('K');
         const height: u16 = @intCast(h);
         var shown = try rig.shown(140, height);
         defer shown.deinit();
@@ -8009,7 +8020,7 @@ fn sidebarLateListing() !void {
         for (0..height) |row| try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, @intCast(row)).?.char.grapheme);
         if (height >= 2) try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, height - 1).?.char.grapheme);
     };
-    frontend.submission.intent = null;
+    frontend.submission.core.intent = null;
     frontend.panel.open = false;
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
@@ -8249,6 +8260,38 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
     defer drafts.close(io);
     var entries = drafts.iterate();
     try std.testing.expect(try entries.next(io) == null);
+}
+
+test "a sweep keeps the images of held history rows and deletes the rest" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buffer[0..try tmp.dir.realPath(io, &home_buffer)];
+    var cancellation: client.Cancellation = .{};
+    const options: Options = .{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests" };
+    const rig = try Rig.open(options, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.openImageStore();
+    const store = overview.image_store.?;
+    const held: draft_image_store.Digest = @splat(1);
+    const stray: draft_image_store.Digest = @splat(2);
+    try store.put(io, held, "held");
+    try store.put(io, stray, "stray");
+    // A history row on screen holds the image; the frontend is otherwise idle.
+    var frontend: SessionFrontend = undefined;
+    frontend.screen = rig.screen;
+    frontend.input.init();
+    defer frontend.input.deinit();
+    var pictured: feed_window.Entry = .{ .key = .{ .position = 20 }, .text = .{ .bytes = "a" } };
+    pictured.images.add(held);
+    try rig.screen.feed.append(&.{pictured});
+    overview.app_session = .{ .session = @splat(0), .frontend = &frontend, .files = null, .ended = .detached };
+    defer overview.app_session = null;
+    overview.sweepImages();
+    try std.testing.expect(store.has(io, held));
+    try std.testing.expect(!store.has(io, stray));
 }
 
 // A replaced menu rebinds the open picker by entry id, so a focused row that survives is still chosen by Enter.
@@ -9028,7 +9071,7 @@ fn checkAcceptedEmptyCreation() !void {
         const frontend = overview.app_session.?.frontend.?;
         try std.testing.expect(overview.root.session.?.eql(frontend.widget()));
         try std.testing.expectEqualStrings("", frontend.input.composition().bytes);
-        try std.testing.expect(frontend.submission.intent == null);
+        try std.testing.expect(frontend.submission.core.intent == null);
         try std.testing.expectEqualStrings("/work", frontend.draftCreation().?.workspace.slice());
         try std.testing.expectEqualStrings("codex", frontend.draftCreation().?.route.connection.slice());
         try std.testing.expectEqualStrings("gpt-6-luna", frontend.draftCreation().?.route.model.slice());
@@ -9150,7 +9193,7 @@ test "new and clear retire the old chat through the lender and open a prospectiv
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
         try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
-        try std.testing.expect(overview.app_session.?.frontend.?.submission.intent == null);
+        try std.testing.expect(overview.app_session.?.frontend.?.submission.core.intent == null);
     }
 }
 
@@ -9382,7 +9425,7 @@ const EmptySessionOwner = struct {
         try self.refresh();
         try std.testing.expect(self.rig.overview.root.session.?.eql(self.frontend().widget()));
         try std.testing.expectEqualStrings("", self.frontend().input.composition().bytes);
-        try std.testing.expect(self.frontend().submission.intent == null);
+        try std.testing.expect(self.frontend().submission.core.intent == null);
         try self.expectSelectedName(reference, "New chat");
         return reference;
     }
@@ -9648,8 +9691,8 @@ test "SUI-39 sidebar creation preserves or refuses a held chat" {
         _ = frontend.input.append("Retained draft");
         if (held == .unsafe_draft) frontend.app_hooks.drafts = null;
         if (held == .submitting or held == .not_started) {
-            frontend.submission.intent = .{ .message = frontend.input.submitText("pending message") };
-            frontend.submission.progress.state = if (held == .submitting) .submitting else .not_started;
+            frontend.submission.core.intent = .{ .message = frontend.input.submitText("pending message") };
+            frontend.submission.core.progress.state = if (held == .submitting) .submitting else .not_started;
         }
         {
             var shown = try fixture.rig.shown(width, 30);
@@ -9682,8 +9725,8 @@ test "SUI-39 sidebar creation preserves or refuses a held chat" {
                 try std.testing.expect(try fixture.rig.press("X") == null);
                 try std.testing.expectEqualStrings("Retained draftX", fixture.frontend().input.composition().bytes);
             } else {
-                try std.testing.expect(frontend.submission.intent != null);
-                try std.testing.expectEqualStrings("pending message", try frontend.input.message(frontend.submission.intent.?.message));
+                try std.testing.expect(frontend.submission.core.intent != null);
+                try std.testing.expectEqualStrings("pending message", try frontend.input.message(frontend.submission.core.intent.?.message));
             }
         }
     };
@@ -9760,8 +9803,8 @@ test "historical empty Session promotes the same row only after a canonical firs
     const reference = try fixture.resumeHistoricalEmpty();
     try std.testing.expect(try fixture.rig.press(EmptySessionOwner.message ++ "\r") == null);
     const chat = fixture.frontend();
-    try std.testing.expect(chat.submission.intent != null);
-    try std.testing.expectEqualStrings(EmptySessionOwner.message, try chat.input.message(chat.submission.intent.?.message));
+    try std.testing.expect(chat.submission.core.intent != null);
+    try std.testing.expectEqualStrings(EmptySessionOwner.message, try chat.input.message(chat.submission.core.intent.?.message));
     try std.testing.expect(EmptySessionOwner.canonical(&reference).first_message == null);
     try fixture.expectSelectedName(reference, "New chat");
     try EmptySessionOwner.wait(&chat.submission.task);
@@ -9780,7 +9823,7 @@ test "historical empty Session promotes the same row only after a canonical firs
     try fixture.tick();
     fixture.rig.overview.host.observation = observation;
     chat.pace.update(.hold);
-    try std.testing.expect(chat.submission.intent == null);
+    try std.testing.expect(chat.submission.core.intent == null);
     try fixture.refresh();
     try std.testing.expect(fixture.rig.overview.state.rows.items[0].first == null);
     try fixture.expectSelectedName(reference, "New chat");
@@ -9845,7 +9888,7 @@ test "historical empty Session upgrade handoff preserves model draft and caret t
     try std.testing.expectEqualStrings("gpt-5.5", fixture.frontend().line.model.slice());
     try std.testing.expectEqualStrings("Unsent café", fixture.frontend().input.composition().bytes);
     try std.testing.expectEqual(cursor, fixture.frontend().input.composition().cursor);
-    try std.testing.expect(fixture.frontend().submission.intent == null);
+    try std.testing.expect(fixture.frontend().submission.core.intent == null);
     try std.testing.expect(EmptySessionOwner.canonical(&reference).first_message == null);
     try std.testing.expect(try fixture.rig.press("\x05\x15") == null);
     try std.testing.expectEqualStrings("", fixture.frontend().input.composition().bytes);
@@ -9886,7 +9929,7 @@ test "a prospective composer resumes after its Overview rereads the listing on u
         try std.testing.expect(overview.state.holdsHost());
         try std.testing.expectError(error.Busy, choose(backend.context, .{ .effort = .medium }));
         try std.testing.expect(try rig.press("\r") == null);
-        try std.testing.expect(chat.submission.intent == null);
+        try std.testing.expect(chat.submission.core.intent == null);
         try fixture.tick();
         try std.testing.expect(chat.reader.thread == null);
         stage = "refresh listing";
@@ -9997,7 +10040,7 @@ test "typed model and footer picker configure the same Session owner and show Cu
         try std.testing.expect(try fixture.rig.press("x\x7f") == null);
         try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.configurations);
         try std.testing.expectEqual(reference, fixture.rig.overview.app_session.?.session);
-        try std.testing.expect(fixture.frontend().submission.intent == null);
+        try std.testing.expect(fixture.frontend().submission.core.intent == null);
         for ([_]u16{ 46, 140 }) |width| {
             var shown = try fixture.rig.shown(width, 30);
             defer shown.deinit();
@@ -10022,7 +10065,7 @@ test "unknown terminal sequences leave Overview available to open a prospective 
         try std.testing.expect(try fixture.rig.press("\r") == null);
         try std.testing.expect(fixture.frontend().isDraft());
         try std.testing.expectEqualStrings("", fixture.frontend().input.composition().bytes);
-        try std.testing.expect(fixture.frontend().submission.intent == null);
+        try std.testing.expect(fixture.frontend().submission.core.intent == null);
         try std.testing.expectEqual(@as(usize, 0), EmptySessionOwner.count);
         try fixture.leave();
         try fixture.expectVisible(&.{});
@@ -10436,7 +10479,7 @@ test "Session pin drawn Root gestures preserve composer focus draft and caret ac
             try std.testing.expectEqual(selection, overview.state.cursor.selected);
             try std.testing.expectEqualStrings("Unsent café", frontend.input.composition().bytes);
             try std.testing.expectEqual(cursor, frontend.input.composition().cursor);
-            try std.testing.expect(frontend.submission.intent == null);
+            try std.testing.expect(frontend.submission.core.intent == null);
             try std.testing.expect(try rig.settle() == null);
             try std.testing.expect(rig.last_focus.?.eql(composer));
             try std.testing.expectEqual(conversations, Seen.now.conversations);
