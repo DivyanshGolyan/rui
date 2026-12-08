@@ -79,8 +79,8 @@ MUTATIONS = (
              ".fill_above => true or std.meta.eql(started_from, edge_now),",
              logic("feed_reads policy: opening, fair fills, stale edges, live scan, jump and provisional replay")),
     Mutation("tool-fold-toggle", "an open tool row shows its bounded saved output under its heading", "s4a-u5",
-             "src/session_view.zig", "if (projected.content != null and fold == .open) try fold.open.finish(sink);",
-             "if (projected.content != null and fold == .open and false) try fold.open.finish(sink);",
+             "src/session_view.zig", "if (projected.content != null and fold == .open) {",
+             "if (projected.content != null and fold == .open and false) {",
              native("SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, closes it, and reloads it open")),
     Mutation("line-band-owner", "code and tool output use the one line band owner", "u4-u5-merge",
              "src/ConversationViewport.zig", ".code, .output => colours.band,",
@@ -132,8 +132,8 @@ MUTATIONS = (
              "return false and text.len == 1 and std.mem.indexOfScalar",
              logic("only a draft of exactly one choice letter is refused as a reason")),
     Mutation("unread-action-decision", "choice submission requires a completely delivered Action", "4d5cf8ba",
-             "src/session_consent.zig", "if (!shown.read) return .{ .row = .selector, .approval = .reading };",
-             "if (false and !shown.read) return .{ .row = .selector, .approval = .reading };",
+             "src/session_consent.zig", "if (pending.presentation == .preview) return .{ .approval = .preview };",
+             "if (false and pending.presentation == .preview) return .{ .approval = .preview };",
              logic("projection selects the selector beside a whole visible Action nobody is typing at, and a reason beside one they are")),
 )
 

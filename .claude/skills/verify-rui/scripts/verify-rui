@@ -2466,6 +2466,8 @@ def validate_scenario(data, sizes=None):
             require("attached" not in entry or "creator" in entry and type(entry["attached"]) is bool,
                     f"{name}: attached requires creator and a boolean")
             require("tools" not in entry or isinstance(entry["tools"], str), f"{name}: tools must be a string")
+            require("image" not in entry or isinstance(entry["image"], str) and entry["image"] and not pathlib.PurePath(entry["image"]).is_absolute()
+                    and ".." not in pathlib.PurePath(entry["image"]).parts, f"{name}: image must be a path relative to the workspace")
             require("creator" not in entry or len(entry.get("messages", [])) == 1 and "count" not in entry,
                     f"{name}: creator cast requires one task and no count")
             require("sender" not in entry or entry.get("settle", "answered") != "stop",
@@ -2699,6 +2701,10 @@ def seed_cast(run, entries, *, ordered=False):
         workspace.mkdir(parents=True, exist_ok=True)
         (workspace / "README.md").write_text("verify-rui project\n")
         (workspace / "src").mkdir(exist_ok=True)
+        if entry.get("image"):
+            picture = workspace / entry["image"]
+            picture.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(HERE.parents[4] / "src/codecs/fixtures/image-input/pixel.png", picture)
         for skill in entry.get("skills", []):
             folder = workspace / ".agents" / "skills" / skill
             folder.mkdir(parents=True, exist_ok=True)
