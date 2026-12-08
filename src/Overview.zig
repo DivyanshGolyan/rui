@@ -447,8 +447,8 @@ title: session_chrome.Title = .{},
 commands: Commands = .{},
 job: Job = .list,
 answer: Answer = .none,
-traversal: protocol_reply.SessionTraversal = .init(null),
-walk_since: bool = false,
+/// The chat list read in progress, page by page.
+walk: @import("list_walk.zig") = .{},
 scratch: ?std.Io.File = null,
 
 opened: view.Reference = @splat(0),
@@ -1992,9 +1992,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
         .focus_chat => next = .focus_chat,
         .new_session => next = .new_session,
         .list => |request| {
-            self.traversal = .init(request.since);
-            self.traversal.archive = request.archive;
-            self.walk_since = request.since != null;
+            self.walk = .start(request);
             self.queue(.list);
         },
         .read_host => |ticket| self.queueHost(ticket),
@@ -2078,7 +2076,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .list => {
             self.answer = .{ .page = undefined };
-            if (try self.ops.list(self, requests, self.traversal.cursor, self.traversal.archive, &self.answer.page)) |failure| return failure.err();
+            if (try self.ops.list(self, requests, self.walk.traversal.cursor, self.walk.traversal.archive, &self.answer.page)) |failure| return failure.err();
         },
         .archived => |read| {
             self.answer = .{ .archived = undefined };
@@ -2200,7 +2198,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .list => {
             outcome catch return self.event(.{ .list = .failed });
             var rows: [view.max_page_rows]view.Listed = undefined;
-            const page: view.Page = .of(&self.traversal, &answer.page, &rows, self.walk_since);
+            const page = self.walk.page(&answer.page, &rows);
             if (page.answer == null) self.queue(.list);
             return self.event(.{ .list = .{ .page = page } });
         },
