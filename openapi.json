@@ -6389,7 +6389,7 @@
                       ],
                       "x-rui-kind": "secret"
                     },
-                    "client": {
+                    "oauthClient": {
                       "anyOf": [
                         {
                           "type": "object",

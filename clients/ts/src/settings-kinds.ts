@@ -91,7 +91,7 @@ export const SETTINGS_KINDS = {
 										}
 									}
 								},
-								"client": {
+								"oauthClient": {
 									"fields": {
 										"secret": {
 											"kind": "secret",

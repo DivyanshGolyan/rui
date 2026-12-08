@@ -132,11 +132,11 @@ fn saved(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8, settin
 /// Only `rui host sign-in` needs it: the Host refreshes with the client its
 /// sign-in record keeps, so a Host start never reads it.
 pub fn resolveMcpClientSecret(init: std.process.Init, name: []const u8, server: *hs.McpServer, failure: *start_report.Failure) !void {
-    const client = server.client orelse return;
+    const client = server.oauth_client orelse return;
     if (client.secret.source == .default) return;
     resolve(init, &client.secret) catch |err| {
         var path_buffer: [128]u8 = undefined;
-        return resolutionFailure(failure, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.client.secret", .{name}), client.secret.source, err);
+        return resolutionFailure(failure, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.oauthClient.secret", .{name}), client.secret.source, err);
     };
 }
 

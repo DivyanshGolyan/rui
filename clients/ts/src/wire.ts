@@ -1502,7 +1502,7 @@ export interface components {
                             /** @constant */
                             owner: true;
                         }) | null;
-                        client?: {
+                        oauthClient?: {
                             /** @description The registered client id. */
                             id?: string;
                             secret?: ({
