@@ -342,8 +342,7 @@ fn changed(self: *Self) void {
 /// Up (older) or Down was pressed on a draft that browses sent messages: the caller has decided
 /// it is empty or a recalled Message and no paste is running (see session_keys.recallAt).
 pub fn press(self: *Self, older: bool) void {
-    const outcome = self.recall.update(.{ .pressed = .{ .older = older, .typing = self.isPasting(), .draft_empty = self.draftEmpty() } });
-    std.debug.assert(outcome == .queued);
+    std.debug.assert(self.recall.update(.{ .pressed = older }) == .queued);
 }
 
 /// The draft shows a sent message the person has not edited.
