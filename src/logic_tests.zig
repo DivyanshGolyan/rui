@@ -63,6 +63,7 @@ const per_client = .{
     .{ "settings_requests.zig", @import("settings_requests.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
     .{ "UpgradeJob.zig", @import("UpgradeJob.zig") },
+    .{ "upgrade_kept.zig", @import("upgrade_kept.zig") },
 };
 
 /// Values client cores exchange with their shells, which another client must be able to send and
