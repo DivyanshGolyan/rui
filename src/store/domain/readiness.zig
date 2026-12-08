@@ -44,24 +44,24 @@ const Row = struct {
     retry_waiting: bool,
 };
 
-const session_readiness = rsql.Read(.{
-    .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref=?1",
-    .Args = struct { session: []const u8 },
-    .Row = Row,
-    .cardinality = .optional,
-});
-
-/// Every Session that can have dispatch work: one with an open Turn, a queued input or an unresolved Action.
-const open_readiness = rsql.Read(.{
-    .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref IN (" ++
+/// Sessions from `from` on, in Session order: every one when `every`, else those that can have dispatch work (an
+/// open Turn, a queued input or an unresolved Action). One statement serves both the per-Session read (its own ref,
+/// every, one row) and the rebuild (all Sessions with work), since each prepared copy holds over 100 KB.
+const readiness = rsql.Read(.{
+    .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
         "SELECT session_ref FROM turn WHERE outcome_code IS NULL UNION " ++
         "SELECT session_ref FROM session_admission WHERE turn_id IS NULL UNION " ++
-        "SELECT session_ref FROM action_operation WHERE resolution_code IS NULL)",
-    .Args = struct {},
+        "SELECT session_ref FROM action_operation WHERE resolution_code IS NULL)) ORDER BY s.session_ref LIMIT ?3",
+    .Args = struct { from: []const u8, every: bool, limit: u64 },
     .Row = Row,
     .cardinality = .each,
     .compound = true,
 });
+
+/// Queues a read of every Session with dispatch work into `visitor`.
+fn readOpen(reader: anytype, visitor: anytype) void {
+    reader.readEach(readiness, .{ .from = "", .every = false, .limit = std.math.maxInt(u63) }, std.math.maxInt(u64), visitor);
+}
 
 /// Whether any open Turn waits to retry its Operation, and whether one such retry is scheduled: what the survey read
 /// before the ready set answered it, kept for the test oracle.
@@ -85,8 +85,7 @@ const owed_children = rsql.Read(.{
 });
 
 pub const failures = .{
-    .{ session_readiness, error.TurnReadFailed },
-    .{ open_readiness, error.TurnReadFailed },
+    .{ readiness, error.TurnReadFailed },
 };
 
 fn idOf(row: *const Row) ?change_ring.Id {
@@ -158,7 +157,7 @@ pub const Ready = struct {
     /// Where reads queued with a survey or a commit's tail land, applied by `settle` once they ran.
     const Reading = struct {
         sessions: [scope_room]change_ring.Id = undefined,
-        rows: [scope_room]session_readiness.Result = undefined,
+        rows: [scope_room]Found = undefined,
         filling: Filling = undefined,
     };
 
@@ -213,7 +212,10 @@ pub const Ready = struct {
 
     fn queue(ready: *Ready, reader: anytype, scope_sessions: []const change_ring.Id, through: u64) Queued {
         std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &ready.reading.sessions));
-        for (ready.reading.sessions[0..scope_sessions.len], ready.reading.rows[0..scope_sessions.len]) |*id, *row| reader.read(session_readiness, .{ .session = id }, row);
+        for (ready.reading.sessions[0..scope_sessions.len], ready.reading.rows[0..scope_sessions.len]) |*id, *found| {
+            found.* = .{ .session = id.* };
+            reader.readEach(readiness, .{ .from = id, .every = true, .limit = 1 }, 1, found);
+        }
         return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
     }
 
@@ -266,7 +268,7 @@ pub const Ready = struct {
         ready.set.clear();
         ready.through = null;
         ready.reading.filling = .{ .set = &ready.set, .served = served };
-        reader.readEach(open_readiness, .{}, std.math.maxInt(u64), &ready.reading.filling);
+        readOpen(reader, &ready.reading.filling);
         return .{ .everything = through };
     }
 
@@ -276,9 +278,9 @@ pub const Ready = struct {
         const reading = &ready.reading;
         switch (queued orelse return) {
             .sessions => |read| {
-                for (reading.sessions[0..read.len], reading.rows[0..read.len]) |id, *row| {
-                    const readiness: ?ready_set.Readiness = if (row.*) |*found| readinessOf(found, served) else null;
-                    ready.set.apply(allocator, id, readiness) catch return ready.distrust();
+                for (reading.sessions[0..read.len], reading.rows[0..read.len]) |id, *found| {
+                    const row: ?ready_set.Readiness = if (found.row) |*own| readinessOf(own, served) else null;
+                    ready.set.apply(allocator, id, row) catch return ready.distrust();
                 }
                 ready.through = read.through;
             },
@@ -289,6 +291,19 @@ pub const Ready = struct {
             },
         }
     }
+
+    /// One Session's row, if its read found the Session itself (it starts at the Session's ref, so it may find a later one).
+    const Found = struct {
+        session: change_ring.Id,
+        row: ?Row = null,
+
+        pub fn visit(found: *Found, row: *const Row) bool {
+            if (idOf(row)) |id| if (std.mem.eql(u8, &id, &found.session)) {
+                found.row = row.*;
+            };
+            return false;
+        }
+    };
 
     const Filling = struct {
         set: *ready_set.ReadySet,
@@ -353,7 +368,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         oracle.calls.queue(reader, capacity, null);
         if (paused) reader.read(model_admission.open_turn_selection, .{}, &oracle.message) else reader.read(model_admission.runnable_selection, .{}, &oracle.message);
         oracle.filling = .{ .set = &oracle.fresh, .served = served };
-        reader.readEach(open_readiness, .{}, std.math.maxInt(u64), &oracle.filling);
+        readOpen(reader, &oracle.filling);
         reader.readEach(owed_children, .{}, std.math.maxInt(u64), &oracle.owed);
         reader.read(model_admission.tool_continuation_selection, .{}, &oracle.continuation);
         reader.read(retrying_attempt, .{}, &oracle.retry);
