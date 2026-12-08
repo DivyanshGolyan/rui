@@ -11,8 +11,10 @@ const failed_responses = @import("failed_responses.zig");
 const host_drain = @import("host_drain.zig");
 const host_reply = @import("host_reply.zig");
 const host_settings = @import("host_settings.zig");
+const named_scratch = @import("named_scratch.zig");
 const output_retention = @import("output_retention.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
+const server_import = @import("server_import.zig");
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
@@ -52,6 +54,8 @@ pub const Prepared = struct {
     request: *wire_request.Request,
     environment: ?*SessionEnvironments.Offer,
     parts: ?@import("InputCapture.zig").Loan,
+    /// The connection's slot for a scratch name a reply could not unlink; the connection reclaims it.
+    retained_scratch: *?named_scratch.Owner,
 };
 
 pub const DropMode = enum { none, before_admission, during_admission, after_commit };
@@ -170,6 +174,9 @@ pub const Replies = struct {
             .action_publish => |*command| try Replies.replyActionPublish(self, reply, command),
             .app_call_claim => |*command| try Replies.replyAppCallClaim(self, reply, command),
             .app_call_result => |*command| try Replies.replyAppCallResult(self, reply, command),
+            .history_import_begin => |*command| try Replies.replyHistoryImportBegin(self, reply, command, prepared.retained_scratch),
+            .history_import_item => |*command| try Replies.replyHistoryImportItem(self, reply, command, prepared.retained_scratch),
+            .history_import_seal => |*command| try Replies.replyHistoryImportSeal(self, reply, command, prepared.retained_scratch),
             .observe_command => |*command| try Replies.replyObserveCommand(self, reply, command),
             .read_result => |*command| try Replies.replyReadResult(self, reply, command),
             .read_action => |*command| try Replies.replyReadAction(self, reply, command),
@@ -451,6 +458,54 @@ pub const Replies = struct {
         };
         self.lifecycle.wakeDispatch();
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_result_reply), renderAppCallResult, .{true});
+    }
+
+    /// The three history-import doors (#2081). `server_import.zig` owns the lowering onto the
+    /// Store's import calls; each refusal answers 409 under the name of the rule that refused it.
+    fn importer(self: *Replies, retained: *?named_scratch.Owner) server_import.Importer {
+        return .{
+            .io = self.io,
+            .allocator = self.allocator,
+            .store = self.store,
+            .scratch_path = self.lease.paths.scratch.slice(),
+            .budget = self.retention.sharedBudget(),
+            .retained_scratch = retained,
+            .served = &self.served,
+            .faults = self.probes.storeFaults(.command),
+        };
+    }
+
+    noinline fn replyHistoryImportBegin(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_begin"), retained: *?named_scratch.Owner) !void {
+        var doors = Replies.importer(self, retained);
+        const answer = doors.begin(command) catch |err| return Replies.refuseRead(self, fd, "history import begin", err);
+        switch (answer) {
+            .refused => |code| return refuse(fd, 409, .invocation_error, code),
+            .answered => |begun| try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.history_import_begin_reply), renderHistoryImportBegun, .{begun}),
+        }
+    }
+
+    noinline fn replyHistoryImportItem(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_item"), retained: *?named_scratch.Owner) !void {
+        var doors = Replies.importer(self, retained);
+        const answer = doors.landItem(command) catch |err| return Replies.refuseRead(self, fd, "history import item", err);
+        switch (answer) {
+            .refused => |code| return refuse(fd, 409, .invocation_error, code),
+            .answered => |landed| {
+                self.lifecycle.wakeDispatch();
+                try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.history_import_item_reply), renderHistoryImportLanded, .{landed});
+            },
+        }
+    }
+
+    noinline fn replyHistoryImportSeal(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_seal"), retained: *?named_scratch.Owner) !void {
+        var doors = Replies.importer(self, retained);
+        const answer = doors.seal(command) catch |err| return Replies.refuseRead(self, fd, "history import seal", err);
+        switch (answer) {
+            .refused => |code| return refuse(fd, 409, .invocation_error, code),
+            .answered => |sealed| {
+                if (sealed.sealed) self.lifecycle.wakeDispatch();
+                try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.history_import_seal_reply), renderHistoryImportSealed, .{sealed});
+            },
+        }
     }
 
     noinline fn replyObserveCommand(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "observe_command")) !void {
@@ -1084,6 +1139,18 @@ fn renderAppCallClaim(out: protocol.JsonOut, call: ?protocol.ClaimedAppCall) !vo
 
 fn renderAppCallResult(out: protocol.JsonOut, settled: bool) !void {
     try out.appendShape(protocol.app_call_result_reply, .{settled});
+}
+
+fn renderHistoryImportBegun(out: protocol.JsonOut, begun: server_import.Begun) !void {
+    try out.appendShape(protocol.history_import_begin_reply, .{ begun.import_id, begun.next_ordinal, begun.sealed });
+}
+
+fn renderHistoryImportLanded(out: protocol.JsonOut, landed: server_import.Landed) !void {
+    try out.appendShape(protocol.history_import_item_reply, .{ true, landed.dropped_reasoning });
+}
+
+fn renderHistoryImportSealed(out: protocol.JsonOut, sealed: server_import.Sealed) !void {
+    try out.appendShape(protocol.history_import_seal_reply, .{ sealed.sealed, sealed.landed });
 }
 
 fn renderActionValueReceipt(out: protocol.JsonOut, receipt: anytype) !void {
@@ -1891,10 +1958,11 @@ test "a request naming another Host instance is refused host_instance_changed be
     execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
     var request: wire_request.Request = .{ .host_info = .{} };
+    var retained: ?named_scratch.Owner = null;
     var reply: Reply = undefined;
     reply.init(host.io, std.testing.allocator, null);
     defer reply.deinit();
-    try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = @splat(0x01), .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null });
+    try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = @splat(0x01), .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null, .retained_scratch = &retained });
     const wire = try server_reply.sentWire(host.io, std.testing.allocator, &reply);
     defer std.testing.allocator.free(wire);
     try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 409 "));
@@ -1943,12 +2011,13 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
         host_parts.attach(&host, &lease);
         var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
         var request: wire_request.Request = .{ .inspect_session = inspect };
+        var retained: ?named_scratch.Owner = null;
         {
             var reply: Reply = undefined;
             reply.init(host.io, std.testing.allocator, null);
             defer reply.deinit();
             if (row.armed_unlink) host.probes.arm(.report_unlink);
-            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null });
+            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null, .retained_scratch = &retained });
             try std.testing.expectEqual(row.carries != null, host.scratch_used.load(.acquire) != 0);
             const wire = try server_reply.sentWire(host.io, std.testing.allocator, &reply);
             defer std.testing.allocator.free(wire);

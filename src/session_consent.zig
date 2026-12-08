@@ -30,17 +30,16 @@ pub const Pending = struct {
     }
 };
 
-pub const Approval = enum { absent, paused, preview, reading, held, choice, reason };
+pub const Approval = enum { absent, paused, preview, held, choice, reason };
 pub const Projection = struct { row: Row = .draft, approval: Approval = .absent };
 
-pub const Shown = struct { action_page: bool, read: bool };
+pub const Shown = struct { action_page: bool };
 
 pub fn project(consent: ?Pending, shown: Shown, command_blocked: bool) Projection {
     const pending = consent orelse return .{};
     if (pending.presentation == .preview) return .{ .approval = .preview };
     if (!shown.action_page) return .{ .approval = .paused };
     if (pending.row == .draft) return .{ .approval = if (command_blocked) .paused else .reason };
-    if (!shown.read) return .{ .row = .selector, .approval = .reading };
     if (command_blocked) return .{ .row = .selector, .approval = .held };
     return .{ .row = .selector, .approval = .choice };
 }
@@ -70,25 +69,21 @@ pub fn messageAllowed(consent: ?Pending, reason: bool, blockers: Blockers) bool 
 }
 
 test "projection selects the selector beside a whole visible Action nobody is typing at, and a reason beside one they are" {
-    const Case = struct { adopted: bool = true, preview: bool = false, page: bool = true, read: bool = true, typing: bool = false, command: bool = false, expected: Projection };
+    const Case = struct { adopted: bool = true, preview: bool = false, page: bool = true, typing: bool = false, command: bool = false, expected: Projection };
     for ([_]Case{
         .{ .adopted = false, .expected = .{} },
-        .{ .page = false, .read = false, .expected = .{ .approval = .paused } },
         .{ .page = false, .expected = .{ .approval = .paused } },
         .{ .typing = true, .expected = .{ .approval = .reason } },
-        .{ .typing = true, .read = false, .expected = .{ .approval = .reason } },
         .{ .typing = true, .command = true, .expected = .{ .approval = .paused } },
         .{ .typing = true, .page = false, .expected = .{ .approval = .paused } },
         .{ .preview = true, .expected = .{ .approval = .preview } },
         .{ .preview = true, .page = false, .expected = .{ .approval = .preview } },
         .{ .preview = true, .typing = true, .expected = .{ .approval = .preview } },
-        .{ .read = false, .expected = .{ .row = .selector, .approval = .reading } },
         .{ .command = true, .expected = .{ .row = .selector, .approval = .held } },
-        .{ .command = true, .read = false, .expected = .{ .row = .selector, .approval = .reading } },
         .{ .expected = .{ .row = .selector, .approval = .choice } },
     }) |case| {
         const consent: ?Pending = if (case.adopted) .{ .action = 7, .presentation = if (case.preview) .preview else .complete, .row = if (case.typing) .draft else .selector } else null;
-        const shown: Shown = .{ .action_page = case.page, .read = case.read };
+        const shown: Shown = .{ .action_page = case.page };
         try std.testing.expectEqual(case.expected, project(consent, shown, case.command));
     }
 }
@@ -110,7 +105,6 @@ test "a frame offers the highlighted option at the choice, Deny for a reason, an
         .{ .absent, null, null },
         .{ .paused, null, null },
         .{ .preview, null, null },
-        .{ .reading, null, null },
         .{ .held, null, null },
         .{ .choice, .allow_once, .deny },
         .{ .reason, .deny, .deny },
