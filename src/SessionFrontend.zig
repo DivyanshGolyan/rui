@@ -452,7 +452,7 @@ fn viewCaps(self: *const Self) Caps {
 
 /// Whether reads ask for history tiles: the terminal places images at a known cell size, as its owner reads it into the caps.
 fn tilesAllowed(self: *const Self) bool {
-    return self.viewCaps().images;
+    return self.viewCaps().placesImages();
 }
 
 /// Drops any pointer selection; true when one was dropped.
@@ -4193,7 +4193,7 @@ fn showStaged(self: *Self) !?Attached {
             }
         }
         var images: feed_window.Images = .{ .total = row.images.total };
-        for (row.images.slice()) |image| images.add(.{ .digest = image.reference.digest, .media = image.media });
+        for (row.images.slice()) |image| images.addPart(image.reference, image.media);
         const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = images };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
@@ -10706,11 +10706,11 @@ fn retryCellForTest(self: *Self) !struct { row: i16, col: i16 } {
     var expected: viewport.Sized(128, true) = .{ .quotes = true };
     try expected.append(text);
     try expected.prepare();
-    const height = expected.lineRows(.{ .width = width, .method = self.app_content.props.caps.width }, 0);
+    const height = expected.lineRows(.{ .width = width, .method = self.app_content.props.caps.measure() }, 0);
     const cells = try std.testing.allocator.alloc(vaxis.Cell, @as(usize, height) * width);
     defer std.testing.allocator.free(cells);
     @memset(cells, .{});
-    var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = self.app_content.props.caps.width, .buf = cells };
+    var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = self.app_content.props.caps.measure(), .buf = cells };
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
     _ = expected.draw(win, .{}, true, false, .{}, .{});
     for (cells, 0..) |cell, index| if (expected.cellOffset(cell) == start) return .{ .row = @intCast(self.app_content.drawn.pad + index / width), .col = @intCast(index % width) };
