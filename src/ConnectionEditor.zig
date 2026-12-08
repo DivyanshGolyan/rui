@@ -489,7 +489,7 @@ const TestBackend = struct {
         const self: *TestBackend = @ptrCast(@alignCast(raw));
         try std.testing.expectEqualStrings(self.want_name, name.slice());
         try std.testing.expectEqualDeep(self.want, change);
-        self.form.submitted += 1;
+        self.submitted += 1;
     }
 
     fn cancel(raw: *anyopaque) void {
