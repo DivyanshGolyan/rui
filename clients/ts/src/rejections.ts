@@ -44,7 +44,7 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"retry_unavailable": "This failure is no longer available for retry.",
 	"revision_exhausted": "This Session has exhausted its configuration revisions.",
 	"session_archiving": "This Session is still settling its archive request and cannot take new Messages.",
-	"session_importing": "This Session is still importing an earlier conversation and cannot take new Messages.",
+	"session_importing": "This Session is still importing an earlier conversation and takes no other input until the import is sealed.",
 	"settings_on_reload": "A Skills reload cannot change settings.",
 	"skill_file_too_large": "The selected skill files exceed the per-file or combined read limit.",
 	"skill_file_unavailable": "The selected skill file could not be read.",

@@ -8,8 +8,8 @@
  * The checks run against a real Host (`RUI_BINARY`), because what they check is the Host's: the
  * records the Session reads back, the context its next model call carries, and the counts the
  * import reported. The Host's own refusals are part of the expectation: it has no Store door yet for
- * a context `head`, an `instructions` item or an image part (`src/server_import.zig`), so the suite
- * expects a note to land nothing and an image to be counted, not carried.
+ * a context `head` or an image part (`src/server_import.zig`), so the suite expects a note to land
+ * nothing and an image to be counted, not carried.
  *
  * The one check that cannot pass yet, that the model's context starts at the newest compaction
  * summary, is here as a `todo` case rather than left out, so the suite names the behavior the Store
