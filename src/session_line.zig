@@ -109,7 +109,7 @@ fn draftFacts(draft: Line.Draft, at: Line.Footer) Facts {
         .choose_connection = names and !draft.pending,
         .choose_settings = !draft.pending,
         .model = if (draft.model.len == 0) "Choose model" else draft.model,
-        .effort = if (ready) draft.effort orelse model_capability.startEffort(model_catalog.shipped, draft.saved_effort, draft.model) else null,
+        .effort = draft.shownEffort(),
         .show_default_effort = ready and (capability == null or capability.?.efforts.count() != 0),
         .folder = draft.folder,
         .home = at.home,
@@ -229,6 +229,12 @@ pub const Line = struct {
         folder: []const u8,
         pending: bool,
         ready: bool,
+
+        /// The effort shows once creation can go ahead, falling back to the one its model starts at.
+        pub fn shownEffort(self: Draft) ?ReasoningEffort {
+            if (!self.pending and !self.ready) return null;
+            return self.effort orelse model_capability.startEffort(model_catalog.shipped, self.saved_effort, self.model);
+        }
     };
 
     /// `updating` while a saved change is not yet read back; `draft` for a chat not yet created.

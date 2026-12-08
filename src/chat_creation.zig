@@ -9,6 +9,13 @@ const NameSet = @import("connection_names.zig").NameSet;
 
 pub const Choice = @import("chat_choice.zig").Choice;
 
+pub const Settings = struct {
+    connection: Connection,
+    model: []const u8,
+    effort: ?session_line.ReasoningEffort,
+    served: NameSet,
+};
+
 pub const FirstCreation = struct {
     route: Choice,
     workspace: protocol.Bounded(protocol.max_workspace_bytes),
@@ -24,6 +31,12 @@ pub const FirstCreation = struct {
     /// What the person must choose before the draft can be created.
     pub fn missing(self: *const FirstCreation, served: ?*const NameSet) []const u8 {
         return if (self.servedBy(served)) "Choose a model first." else "Choose an available connection.";
+    }
+
+    /// What the chat info panel edits for the draft: its route, the effort the footer shows, and
+    /// the connections it may pick from.
+    pub fn settings(self: *const FirstCreation, known: ?*const NameSet, served: NameSet, pending: bool) Settings {
+        return .{ .connection = self.route.connection, .model = self.route.model.slice(), .effort = self.footer(known, pending).shownEffort(), .served = served };
     }
 
     /// The footer's view of the draft: `pending` while its creation is under way.
@@ -113,6 +126,26 @@ test "a draft is ready once a model is chosen and its connection is served, and 
         try std.testing.expect(footer.pending);
         try std.testing.expectEqualStrings(case.model, footer.model);
         try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), footer.saved_effort);
+    }
+}
+
+test "a draft's settings for chat info carry its route and show an effort once creation can go ahead" {
+    const codex = Connection.parse("codex").?;
+    const Case = struct { model: []const u8, effort: ?session_line.ReasoningEffort, pending: bool, shown: ?session_line.ReasoningEffort };
+    const cases = [_]Case{
+        .{ .model = "", .effort = .high, .pending = false, .shown = null },
+        .{ .model = "", .effort = .medium, .pending = true, .shown = .medium },
+        .{ .model = "gpt", .effort = .high, .pending = false, .shown = .high },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{}, .effort = case.effort }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+        try draft.route.model.set(case.model);
+        const served: NameSet = .of(&.{codex});
+        const settings = draft.settings(null, served, case.pending);
+        try std.testing.expectEqual(case.shown, settings.effort);
+        try std.testing.expectEqualStrings(case.model, settings.model);
+        try std.testing.expect(settings.connection.eql(codex) and settings.served.contains(codex));
     }
 }
 
