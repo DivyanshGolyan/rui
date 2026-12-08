@@ -18,6 +18,8 @@ const shells = .{
 const per_client = .{
     .{ "BackgroundTools.zig", @import("BackgroundTools.zig") },
     .{ "cancellation.zig", @import("cancellation.zig") },
+    .{ "chat_info.zig", @import("chat_info.zig") },
+    .{ "chat_info_read.zig", @import("chat_info_read.zig") },
     .{ "ClientTask.zig", @import("ClientTask.zig") },
     .{ "Composer.zig", @import("Composer.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
