@@ -394,8 +394,6 @@ search: overview_search.Search = .{},
 search_editor: @import("DraftEditor.zig") = .init(&.{}),
 search_bytes: [@typeInfo(@FieldType(overview_search.Query, "bytes")).array.len]u8 = undefined,
 search_worker: ?SearchWorker = null,
-/// Whether the last defaults save wrote them; null before the first one finishes.
-defaults_written: ?bool = null,
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
 /// How the last finished Host restart went; a queued or running one shows as running instead.
 restarted: ?@import("host_activation.zig").Category = null,
@@ -445,8 +443,8 @@ title: session_chrome.Title = .{},
 commands: Commands = .{},
 job: Job = .list,
 answer: Answer = .none,
-traversal: protocol_reply.SessionTraversal = .init(null),
-walk_since: bool = false,
+/// The chat list read in progress, page by page.
+walk: @import("list_walk.zig") = .{},
 scratch: ?std.Io.File = null,
 
 opened: view.Reference = @splat(0),
@@ -1247,7 +1245,7 @@ fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
     const available = self.release_watch.poll(self.init, self.animationMs());
-    if (!std.meta.eql(available, self.state.upgradeFacts().available)) {
+    if (!std.meta.eql(available, self.state.availableUpgrade())) {
         _ = try self.event(.{ .available_upgrade = available });
         ctx.redraw = true;
     }
@@ -1258,7 +1256,7 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
     const done = job.life.started() and try job.advance();
     const stands = job.status();
-    if (!std.meta.eql(stands, self.state.upgradeFacts().run.?)) {
+    if (!std.meta.eql(stands, self.state.upgradeRun().?)) {
         try self.appNext(ctx, try self.event(.{ .upgrade = stands }));
         ctx.redraw = true;
     }
@@ -1367,7 +1365,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
     const guidance = has_failure or self.kept.guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
-    const outcome: session_upgrade.Outcome = if (self.state.upgradeFacts().run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
+    const outcome: session_upgrade.Outcome = if (self.state.upgradeRun()) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
     if (session_upgrade.relaunch(outcome, guidance) and self.kept.build != null) {
         if (self.makeRelaunch(left, guidance)) |made| {
             if (guidance) self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
@@ -1630,8 +1628,8 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.app_settings_line.present(.{
         .selected = self.root.input.onSettingsRow() or (self.root.input.listFocused() and self.state.selection() == .settings),
         .memory = self.state.memoryShown(),
-        .run = self.state.upgradeFacts().run,
-        .available = self.state.upgradeFacts().available,
+        .run = self.state.upgradeRun(),
+        .available = self.state.availableUpgrade(),
         .caps = self.caps,
         .edge = card,
     });
@@ -1793,7 +1791,7 @@ fn queuedOrRunning(self: *const Self, kind: Commands.Kind) ?Job {
 /// Pending while a save is queued or running; otherwise how the last one went.
 fn defaultsSave(self: *const Self) AppSettings.SaveState {
     if (self.queuedOrRunning(.defaults) != null) return .pending;
-    const written = self.defaults_written orelse return .idle;
+    const written = self.state.defaultsWritten() orelse return .idle;
     return if (written) .saved else .failed;
 }
 
@@ -1831,10 +1829,10 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return owner(raw).startUpgrade();
         }
         fn run(raw: *anyopaque) ?upgrade_status.Run {
-            return owner(raw).state.upgradeFacts().run;
+            return owner(raw).state.upgradeRun();
         }
         fn available(raw: *anyopaque) ?upgrade_status.Version {
-            return owner(raw).state.upgradeFacts().available;
+            return owner(raw).state.availableUpgrade();
         }
         fn signIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
             try owner(raw).openSignIn(ctx);
@@ -1974,9 +1972,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
         .focus_chat => next = .focus_chat,
         .new_session => next = .new_session,
         .list => |request| {
-            self.traversal = .init(request.since);
-            self.traversal.archive = request.archive;
-            self.walk_since = request.since != null;
+            self.walk = .start(request);
             self.queue(.list);
         },
         .read_host => |ticket| self.queueHost(ticket),
@@ -2060,7 +2056,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .list => {
             self.answer = .{ .page = undefined };
-            if (try self.ops.list(self, requests, self.traversal.cursor, self.traversal.archive, &self.answer.page)) |failure| return failure.err();
+            if (try self.ops.list(self, requests, self.walk.traversal.cursor, self.walk.traversal.archive, &self.answer.page)) |failure| return failure.err();
         },
         .archived => |read| {
             self.answer = .{ .archived = undefined };
@@ -2182,7 +2178,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .list => {
             outcome catch return self.event(.{ .list = .failed });
             var rows: [view.max_page_rows]view.Listed = undefined;
-            const page: view.Page = .of(&self.traversal, &answer.page, &rows, self.walk_since);
+            const page = self.walk.page(&answer.page, &rows);
             if (page.answer == null) self.queue(.list);
             return self.event(.{ .list = .{ .page = page } });
         },
@@ -2298,7 +2294,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
             const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
-            self.defaults_written = if (outcome) |_| true else |_| false;
+            const ended = try self.event(.{ .defaults_written = if (outcome) |_| true else |_| false });
+            std.debug.assert(ended == null);
             outcome catch |err| if (self.state.hasLeft()) return err;
         },
     }
@@ -2351,7 +2348,7 @@ fn observed(raw: *anyopaque, read: session_list.Snapshot, opening: bool) !void {
 fn service(raw: *anyopaque) !bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     errdefer self.lent_failed = true;
-    if (self.state.upgradeFacts().after == .blocked) return false;
+    if (self.state.upgradeBlocks()) return false;
     const now_ms = self.realMs();
     if (self.state.wakeAt()) |at| if (now_ms >= at) {
         _ = try self.event(.{ .tick = now_ms });
