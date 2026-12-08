@@ -129,7 +129,7 @@ fn saved(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8, settin
 }
 
 /// Reads the secret of the OAuth client configured for MCP server `name`, if any.
-/// Only `rui host sign-in` needs it: the Host refreshes with the client its
+/// Only `rui mcp sign-in` needs it: the Host refreshes with the client its
 /// sign-in record keeps, so a Host start never reads it.
 pub fn resolveMcpClientSecret(init: std.process.Init, name: []const u8, server: *hs.McpServer, failure: *start_report.Failure) !void {
     const client = server.oauth_client orelse return;
