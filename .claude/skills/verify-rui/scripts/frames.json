@@ -4073,7 +4073,17 @@
     {
       "name": "chat-history-images",
       "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
-      "open": "Skill catalog authority",
+      "open": "Sent images",
+      "cast": [
+        {
+          "label": "Sent images",
+          "workspace": "code/chat-history-images",
+          "messages": [
+            "Seed a fresh chat."
+          ],
+          "mode": "bypass"
+        }
+      ],
       "clipboard_image": true,
       "steps": [
         {"keys": ["C-v"]},
