@@ -396,7 +396,7 @@ AssertionError
         cases = (
             ("src/host_reply.zig", "host_reply.test.every reply renders its exact worst-case bound from the shape it writes",
              ("test-logic_tests", "unit-native-tests", ""), "test-logic-only"),
-            ("src/ActivityBlock.zig", "ActivityBlock.test.a narrow or short activity tail keeps the clock and the oldest calls",
+            ("src/Root.zig", "Root.test.App root switches between overview and Session without retaining the hidden screen",
              ("unit-native-tests", ""), "test-native"),
         )
         pr = job("linux pr")
