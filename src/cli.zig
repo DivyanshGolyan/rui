@@ -1159,10 +1159,19 @@ fn mcpSignIn(init: std.process.Init, command: cli_args.Command, parsed: *const c
     var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const selected = try selectedStore(init, parsed.get("store"), &fallback);
     const name = parsed.get("server").?;
-    if (command == .host_sign_out) return host_mcp_sign_in.signOut(init, selected, name);
+    const words = if (command == .host_sign_out) "rui host sign-out" else "rui host sign-in";
+    var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = credential_location.mcpDirectory(init.environ_map, &directory_buffer) catch |err| {
+        if (err == error.HomeRequired)
+            stderr.diagnostic("{s}: HOME is not set, and sign-ins are kept in HOME/.config/rui/mcp unless " ++ credential_location.mcp_variable ++ " names a directory. Nothing was changed.\n", .{words})
+        else
+            stderr.diagnostic("{s}: " ++ credential_location.mcp_variable ++ " must name an absolute directory. Nothing was changed.\n", .{words});
+        return error.Reported;
+    };
+    if (command == .host_sign_out) return host_mcp_sign_in.signOut(init, selected, name, directory);
     var interrupt = LoginInterrupt.init();
     defer interrupt.deinit();
-    host_mcp_sign_in.signIn(init, selected, name, .{ .fd = std.Io.File.stdin().handle, .read = readStdin }, loginInterrupted) catch |err| {
+    host_mcp_sign_in.signIn(init, selected, name, directory, .{ .fd = std.Io.File.stdin().handle, .read = readStdin }, loginInterrupted) catch |err| {
         if (err != error.LoginInterrupted) return err;
         stderr.diagnostic("\nrui host sign-in: Sign-in cancelled. Nothing was saved.\n", .{});
         recordExit(.unclassified);
