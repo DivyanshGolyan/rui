@@ -220,8 +220,8 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     };
 
     const job = &self.job;
-    job.request.local_message_key = self.submission.messageKey() orelse self.submission.lastMessageKey();
-    if (self.reading.opening.feedRead(phase == .activity) == .opening) job.request.accepted = self.submission.acceptedProbe();
+    job.request.local_message_key = self.submission.facts().message_key orelse self.submission.facts().last_key;
+    if (self.reading.opening.feedRead(phase == .activity) == .opening) job.request.accepted = self.submission.facts().probe;
     if (phase == .inspection and self.inspection.kind() == .requests) if (self.lender.configure_keys) |keys| {
         job.request.configure_count = keys(self.lender.context, &job.request.configure_keys);
     };
@@ -782,7 +782,7 @@ pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
 }
 
 fn infoMaySave(self: *const Self) !void {
-    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening.owing(), .command = self.commandActive(), .intent = self.submission.view() != null, .saving = info_save.saving(self.panel.saveEffect()) });
+    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening.owing(), .command = self.commandActive(), .intent = self.submission.facts().view != null, .saving = info_save.saving(self.panel.saveEffect()) });
 }
 
 fn showSubmissionFailure(self: *Self) !void {
@@ -792,7 +792,7 @@ fn showSubmissionFailure(self: *Self) !void {
     try self.init.io.vtable.fileSeekTo(self.init.io.userdata, file, 0);
     var buffer: [4096]u8 = undefined;
     var output = file.writerStreaming(self.init.io, &buffer);
-    try reads.writeSubmission(self.submission.view(), if (self.heldFailure()) |failure| failure.page else null, &output.interface);
+    try reads.writeSubmission(self.submission.facts().view, if (self.heldFailure()) |failure| failure.page else null, &output.interface);
     try output.flush();
     try self.screen.showFile(self.init.io, file, .details);
 }
@@ -865,13 +865,13 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owing() or !self.firstReady(),
         .preparing = self.app_consent.preparing() or (self.reader.thread != null and self.job.request.phase == .permission),
-        .submitting = self.submission.view() != null or self.submission.messageHeld(),
+        .submitting = self.submission.facts().view != null or self.submission.facts().message_settled,
     };
 }
 
 fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
     const refusal = self.sendFacts().refusal();
-    if (refusal == .submitting and self.submission.messageHeld() and self.submission.view() == null) {
+    if (refusal == .submitting and self.submission.facts().message_settled and self.submission.facts().view == null) {
         self.refreshAcceptedMessage();
         return;
     }
@@ -1007,8 +1007,8 @@ fn follow(self: *Self, ctx: *vxfw.EventContext, id: []const u8) !void {
 fn leaveFacts(self: *const Self) departure.Presence.Facts {
     const action = self.screen.action_view != null or self.live.work.awaited() != null or self.app_consent.preparing();
     return .{
-        .held = if (self.submission.view()) |submission| submission.state else null,
-        .published = !self.firstPending() and self.submission.published(),
+        .held = if (self.submission.facts().view) |submission| submission.state else null,
+        .published = !self.firstPending() and self.submission.facts().published,
         .draft_empty = self.draftSafeToLeave(),
         .action = action,
         .command = self.commandActive(),
@@ -1670,12 +1670,12 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const original_presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening.owing() and screen.anchor.following());
-    const presentation = self.submission.queueView(self.queue.facts(), at_latest);
+    const presentation = self.submission.facts().queueView(self.queue.facts(), at_latest);
     const held_preview = presentation.held;
     const local_preview = held_preview and at_latest;
     const queued_note: ?Say = if (message_note) |note| note: {
         if (local_preview) break :note null;
-        const key = self.submission.messageKey() orelse break :note null;
+        const key = self.submission.facts().message_key orelse break :note null;
         break :note if (screen.feed.holdsPlaceholder(key)) note else null;
     } else null;
     self.app_document.present(.{ .caps = caps, .document = pages.page });
@@ -1714,14 +1714,15 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const chrome = &self.chrome;
     const local_waiting: ?queued_line.Waiting = if (presentation.local) preview: {
         const line = try ctx.arena.create(queued_line.Line);
-        line.* = queued_line.local(self.submission.messageText().?, self.submission.messageHasImage());
+        const message = self.submission.message().?;
+        line.* = queued_line.local(message.text, message.has_image);
         break :preview .{ .line = line.slice(), .count = 1 };
     } else null;
     self.app_content.present(.{
         .caps = caps,
         .thumbnails = .{ .userdata = self, .at = thumbnailAt },
-        .welcome = (self.prospective != null or (self.line.empty() and self.line.firstMessage() == null)) and self.submission.messageText() == null,
-        .message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null,
+        .welcome = (self.prospective != null or (self.line.empty() and self.line.firstMessage() == null)) and self.submission.message() == null,
+        .message_note = if (message_note) |note| .{ .key = self.submission.facts().message_key.?, .say = note } else null,
         .tail = chrome.activityWidget(),
         .retry = if (self.canSubmitRetry()) self.live.work.retry() else null,
     });
@@ -2218,7 +2219,7 @@ fn draftSafeToLeave(self: *const Self) bool {
 }
 
 fn firstPending(self: *const Self) bool {
-    return self.prospective != null and self.submission.view() != null;
+    return self.prospective != null and self.submission.facts().view != null;
 }
 
 fn startInput(self: *Self) void {
@@ -2237,11 +2238,13 @@ pub fn back(self: *Self, room: bool) Back {
     const plan = departure.exit(self.settle({}), .detached, .{});
     if (plan.failure) |err| return .{ .ended = err };
     if (self.reading.diagnostic.owing() != null) return .{ .ended = .detached };
-    if (self.submission.view()) |held| if (held.state == .rejected) self.submission.discardRejected() catch unreachable;
-    const recovery: original_state.Recovery = if (self.submission.view() != null) self.submission.recovery() else .none;
+    if (self.submission.facts().view) |held| {
+        if (held.state == .rejected) _ = self.submission.send(.discard) catch unreachable;
+    }
+    const recovery: original_state.Recovery = if (self.submission.facts().view != null) self.submission.facts().recovery else .none;
     if (recovery != .none and !room) return .{ .ended = .detached };
     self.submission.close();
-    self.submission.disposeMessage();
+    _ = self.submission.send(.dispose) catch unreachable;
     return .{ .overview = recovery };
 }
 
@@ -2256,7 +2259,7 @@ pub fn leave(self: *Self, ended: anyerror!Outcome, restored: anyerror!void) Depa
 pub fn settleDeparture(self: *Self, ended: anyerror!Outcome, restored: anyerror!void) Departure {
     const settled = self.settle(restored);
     self.submission.close();
-    self.submission.disposeMessage();
+    _ = self.submission.send(.dispose) catch unreachable;
     return departure.exit(settled, ended, self.leaving());
 }
 
@@ -2266,7 +2269,7 @@ pub fn hasDepartureGuidance(self: *const Self) bool {
 
 fn leaving(self: *const Self) departure.Leaving {
     return .{
-        .unresolved = self.submission.view() != null,
+        .unresolved = self.submission.facts().view != null,
         .action_view = self.screen.action_view != null,
         .first_action = self.live.work.awaited(),
         .guidance = self.reading.diagnostic.owing() != null or self.inspection.running(),
@@ -2291,7 +2294,7 @@ pub fn stop(self: *Self) void {
     if (self.inspection.running()) self.interrupted.requestStop();
     self.reader.cancel();
     self.skill_task.cancel();
-    self.submission.cancel();
+    _ = self.submission.send(.cancel) catch unreachable;
 }
 
 fn settle(self: *Self, restored: anyerror!void) Settled {
@@ -2318,7 +2321,7 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
     self.followAdmission(admission) catch |err| {
         admission = .{ .failed = .{ .err = err } };
     };
-    if (self.submission.running()) admission = self.joinAdmission();
+    if (self.submission.facts().running) admission = self.joinAdmission();
     return .{ .restored = restored, .reader = reader, .admission_error = admission.failure(), .skills_error = skills_error };
 }
 
@@ -2660,7 +2663,7 @@ pub fn recoveryGuide(self: *const Self) void {
 }
 
 fn writeRecoveryGuide(self: *const Self, out: *std.Io.Writer) !void {
-    try original_state.writeGuide(self.submission.recovery(), out);
+    try original_state.writeGuide(self.submission.facts().recovery, out);
 }
 
 test "frontend exit guidance preserves accepted identity and never substitutes it for current intent" {
@@ -2691,7 +2694,7 @@ fn slashCommand(self: *Self, text: []const u8) !void {
         .upgrade = self.upgradePhase(),
         .first_pending = self.prospective != null,
         .archive_state = self.commandArchiveState(),
-        .held_submission = self.submission.view() != null,
+        .held_submission = self.submission.facts().view != null,
     })) {
         .say => |said| self.notice.update(.{ .post = said }),
         .new_session => try self.newChat(),
@@ -2701,10 +2704,11 @@ fn slashCommand(self: *Self, text: []const u8) !void {
         .pin => |pinned| try self.converse(.{ .pin = pinned }),
         .queue => self.pending.queueCommand(text),
         .discard => {
-            self.submission.discardRejected() catch {
-                self.notice.update(.{ .post = Say.attention("Unresolved submission retained.") });
+            _ = self.submission.send(.discard) catch |err| switch (err) {
+                error.SubmissionUnresolved => self.notice.update(.{ .post = Say.attention("Unresolved submission retained.") }),
+                else => unreachable,
             };
-            if (self.submission.view() == null) self.pace.update(.poll_now);
+            if (self.submission.facts().view == null) self.pace.update(.poll_now);
         },
         .recover => |key| self.recover(key) catch {
             self.notice.update(.{ .post = Say.attention("Recovery key does not match this original submission; nothing sent.") });
@@ -2787,7 +2791,7 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try std.testing.expectEqual(@as(usize, 15), held.self.menu.shown.?.list.count);
     try held.keys("re\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\r");
     try std.testing.expectEqualStrings("/recap ", held.self.input.composition().bytes);
-    try std.testing.expect(held.self.submission.view() == null);
+    try std.testing.expect(held.self.submission.facts().view == null);
     try held.keys("\x15");
     try held.keys("please /re");
     try Fake.answered(held);
@@ -2811,7 +2815,7 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try held.settle();
     try held.keys("\r");
     try std.testing.expectEqualStrings("please /review now and /recap ", held.self.input.composition().bytes);
-    try std.testing.expect(held.self.submission.view() == null);
+    try std.testing.expect(held.self.submission.facts().view == null);
     try std.testing.expectEqual(@as(usize, 1), Fake.calls);
     try held.keys("\x15/review this change\r");
     try std.testing.expect(held.self.submission.core.intent.? == .message);
@@ -3136,7 +3140,7 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
         const went = self.back(case.room);
         if (case.state == .rejected) {
             try std.testing.expectEqual(original_state.Recovery.none, went.overview);
-            try std.testing.expectEqual(@as(?Submission.View, null), self.submission.view());
+            try std.testing.expectEqual(@as(?Submission.View, null), self.submission.facts().view);
         } else if (case.room) {
             try std.testing.expectEqual(original_state.Recovery{ .saved = .{ .original = .{ .kind = .message, .key = key }, .rejected = false } }, went.overview);
         } else {
@@ -3163,7 +3167,7 @@ pub fn admitsUpgrade(self: *const Self) bool {
 }
 
 pub fn atRest(self: *const Self) bool {
-    return self.reader.thread == null and !self.submission.running() and self.skill_task.thread == null;
+    return self.reader.thread == null and !self.submission.facts().running and self.skill_task.thread == null;
 }
 
 fn quiesceUpgrade(self: *Self) !void {
@@ -3173,9 +3177,10 @@ fn quiesceUpgrade(self: *Self) !void {
     // completed first-send receipt can attach the chat here, and an old read
     // cannot attest to the post-upgrade Activity.
     defer self.after_upgrade.update(.{ .quiesced = .{ .addressed = self.session.len != 0 } });
-    self.submission.quiesce();
-    if (self.submission.finished()) {
-        const end = self.submission.join();
+    _ = self.submission.send(.quiesce) catch unreachable;
+    // Quiescing disarmed any retry, so advancing only joins a worker that has finished.
+    const end = try self.submission.advance();
+    if (end != .absent) {
         try self.followAdmission(end);
         if (end.failure()) |err| if (err != error.Cancelled) return err;
     }
@@ -3204,7 +3209,7 @@ fn startQueuedCommand(self: *Self) !void {
         const job = self.freeze(.inspection);
         @memcpy(job.request.command_text[0..text.len], text);
         job.request.command_text_length = text.len;
-        job.request.inspection_submission = self.submission.view();
+        job.request.inspection_submission = self.submission.facts().view;
         job.request.info_slash = self.panel.saveEffect() == .configure and configuresLine(text);
 
         self.toPanel(.command_started);
@@ -3329,13 +3334,14 @@ fn acceptingRow(self: *Self, source: slash_menu.Source, how: slash_menu.How) ?sl
 
 fn requestList(self: *Self) ?slash_commands_shared.List {
     if (self.screen.view != .inspection or self.inspection.kind() != .requests) return null;
-    const lead = if (self.recoverable()) |key| slash_commands_shared.recoverEntry(&self.recover_line, key) else null;
+    const lead = if (self.recoverable()) |key| slash_commands_shared.recoverEntry(&self.recover_line, &key) else null;
     return self.saved_requests.list(lead);
 }
 
-fn recoverable(self: *const Self) ?*const [36]u8 {
+fn recoverable(self: *const Self) ?[36]u8 {
     if (self.screen.consent != null) return null;
-    return self.submission.unconfirmedMessage();
+    const send = self.submission.facts();
+    return if (send.unconfirmed) send.view.?.key else null;
 }
 
 fn recover(self: *Self, key: ?[]const u8) !void {
@@ -3344,9 +3350,9 @@ fn recover(self: *Self, key: ?[]const u8) !void {
         self.notice.update(.{ .post = session_notice.decision(action) });
         return;
     }
-    if (self.submission.view() != null or key != null) {
-        try self.submission.requestRecovery(key);
-    } else if (self.submission.messageHeld()) {
+    if (self.submission.facts().view != null or key != null) {
+        _ = try self.submission.send(.{ .recover = key });
+    } else if (self.submission.facts().message_settled) {
         self.refreshAcceptedMessage();
     } else if (self.app_content.drawnRetryOffer()) |offer| {
         try self.retrySession(offer);
@@ -3361,7 +3367,7 @@ fn refreshAcceptedMessage(self: *Self) void {
 }
 
 fn settleAccepted(self: *Self, key: [36]u8, verdict: Submission.Verdict) void {
-    if (!self.submission.settleAccepted(key, verdict)) return;
+    if (!((self.submission.send(.{ .settle = .{ .key = key, .verdict = verdict } }) catch unreachable).settled)) return;
     switch (verdict) {
         .taken => self.notice.update(.{ .post = Say.quiet("Message sent earlier in the conversation") }),
         .queued => self.notice.update(.{ .post = Say.quiet("Message accepted and still queued") }),
@@ -3551,7 +3557,7 @@ test "prospective composer sends again after first admission outcomes" {
             if (case.first == .accepted_during_upgrade) {
                 try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), self, struct {
                     fn done(frontend: *Self) bool {
-                        return frontend.submission.finished();
+                        return frontend.submission.task.thread != null and frontend.submission.task.completed();
                     }
                 }.done);
                 try std.testing.expect(held.upgrade.start());
@@ -3569,11 +3575,11 @@ test "prospective composer sends again after first admission outcomes" {
                 .accepted_during_upgrade => unreachable,
                 .uncertain => {
                     try std.testing.expect(first == .failed and !first.failed.first_not_sent and self.firstPending());
-                    const original = self.submission.view().?.key;
+                    const original = self.submission.facts().view.?.key;
                     try suspendUntilListing(held);
                     try held.keys("\x12");
                     try std.testing.expect(self.submission.task.thread == null);
-                    try std.testing.expectEqual(original, self.submission.view().?.key);
+                    try std.testing.expectEqual(original, self.submission.facts().view.?.key);
                     held.upgrade.reobserved();
                     try held.keys("no new input\r");
                     try std.testing.expect(self.input.draftEmpty());
@@ -3848,7 +3854,7 @@ fn feedState(self: *Self) FeedPolicy.State {
         .fills = self.reading.fills,
         .choice_open = screen.consent != null or self.app_consent.asking(),
         .action_named = self.live.work.awaited() != null,
-        .submission = self.submission.view() != null,
+        .submission = self.submission.facts().view != null,
     };
 }
 
@@ -3874,7 +3880,7 @@ fn waitingAction(self: *const Self) ?session_notice.Action {
 }
 
 fn heldOriginal(self: *const Self) ?session_notice.Held {
-    const submission = self.submission.view() orelse return null;
+    const submission = self.submission.facts().view orelse return null;
     return .{ .kind = submission.kind, .state = submission.state, .failure = if (self.heldFailure()) |failure| failure.bar else null };
 }
 
@@ -3993,7 +3999,7 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
             self.notice.update(.{ .post = Say.attention(writer.buffered()) });
         },
         .retry_gone => {
-            try self.submission.discardRejected();
+            _ = try self.submission.send(.discard);
             self.pace.update(.poll_now);
             self.notice.update(.{ .post = .quiet("Retry no longer available; refreshing chat.") });
         },
@@ -4033,7 +4039,7 @@ fn preferencesRevision(self: *Self) ?u64 {
 
 fn attachCreated(self: *Self, created: Created) !void {
     std.debug.assert(self.prospective != null and self.session.len == 0 and self.reader.thread == null);
-    self.session = self.submission.sessionReference();
+    self.session = self.submission.facts().reference;
     self.prospective = null;
     self.reading.opening.on(.created);
     self.line.update(.{ .created = created.route });
@@ -4047,12 +4053,12 @@ fn sayFirstFailure(self: *Self, err: anyerror) void {
 }
 
 fn holdFailure(self: *Self, failure: @import("held_failure.zig").Failure) void {
-    const held = self.submission.view() orelse return;
+    const held = self.submission.facts().view orelse return;
     self.failures.hold(held.key, held.state, failure);
 }
 
 fn heldFailure(self: *const Self) ?@TypeOf(self.failures).Kept {
-    const held = self.submission.view() orelse return null;
+    const held = self.submission.facts().view orelse return null;
     return self.failures.current(held.key, held.state);
 }
 
@@ -4143,7 +4149,7 @@ fn readInspection(self: *const Self) reader_policy.Inspection {
 
 pub fn queuedRow(self: *const Self) ?struct { newest: u64, waiting: queued_line.Waiting } {
     const queue = self.queue.facts() orelse return null;
-    const waiting = self.queue.waiting(self.submission.queueView(queue, false).durable) orelse return null;
+    const waiting = self.queue.waiting(self.submission.facts().queueView(queue, false).durable) orelse return null;
     return .{ .newest = queue.newest, .waiting = waiting };
 }
 
@@ -4213,13 +4219,13 @@ fn showStaged(self: *Self) !?Attached {
             };
         }
         if (row.excluded_key) |key| {
-            if (self.submission.observe(.{ .excluded = key }).stopped) self.notice.update(.{ .show = .{ .say = Say.attention("Stopped before it ran · send it again to run it"), .now_ms = self.nowMs() } });
+            if ((self.submission.send(.{ .observe = .{ .excluded = key } }) catch unreachable).stopped) self.notice.update(.{ .show = .{ .say = Say.attention("Stopped before it ran · send it again to run it"), .now_ms = self.nowMs() } });
         }
         if (entry.message_key) |key| {
             if (entry.text.bytes.len != 0) {
-                _ = self.submission.observe(.{ .applied = key });
+                _ = self.submission.send(.{ .observe = .{ .applied = key } }) catch unreachable;
             } else if (entry.provisional) {
-                const seen = self.submission.observe(.{ .pending = .{ .key = key, .position = entry.key.position, .page_all = page.kinds == .all, .adopted = false } });
+                const seen = self.submission.send(.{ .observe = .{ .pending = .{ .key = key, .position = entry.key.position, .page_all = page.kinds == .all, .adopted = false } } }) catch unreachable;
                 if (seen.await_adoption) attached = .{ .key = key, .row = entry.key };
             }
         }
@@ -4494,7 +4500,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         self.live.work = adopted.work.work;
         self.queue.update(.{ .landed = .{ .cutoff = adopted.queue_cutoff, .queued = adopted.queued, .line = adopted.queued_line } });
         if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
-            _ = self.submission.observe(.{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queue.facts() } });
+            _ = self.submission.send(.{ .observe = .{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queue.facts() } } }) catch unreachable;
         };
         if (request.accepted) |probe| if (adopted.accepted) |verdict| self.settleAccepted(probe.key, verdict);
         if (adopted.status or request.open_status or request.watch_status) try self.applyStatus();
@@ -4715,9 +4721,9 @@ const TestHost = struct {
 };
 
 fn testEnsureQueue(self: *Self) void {
-    const key = self.submission.messageKey() orelse return;
-    if (self.submission.lastMessageKey()) |current| if (std.mem.eql(u8, &current, &key)) return;
-    _ = self.submission.observe(.{ .begin = .{ .key = key, .before = null } });
+    const key = self.submission.facts().message_key orelse return;
+    if (self.submission.facts().last_key) |current| if (std.mem.eql(u8, &current, &key)) return;
+    _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = key, .before = null } } }) catch unreachable;
 }
 
 /// Draws the composer alone at `width`, as the frame last presented it.
@@ -6013,7 +6019,7 @@ test "Ctrl-R while an Action waits recovers nothing and keeps the draft" {
         try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
         try stepKeys(held, ctrl_r);
         try std.testing.expectEqualStrings("kept", held.self.input.composition().bytes);
-        try std.testing.expect(held.self.submission.view() == null);
+        try std.testing.expect(held.self.submission.facts().view == null);
         try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
     }
 }
@@ -6546,7 +6552,7 @@ test "Enter on a rejected draft clears it even while a skill list shows" {
     try held.keys("\xff");
     try held.keys("\r");
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-    try std.testing.expect(held.self.submission.view() == null);
+    try std.testing.expect(held.self.submission.facts().view == null);
     try held.keys("hi");
     try std.testing.expectEqualStrings("hi", held.self.input.composition().bytes);
 }
@@ -7218,8 +7224,8 @@ test "app settings starts the overview's run and keeps the original submission; 
         _ = try overview_view.step(&overview.state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } } });
     }
     try std.testing.expectEqualStrings("original indeterminate model input", try self.input.message(original));
-    try std.testing.expectEqualStrings(&@as([36]u8, @splat('K')), &self.submission.view().?.key);
-    try std.testing.expectEqual(Submission.State.unconfirmed, self.submission.view().?.state);
+    try std.testing.expectEqualStrings(&@as([36]u8, @splat('K')), &self.submission.facts().view.?.key);
+    try std.testing.expectEqual(Submission.State.unconfirmed, self.submission.facts().view.?.state);
     try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
 }
 
@@ -7237,7 +7243,7 @@ test "a run quiesces the conversation's Client work, and its end holds Host requ
     held.upgrade.reobserved();
     try std.testing.expectEqual(session_upgrade.Phase.reobserving, self.upgradePhase());
     try sendKeys(self, "not yet\r");
-    try std.testing.expect(self.submission.view() == null);
+    try std.testing.expect(self.submission.facts().view == null);
     try std.testing.expectEqualStrings("not yet", self.input.composition().bytes);
     try say_text.expect(session_upgrade.refusal(.reobserving), self.notice.current(self.nowMs()).?);
     self.notice.update(.dismiss);
@@ -7337,10 +7343,10 @@ test "an Upgrade's hold shows no permission card and sends no decision, shown or
         if (ticked) try held.settle();
         if (ticked) try std.testing.expect(self.app_input.permission == null and !self.app_consent.asking() and !self.app_consent.preparing());
         try stepKeys(held, "\r");
-        try std.testing.expect(self.submission.view() == null and self.submission.task.thread == null);
+        try std.testing.expect(self.submission.facts().view == null and self.submission.task.thread == null);
         try held.settle();
         try std.testing.expect(self.app_input.permission == null and !self.app_consent.asking());
-        try std.testing.expect(self.submission.view() == null and self.submission.task.thread == null);
+        try std.testing.expect(self.submission.facts().view == null and self.submission.task.thread == null);
     };
 }
 
@@ -7350,7 +7356,7 @@ test "upgrade quiescing reobservation and protocol holds refuse a fresh Message 
         defer held.destroy();
         held.upgrade = heldUpgrade(hold, .{ .reobserving, .blocked });
         try sendKeys(&held.self, "never send before safe reattachment\r");
-        try std.testing.expect(held.self.submission.view() == null);
+        try std.testing.expect(held.self.submission.facts().view == null);
         try std.testing.expect(held.self.submission.task.thread == null);
         try std.testing.expectEqualStrings("never send before safe reattachment", held.self.input.composition().bytes);
     }
@@ -7534,7 +7540,7 @@ test "conversation slash archive archives a busy Session at once and consumes on
         try std.testing.expect(overview.requested);
         try std.testing.expectEqual(protocol.SessionArchiveState.active, held.self.line.archive_state);
         try std.testing.expectEqualStrings("retained original", try held.self.input.message(original));
-        try std.testing.expect(held.self.submission.view() == null);
+        try std.testing.expect(held.self.submission.facts().view == null);
     }
 }
 
@@ -7562,7 +7568,7 @@ test "conversation slash archive and restore share one pending or unknown ledger
         try std.testing.expectEqual(@as(usize, 1), overview.state.request_count);
         try std.testing.expect(held.self.pending.command() == null);
         try std.testing.expect(held.self.input.submitted == null);
-        try std.testing.expect(held.self.submission.view() == null);
+        try std.testing.expect(held.self.submission.facts().view == null);
         try std.testing.expectEqual(@as(usize, 0), UnusedArchiveCommand.calls);
         if (unknown) {
             var bytes: [1024]u8 = undefined;
@@ -7625,7 +7631,7 @@ test "SUI-25 archive slash verbs follow observed chat state and preserve command
         try std.testing.expectEqual(@as(usize, @intFromBool(case.accepted)), overview.host_inputs);
         if (case.accepted) try std.testing.expectEqual(std.mem.eql(u8, case.command, "/archive"), overview.requested);
         if (case.refusal) |expected| try std.testing.expectEqualStrings(expected, try barShows(held));
-        try std.testing.expect(held.self.submission.view() == null);
+        try std.testing.expect(held.self.submission.facts().view == null);
     }
 
     const InputPath = enum { tab, click, enter };
@@ -7742,7 +7748,7 @@ test "upgrade holds refuse slash archive commands without consuming custody" {
         try std.testing.expectEqual(before.cursor, held.self.input.composition().cursor);
         try std.testing.expectEqual(revision, held.self.input.revision);
         try std.testing.expectEqualStrings("original request", try held.self.input.message(original));
-        try std.testing.expectEqualStrings(&@as([36]u8, @splat('H')), &held.self.submission.view().?.key);
+        try std.testing.expectEqualStrings(&@as([36]u8, @splat('H')), &held.self.submission.facts().view.?.key);
         try std.testing.expect(held.self.pending.command() == null);
         try std.testing.expect(held.self.reader.thread == null and held.self.submission.task.thread == null);
     };
@@ -8627,20 +8633,20 @@ test "App Session accepted message refresh keeps the next draft intact without p
     const original = self.input.submitText("accepted original");
     self.submission.holdAccepted(original, @splat('K'), .{});
     self.submission.core.accepted = .{ .kind = .message, .key = @splat('K') };
-    defer self.submission.disposeMessage();
+    defer _ = self.submission.send(.dispose) catch unreachable;
     _ = self.input.append("next draft");
     self.screen.feed.at_end = false;
     self.reading.opening.on(.{ .landed = .opening });
     try fixture.press(.{ .codepoint = vaxis.Key.enter });
     try std.testing.expect(self.reading.opening.owing());
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
-    try std.testing.expectEqualStrings("accepted original", self.submission.messageText().?);
+    try std.testing.expectEqualStrings("accepted original", self.submission.message().?.text);
     try std.testing.expect(self.submission.core.intent == null and self.submission.task.thread == null);
     self.reading.opening.on(.{ .landed = .opening });
     try fixture.press(.{ .codepoint = 'r', .mods = .{ .ctrl = true } });
     try std.testing.expect(self.reading.opening.owing());
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
-    try std.testing.expectEqualStrings("accepted original", self.submission.messageText().?);
+    try std.testing.expectEqualStrings("accepted original", self.submission.message().?.text);
     try std.testing.expect(self.submission.core.retry == null);
     const shown = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&shown, "(faded) accepted original") != null);
@@ -8653,11 +8659,11 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
     const self = fixture.self;
     for (std.enums.values(Submission.Verdict), 0..) |verdict, round| {
         const key: [36]u8 = @splat(@intCast('A' + round));
-        _ = self.submission.observe(.{ .begin = .{ .key = key, .before = null } });
+        _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = key, .before = null } } }) catch unreachable;
         var store: protocol.Bounded(protocol.max_store_bytes) = .{};
         try store.set("/canonical-store");
         self.submission.holdAccepted(self.input.submitText("accepted original"), key, store);
-        defer self.submission.disposeMessage();
+        defer _ = self.submission.send(.dispose) catch unreachable;
         _ = self.input.append("next draft");
         self.reading.opening.on(.{ .landed = .opening });
         try std.testing.expect(self.freeze(.activity).request.accepted == null);
@@ -8667,7 +8673,7 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         self.notice.update(.withdraw);
         self.settleAccepted(key, verdict);
         const released = verdict == .taken or verdict == .stopped;
-        try std.testing.expectEqual(!released, self.submission.messageHeld());
+        try std.testing.expectEqual(!released, self.submission.facts().message_settled);
         const said: []const u8 = switch (verdict) {
             .taken => "Message sent earlier in the conversation",
             .queued => "Message accepted and still queued",
@@ -8697,7 +8703,7 @@ fn optimisticEnteredFrame() !void {
     self.directory = directory;
     self.submission.directory = directory;
     defer {
-        self.submission.cancel();
+        _ = self.submission.send(.cancel) catch unreachable;
         _ = self.submission.join();
         self.submission.close();
     }
@@ -9157,7 +9163,7 @@ test "App Session info opens while commands wait and refused originals keep thei
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = self.session } } };
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
     try std.testing.expectEqualStrings("/requests", self.pending.command().?);
-    try std.testing.expectEqual(Submission.State.rejected, self.submission.view().?.state);
+    try std.testing.expectEqual(Submission.State.rejected, self.submission.facts().view.?.state);
     _ = self.pending.takeCommand();
     self.submission.core.progress.state = .not_started;
     self.holdFailure(.{ .too_large = null });
@@ -9166,7 +9172,7 @@ test "App Session info opens while commands wait and refused originals keep thei
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
     try std.testing.expect(self.pending.command() == null);
     try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
-    try std.testing.expectEqual(Submission.State.not_started, self.submission.view().?.state);
+    try std.testing.expectEqual(Submission.State.not_started, self.submission.facts().view.?.state);
 }
 
 test "App Session draws the board's notice and a key dismisses it" {
@@ -9565,10 +9571,10 @@ test "SUI-166 a replay page whose aggregate is refused still hands off the keyed
     defer fixture.destroy();
     const self = &fixture.held.self;
     const ticket = self.input.submitText("local input");
-    _ = self.submission.observe(.{ .begin = .{ .key = @splat('K'), .before = null } });
-    _ = self.submission.observe(.{ .receipt = .{ .key = @splat('K'), .admission = 7 } });
+    _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = @splat('K'), .before = null } } }) catch unreachable;
+    _ = self.submission.send(.{ .observe = .{ .receipt = .{ .key = @splat('K'), .admission = 7 } } }) catch unreachable;
     self.submission.holdAccepted(ticket, @splat('K'), .{});
-    defer self.submission.disposeMessage();
+    defer _ = self.submission.send(.dispose) catch unreachable;
     try fixture.page(.opening, &.{.{ .key = 1, .text = "earlier\n" }}, true, true);
     self.queue.update(.{ .landed = .{ .cutoff = 100, .queued = .{}, .line = null } });
     self.queue.queued = .{ .count = 2, .oldest_position = 3, .newest_admission = 7, .newest_position = 50 };
@@ -9592,14 +9598,14 @@ fn queuedAndTakenAcrossWork() !void {
         try std.testing.expect(std.mem.indexOf(u8, working, "Thinking") != null);
         const ticket = self.input.submitText("waiting one");
         self.submission.holdAccepted(ticket, @splat('K'), .{});
-        defer self.submission.disposeMessage();
+        defer _ = self.submission.send(.dispose) catch unreachable;
         var first_line: queued_line.Line = .{};
         try first_line.set("waiting one");
         try fixture.pageWithQueue(.scan, &.{.{ .key = 10, .text = "", .provisional = true, .message_key = @splat('K') }}, true, true, .{
             .queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 1, .newest_position = 10 },
             .shown = .{ .admission = 1, .line = first_line },
         });
-        try std.testing.expect(!self.submission.messageHeld());
+        try std.testing.expect(!self.submission.facts().message_settled);
         self.live.work.state = .{ .working = .{ .since = 1 } };
         const queued = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, queued, "waiting one"));
@@ -9724,7 +9730,7 @@ fn localQueueHandoff() !void {
         self.queue.queued = .{ .count = 1, .oldest_position = 1, .newest_admission = 8, .newest_position = 1 };
         self.queue.line = .{ .admission = 8, .line = .{} };
         try self.queue.line.?.line.set("unrelated queued");
-        _ = self.submission.observe(.{ .begin = .{ .key = @splat('K'), .before = self.queue.facts() } });
+        _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = @splat('K'), .before = self.queue.facts() } } }) catch unreachable;
         const local = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, local, "(faded) unrelated queued") != null);
         try std.testing.expect(std.mem.indexOf(u8, local, "(faded) 2 ·") == null);
@@ -9739,7 +9745,7 @@ fn localQueueHandoff() !void {
         try fixture.page(.scan, &.{.{ .key = 2, .text = "", .provisional = true, .message_key = @splat('K') }}, true, true);
         const partial = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, partial, "(faded) queued original") != null);
-        try std.testing.expect(self.submission.queueView(null, true).held);
+        try std.testing.expect(self.submission.facts().queueView(null, true).held);
         self.queue.queued = .{ .count = 1, .oldest_position = 2, .newest_admission = 9, .newest_position = 2 };
         self.queue.line = .{ .admission = 9, .line = .{} };
         try self.queue.line.?.line.set("queued original");
@@ -9759,10 +9765,10 @@ fn localAppliedFill() !void {
     defer fixture.destroy();
     const self = &fixture.held.self;
     const ticket = self.input.submitText("local input");
-    _ = self.submission.observe(.{ .begin = .{ .key = @splat('K'), .before = null } });
-    _ = self.submission.observe(.{ .receipt = .{ .key = @splat('K'), .admission = 7 } });
+    _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = @splat('K'), .before = null } } }) catch unreachable;
+    _ = self.submission.send(.{ .observe = .{ .receipt = .{ .key = @splat('K'), .admission = 7 } } }) catch unreachable;
     self.submission.holdAccepted(ticket, @splat('K'), .{});
-    defer self.submission.disposeMessage();
+    defer _ = self.submission.send(.dispose) catch unreachable;
     try fixture.page(.opening, &.{}, true, true);
     self.queue.queued = .{ .count = 2, .oldest_position = 1, .newest_admission = 7, .newest_position = 2 };
     self.queue.line = .{ .admission = 7, .line = .{} };
@@ -9870,10 +9876,10 @@ fn newerQueueHandoff() !void {
     defer fixture.destroy();
     const self = &fixture.held.self;
     const original = self.input.submitText("local original");
-    _ = self.submission.observe(.{ .begin = .{ .key = @splat('K'), .before = null } });
-    _ = self.submission.observe(.{ .receipt = .{ .key = @splat('K'), .admission = 7 } });
+    _ = self.submission.send(.{ .observe = .{ .begin = .{ .key = @splat('K'), .before = null } } }) catch unreachable;
+    _ = self.submission.send(.{ .observe = .{ .receipt = .{ .key = @splat('K'), .admission = 7 } } }) catch unreachable;
     self.submission.holdAccepted(original, @splat('K'), .{});
-    defer self.submission.disposeMessage();
+    defer _ = self.submission.send(.dispose) catch unreachable;
     try fixture.page(.opening, &.{}, true, true);
     const before = try fixture.held.shown();
     try std.testing.expect(std.mem.indexOf(u8, before, "(faded) local original") != null);
@@ -9886,7 +9892,7 @@ fn newerQueueHandoff() !void {
         .queued = .{ .count = 2, .oldest_position = 2, .newest_admission = 8, .newest_position = 4 },
         .shown = .{ .admission = 8, .line = other },
     });
-    try std.testing.expect(!self.submission.messageHeld());
+    try std.testing.expect(!self.submission.facts().message_settled);
     const after = try fixture.held.shown();
     try std.testing.expect(std.mem.indexOf(u8, after, "(faded) 2 · newer input") != null);
     try std.testing.expect(std.mem.indexOf(u8, after, "local original") == null);
@@ -9900,12 +9906,12 @@ fn stoppedQueueHandoff() !void {
     const self = &fixture.held.self;
     const ticket = self.input.submitText("stopped original");
     self.submission.holdAccepted(ticket, @splat('K'), .{});
-    defer self.submission.disposeMessage();
+    defer _ = self.submission.send(.dispose) catch unreachable;
     try fixture.page(.opening, &.{}, true, true);
     try fixture.page(.scan, &.{.{ .key = 2, .text = "◌ not sent\nother\n", .excluded_key = @splat('J') }}, true, true);
-    try std.testing.expect(self.submission.messageHeld());
+    try std.testing.expect(self.submission.facts().message_settled);
     try fixture.page(.scan, &.{.{ .key = 3, .text = "◌ not sent\nstopped original\n", .excluded_key = @splat('K') }}, true, true);
-    try std.testing.expect(!self.submission.messageHeld());
+    try std.testing.expect(!self.submission.facts().message_settled);
     try say_text.expect("! Stopped before it ran · send it again to run it", self.notice.current(self.nowMs()).?);
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "stopped original"));
@@ -9922,7 +9928,7 @@ fn queuedAdmissionRecovery() !void {
     self.submission.core.intent = .{ .message = ticket };
     self.submission.core.key = @splat('K');
     self.submission.core.progress.state = .unconfirmed;
-    self.submission.markPublished();
+    self.submission.core.progress.update(.published);
     defer {
         self.submission.core.intent = null;
         self.input.release(ticket) catch unreachable;
@@ -9936,7 +9942,7 @@ fn queuedAdmissionRecovery() !void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "uncertain queued input"));
     try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) uncertain queued input") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "Not confirmed") != null);
-    try std.testing.expectEqualStrings("uncertain queued input", self.submission.messageText().?);
+    try std.testing.expectEqualStrings("uncertain queued input", self.submission.message().?.text);
 }
 
 fn keyedAcceptedHandoff() !void {
@@ -9945,13 +9951,13 @@ fn keyedAcceptedHandoff() !void {
     const self = &fixture.held.self;
     const original = self.input.submitText("accepted keyed original");
     self.submission.holdAccepted(original, @splat('K'), .{});
-    defer self.submission.disposeMessage();
+    defer _ = self.submission.send(.dispose) catch unreachable;
     _ = self.input.append("next draft");
     try fixture.page(.opening, &.{.{ .key = 10, .text = "other message\n", .message_key = @splat('J') }}, true, true);
-    try std.testing.expect(self.submission.messageHeld());
-    try std.testing.expectEqualStrings("accepted keyed original", self.submission.messageText().?);
+    try std.testing.expect(self.submission.facts().message_settled);
+    try std.testing.expectEqualStrings("accepted keyed original", self.submission.message().?.text);
     try fixture.page(.opening, &.{.{ .key = 11, .text = "accepted keyed original\n", .message_key = @splat('K') }}, true, true);
-    try std.testing.expect(!self.submission.messageHeld());
+    try std.testing.expect(!self.submission.facts().message_settled);
     try std.testing.expect(self.input.submitted == null);
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
     const shown = try fixture.held.shown();
@@ -9966,14 +9972,14 @@ fn uncertainAppliedHandoff() !void {
     self.submission.core.intent = .{ .message = original };
     self.submission.core.key = @splat('K');
     self.submission.core.progress.state = .unconfirmed;
-    self.submission.markPublished();
+    self.submission.core.progress.update(.published);
     defer {
         self.submission.core.intent = null;
         self.input.release(original) catch unreachable;
     }
     try fixture.page(.opening, &.{.{ .key = 10, .text = "keyed original\n", .message_key = @splat('K') }}, true, true);
-    try std.testing.expect(!self.submission.queueView(null, true).held);
-    try std.testing.expect(self.submission.view() != null);
+    try std.testing.expect(!self.submission.facts().queueView(null, true).held);
+    try std.testing.expect(self.submission.facts().view != null);
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "keyed original"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "Not confirmed · ctrl+r retries original"));
@@ -10602,7 +10608,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try held.settle();
     _ = try self.update(.allow_margin);
     try self.beginMessage(.{ .message = self.input.submitText("sent while the row was read") });
-    self.submission.cancel();
+    _ = self.submission.send(.cancel) catch unreachable;
     _ = self.submission.join();
     self.submission.close();
     self.submission = .{ .io = io, .store = "unused", .directory = self.directory, .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } };
@@ -10679,7 +10685,7 @@ test "SessionFrontend End encodings return to end only when the editor delegates
             }
             try std.testing.expect(held.self.presence == .here);
             try std.testing.expect(held.self.pending.command() == null);
-            try std.testing.expect(held.self.submission.view() == null);
+            try std.testing.expect(held.self.submission.facts().view == null);
         }
     }
 }
@@ -10756,7 +10762,7 @@ test "Ctrl-R and click submit the displayed Session retry offer and preserve the
         } else try held.keys("\x12");
         try std.testing.expectEqualDeep(Submission.Intent{ .session_retry = 91 }, self.submission.core.intent orelse return error.MissingRetry);
         try std.testing.expectEqualDeep(before, self.input.snapshot());
-        try std.testing.expect(self.submission.messageKey() == null);
+        try std.testing.expect(self.submission.facts().message_key == null);
     };
 }
 
@@ -10836,7 +10842,7 @@ test "a stale Session retry refreshes the chat and releases the draft for sendin
     try code.set("retry_unavailable");
     try self.presentAdmission(.{ .rejected = .{ .kind = .session_retry, .code = code } });
     try std.testing.expectEqual(@as(i96, 0), self.pace.next_ns);
-    try std.testing.expect(self.submission.view() == null);
+    try std.testing.expect(self.submission.facts().view == null);
     try std.testing.expect(self.sendFacts().allowed());
     try std.testing.expectEqualStrings("keep editing", self.input.composition().bytes);
 }
@@ -11327,7 +11333,9 @@ test "Enter while the Host line or opening holds sending keeps the draft, names 
         held.self.reading.opening.owed = opening;
         defer held.self.reading.opening.on(.{ .landed = .opening });
         if (accepted) held.self.submission.holdAccepted(held.self.input.submitText("accepted earlier"), @splat('K'), .{});
-        defer if (accepted) held.self.submission.disposeMessage();
+        defer if (accepted) {
+            _ = held.self.submission.send(.dispose) catch unreachable;
+        };
         try held.keys("sent right after a restart\r");
         try std.testing.expect(held.self.submission.core.intent == null);
         if (!accepted) try std.testing.expect(held.self.input.submitted == null);
@@ -12184,7 +12192,7 @@ test "App Session palette clicks follow Enter for command words options and valu
         try std.testing.expectEqualStrings(case.after, held.self.input.composition().bytes);
         if (case.queued) |expected| try std.testing.expectEqualStrings(expected, held.self.pending.command().?) else try std.testing.expectEqual(null, held.self.pending.command());
         if (case.notice) |expected| try say_text.expect(expected, held.self.notice.current(held.self.nowMs()).?);
-        try std.testing.expect(held.self.submission.view() == null);
+        try std.testing.expect(held.self.submission.facts().view == null);
     }
 }
 
@@ -12307,7 +12315,7 @@ test "App Session palette clicks replace the caret skill without sending or movi
     try std.testing.expectEqualStrings("please /review now", held.self.input.composition().bytes);
     try std.testing.expectEqual("please /review".len, held.self.input.composition().cursor);
     try std.testing.expectEqual(null, held.self.pending.command());
-    try std.testing.expectEqual(null, held.self.submission.view());
+    try std.testing.expectEqual(null, held.self.submission.facts().view);
 }
 
 test "chat footer navigation opens existing standalone choices and preserves draft cursor and paste" {
@@ -13286,7 +13294,7 @@ test "conversation slash pin and unpin share organization admission without mode
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
         try std.testing.expectEqualStrings("retained original", try held.self.input.message(original));
         try std.testing.expect(held.self.pending.command() == null);
-        try std.testing.expect(held.self.submission.view() == null);
+        try std.testing.expect(held.self.submission.facts().view == null);
         try std.testing.expectEqual(@as(usize, 0), UnusedArchiveCommand.calls);
         _ = try overview_view.step(&overview.state, .{ .pin = .{ .request = .{ .reference = "k7m2qx".*, .pinned = pinned }, .outcome = .{ .unconfirmed = "saved-pin-handle" } } });
         try sendKeys(&held.self, if (pinned) "/unpin\r" else "/pin\r");

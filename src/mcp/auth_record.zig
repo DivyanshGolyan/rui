@@ -126,13 +126,13 @@ fn next(state: State, event: std.meta.Tag(Event)) Error!State {
 /// generation, so a writer holding an older read is refused. All or nothing: a
 /// refused event leaves every field as it was.
 /// A signed-in record for tests elsewhere, so they name no field.
-pub fn testing(access_token: []const u8, refresh_token: []const u8, expires_at: i64) !Record {
+pub fn testing(access_token: []const u8, refresh_token: []const u8, expires_at: i64, token_endpoint: []const u8) !Record {
     if (!@import("builtin").is_test) @compileError("test-only record");
     var record: Record = .{ .generation = 0, .expires_at = expires_at };
     try record.resource.set("https://mcp.example.test/mcp");
     try record.issuer.set("https://auth.example.test");
     try record.client_id.set("rui-test");
-    try record.token_endpoint.set("https://auth.example.test/token");
+    try record.token_endpoint.set(token_endpoint);
     try record.access_token.set(access_token);
     try record.refresh_token.set(refresh_token);
     return record;

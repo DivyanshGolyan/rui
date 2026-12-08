@@ -121,7 +121,7 @@ test "skills start_agent imports six distinct contents atomically and retries af
     }.run);
 }
 
-test "skills catalog provenance fences readSkills, history and reload, answers SessionDamaged in the full report without fencing, and a catalog or instruction a database team deleted reads as empty or unavailable" {
+test "skills catalog provenance fences readSkills and reload, answers SessionDamaged to history and the full report without fencing, and a catalog or instruction a database team deleted reads as empty or unavailable" {
     try store_testing.forEachEngine(struct {
         const skills = @import("../../skills.zig");
         const Corruption = enum { detached, private_metadata, private_instruction, deleted_metadata, deleted_instruction };
@@ -171,7 +171,11 @@ test "skills catalog provenance fences readSkills, history and reload, answers S
                 .detached, .private_metadata, .private_instruction => {
                     switch (consumer) {
                         .skills => try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice())),
-                        .history => try std.testing.expectError(error.CorruptStore, scan(&storage, binding)),
+                        .history => {
+                            // A history read answers for its Session alone: the damage reads as SessionDamaged and the Store stays open.
+                            try std.testing.expectError(error.SessionDamaged, scan(&storage, binding));
+                            try std.testing.expect(!storage.isFenced());
+                        },
                         .full_report => {
                             try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
                             // The report answers for its Session alone and leaves the Store open; the catalog read after it is what fences.
@@ -180,8 +184,10 @@ test "skills catalog provenance fences readSkills, history and reload, answers S
                         },
                         .reload => try std.testing.expect(try reload(&storage, &arena, session) != .accepted),
                     }
-                    try std.testing.expect(storage.isFenced());
-                    try std.testing.expectError(error.StoreFenced, storage.readSkills(arena.allocator(), session.slice()));
+                    if (consumer != .history) {
+                        try std.testing.expect(storage.isFenced());
+                        try std.testing.expectError(error.StoreFenced, storage.readSkills(arena.allocator(), session.slice()));
+                    }
                 },
                 // A database team may delete either row (#2371): a deleted catalog reads as empty, so a reload offers
                 // every skill again, and a deleted instruction reaches the model as its "" stand-in.

@@ -46,6 +46,8 @@ pub const max_label_bytes = @import("tool_presentation.zig").max_label_bytes;
 
 pub const max_page_rows = 8;
 
+/// The tab row's New button icon on a Unicode terminal; terminal tests read it from here to find the button.
+pub const new_icon = "✚";
 pub const max_first_line_reads = 8;
 
 pub const max_line_bytes = session_line.max_line_bytes;
@@ -4600,7 +4602,7 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     const open = searchPresentation(state) != null;
     // Search keeps one width open or closed, so its icon does not move under the pointer.
     const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
-    const new: Button = .{ .icon = if (caps.unicode) "✚" else "+", .word = "New", .room = "New".len };
+    const new: Button = .{ .icon = if (caps.unicode) new_icon else "+", .word = "New", .room = "New".len };
     // The sidebar beside a chat keeps the icons alone; the full list says the words when they fit.
     const worded = state.conversing == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
     const new_at = width -| 1 -| new.cells(worded);
