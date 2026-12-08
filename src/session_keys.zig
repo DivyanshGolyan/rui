@@ -28,7 +28,6 @@ pub const Action = enum {
 
 pub const keys: keymap.Keymap(Action) = .init(.{
     .escape = .close,
-    .ctrl_g = .close,
     .ctrl_c = .detach,
     .ctrl_d = .detach,
     .ctrl_n = .newer,
@@ -37,8 +36,6 @@ pub const keys: keymap.Keymap(Action) = .init(.{
     .ctrl_r = .recover,
     .ctrl_s = null,
     .ctrl_x = .stop,
-    .alt_a = .archive,
-    .alt_question = null,
     .alt_up = null,
     .alt_down = null,
     .up = .previous,
@@ -63,7 +60,7 @@ pub const Selection = keymap.Selection(Action);
 pub fn panelAction(selected: Selection) ?Action {
     if (selected != .action) return null;
     return switch (selected.action) {
-        .detach, .recover, .stop, .archive => selected.action,
+        .detach, .recover, .stop => selected.action,
         else => null,
     };
 }
@@ -71,18 +68,13 @@ pub fn panelAction(selected: Selection) ?Action {
 test "chat info leaves Session-wide actions with the conversation owner" {
     for (std.enums.values(Action)) |action| {
         const expected: ?Action = switch (action) {
-            .detach, .recover, .stop, .archive => action,
+            .detach, .recover, .stop => action,
             else => null,
         };
         try std.testing.expectEqual(expected, panelAction(.{ .action = action }));
     }
     try std.testing.expectEqual(@as(?Action, null), panelAction(.none));
     try std.testing.expectEqual(@as(?Action, null), panelAction(.enter));
-}
-
-pub fn clearsOverviewNotice(selected: Selection, opening: bool) bool {
-    const steps_overview = selected == .action and (selected.action == .stop or selected.action == .archive);
-    return opening or !steps_overview;
 }
 
 pub const AtChoice = union(enum) {
@@ -110,15 +102,6 @@ pub fn atChoice(selected: Selection, command_holds: bool) AtChoice {
     };
 }
 
-test "Ctrl-X and Alt-A keep the overview's notice once the Session opens; every other input clears it" {
-    try std.testing.expect(!clearsOverviewNotice(.{ .action = .stop }, false));
-    try std.testing.expect(!clearsOverviewNotice(.{ .action = .archive }, false));
-    for ([_]Selection{ .enter, .text, .{ .action = .close }, .{ .action = .page_up } }) |selected| {
-        try std.testing.expect(clearsOverviewNotice(selected, false));
-    }
-    try std.testing.expect(clearsOverviewNotice(.{ .action = .stop }, true));
-}
-
 test "at the choice only the arrows and Enter act; typing moves to the draft unless a command holds the choice" {
     try std.testing.expectEqual(AtChoice{ .pick = .allow_once }, atChoice(.left, false));
     try std.testing.expectEqual(AtChoice{ .pick = .deny }, atChoice(.right, false));
@@ -135,11 +118,9 @@ test "at the choice only the arrows and Enter act; typing moves to the draft unl
     }
 }
 
-test "the conversation binds Ctrl-X to stop, Alt-A to archive and Esc and Ctrl-G to close, and leaves Home unbound" {
+test "the conversation binds Ctrl-X to stop and Esc to close, and leaves Home unbound" {
     try std.testing.expectEqual(@as(?Action, .stop), keys.get(.ctrl_x));
-    try std.testing.expectEqual(@as(?Action, .archive), keys.get(.alt_a));
     try std.testing.expectEqual(@as(?Action, .close), keys.get(.escape));
-    try std.testing.expectEqual(@as(?Action, .close), keys.get(.ctrl_g));
     try std.testing.expectEqual(@as(?Action, null), keys.get(.home));
     try std.testing.expectEqual(@as(?Action, .latest), keys.get(.end));
     try std.testing.expectEqual(@as(?Action, .latest), keys.get(.ctrl_end));
@@ -149,8 +130,6 @@ pub const Key = union(enum) {
     named: keymap.Key,
     enter,
     host_start,
-    info,
-    details,
     text,
     /// Backspace with no modifier.
     backspace,
@@ -178,7 +157,7 @@ pub const Input = struct {
     pub fn closes(input: Input) bool {
         if (input.pasted) return false;
         return switch (input.key) {
-            .named => |name| name == .escape or name == .ctrl_g,
+            .named => |name| name == .escape,
             else => false,
         };
     }
@@ -194,11 +173,10 @@ pub const Facts = struct {
     choice: Choice = .closed,
     has_effort: bool = false,
     saving: bool = false,
-    details: bool = false,
     draft_empty: bool = true,
     host_startable: bool = false,
     shown_row: bool = false,
-    /// The chat's first message is still being saved, so only details, recover, close and leave act.
+    /// The chat's first message is still being saved, so only recover, close and leave act.
     first_pending: bool = false,
     /// What Backspace would erase: the draft has an image, the caret is at its start, and the draft takes input.
     image_attached: bool = false,
@@ -278,12 +256,9 @@ pub const Take = union(enum) {
     panel,
     cancel_panel_choice,
     close_info,
-    panel_details,
     perform: Action,
     open_choice,
     start_host,
-    open_info,
-    details,
     card: ActionConsent.Input,
     needs_decision,
     consent_draft,
@@ -338,13 +313,12 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         else => return .{ .list = .other },
     };
     const action = input.action();
-    if (facts.first_pending and input.key != .details) switch (action orelse return .busy) {
+    if (facts.first_pending) switch (action orelse return .busy) {
         .recover, .close, .detach => {},
         else => return .ignored,
     };
     if (!facts.info_open and facts.choice != .closed and input.closes()) return .close_choice;
     if (facts.info_open or facts.choice == .shown) {
-        if (facts.info_open and facts.details and !input.pasted and input.key == .details) return .panel_details;
         if (action) |name| if (panelAction(.{ .action = name })) |panel| return .{ .perform = panel };
         if (input.closes()) return if (facts.info_choice) .cancel_panel_choice else .close_info;
         return .panel;
@@ -364,8 +338,6 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         .forward => {},
     }
     if (input.key == .host_start and !input.pasted and facts.draft_empty and facts.host_startable) return .start_host;
-    if (!input.pasted and input.key == .info) return .open_info;
-    if (!input.pasted and input.key == .details and facts.details) return .details;
     // The draft's tiles come before the permission draft row's routes, which Enter and Escape would otherwise take; the
     // selector row draws no composer, so it never has tiles.
     if (state.consent == null or state.consent.?.row == .draft) {
@@ -403,7 +375,7 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
         .named => |name| if (name == .left or name == .right) .arrows else .other,
         .text, .host_start => .printable,
         .paste_start => .paste,
-        .info, .details, .backspace, .delete, .other, .paste_end, .paste_image => .other,
+        .backspace, .delete, .other, .paste_end, .paste_image => .other,
     };
 }
 
@@ -440,7 +412,7 @@ fn footerKey(input: Input) session_chrome.FooterInput {
 
 test "every key Root hands the Session means one thing in each Session state" {
     const Setup = enum { plain, selector, draft_row, footer_focused, choice_shown, choice_pending, info_open, info_choice, host_held, opening, preparing, command_active, submitting, shown_row };
-    const Pressed = enum { printable, pasted_printable, enter, pasted_enter, escape, ctrl_g, ctrl_c, ctrl_d, left, right, tab, shift_tab, host_start, info, details, paste_start, paste_end };
+    const Pressed = enum { printable, pasted_printable, enter, pasted_enter, escape, ctrl_c, ctrl_d, left, right, tab, shift_tab, host_start, paste_start, paste_end };
     const Focus = session_chrome.FooterFocus;
     const Row = ConsentPolicy.Row;
     const Expected = struct {
@@ -450,7 +422,7 @@ test "every key Root hands the Session means one thing in each Session state" {
         focus: ?Focus = null,
         row: ?Row = null,
     };
-    const closing = [_]Pressed{ .escape, .ctrl_g };
+    const closing = [_]Pressed{.escape};
     const leaving = [_]Pressed{ .ctrl_c, .ctrl_d };
     const main = [_]Setup{ .plain, .choice_pending, .host_held, .opening, .preparing, .command_active, .submitting, .shown_row };
     const sends = [_]Setup{ .plain, .choice_pending, .shown_row };
@@ -461,7 +433,7 @@ test "every key Root hands the Session means one thing in each Session state" {
     const rows = [_]Expected{
         .{ .setups = &.{ .plain, .choice_pending, .host_held, .opening, .preparing, .command_active, .submitting }, .keys = &.{.left}, .take = .back_to_list },
         .{ .setups = &.{.shown_row}, .keys = &.{.left}, .take = send },
-        .{ .setups = &sends, .keys = &(edits ++ [_]Pressed{ .host_start, .details }), .take = send },
+        .{ .setups = &sends, .keys = &(edits ++ [_]Pressed{.host_start}), .take = send },
         .{ .setups = &held, .keys = &edits, .take = hold },
         .{ .setups = &.{ .plain, .choice_pending }, .keys = &.{.enter}, .take = send },
         .{ .setups = &.{.shown_row}, .keys = &.{ .enter, .tab }, .take = .take_row },
@@ -471,9 +443,6 @@ test "every key Root hands the Session means one thing in each Session state" {
         .{ .setups = &.{.choice_pending}, .keys = &closing, .take = .close_choice },
         .{ .setups = &.{.host_held}, .keys = &.{.host_start}, .take = .start_host },
         .{ .setups = &.{ .opening, .preparing, .command_active, .submitting }, .keys = &.{.host_start}, .take = hold },
-        .{ .setups = &.{.submitting}, .keys = &.{.details}, .take = .details },
-        .{ .setups = &.{ .host_held, .opening, .preparing, .command_active }, .keys = &.{.details}, .take = hold },
-        .{ .setups = &main, .keys = &.{.info}, .take = .open_info },
 
         .{ .setups = &.{ .plain, .choice_pending, .host_held, .opening, .preparing, .command_active, .submitting, .selector, .draft_row }, .keys = &.{.tab}, .take = .taken, .focus = .model },
         .{ .setups = &(main ++ [_]Setup{ .selector, .draft_row }), .keys = &.{.shift_tab}, .take = .taken, .focus = .effort },
@@ -481,17 +450,14 @@ test "every key Root hands the Session means one thing in each Session state" {
         .{ .setups = &.{.footer_focused}, .keys = &.{.tab}, .take = .taken, .focus = .effort },
         .{ .setups = &.{.footer_focused}, .keys = &.{.shift_tab}, .take = .taken, .focus = .input },
         .{ .setups = &.{.footer_focused}, .keys = &.{ .printable, .host_start, .paste_start }, .take = send, .focus = .input },
-        .{ .setups = &.{.footer_focused}, .keys = &.{ .pasted_printable, .pasted_enter, .ctrl_c, .ctrl_d, .left, .right, .details, .paste_end }, .take = send },
+        .{ .setups = &.{.footer_focused}, .keys = &.{ .pasted_printable, .pasted_enter, .ctrl_c, .ctrl_d, .left, .right, .paste_end }, .take = send },
         .{ .setups = &.{.footer_focused}, .keys = &.{.enter}, .take = .open_choice, .focus = .input },
         .{ .setups = &.{.footer_focused}, .keys = &closing, .take = .taken, .focus = .input },
-        .{ .setups = &.{.footer_focused}, .keys = &.{.info}, .take = .open_info },
         .{ .setups = &.{ .choice_shown, .info_open, .info_choice }, .keys = &leaving, .take = .{ .perform = .detach } },
         .{ .setups = &.{.choice_shown}, .keys = &closing, .take = .close_choice },
         .{ .setups = &.{.info_open}, .keys = &closing, .take = .close_info },
         .{ .setups = &.{.info_choice}, .keys = &closing, .take = .cancel_panel_choice },
-        .{ .setups = &.{.info_open}, .keys = &.{.details}, .take = .panel_details },
-        .{ .setups = &.{ .choice_shown, .info_choice }, .keys = &.{.details}, .take = .panel },
-        .{ .setups = &.{ .choice_shown, .info_open, .info_choice }, .keys = &.{ .printable, .pasted_printable, .enter, .pasted_enter, .left, .right, .tab, .shift_tab, .host_start, .info, .paste_start, .paste_end }, .take = .panel },
+        .{ .setups = &.{ .choice_shown, .info_open, .info_choice }, .keys = &.{ .printable, .pasted_printable, .enter, .pasted_enter, .left, .right, .tab, .shift_tab, .host_start, .paste_start, .paste_end }, .take = .panel },
         .{ .setups = &.{.selector}, .keys = &.{ .printable, .host_start }, .take = .consent_draft, .row = .draft },
         .{ .setups = &.{.selector}, .keys = &.{ .pasted_printable, .pasted_enter, .paste_start }, .take = .consent_draft },
         .{ .setups = &.{.selector}, .keys = &.{.enter}, .take = .{ .card = .enter } },
@@ -500,11 +466,9 @@ test "every key Root hands the Session means one thing in each Session state" {
         .{ .setups = &.{.selector}, .keys = &.{.paste_end}, .take = .{ .card = .cancel } },
         .{ .setups = &.{.selector}, .keys = &closing, .take = .{ .perform = .close } },
         .{ .setups = &.{.selector}, .keys = &leaving, .take = .{ .perform = .detach } },
-        .{ .setups = &.{.selector}, .keys = &.{.details}, .take = .taken },
-        .{ .setups = &.{ .selector, .draft_row }, .keys = &.{.info}, .take = .open_info },
         .{ .setups = &.{.draft_row}, .keys = &.{.enter}, .take = .needs_decision },
         .{ .setups = &.{.draft_row}, .keys = &closing, .take = .taken, .row = .selector },
-        .{ .setups = &.{.draft_row}, .keys = &(edits ++ [_]Pressed{ .left, .host_start, .details }), .take = .consent_draft },
+        .{ .setups = &.{.draft_row}, .keys = &(edits ++ [_]Pressed{ .left, .host_start }), .take = .consent_draft },
     };
     const Case = struct {
         fn has(comptime T: type, set: []const T, value: T) bool {
@@ -517,7 +481,6 @@ test "every key Root hands the Session means one thing in each Session state" {
                 .enter => .{ .key = .enter },
                 .pasted_enter => .{ .key = .enter, .pasted = true },
                 .escape => .{ .key = .{ .named = .escape } },
-                .ctrl_g => .{ .key = .{ .named = .ctrl_g } },
                 .ctrl_c => .{ .key = .{ .named = .ctrl_c } },
                 .ctrl_d => .{ .key = .{ .named = .ctrl_d } },
                 .left => .{ .key = .{ .named = .left } },
@@ -525,8 +488,6 @@ test "every key Root hands the Session means one thing in each Session state" {
                 .tab => .{ .key = .{ .named = .tab } },
                 .shift_tab => .{ .key = .{ .named = .shift_tab } },
                 .host_start => .{ .key = .host_start },
-                .info => .{ .key = .info },
-                .details => .{ .key = .details },
                 .paste_start => .{ .key = .paste_start, .pasted = true },
                 .paste_end => .{ .key = .paste_end },
             };
@@ -541,7 +502,6 @@ test "every key Root hands the Session means one thing in each Session state" {
                     else => .closed,
                 },
                 .has_effort = true,
-                .details = setup == .submitting or setup == .info_open,
                 .draft_empty = setup != .shown_row,
                 .host_startable = setup == .host_held,
                 .shown_row = setup == .shown_row,
@@ -584,14 +544,13 @@ test "every key Root hands the Session means one thing in each Session state" {
     for (used) |hit| try std.testing.expect(hit);
 }
 
-test "while the first message saves, a key that names no action says busy, recover, close and leave act as usual, other actions do nothing, and details always act" {
+test "while the first message saves, a key that names no action says busy, recover, close and leave act as usual, and other actions do nothing" {
     const inputs = [_]Input{
-        .{ .key = .text },                        .{ .key = .text, .pasted = true }, .{ .key = .enter },
-        .{ .key = .{ .named = .escape } },        .{ .key = .{ .named = .ctrl_g } }, .{ .key = .{ .named = .ctrl_c } },
-        .{ .key = .{ .named = .ctrl_d } },        .{ .key = .{ .named = .ctrl_r } }, .{ .key = .{ .named = .ctrl_x } },
-        .{ .key = .{ .named = .alt_a } },         .{ .key = .{ .named = .left } },   .{ .key = .{ .named = .tab } },
-        .{ .key = .host_start },                  .{ .key = .info },                 .{ .key = .details },
-        .{ .key = .paste_start, .pasted = true }, .{ .key = .paste_end },
+        .{ .key = .text },                 .{ .key = .text, .pasted = true }, .{ .key = .enter },
+        .{ .key = .{ .named = .escape } }, .{ .key = .{ .named = .ctrl_c } }, .{ .key = .{ .named = .ctrl_d } },
+        .{ .key = .{ .named = .ctrl_r } }, .{ .key = .{ .named = .ctrl_x } }, .{ .key = .{ .named = .left } },
+        .{ .key = .{ .named = .tab } },    .{ .key = .host_start },           .{ .key = .paste_start, .pasted = true },
+        .{ .key = .paste_end },
     };
     for (inputs) |input| {
         errdefer std.debug.print("key={any}\n", .{input});
@@ -601,7 +560,7 @@ test "while the first message saves, a key that names no action says busy, recov
         var plain_owner: @import("app_input.zig").State = .{};
         var plain_focus: session_chrome.Footer = .{};
         const plain = step(.{ .footer = &plain_focus, .focus = &plain_owner }, .{ .send = .{ .submitting = true } }, input);
-        const want: Take = if (input.key == .details) plain else if (input.action()) |name| switch (name) {
+        const want: Take = if (input.action()) |name| switch (name) {
             .recover, .close, .detach => plain,
             else => .ignored,
         } else .busy;
@@ -621,7 +580,7 @@ test "Backspace at the start of a draft with an image removes the image only whe
 }
 
 test "a held quote takes only Escape, and the open tools list takes every key but Tab and drops a paste, before the busy gate" {
-    const keys_tried = [_]Key{ .{ .named = .up }, .{ .named = .down }, .{ .named = .escape }, .{ .named = .tab }, .{ .named = .left }, .{ .named = .ctrl_x }, .enter, .text, .backspace, .info, .details, .host_start, .paste_start, .paste_end, .paste_image, .other };
+    const keys_tried = [_]Key{ .{ .named = .up }, .{ .named = .down }, .{ .named = .escape }, .{ .named = .tab }, .{ .named = .left }, .{ .named = .ctrl_x }, .enter, .text, .backspace, .host_start, .paste_start, .paste_end, .paste_image, .other };
     for (keys_tried) |key| for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |quote_held| for ([_]bool{ false, true }) |tools_open| for ([_]bool{ false, true }) |first_pending| {
         errdefer std.debug.print("key={} pasted={} quote={} tools={} first={}\n", .{ key, pasted, quote_held, tools_open, first_pending });
         const input: Input = .{ .key = key, .pasted = pasted };

@@ -1,4 +1,4 @@
-from terminal_screen import (VERTICAL_DIVIDER, chat_footer_row, composer_box, composer_empty,
+from terminal_screen import (VERTICAL_DIVIDER, cell_width, chat_footer_row, composer_box, composer_empty,
                              composer_ready, composer_shown, footer_text, names_chat, pane_content, split_pane_row)
 import errno
 import itertools
@@ -333,10 +333,17 @@ def footer_click(screen, *, column=None, marker=None):
     return f"\x1b[<0;{column + 1};{row + 1}M\x1b[<0;{column + 1};{row + 1}m".encode()
 
 
+def info_click(screen):
+    """The click that opens chat info: the live footer's last cell, just inside its closing corner."""
+    row = chat_footer_row(screen)
+    return footer_click(screen, column=cell_width(screen.split("\n")[row].rstrip()) - 3)
+
+
 def chat_info_open(master, timeout=15):
+    live = settled_frame(master, timeout=timeout)
     screen = panel_frame(master, lambda screen: "unavailable" not in screen and all(word in screen for word in
                          ("Effort", "Permissions", "Allowed tools", "Folder", "Model", "Rename", "Archive", "Copy last answer")),
-                         b"\x1bi", timeout)
+                         info_click(live), timeout)
     assert_chat_info_layout(screen)
     return screen
 
