@@ -25,34 +25,6 @@ pub const Action = enum {
     new_chat,
 };
 
-pub const keys: keymap.Keymap(Action) = .init(.{
-    .escape = .close,
-    .ctrl_c = .detach,
-    .ctrl_d = .detach,
-    .ctrl_n = .new_chat,
-    .ctrl_o = .expand,
-    .ctrl_r = .recover,
-    .ctrl_s = null,
-    .ctrl_x = .stop,
-    .alt_up = null,
-    .alt_down = null,
-    .up = .previous,
-    .down = .next,
-    .left = null,
-    .right = null,
-    .tab = null,
-    .shift_tab = null,
-    .shift_up = .scroll_up,
-    .shift_down = .scroll_down,
-    .alt_left = null,
-    .alt_right = null,
-    .page_up = .page_up,
-    .page_down = .page_down,
-    .home = null,
-    .end = .latest,
-    .ctrl_end = .latest,
-});
-
 pub const Selection = keymap.Selection(Action);
 
 pub fn panelAction(selected: Selection) ?Action {
@@ -115,17 +87,11 @@ test "at the choice only the arrows and Enter act; typing moves to the draft unl
     }
 }
 
-test "the conversation binds Ctrl-N to a new chat, Ctrl-X to stop and Esc to close, and leaves Home unbound" {
-    try std.testing.expectEqual(@as(?Action, .new_chat), keys.get(.ctrl_n));
-    try std.testing.expectEqual(@as(?Action, .stop), keys.get(.ctrl_x));
-    try std.testing.expectEqual(@as(?Action, .close), keys.get(.escape));
-    try std.testing.expectEqual(@as(?Action, null), keys.get(.home));
-    try std.testing.expectEqual(@as(?Action, .latest), keys.get(.end));
-    try std.testing.expectEqual(@as(?Action, .latest), keys.get(.ctrl_end));
-}
+/// What a named key means to the chat box. tui_keys decides which key is which intent.
+pub const Intent = enum { up, down, left, right, escape, next, previous, other };
 
 pub const Key = union(enum) {
-    named: keymap.Key,
+    intent: Intent,
     enter,
     host_start,
     text,
@@ -141,21 +107,20 @@ pub const Key = union(enum) {
 
 pub const Input = struct {
     key: Key,
+    /// The action the conversation binds this key to, or null when it binds none. tui_keys sets it.
+    action: ?Action = null,
     pasted: bool = false,
     finishes_paste: bool = false,
 
-    pub fn action(input: Input) ?Action {
+    pub fn bound(input: Input) ?Action {
         if (input.pasted) return null;
-        return switch (input.key) {
-            .named => |name| keys.get(name),
-            else => null,
-        };
+        return input.action;
     }
 
     pub fn closes(input: Input) bool {
         if (input.pasted) return false;
         return switch (input.key) {
-            .named => |name| name == .escape,
+            .intent => |intent| intent == .escape,
             else => false,
         };
     }
@@ -293,7 +258,7 @@ fn tileRoute(focus: *const @import("app_input.zig").State, facts: Facts, input: 
     if (input.pasted or focus.field != .input or facts.first_pending or facts.shown_row or tiles.menu_pick or tiles.shown == 0) return null;
     if (tiles.selected) |at| {
         const key: image_tiles.Key = switch (input.key) {
-            .named => |name| switch (name) {
+            .intent => |intent| switch (intent) {
                 .left => .previous,
                 .right => .next,
                 .down, .escape => .leave,
@@ -305,16 +270,16 @@ fn tileRoute(focus: *const @import("app_input.zig").State, facts: Facts, input: 
         };
         return .{ .tile = .{ .at = at, .key = key } };
     }
-    if (tiles.first_line and input.key == .named and input.key.named == .up) return .tile_enter;
+    if (tiles.first_line and input.key == .intent and input.key.intent == .up) return .tile_enter;
     return null;
 }
 
 pub fn step(state: State, facts: Facts, input: Input) Take {
-    if (facts.quote_held and input.key == .named and input.key.named == .escape) return .quote_ended;
+    if (facts.quote_held and input.key == .intent and input.key.intent == .escape) return .quote_ended;
     if (facts.tools_open) switch (input.key) {
         .paste_start, .paste_end => return .ignored,
         .enter => return .{ .list = .enter },
-        .named => |name| if (name != .tab) return .{ .list = switch (name) {
+        .intent => |intent| if (intent != .next) return .{ .list = switch (intent) {
             .up => .up,
             .down => .down,
             .escape => .escape,
@@ -322,7 +287,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         } },
         else => return .{ .list = .other },
     };
-    const action = input.action();
+    const action = input.bound();
     if (facts.first_pending) switch (action orelse return .busy) {
         .recover, .close, .detach => {},
         else => return .ignored,
@@ -333,11 +298,10 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         if (input.closes()) return if (facts.info_choice) .cancel_panel_choice else .close_info;
         return .panel;
     }
-    if (input.key == .named and input.key.named == .tab and !input.pasted and facts.shown_row and !facts.draft_empty and state.focus.field == .input and state.consent == null) return .take_row;
-    // Unit 3 removes this local tab lookup along with the keymap import.
-    const tab_reverse: ?bool = if (input.key == .named) switch (input.key.named) {
-        .tab => false,
-        .shift_tab => true,
+    if (input.key == .intent and input.key.intent == .next and !input.pasted and facts.shown_row and !facts.draft_empty and state.focus.field == .input and state.consent == null) return .take_row;
+    const tab_reverse: ?bool = if (input.key == .intent) switch (input.key.intent) {
+        .next => false,
+        .previous => true,
         else => null,
     } else null;
     if (!input.pasted) if (tab_reverse) |reverse| {
@@ -360,7 +324,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         .screen => .{ .perform = action.? },
         .selector => switch (input.key) {
             .enter => .{ .card = .enter },
-            .named => |name| switch (name) {
+            .intent => |intent| switch (intent) {
                 .left => .{ .card = .left },
                 .right => .{ .card = .right },
                 else => .taken,
@@ -372,7 +336,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         .draft => .consent_draft,
     };
     if (!input.pasted and input.key == .paste_image and state.focus.field == .input) return .paste_image;
-    const draft_key: @import("app_input.zig").DraftKey = if (input.key == .named and input.key.named == .left and state.focus.field == .input) .left else .other;
+    const draft_key: @import("app_input.zig").DraftKey = if (input.key == .intent and input.key.intent == .left and state.focus.field == .input) .left else .other;
     if (!input.pasted and @import("app_input.zig").draftKey(facts.caret_at_start, draft_key) == .list) return .back_to_list;
     if (input.key == .enter and !input.pasted and facts.shown_row) return .take_row;
     if (input.key == .backspace and !input.pasted and facts.image_attached and facts.caret_at_start and facts.insertable) return .drop_image;
@@ -382,10 +346,10 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
 pub fn rowKey(input: Input) ActionConsent.RowKey {
     if (input.finishes_paste) return .paste_finish;
     if (input.pasted) return if (input.key == .paste_end) .other else .paste;
-    if (input.action()) |action| return if (action == .close) .escape else .screen;
+    if (input.bound()) |action| return if (action == .close) .escape else .screen;
     return switch (input.key) {
         .enter => .enter,
-        .named => |name| if (name == .left or name == .right) .arrows else .other,
+        .intent => |intent| if (intent == .left or intent == .right) .arrows else .other,
         .text, .host_start => .printable,
         .paste_start => .paste,
         .backspace, .delete, .other, .paste_end, .paste_image => .other,
@@ -514,11 +478,11 @@ test "Up, Down and Escape are decided once for every route: browse, keep their m
             .clear_armed = cell.armed == .armed,
             .first_pending = route == .first_pending,
         };
-        const named: Input = .{ .key = .{ .named = switch (key) {
-            .up => .up,
-            .down => .down,
-            .escape => .escape,
-        } } };
+        const named: Input = switch (key) {
+            .up => namedKey(.up, .previous),
+            .down => namedKey(.down, .next),
+            .escape => namedKey(.escape, .close),
+        };
         var focus_owner: @import("app_input.zig").State = .{ .field = .input };
         var footer_state: session_chrome.Footer = .{};
         var consent: ActionConsent = .{};
@@ -533,7 +497,7 @@ test "Up, Down and Escape are decided once for every route: browse, keep their m
         try std.testing.expectEqual(want_take, std.meta.activeTag(take));
 
         const got: Result = switch (take) {
-            .edit, .consent_draft => switch (editorAction(named.action().?, facts)) {
+            .edit, .consent_draft => switch (editorAction(named.action.?, facts)) {
                 .recall => |older| if (older) .recall_older else .recall_newer,
                 .perform => |action| switch (action) {
                     .previous => .keeps_up,
@@ -582,6 +546,11 @@ fn footerKey(input: Input) session_chrome.FooterInput {
         .text, .host_start => .text,
         else => .other,
     };
+}
+
+/// A named key as tui_keys hands it over: its intent, and the action the conversation table binds it to.
+fn namedKey(intent: Intent, action: ?Action) Input {
+    return .{ .key = .{ .intent = intent }, .action = action };
 }
 
 test "every key Root hands the Session means one thing in each Session state" {
@@ -654,13 +623,13 @@ test "every key Root hands the Session means one thing in each Session state" {
                 .pasted_printable => .{ .key = .text, .pasted = true },
                 .enter => .{ .key = .enter },
                 .pasted_enter => .{ .key = .enter, .pasted = true },
-                .escape => .{ .key = .{ .named = .escape } },
-                .ctrl_c => .{ .key = .{ .named = .ctrl_c } },
-                .ctrl_d => .{ .key = .{ .named = .ctrl_d } },
-                .left => .{ .key = .{ .named = .left } },
-                .right => .{ .key = .{ .named = .right } },
-                .tab => .{ .key = .{ .named = .tab } },
-                .shift_tab => .{ .key = .{ .named = .shift_tab } },
+                .escape => namedKey(.escape, .close),
+                .ctrl_c => namedKey(.other, .detach),
+                .ctrl_d => namedKey(.other, .detach),
+                .left => namedKey(.left, null),
+                .right => namedKey(.right, null),
+                .tab => namedKey(.next, null),
+                .shift_tab => namedKey(.previous, null),
                 .host_start => .{ .key = .host_start },
                 .paste_start => .{ .key = .paste_start, .pasted = true },
                 .paste_end => .{ .key = .paste_end },
@@ -721,10 +690,10 @@ test "every key Root hands the Session means one thing in each Session state" {
 
 test "while the first message saves, a key that names no action says busy, recover, close and leave act as usual, and other actions do nothing" {
     const inputs = [_]Input{
-        .{ .key = .text },                 .{ .key = .text, .pasted = true }, .{ .key = .enter },
-        .{ .key = .{ .named = .escape } }, .{ .key = .{ .named = .ctrl_c } }, .{ .key = .{ .named = .ctrl_d } },
-        .{ .key = .{ .named = .ctrl_r } }, .{ .key = .{ .named = .ctrl_x } }, .{ .key = .{ .named = .left } },
-        .{ .key = .{ .named = .tab } },    .{ .key = .host_start },           .{ .key = .paste_start, .pasted = true },
+        .{ .key = .text },          .{ .key = .text, .pasted = true }, .{ .key = .enter },
+        namedKey(.escape, .close),  namedKey(.other, .detach),         namedKey(.other, .detach),
+        namedKey(.other, .recover), namedKey(.other, .stop),           namedKey(.left, null),
+        namedKey(.next, null),      .{ .key = .host_start },           .{ .key = .paste_start, .pasted = true },
         .{ .key = .paste_end },
     };
     for (inputs) |input| {
@@ -735,7 +704,7 @@ test "while the first message saves, a key that names no action says busy, recov
         var plain_owner: @import("app_input.zig").State = .{};
         var plain_focus: session_chrome.Footer = .{};
         const plain = step(.{ .footer = &plain_focus, .focus = &plain_owner }, .{ .send = .{ .submitting = true } }, input);
-        const want: Take = if (input.action()) |name| switch (name) {
+        const want: Take = if (input.bound()) |name| switch (name) {
             .recover, .close, .detach => plain,
             else => .ignored,
         } else .busy;
@@ -760,32 +729,32 @@ test "Left at the start of a typed draft goes back to the list and keeps the dra
         errdefer std.debug.print("empty={} start={} pasted={}\n", .{ draft_empty, caret_at_start, pasted });
         var owner: @import("app_input.zig").State = .{};
         var focus: session_chrome.Footer = .{};
-        const take = step(.{ .footer = &focus, .focus = &owner }, .{ .draft_empty = draft_empty, .caret_at_start = caret_at_start }, .{ .key = .{ .named = .left }, .pasted = pasted });
+        const take = step(.{ .footer = &focus, .focus = &owner }, .{ .draft_empty = draft_empty, .caret_at_start = caret_at_start }, .{ .key = .{ .intent = .left }, .pasted = pasted });
         const want: Take = if (caret_at_start and !pasted) .back_to_list else .{ .edit = .{ .send = true } };
         try std.testing.expectEqualDeep(want, take);
     };
 }
 
 test "a held quote takes only Escape, and the open tools list takes every key but Tab and drops a paste, before the busy gate" {
-    const keys_tried = [_]Key{ .{ .named = .up }, .{ .named = .down }, .{ .named = .escape }, .{ .named = .tab }, .{ .named = .left }, .{ .named = .ctrl_x }, .enter, .text, .backspace, .host_start, .paste_start, .paste_end, .paste_image, .other };
-    for (keys_tried) |key| for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |quote_held| for ([_]bool{ false, true }) |tools_open| for ([_]bool{ false, true }) |first_pending| {
-        errdefer std.debug.print("key={} pasted={} quote={} tools={} first={}\n", .{ key, pasted, quote_held, tools_open, first_pending });
-        const input: Input = .{ .key = key, .pasted = pasted };
+    const keys_tried = [_]Input{ namedKey(.up, .previous), namedKey(.down, .next), namedKey(.escape, .close), namedKey(.next, null), namedKey(.left, null), namedKey(.other, .stop), .{ .key = .enter }, .{ .key = .text }, .{ .key = .backspace }, .{ .key = .host_start }, .{ .key = .paste_start }, .{ .key = .paste_end }, .{ .key = .paste_image }, .{ .key = .other } };
+    for (keys_tried) |named| for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |quote_held| for ([_]bool{ false, true }) |tools_open| for ([_]bool{ false, true }) |first_pending| {
+        errdefer std.debug.print("key={any} pasted={} quote={} tools={} first={}\n", .{ named.key, pasted, quote_held, tools_open, first_pending });
+        const input: Input = .{ .key = named.key, .action = named.action, .pasted = pasted };
         var owner: @import("app_input.zig").State = .{};
         var footer_state: session_chrome.Footer = .{};
         const take = step(.{ .footer = &footer_state, .focus = &owner }, .{ .quote_held = quote_held, .tools_open = tools_open, .first_pending = first_pending, .draft_empty = false }, input);
         var plain_owner: @import("app_input.zig").State = .{};
         var plain_footer: session_chrome.Footer = .{};
         const plain = step(.{ .footer = &plain_footer, .focus = &plain_owner }, .{ .first_pending = first_pending, .draft_empty = false }, input);
-        const escape = key == .named and key.named == .escape;
-        const want: Take = if (quote_held and escape) .quote_ended else if (!tools_open) plain else switch (key) {
+        const escape = input.key == .intent and input.key.intent == .escape;
+        const want: Take = if (quote_held and escape) .quote_ended else if (!tools_open) plain else switch (input.key) {
             .paste_start, .paste_end => .ignored,
             .enter => .{ .list = .enter },
-            .named => |name| switch (name) {
+            .intent => |intent| switch (intent) {
                 .up => .{ .list = .up },
                 .down => .{ .list = .down },
                 .escape => .{ .list = .escape },
-                .tab => plain,
+                .next => plain,
                 else => .{ .list = .other },
             },
             else => .{ .list = .other },
@@ -806,7 +775,7 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
         empty: bool = false,
         choice: Facts.Choice = .closed,
         consent: ?ConsentPolicy.Row = null,
-        key: Key = .{ .named = .tab },
+        key: Key = .{ .intent = .next },
         pasted: bool = false,
         expected: Take,
         after: session_chrome.FooterFocus,
@@ -821,7 +790,7 @@ test "drawn slash Tab acceptance preserves modal consent paste and footer focus 
         .{ .choice = .shown, .expected = .panel, .after = .input },
         .{ .consent = .selector, .expected = .taken, .after = .model },
         .{ .consent = .draft, .expected = .taken, .after = .model },
-        .{ .key = .{ .named = .shift_tab }, .expected = .taken, .after = .effort },
+        .{ .key = .{ .intent = .previous }, .expected = .taken, .after = .effort },
         .{ .pasted = true, .expected = .{ .edit = .{ .send = true } }, .after = .input },
     }) |case| {
         var focus_owner: @import("app_input.zig").State = .{ .field = case.focus };
@@ -846,14 +815,14 @@ test "the draft's image tiles take keys only on the plain draft and the permissi
     const Case = struct {
         fn input(pressed: Pressed) Input {
             return switch (pressed) {
-                .up => .{ .key = .{ .named = .up } },
-                .down => .{ .key = .{ .named = .down } },
-                .left => .{ .key = .{ .named = .left } },
-                .right => .{ .key = .{ .named = .right } },
+                .up => namedKey(.up, .previous),
+                .down => namedKey(.down, .next),
+                .left => namedKey(.left, null),
+                .right => namedKey(.right, null),
                 .enter => .{ .key = .enter },
                 .backspace => .{ .key = .backspace },
                 .delete => .{ .key = .delete },
-                .escape => .{ .key = .{ .named = .escape } },
+                .escape => namedKey(.escape, .close),
             };
         }
         fn facts(setup: Setup, tile_selected: bool) Facts {

@@ -3,6 +3,7 @@ const keymap = @import("keymap.zig");
 const overview_view = @import("overview_view.zig");
 const overview_search = @import("overview_search.zig");
 const app_input = @import("app_input.zig");
+const session_keys = @import("session_keys.zig");
 
 /// The TUI's key tables. Pure cores decide from actions; this file alone says which key means what on each screen.
 pub const overview: keymap.Keymap(overview_view.Action) = .init(.{
@@ -97,8 +98,53 @@ pub const root: keymap.Keymap(app_input.Intent) = .init(.{
     .ctrl_end = null,
 });
 
-/// Temporary alias: the session table still lives beside its screen.
-pub const session = @import("session_keys.zig").keys;
+/// The conversation's key table: which action each key binds on the chat box.
+pub const session: keymap.Keymap(session_keys.Action) = .init(.{
+    .escape = .close,
+    .ctrl_c = .detach,
+    .ctrl_d = .detach,
+    .ctrl_n = .new_chat,
+    .ctrl_o = .expand,
+    .ctrl_r = .recover,
+    .ctrl_s = null,
+    .ctrl_x = .stop,
+    .alt_up = null,
+    .alt_down = null,
+    .up = .previous,
+    .down = .next,
+    .left = null,
+    .right = null,
+    .tab = null,
+    .shift_tab = null,
+    .shift_up = .scroll_up,
+    .shift_down = .scroll_down,
+    .alt_left = null,
+    .alt_right = null,
+    .page_up = .page_up,
+    .page_down = .page_down,
+    .home = null,
+    .end = .latest,
+    .ctrl_end = .latest,
+});
+
+/// What a named session key means to the chat box's rules; tab and shift-tab are the focus keys.
+fn sessionIntent(name: keymap.Key) session_keys.Intent {
+    return switch (name) {
+        .up => .up,
+        .down => .down,
+        .left => .left,
+        .right => .right,
+        .escape => .escape,
+        .tab => .next,
+        .shift_tab => .previous,
+        else => .other,
+    };
+}
+
+/// The chat box's input for a pressed named key: its intent, and the action the session table binds it to.
+pub fn sessionInput(name: keymap.Key) session_keys.Input {
+    return .{ .key = .{ .intent = sessionIntent(name) }, .action = session.get(name) };
+}
 
 /// What a pressed key means to the app's rules; null when no rule gives it a meaning.
 pub fn intentOf(name: ?keymap.Key) ?app_input.Intent {
@@ -161,6 +207,21 @@ const bindable: keymap.Keymap(keymap.Key) = blk: {
 
 test "keys list covers both screens without unbound or duplicate keys" {
     try std.testing.expectEqual(@as(?ListError, null), listError(.{ overview, session, focus, root }));
+}
+
+test "the conversation binds Ctrl-N to a new chat, Ctrl-X to stop and Esc to close, and leaves Home unbound" {
+    try std.testing.expectEqual(@as(?session_keys.Action, .new_chat), session.get(.ctrl_n));
+    try std.testing.expectEqual(@as(?session_keys.Action, .stop), session.get(.ctrl_x));
+    try std.testing.expectEqual(@as(?session_keys.Action, .close), session.get(.escape));
+    try std.testing.expectEqual(@as(?session_keys.Action, null), session.get(.home));
+    try std.testing.expectEqual(@as(?session_keys.Action, .latest), session.get(.end));
+    try std.testing.expectEqual(@as(?session_keys.Action, .latest), session.get(.ctrl_end));
+}
+
+test "the chat box takes Up, Tab and Ctrl-X as intents with their bound actions" {
+    try std.testing.expectEqual(session_keys.Input{ .key = .{ .intent = .up }, .action = .previous }, sessionInput(.up));
+    try std.testing.expectEqual(session_keys.Input{ .key = .{ .intent = .next }, .action = null }, sessionInput(.tab));
+    try std.testing.expectEqual(session_keys.Input{ .key = .{ .intent = .other }, .action = .stop }, sessionInput(.ctrl_x));
 }
 
 test "app intents map focus and quit keys to their intents" {
