@@ -9,13 +9,17 @@ const Dialog = @import("Dialog.zig");
 
 /// The Keys page rows: the shared keys, then each screen's letter keys under the screen's heading.
 /// A heading sits in the meaning column with an empty key, so the key column stays as wide as the keys themselves.
-/// A spacer makes every heading start the left column of the two-column flow. Headings and spacers are not selectable.
+/// Spacers give every heading a row of its own in the two-column flow, so a heading never sits beside a key. Headings
+/// and spacers are not selectable.
 pub const fields: []const Panel.Field = blk: {
     var rows: []const Panel.Field = &.{};
     for (keymap.list) |row| rows = rows ++ [_]Panel.Field{.{ .label = row.key, .value = row.meaning }};
     for (std.enums.values(keymap.Screen)) |screen| {
         if (rows.len % 2 == 1) rows = rows ++ [_]Panel.Field{.{ .label = "", .value = "", .selectable = false }};
-        rows = rows ++ [_]Panel.Field{.{ .label = "", .value = keymap.screenTitle(screen), .selectable = false }};
+        rows = rows ++ [_]Panel.Field{
+            .{ .label = "", .value = keymap.screenTitle(screen), .selectable = false },
+            .{ .label = "", .value = "", .selectable = false },
+        };
         for (keymap.screen_rows) |row| {
             if (row.screen != screen) continue;
             rows = rows ++ [_]Panel.Field{.{ .label = std.fmt.comptimePrint("{u}", .{row.letter}), .value = row.meaning }};
@@ -68,7 +72,8 @@ test "Keys panel lists each screen's letter keys under its heading, in table ord
         const heading = for (reference.fields, 0..) |field, index| {
             if (std.mem.eql(u8, field.value, keymap.screenTitle(screen))) break index;
         } else return error.TestUnexpectedResult;
-        var at = heading + 1;
+        var at = heading + 2;
+        try std.testing.expectEqualStrings("", reference.fields[heading + 1].value);
         for (keymap.screen_rows) |row| {
             if (row.screen != screen) continue;
             var buf: [4]u8 = undefined;
