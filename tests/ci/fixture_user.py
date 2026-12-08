@@ -174,6 +174,7 @@ class Inputs(NamedTuple):
     origin: str
     trust: dict
     installs: dict
+    stacked_on: str = ""
 
 
 class Placed(NamedTuple):
@@ -199,7 +200,7 @@ def read_inputs(ref, caller_path, environ, root=ROOT):
         found = find_tool(tool, caller_path)
         if found is not None:
             installs[tool] = found
-    return Inputs(sha, source, origin, trust_sources(environ), installs)
+    return Inputs(sha, source, origin, trust_sources(environ), installs, environ.get("GITHUB_BASE_REF", ""))
 
 
 def share(path, gid):
@@ -244,7 +245,7 @@ def export(inputs, repository, gid):
     if not repository.is_dir():
         subprocess.run(["git", "init", "--quiet", "--bare", "--template=", str(repository)], check=True)
     subprocess.run(local_fetch(git, inputs.source, f"+{inputs.sha}:refs/heads/fixture"), check=True)
-    stacked_on = os.environ.get("GITHUB_BASE_REF")
+    stacked_on = inputs.stacked_on
     parent = (f"+refs/remotes/origin/{stacked_on}:refs/remotes/origin/{stacked_on}",) if stacked_on else ()
     for refspec in (*EXPORTED, *parent):
         subprocess.run(local_fetch(git, inputs.source, refspec), stderr=subprocess.DEVNULL)
