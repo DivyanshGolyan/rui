@@ -466,11 +466,11 @@ test "list rows share chat heading marks except unmarked finished Sessions" {
         seen.insert(case.mark);
         const shared = marks.marks.get(case.mark);
         var state: overview.State = undefined;
-        try state.init(std.testing.allocator, .{ .cwd = "/work", .home = "/home" });
+        try state.init(std.testing.allocator, .{ .home = "/home" });
         defer state.deinit();
         try overview.testPolling(&state, 100_000, .{ .instance = @splat(7), .started_at = 1, .slots = 1, .slots_in_use = 0 });
         _ = try overview.step(&state, .{ .list = .{ .page = .{
-            .rows = &.{.{ .reference = "k7m2qx".*, .read_version = .{ .instance = @splat(7), .generation = 1 }, .state_change_at = 1, .subtree_state_change_at = 1, .descendant_count = 0, .descendant_needs_you_count = 0, .workspace = "/work", .provider = @import("connection.zig").Name.parse("codex").?, .label = "Work", .state = case.state, .first = .{ .position = 1, .admission = 1, .sender = null, .content = .{ .text = .{ .length = 4, .digest = @splat(1) } } } }},
+            .rows = &.{.{ .reference = "k7m2qx".*, .read_version = .{ .instance = @splat(7), .generation = 1 }, .state_change_at = 1, .subtree_state_change_at = 1, .descendant_count = 0, .descendant_needs_you_count = 0, .provider = @import("connection.zig").Name.parse("codex").?, .label = "Work", .state = case.state, .first = .{ .position = 1, .admission = 1, .sender = null, .content = .{ .text = .{ .length = 4, .digest = @splat(1) } } } }},
             .answer = .{ .delta = .full, .since = .{ .instance = @splat(7), .generation = 1 } },
         } } });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

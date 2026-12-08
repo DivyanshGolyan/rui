@@ -49,7 +49,31 @@ const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z
  * says these types still mirror the hub (`src/import_transcript.zig`). */
 const UNDOORED: readonly [TranscriptItem, string][] = [
 	[{ kind: "head", first_kept: 0, summary: "earlier work" }, "head_unsupported"],
-	[{ kind: "user", parts: [{ kind: "image", media_type: "image/png", data: PIXEL_PNG }] }, "image_part_unsupported"],
+];
+
+/** A source that recorded an image in a call's result: the Host stores it in the Session's own
+ * part list, as a live tool result's image is stored. */
+const PICTURED: TranscriptItem[] = [
+	{ kind: "user", parts: [{ kind: "text", text: "show me the pixel" }] },
+	{
+		kind: "assistant", dialect: "openai_responses", model: SCRIPTED_MODEL, replies: [
+			{ kind: "text", text: "Here it is." },
+			{
+				kind: "call", call_id: "call-1", name: "read_image", arguments: JSON.stringify({ path: "pixel.png" }),
+				result: { outcome: "succeeded", parts: [{ kind: "text", text: "look" }, { kind: "image", media_type: "image/png", data: PIXEL_PNG }] },
+			},
+		],
+	},
+	// The source answered after its call, so the imported Turn ends and nothing is left to continue.
+	{ kind: "assistant", dialect: "openai_responses", model: SCRIPTED_MODEL, replies: [{ kind: "text", text: "That is the pixel." }] },
+];
+
+/** A source whose user turn held an image: the Host stores the Message in the Session's own part
+ * list, as a live Message's parts are stored. */
+const PICTURED_MESSAGE: TranscriptItem[] = [
+	{ kind: "user", parts: [{ kind: "text", text: "what is this?" }, { kind: "image", media_type: "image/png", data: PIXEL_PNG }] },
+	// The source answered the Message, so the imported Turn ends and nothing is left to continue.
+	{ kind: "assistant", dialect: "openai_responses", model: SCRIPTED_MODEL, replies: [{ kind: "text", text: "One pixel." }] },
 ];
 
 const HISTORY = [
@@ -127,6 +151,74 @@ test("IMP-1 one call imports a foreign conversation into a fresh Session, which 
 		assert.deepEqual(await historyOf(session, t), HISTORY);
 		// The system prompt the source's model saw is the Session's own, where it read it.
 		assert.deepEqual(await instructionsOf(session, t), ["be brief"]);
+		assert.equal(provider.requests.length, 0, "an import asks the provider for nothing");
+	} finally {
+		try { await rui?.close(); } finally { await provider.close(); }
+	}
+});
+
+test("IMP-3 an imported tool result keeps its image, which the Session reads back as its own part list", { skip, timeout: 60_000 }, async (t) => {
+	const root = tempRoot(t);
+	const provider = await ScriptedProvider.start();
+	let rui: Rui | undefined;
+	try {
+		rui = await connect(provider, root);
+		const session = await freshSession(rui, root);
+
+		const imported = await rui.importHistory({ session: session.id, source: SOURCE, items: PICTURED });
+		assert.deepEqual({ sealed: imported.sealed, landed: imported.landed }, { sealed: true, landed: 3 });
+
+		const results = [];
+		for await (const entry of session.listActivity({ kinds: ["tool_result"], signal: t.signal })) {
+			if (entry.kind === "tool_result") results.push(entry);
+		}
+		assert.equal(results.length, 1);
+		const result = results[0]!;
+		assert.equal(result.content?.type, "parts");
+		assert.deepEqual(result.parts?.map((part) => part.type), ["text", "image"]);
+		const text = result.parts![0]!;
+		assert.equal(text.type === "text" ? text.text : undefined, "look");
+		const image = result.parts![1]!;
+		assert.deepEqual(
+			image.type === "image" ? { mime: image.mime, width: image.width, height: image.height, name: image.name } : undefined,
+			{ mime: "image/png", width: 1, height: 1, name: null },
+		);
+		// The bytes the source recorded, byte for byte: the import copied the image and nothing else.
+		assert.equal((await session.readPart(result, 1)).toString("base64"), PIXEL_PNG);
+		assert.equal(provider.requests.length, 0, "an import asks the provider for nothing");
+	} finally {
+		try { await rui?.close(); } finally { await provider.close(); }
+	}
+});
+
+test("IMP-5 an imported user Message keeps its image, which the Session reads back as its own part list", { skip, timeout: 60_000 }, async (t) => {
+	const root = tempRoot(t);
+	const provider = await ScriptedProvider.start();
+	let rui: Rui | undefined;
+	try {
+		rui = await connect(provider, root);
+		const session = await freshSession(rui, root);
+
+		const imported = await rui.importHistory({ session: session.id, source: SOURCE, items: PICTURED_MESSAGE });
+		assert.deepEqual({ sealed: imported.sealed, landed: imported.landed }, { sealed: true, landed: 2 });
+
+		const messages = [];
+		for await (const entry of session.listActivity({ kinds: ["user"], signal: t.signal })) {
+			if (entry.kind === "user") messages.push(entry);
+		}
+		assert.equal(messages.length, 1);
+		const message = messages[0]!;
+		assert.equal(message.content?.type, "parts");
+		assert.deepEqual(message.parts?.map((part) => part.type), ["text", "image"]);
+		const text = message.parts![0]!;
+		assert.equal(text.type === "text" ? text.text : undefined, "what is this?");
+		const image = message.parts![1]!;
+		assert.deepEqual(
+			image.type === "image" ? { mime: image.mime, width: image.width, height: image.height, name: image.name } : undefined,
+			{ mime: "image/png", width: 1, height: 1, name: null },
+		);
+		// The bytes the source recorded, byte for byte: the import copied the image and nothing else.
+		assert.equal((await session.readPart(message, 1)).toString("base64"), PIXEL_PNG);
 		assert.equal(provider.requests.length, 0, "an import asks the provider for nothing");
 	} finally {
 		try { await rui?.close(); } finally { await provider.close(); }

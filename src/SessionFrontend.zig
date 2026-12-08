@@ -2236,6 +2236,7 @@ pub fn back(self: *Self, room: bool) Back {
 }
 
 pub const Departure = departure.Exit;
+pub const Close = departure.Close;
 
 pub fn leave(self: *Self, ended: anyerror!Outcome, restored: anyerror!void) Departure {
     const result = self.settleDeparture(ended, restored);
@@ -7400,7 +7401,7 @@ const ArchiveOverview = struct {
     requested: bool = true,
 
     fn init(self: *ArchiveOverview) !void {
-        try self.state.init(std.testing.allocator, .{ .cwd = "/work", .home = "/home" });
+        try self.state.init(std.testing.allocator, .{ .home = "/home" });
     }
 
     fn deinit(self: *ArchiveOverview) void {
@@ -7470,7 +7471,7 @@ test "one settled stop read updates the chat and its list row without a listing"
     const stopping: protocol.WorkState = .{ .stopping = .{ .since = 1 } };
     const stopped: protocol.session_work.Work = .{ .state = .{ .stopped = .{ .since = 2, .cause = .stop } }, .turn = 7 };
     _ = try overview_view.step(&overview.state, .{ .list = .{ .page = .{
-        .rows = &.{.{ .read_version = .{ .instance = @splat(0xab), .generation = 1 }, .reference = ref, .workspace = "/work", .provider = @import("connection.zig").Name.parse("codex").?, .label = "Stop the slow job", .state = stopping, .state_change_at = 1, .subtree_state_change_at = 1, .descendant_count = 0, .descendant_needs_you_count = 0, .turn = 7 }},
+        .rows = &.{.{ .read_version = .{ .instance = @splat(0xab), .generation = 1 }, .reference = ref, .provider = @import("connection.zig").Name.parse("codex").?, .label = "Stop the slow job", .state = stopping, .state_change_at = 1, .subtree_state_change_at = 1, .descendant_count = 0, .descendant_needs_you_count = 0, .turn = 7 }},
         .answer = .{ .delta = .full, .since = .{ .instance = @splat(0xab), .generation = 1 } },
     } } });
     _ = try overview_view.step(&overview.state, .{ .conversation = ref });
@@ -11609,7 +11610,7 @@ test "confirmed model edits are remembered before any status frame with the effo
         }
         pub fn run(fixture: *@This(), _: *Host, dir: std.Io.Dir, store: []const u8) !void {
             inline for (cases) |case| for ([_]bool{ true, false }) |departing| {
-                try fixture.overview.init(std.testing.allocator, .{ .cwd = "/work", .home = "/home" });
+                try fixture.overview.init(std.testing.allocator, .{ .home = "/home" });
                 defer fixture.overview.deinit();
                 const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
                 defer held.destroy();

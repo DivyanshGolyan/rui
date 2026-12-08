@@ -1402,21 +1402,18 @@ pub fn submitTestMessageParts(storage: *Store, tmp: *std.testing.TmpDir, key: []
     return submitTestMessagePartsWithSkills(storage, tmp, key, session, parts, null);
 }
 
-pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, session: []const u8, parts: []const MessagePart, captured: ?*const @import("domain/skills.zig").MessageCapture) !void {
-    const Capture = @import("../InputCapture.zig");
-    const custody = @import("../content_custody.zig");
-    var used: std.atomic.Value(u64) = .init(0);
-    var capture: Capture = undefined;
-    {
-        const spool = try tmp.dir.createFile(std.testing.io, "test-message-spool", .{ .read = true });
-        errdefer spool.close(std.testing.io);
-        const index = try tmp.dir.createFile(std.testing.io, "test-message-index", .{ .read = true });
-        errdefer index.close(std.testing.io);
-        try tmp.dir.deleteFile(std.testing.io, "test-message-spool");
-        try tmp.dir.deleteFile(std.testing.io, "test-message-index");
-        capture.init(std.testing.io, spool, index, .{ .used = &used, .limit = 4 * 1024 * 1024 });
-    }
-    defer capture.close();
+/// The sealed input `parts` are, in an unlinked spool and index of `tmp`: the capture a live
+/// Message or tool result takes. The caller closes `capture` once the Store has read the loan, and
+/// `used` must outlive it, since the capture releases its charge there.
+pub fn captureTestParts(tmp: *std.testing.TmpDir, capture: *@import("../InputCapture.zig"), used: *std.atomic.Value(u64), parts: []const MessagePart) !@import("../InputCapture.zig").Loan {
+    const spool = try tmp.dir.createFile(std.testing.io, "test-parts-spool", .{ .read = true });
+    errdefer spool.close(std.testing.io);
+    const index = try tmp.dir.createFile(std.testing.io, "test-parts-index", .{ .read = true });
+    errdefer index.close(std.testing.io);
+    try tmp.dir.deleteFile(std.testing.io, "test-parts-spool");
+    try tmp.dir.deleteFile(std.testing.io, "test-parts-index");
+    capture.init(std.testing.io, spool, index, .{ .used = used, .limit = 4 * 1024 * 1024 });
+    errdefer capture.close();
     for (parts) |part| {
         try capture.begin(part.kind, part.bytes.len);
         var at: usize = 0;
@@ -1426,10 +1423,18 @@ pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDi
         }
         try capture.end();
     }
+    return capture.seal();
+}
+
+pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, session: []const u8, parts: []const MessagePart, captured: ?*const @import("domain/skills.zig").MessageCapture) !void {
+    const custody = @import("../content_custody.zig");
+    var used: std.atomic.Value(u64) = .init(0);
+    var capture: @import("../InputCapture.zig") = undefined;
+    const loan = try captureTestParts(tmp, &capture, &used, parts);
+    defer capture.close();
     var command: custody.MessageCommand = .{};
     try command.key.set(key);
     try command.session.set(session);
-    const loan = try capture.seal();
     const reply = if (captured) |skills|
         try storage.submitMessagePartsCapturedSkillsForTesting(&command, loan, null, skills)
     else
@@ -1438,29 +1443,11 @@ pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDi
 }
 
 pub fn settleTestActionParts(storage: *Store, tmp: *std.testing.TmpDir, binding: @import("domain/action.zig").ActionAttemptBinding, parts: []const MessagePart) !void {
-    const Capture = @import("../InputCapture.zig");
     var used: std.atomic.Value(u64) = .init(0);
-    var capture: Capture = undefined;
-    {
-        const spool = try tmp.dir.createFile(std.testing.io, "test-action-spool", .{ .read = true });
-        errdefer spool.close(std.testing.io);
-        const index = try tmp.dir.createFile(std.testing.io, "test-action-index", .{ .read = true });
-        errdefer index.close(std.testing.io);
-        try tmp.dir.deleteFile(std.testing.io, "test-action-spool");
-        try tmp.dir.deleteFile(std.testing.io, "test-action-index");
-        capture.init(std.testing.io, spool, index, .{ .used = &used, .limit = 4 * 1024 * 1024 });
-    }
+    var capture: @import("../InputCapture.zig") = undefined;
+    const loan = try captureTestParts(tmp, &capture, &used, parts);
     defer capture.close();
-    for (parts) |part| {
-        try capture.begin(part.kind, part.bytes.len);
-        var at: usize = 0;
-        while (at < part.bytes.len) {
-            var allowance = part.bytes.len - at;
-            at += try capture.append(part.bytes[at..], &allowance, false);
-        }
-        try capture.end();
-    }
-    const reply = (try storage.settleActionAttemptParts(binding, .succeeded, try capture.seal(), .{})).outcome;
+    const reply = (try storage.settleActionAttemptParts(binding, .succeeded, loan, .{})).outcome;
     try std.testing.expectEqual(@import("domain/action.zig").ActionSettlement.Outcome.effect, reply);
 }
 

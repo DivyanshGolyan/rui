@@ -39,7 +39,10 @@ CALLS_ITEM = json.dumps({
 })
 PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
 PICTURED_RESULT = {"outcome": "succeeded", "parts": [{"kind": "image", "media_type": "image/png", "data": PIXEL_PNG}]}
-TEXT_RESULT = {"outcome": "succeeded", "parts": [{"kind": "text", "text": "the plan"}]}
+PICTURED_USER = json.dumps({"kind": "user", "parts": [
+    {"kind": "text", "text": "what is this?"},
+    {"kind": "image", "media_type": "image/png", "data": PIXEL_PNG},
+]})
 
 
 def calls_item(second_result):
@@ -129,8 +132,6 @@ def main():
         assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"user"')) == "malformed"
         assert refusal(land(socket_path, store, session, import_id, 0,
                             '{"kind":"user","parts":[{"kind":"image","media_type":"image/gif","data":"R0lG"}]}')) == "unsupported_image"
-        assert refusal(land(socket_path, store, session, import_id, 0, json.dumps(
-            {"kind": "user", "parts": [{"kind": "image", "media_type": "image/png", "data": PIXEL_PNG}]}))) == "image_part_unsupported"
         assert refusal(land(socket_path, store, session, import_id, 1, USER_ITEM)) == "session_importing"
         assert refusal(seal(socket_path, store, str(int(import_id) + 1), 0)) == "import_not_found"
 
@@ -169,21 +170,27 @@ def main():
         instructions = conversation_rows(socket_path, store, session, kinds=("instruction",))
         assert [content(socket_path, store, session, row) for row in instructions] == ["be brief"], instructions
 
-        # An item stopped between commits lands only what is missing when it is sent again: its
-        # second call's result was refused after its settlement and its first result had landed.
+        # An image the source recorded lands with the user Message or the result that holds it, so
+        # that input is the Session's own part list and its text is not read as one value.
         resumed = configure(state, store, "import-resume-config")
         resume_source = {**SOURCE, "id": "maps/conversation-resume"}
         resume_id = begin(socket_path, store, resumed, source=resume_source)[1]["import_id"]
-        landed(land(socket_path, store, resumed, resume_id, 0, USER_ITEM), 0)
-        assert refusal(land(socket_path, store, resumed, resume_id, 1, calls_item(PICTURED_RESULT))) == "image_part_unsupported"
-        landed(land(socket_path, store, resumed, resume_id, 1, calls_item(TEXT_RESULT)), 0)
+        landed(land(socket_path, store, resumed, resume_id, 0, PICTURED_USER), 0)
+        landed(land(socket_path, store, resumed, resume_id, 1, calls_item(PICTURED_RESULT)), 0)
+        # Its results were its item's last, so the item counted: sent again it is no longer next.
+        # An item stopped between its own commits resumes in the Store's tests, which own that rule.
+        assert refusal(land(socket_path, store, resumed, resume_id, 1, calls_item(PICTURED_RESULT))) == "not_next"
         landed(land(socket_path, store, resumed, resume_id, 2, ANSWER_ITEM), 1)
         assert seal(socket_path, store, resume_id, 3) == (200, {"sealed": True, "landed": "3"})
         resumed_rows = conversation_rows(socket_path, store, resumed)
         assert [row_kind(row) for row in resumed_rows] == [
             "user", "assistant", "tool_result", "tool_result", "assistant",
         ], [row_kind(row) for row in resumed_rows]
-        assert [content(socket_path, store, resumed, row) for row in resumed_rows[2:4]] == ["the notes", "the plan"], resumed_rows
+        assert content(socket_path, store, resumed, resumed_rows[2]) == "the notes", resumed_rows
+        assert resumed_rows[0]["value"]["user"]["content"]["type"] == "parts", resumed_rows[0]
+        pictured = resumed_rows[3]["value"]["tool_result"]
+        assert pictured["presentation"]["code"] == "succeeded", pictured
+        assert pictured["content"]["type"] == "parts", pictured
 
         # Counted before the message below, which is the one request that does reach the provider.
         assert endpoint.counts()[0] == 0, "an import asks no provider for anything"

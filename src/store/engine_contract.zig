@@ -2019,7 +2019,7 @@ fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testin
     var item = try store_testing.completeMessage(step.key(&step_key), imported.accepted.session.slice(), item_file, "imported");
     defer item.removeTemporaryContent(std.testing.io) catch unreachable;
     meter.start();
-    try std.testing.expect(replies.keep(storage.appendImportedMessage(&item, step, .{})) == .accepted);
+    try std.testing.expect(replies.keep(try storage.appendImportedMessage(&item, null, step, .{})) == .accepted);
     try meter.stop(.appendImportedMessage);
     const imported_record: @import("../tool_record.zig").Record = .{ .name = "read_file", .owner = .imported };
     const imported_set: @import("../tool_record.zig").HostToolSet = .{ .records = &.{imported_record}, .digests = &.{@import("../tool_record.zig").recordDigest(&imported_record)} };
