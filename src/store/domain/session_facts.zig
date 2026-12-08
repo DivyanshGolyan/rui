@@ -68,7 +68,8 @@ pub const session_facts = rsql.Read(.{
         "owed AS (SELECT child_ref FROM session_stop_owed WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref)," ++
         "selecting AS (" ++ openTurnSql("", "JOIN command source_stop ON source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id ") ++ ")," ++
         "responded AS (" ++ openTurnSql("", "JOIN model_operation response ON response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0 ") ++ ")," ++
-        "proposed AS (" ++ openTurnSql(",count(*) AS proposals,sum(CASE WHEN tool_call.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END) AS unanswered", "JOIN model_output_item item ON item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3 " ++
+        "proposed AS (" ++ openTurnSql(",count(*) AS proposals,sum(CASE WHEN tool_call.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END) AS unanswered," ++
+        "sum(CASE WHEN tool_call.operation_id IS NULL OR (tool_call.rejection_code IS NULL AND action.action_id IS NULL) THEN 1 ELSE 0 END) AS unbound", "JOIN model_output_item item ON item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3 " ++
         "LEFT JOIN model_tool_call tool_call ON tool_call.operation_id=item.operation_id AND tool_call.session_ref=item.session_ref AND tool_call.item_ordinal=item.item_ordinal " ++
         "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.session_ref=tool_call.session_ref AND action.call_ordinal=tool_call.call_ordinal ") ++ ")," ++
         "called AS (" ++ openTurnSql(",count(*) AS calls", "JOIN model_tool_call tool_call ON tool_call.operation_id=active.operation_id AND tool_call.session_ref=active.session_ref ") ++ ") " ++
@@ -76,7 +77,7 @@ pub const session_facts = rsql.Read(.{
         "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
         "selecting.session_ref IS NOT NULL AS selected,initial.retry_turn_id IS NOT NULL AS retry_start,responded.session_ref IS NOT NULL AS responded," ++
         "current.operation_id IS NOT NULL AND current.session_ref=active.session_ref AS own,current.resolution_code,current.retry_due_at_ms,current.attempt_ordinal," ++
-        "coalesce(proposed.proposals,0) AS proposals,coalesce(called.calls,0) AS calls,coalesce(proposed.unanswered,0) AS unanswered " ++
+        "coalesce(proposed.proposals,0) AS proposals,coalesce(called.calls,0) AS calls,coalesce(proposed.unanswered,0) AS unanswered,coalesce(proposed.unbound,0) AS unbound " ++
         "FROM session s " ++
         "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
         "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
@@ -113,6 +114,7 @@ pub const SessionRow = struct {
     proposals: u64,
     calls: u64,
     unanswered: u64,
+    unbound: u64,
 };
 
 /// The rule's view of one Session from its `session_facts` row, with its provider unplaced.
@@ -136,6 +138,7 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
                 .proposals = row.proposals,
                 .calls = row.calls,
                 .unanswered = row.unanswered,
+                .unbound = row.unbound,
             } else null,
         } else null,
     };
