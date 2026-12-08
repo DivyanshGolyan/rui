@@ -31,7 +31,8 @@ async function run(caches, faults = {}) {
         rest: {
           actions: {
             getActionsCacheList() {},
-            createWorkflowDispatch: async request => { dispatched.push(request.workflow_id); },
+            createWorkflowDispatch: async request => { dispatched.push(request.inputs); },
+            listWorkflowRuns: async ({status}) => ({data: {total_count: faults.warming === status ? 1 : 0}}),
             deleteActionsCacheById: async ({cache_id}) => {
               if (faults.deletion === 404) remaining.delete(cache_id);
               if (faults.deletion) throw Object.assign(new Error('Delete failed'), {status: faults.deletion});
@@ -75,7 +76,9 @@ test('a completed main run rewarms a platform whose baseline GitHub evicted', as
   assert.deepEqual((await run(both, {event: 'workflow_run'})).dispatched, []);
   const evicted = await run([both[1], cache(3, main, 'Linux-X64', 'compiled')], {event: 'workflow_run'});
   assert.ifError(evicted.error);
-  assert.deepEqual(evicted.dispatched, ['cache-maintenance.yml']);
+  assert.deepEqual(evicted.dispatched, [{baseline_only: 'true'}]);
+  assert.deepEqual((await run([both[1]], {event: 'workflow_run', warming: 'in_progress'})).dispatched, [],
+    'a warmup already running is not queued again');
   assert.deepEqual((await run([both[1]], {event: 'workflow_dispatch'})).dispatched, [],
     'the warmup run itself never redispatches, so a failed save cannot loop');
 });
