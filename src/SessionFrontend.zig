@@ -11290,6 +11290,31 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
 }
 
+test "SUI-136 an unconfirmed panel save keeps the latest Configure until its receipt" {
+    const Latest = struct {
+        fn read(_: *anyopaque) ?@import("configure_outcome.zig").Original {
+            return .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes).from("/store-a") catch unreachable };
+        }
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try captureInfo(held, "Chat");
+    self.lender.configure_latest = Latest.read;
+    var ctx = held.context();
+    try chromeClick(.{ .footer = .effort })(self, &ctx);
+    try held.keys("\x1b[B\r");
+    try std.testing.expectEqual(@as(?usize, 0), self.app_info.rows.saving);
+    self.panel.save = .unconfirmed;
+    self.app_info.present(self.infoProps(self.nowMs()));
+    try self.app_info.widget().handleEvent(&ctx, .tick);
+    const original = Latest.read(undefined).?;
+    try std.testing.expectEqual(original.key, self.app_info.rows.unconfirmed[0].?.key);
+    try std.testing.expect(self.app_info.standaloneUnconfirmed());
+    self.app_info.clearUnconfirmed(.{ .original = original, .accepted = true });
+    try std.testing.expect(self.app_info.rows.unconfirmed[0] == null and self.app_info.rows.notes[0] == null);
+}
+
 test "SUI-136 a configuring slash line never overwrites a save that awaits Current" {
     for ([_]info_save.Effect{ .refreshing, .refreshing_unconfirmed, .copy, .archive }) |effect| {
         const held = try HeldFrontend.create();
