@@ -80,7 +80,7 @@ def inventory():
         # leave: had the Esc not expired, it would swallow the first Left and the chat would stay open.
         {"name": "bare-esc-expiry", "scenario": "editor", "chunks":
             [chunk(b"ab\x1b"), chunk(b"", 0.15), chunk(b"\x1b[D\x1b[D\x1b[D")],
-            "reopen_draft": "ab", "submit_chunks": [chunk(b"Z\r")], "expected": "abZ"},
+            "reopen_draft": "ab", "reopen_caret": 0, "submit_chunks": [chunk(b"Z\r")], "expected": "Zab"},
         {"name": "resize", "scenario": "editor", "chunks":
             [chunk("A中bc\x1b[D".encode()), {"resize": [32, 12]}, chunk(b"Z\r", 0.1)], "expected": "A中bZc"},
     ]
