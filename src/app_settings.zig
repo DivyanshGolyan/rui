@@ -85,12 +85,13 @@ pub const Restart = struct { view: RestartView = .idle, words: []const u8 = "" }
 pub const ConnectionsSnapshot = connections_cache.Snapshot;
 
 const settings_page = @import("settings_page.zig");
+const settings_requests = @import("settings_requests.zig");
 const connections_cache = @import("connections_cache.zig");
 const ConnectionCheck = @import("model_refresh_state.zig").Check;
 const Note = connections_panel.Note;
 const connection_order = @import("connection_order.zig");
 
-pub const Row = enum { model, effort, permissions, notifications, sign_in, version, memory, keys, connections };
+pub const Row = settings_page.Row;
 const row_count = std.enums.values(Row).len;
 
 backend: ?Backend = null,
@@ -103,12 +104,8 @@ fetched: connections_cache.Fetched = .{},
 drawn: connections_cache.Drawn = .{},
 connection_notice: ?[]const u8 = null,
 connection_editor: ?*ConnectionEditor = null,
-connection_editor_cancelled: bool = false,
-connection_edit_pending: bool = false,
-connection_check_ticket: u64 = 0,
-connection_check_pending: ?u64 = null,
-connection_detail_ticket: u64 = 0,
-connection_detail_pending: ?u64 = null,
+/// What the dialog asked of the Host and has not heard back.
+requests: settings_requests.Requests = .{},
 connection_toolbar: Panel = .{},
 drawn_connection_actions: []const EditorAction = &.{},
 refresh_state: connections_refresh.State = .{},
@@ -118,7 +115,6 @@ read_failed: bool = false,
 panel: Panel = .{},
 model_choice: ModelChoice = .{},
 fields: [row_count]Panel.Field = undefined,
-saving_row: ?Row = null,
 failures: std.EnumArray(Row, ?[]const u8) = .initFill(null),
 effort_choices: [std.enums.values(catalog.ReasoningEffort).len + 1][]const u8 = undefined,
 effort_count: usize = 0,
@@ -166,7 +162,7 @@ fn cancelEdit(self: *Self) void {
     self.panel.closeChoice();
     self.model_choice.cancel();
     self.closeConnectionEditor();
-    self.connection_detail_pending = null;
+    self.requests.detail = null;
 }
 
 pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
@@ -296,7 +292,7 @@ fn value(self: *const Self, row: Row) []const u8 {
 }
 
 fn tail(self: *Self, row: Row) ?[]const u8 {
-    if (self.saving_row == row) return " · saving";
+    if (self.requests.saving == row) return " · saving";
     if (self.failures.get(row)) |failure| return failure;
     if (row != .version) return null;
     const backend = self.backend orelse return null;
@@ -377,7 +373,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         self.failures.set(row, " · settings unavailable");
         return;
     };
-    if (self.saving_row != null) return;
+    if (self.requests.saving != null) return;
     self.failures.set(row, null);
     switch (row) {
         .version => backend.upgrade(backend.context) catch {
@@ -464,7 +460,7 @@ fn save(self: *Self, ctx: *vxfw.EventContext, row: Row, edit: preferences.Edit) 
         ctx.redraw = true;
         return;
     };
-    self.saving_row = row;
+    self.requests.saving = row;
     try self.poll();
     ctx.redraw = true;
 }
@@ -550,7 +546,7 @@ fn clock(self: *const Self) u64 {
 
 fn poll(self: *Self) !void {
     const backend = self.backend orelse return;
-    const row = self.saving_row orelse return;
+    const row = self.requests.saving orelse return;
     const state = backend.save_state(backend.context);
     switch (state) {
         .idle, .pending => return,
@@ -559,12 +555,12 @@ fn poll(self: *Self) !void {
     if (!self.startupModelOpen() or (row == .model and state == .saved)) self.cancelEdit();
     self.readValues();
     self.failures.set(row, if (state == .failed) " · couldn't save" else if (self.read_failed) " · couldn't read settings" else null);
-    self.saving_row = null;
+    self.requests.saving = null;
 }
 
 pub fn closeReference(self: *Self) void {
     self.shown.update(.closed);
-    self.connection_detail_pending = null;
+    self.requests.detail = null;
     self.closeConnectionEditor();
 }
 
@@ -581,8 +577,8 @@ pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
     const changed = switch (update) {
         .saved => |saved| self.showSavedConnections(saved),
         .detail => |detail| changed: {
-            if (self.connection_detail_pending != detail.request.ticket) break :changed false;
-            self.connection_detail_pending = null;
+            if (self.requests.detail != detail.request.ticket) break :changed false;
+            self.requests.detail = null;
             self.connectionDetail(detail.request, detail.result);
             break :changed true;
         },
@@ -632,7 +628,7 @@ fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) voi
 }
 
 fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result) void {
-    self.connection_edit_pending = false;
+    self.requests.connection_edit = false;
     self.connection_notice = switch (result) {
         .answered => |answer| switch (answer) {
             .committed => switch (kind) {
@@ -678,36 +674,36 @@ fn openConnectionEditor(self: *Self, screen: @import("connection_form.zig").Scre
 fn closeConnectionEditor(self: *Self) void {
     if (self.connection_editor) |editor| editor.destroy(self.backend.?.edit_connections.?.allocator);
     self.connection_editor = null;
-    self.connection_editor_cancelled = false;
+    self.requests.close_editor = false;
 }
 
 fn submitConnection(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const backend = self.backend.?;
     try backend.edit_connections.?.submit(backend.context, name, change);
-    self.connection_edit_pending = true;
+    self.requests.connection_edit = true;
 }
 
 fn submitConnectionCheck(raw: *anyopaque, name: connection.Name, change: host_settings.ConnectionChange) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const backend = self.backend.?;
-    const ticket = self.connection_check_ticket +% 1;
+    const ticket = self.requests.check_ticket +% 1;
     try backend.edit_connections.?.check.?.submit(backend.context, ticket, name, change);
-    self.connection_check_ticket = ticket;
-    self.connection_check_pending = ticket;
+    self.requests.check_ticket = ticket;
+    self.requests.check = ticket;
 }
 
 fn cancelConnectionCheck(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const ticket = self.connection_check_pending orelse return;
-    self.connection_check_pending = null;
+    const ticket = self.requests.check orelse return;
+    self.requests.check = null;
     const backend = self.backend.?;
     backend.edit_connections.?.check.?.cancel(backend.context, ticket);
 }
 
 fn connectionDraftChecked(self: *Self, ticket: u64, result: anyerror!DraftCheckOutcome) bool {
-    if (self.connection_check_pending != ticket) return false;
-    self.connection_check_pending = null;
+    if (self.requests.check != ticket) return false;
+    self.requests.check = null;
     const form = self.connection_editor orelse return false;
     form.checked(draftCheckWords(result));
     return true;
@@ -743,26 +739,26 @@ fn draftCheckWords(result: anyerror!DraftCheckOutcome) ?[]const u8 {
 
 fn cancelConnection(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.connection_editor_cancelled = true;
+    self.requests.close_editor = true;
 }
 
 fn editorAction(self: *Self, action: EditorAction) void {
     const backend = self.backend orelse return;
     const edit = backend.edit_connections orelse return;
-    if (self.connection_edit_pending or self.connection_detail_pending != null) return;
+    if (self.requests.connection_edit or self.requests.detail != null) return;
     if (action == .add) return self.openConnectionEditor(.add);
     if (self.reference_list.selected >= self.drawn.saved.len) return;
     const saved = self.drawn.saved[self.reference_list.selected] orelse return;
     if (saved.credential == .sign_in) return;
     const target: @import("connection_form.zig").Target = .{ .name = saved.name, .label = saved.label, .revision = saved.revision };
     if (action == .remove) return self.openConnectionEditor(.{ .remove = target });
-    self.connection_detail_ticket +%= 1;
-    const request: DetailRequest = .{ .ticket = self.connection_detail_ticket, .target = target };
+    self.requests.detail_ticket +%= 1;
+    const request: DetailRequest = .{ .ticket = self.requests.detail_ticket, .target = target };
     edit.detail(backend.context, request) catch {
         self.connection_notice = "Could not open the connection editor.";
         return;
     };
-    self.connection_detail_pending = request.ticket;
+    self.requests.detail = request.ticket;
     self.connection_notice = null;
 }
 
@@ -782,7 +778,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             self.fetched.changed = false;
             if (self.shown.connectionsOpen()) ctx.redraw = true;
         }
-        const was_saving = self.saving_row != null;
+        const was_saving = self.requests.saving != null;
         try self.poll();
         if (was_saving) ctx.redraw = true;
         if (self.shown.connectionsOpen()) {
@@ -806,7 +802,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             editor.reject(.init(.settings_invalid, "Could not queue the connection save. Try again."));
             return ctx.consumeAndRedraw();
         };
-        if (self.connection_editor_cancelled) self.closeConnectionEditor();
+        if (self.requests.close_editor) self.closeConnectionEditor();
         return;
     }
     if (self.shown.referenceOpen()) {
@@ -890,10 +886,10 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         return surface;
     }
     const size = ctx.max.size();
-    const notice = if (self.connection_detail_pending != null) "Reading saved connection..." else if (self.connection_edit_pending) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
+    const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
     const toolbar_height: u16 = @min(size.height, 1 + @as(u16, @intFromBool(notice != null)));
     const content = try self.reference_list.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - toolbar_height }));
-    self.drawn_connection_actions = if (self.connection_detail_pending != null or self.connection_edit_pending)
+    self.drawn_connection_actions = if (self.requests.detail != null or self.requests.connection_edit)
         &.{}
     else if (self.reference_list.selected < list.len and list[self.reference_list.selected].saved != null and list[self.reference_list.selected].saved.?.credential != .sign_in)
         &.{ .add, .edit, .remove }
@@ -1075,13 +1071,13 @@ test "App settings choices submit typed edits and show saved values after the ba
     try std.testing.expectEqual(.keep, model_edit.store);
     try std.testing.expectEqual(.keep, model_edit.reasoning_effort);
     try std.testing.expectEqual(@as(?bool, null), model_edit.notifications);
-    try std.testing.expectEqual(@as(?Row, .model), page.saving_row);
+    try std.testing.expectEqual(@as(?Row, .model), page.requests.saving);
     page.bind();
     try std.testing.expectEqualStrings(" · saving", page.fields[@backingInt(Row.model)].tail.?);
     try fixture.values.model.set(chosen_model);
     try fixture.values.provider.set("codex");
     try page.widget().handleEvent(&ctx, .tick);
-    try std.testing.expectEqual(@as(?Row, .model), page.saving_row);
+    try std.testing.expectEqual(@as(?Row, .model), page.requests.saving);
     try std.testing.expectEqualStrings(defaults.recommended_model, page.model());
     fixture.save_status = .saved;
     try page.widget().handleEvent(&ctx, .tick);
@@ -1151,7 +1147,7 @@ test "App settings failures stay on the field and can recover" {
     try std.testing.expect(page.failures.get(.notifications) != null);
     try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(.notifications).?);
     try std.testing.expect(!page.values.notifications);
-    try std.testing.expectEqual(@as(?Row, null), page.saving_row);
+    try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
     page.bind();
     try std.testing.expectEqualStrings(" · couldn't save", page.fields[@backingInt(Row.notifications)].tail.?);
     try page.widget().handleEvent(&ctx, .tick);
@@ -1180,11 +1176,11 @@ test "App settings completion uses the backend outcome and reports read failures
             try page.refresh();
             page.select(.notifications);
             try press(&page, &ctx, vaxis.Key.enter);
-            try std.testing.expectEqual(@as(?Row, .notifications), page.saving_row);
+            try std.testing.expectEqual(@as(?Row, .notifications), page.requests.saving);
             fixture.save_status = state;
             fixture.fail_read = fail_read;
             try page.widget().handleEvent(&ctx, .tick);
-            try std.testing.expectEqual(@as(?Row, null), page.saving_row);
+            try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
             try std.testing.expectEqual(fail_read, page.read_failed);
             try std.testing.expect(page.values.notifications);
             const failure: ?[]const u8 = if (state == .failed) " · couldn't save" else if (fail_read) " · couldn't read settings" else null;
@@ -1251,7 +1247,7 @@ test "startup model choice survives a pending Settings save until a model edit s
             try std.testing.expect(name.eql(fixture.startup_provider.?));
             try std.testing.expectEqualStrings(if (pick_row) "local-offered" else "local", fixture.startup_model.slice());
         }
-        try std.testing.expectEqual(@as(?Row, null), page.saving_row);
+        try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
         if (answer == .failed) try std.testing.expectEqualStrings(" · couldn't save", page.failures.get(row).?);
     };
 }
@@ -1419,7 +1415,7 @@ test "App settings Permissions choices save both modes and display the saved wor
         try std.testing.expectEqual(mode, (try preferences.load(home)).permission_mode.?);
         page.bind();
         try std.testing.expectEqualStrings(if (mode == .bypass) "run without asking" else "ask first", page.fields[@backingInt(Row.permissions)].value);
-        try std.testing.expectEqual(@as(?Row, null), page.saving_row);
+        try std.testing.expectEqual(@as(?Row, null), page.requests.saving);
     }
 }
 
@@ -1616,7 +1612,7 @@ test "App settings Keys and Connections are last and Keys opens by Enter or clic
         try std.testing.expect(drawn.widget.eql(page.widget()));
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.shown.referenceOpen());
-        try std.testing.expect(page.saving_row == null);
+        try std.testing.expect(page.requests.saving == null);
     };
 }
 
@@ -2097,11 +2093,11 @@ test "Connections Settings actions use the drawn saved revision across a refresh
 }
 
 test "Connection draft Test settlement preserves the current form ticket" {
-    var page: Self = .{ .connection_check_pending = 2 };
+    var page: Self = .{ .requests.check = 2 };
     page.updateConnections(.{ .checked = .{ .ticket = 1, .result = .{ .observed = .available } } });
-    try std.testing.expectEqual(@as(?u64, 2), page.connection_check_pending);
+    try std.testing.expectEqual(@as(?u64, 2), page.requests.check);
     page.updateConnections(.{ .checked = .{ .ticket = 2, .result = error.Cancelled } });
-    try std.testing.expectEqual(@as(?u64, null), page.connection_check_pending);
+    try std.testing.expectEqual(@as(?u64, null), page.requests.check);
     try std.testing.expectEqualStrings("No model list to check. Enter a model ID manually.", draftCheckWords(.{ .observed = .unlisted }).?);
     try std.testing.expectEqualStrings("Model list request rejected (401 or 403).", draftCheckWords(.{ .observed = .{ .failed = .unauthorized } }).?);
 }

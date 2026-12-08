@@ -1461,15 +1461,15 @@ test "SUI-240 Root closes presentations and ticks settings, open or hidden, thro
     // The root's tick resolves the save in flight, with settings hidden and with settings open.
     for ([_]bool{ false, true }) |open| {
         if (open) try root.openSettings(&ctx);
-        root.settings_page.saving_row = .notifications;
+        root.settings_page.requests.saving = .notifications;
         ctx.redraw = false;
         try root.widget().handleEvent(&ctx, .tick);
-        try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, null), root.settings_page.saving_row);
+        try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, null), root.settings_page.requests.saving);
         try std.testing.expect(ctx.redraw);
     }
 
     // Closing presentations closes the main one and cancels the settings choice.
-    root.settings_page.saving_row = null;
+    root.settings_page.requests.saving = null;
     root.settings_page.select(.permissions);
     try root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expect(root.settings_page.hasChoice());
