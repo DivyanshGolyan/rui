@@ -84,6 +84,15 @@ pub fn step(state: *State, event: Event) Effect {
     return .none;
 }
 
+pub fn note(state: State, row: usize) ?[]const u8 {
+    return state.notes[row];
+}
+
+/// The text after a row's value: its note, or " · saving" while it saves.
+pub fn tail(state: State, row: usize) ?[]const u8 {
+    return state.notes[row] orelse if (state.saving == row) " · saving" else null;
+}
+
 /// The setting opened on its own waits on a save, so its choice stays hidden.
 pub fn pending(state: State) bool {
     return state.standalone != null and state.saving != null;
