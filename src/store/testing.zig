@@ -27,6 +27,14 @@ const AttemptBinding = store_core.AttemptBinding;
 const OutputItemKind = historical_domain.OutputItemKind;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 
+/// A WITH clause naming `session_change`: one row per setting a revision changed and per effort refusal, as the Store
+/// kept them before #2369 folded them into `session_revision`, for tests that count changes.
+pub const session_changes: []const u8 = blk: {
+    const settings = @import("../session_settings.zig");
+    break :blk "WITH RECURSIVE " ++ settings.revision_fields_cte ++ ", session_change AS (SELECT r.session_ref,r.revision," ++ settings.revisionFieldNameSql("f.bit") ++ " AS field,r.change_position AS position,NULL AS refused_operation_id FROM session_revision r " ++
+        "JOIN revision_fields f ON (r.changed_fields/f.weight)%2=1 UNION ALL SELECT session_ref,revision,'reasoning_effort_refused',refused_position,refused_operation_id FROM session_revision WHERE refused_operation_id IS NOT NULL) ";
+};
+
 pub const OutputMetadataWriter = output_format.OutputMetadataWriter;
 pub const action_value_backlog_limit = @import("domain/action_value.zig").max_pending;
 

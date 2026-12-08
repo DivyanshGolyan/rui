@@ -1589,10 +1589,12 @@ pub fn deinit(self: *Self) void {
 
 pub fn keepDraft(self: *Self) !void {
     if (self.prospective) |*draft| {
-        if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, self.input.snapshot(), self.input.images());
+        const kept = self.input.kept();
+        if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, kept.snapshot, kept.images);
         return;
     }
-    if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, self.input.snapshot(), self.input.images());
+    const kept = self.input.kept();
+    if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, kept.snapshot, kept.images);
 }
 
 fn depart(self: *Self, ctx: *vxfw.EventContext) !void {

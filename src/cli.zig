@@ -2116,8 +2116,7 @@ test "relaunch replacement failure retains departure and deletes the handoff wit
     const request: Overview.Relaunch = .{
         .executable = "/published/build/bin/rui",
         .handoff = "handoff",
-        .receipt = "Installed receipt\n",
-        .open = "k7m2qx".*,
+        .fallback = .{ .receipt = "Installed receipt\n", .open = "k7m2qx".* },
     };
     const options: Overview.Options = .{ .store = "/canonical/store", .home = home, .directory = "", .workspace = "", .selectors = .{ .store = "./original store" } };
     const output = try tmp.dir.createFile(io, "departure", .{ .read = true });
@@ -2135,7 +2134,7 @@ test "relaunch replacement failure retains departure and deletes the handoff wit
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, Mock.path[0..Mock.path_len], .{}));
     var bytes: [4096]u8 = undefined;
     const text = bytes[0..try output.readPositionalAll(io, &bytes, 0)];
-    try std.testing.expect(std.mem.startsWith(u8, text, request.receipt));
+    try std.testing.expect(std.mem.startsWith(u8, text, request.fallback.?.receipt));
     try std.testing.expect(std.mem.indexOf(u8, text, "Your chats keep working while you are away.") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "k7m2qx") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, "rui: The new Rui could not be started.\n"));

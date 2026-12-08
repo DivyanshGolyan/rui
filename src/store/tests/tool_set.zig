@@ -1264,7 +1264,7 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             try std.testing.expect((try storage.configure(&replace, .{})) == .accepted);
             const second_set = try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{root});
             try std.testing.expect(second_set != first_set);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='app_tools'", .{root}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='app_tools'", .{root}));
 
             var clear: wire_request.ConfigureCommand = .{};
             try clear.key.set("app-root-clear");

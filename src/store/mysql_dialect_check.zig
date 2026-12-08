@@ -1435,7 +1435,7 @@ test "schema 66 MySQL migration freezes actual effort emission and prior admitte
         const expected = std.fmt.comptimePrint("\n 1:1 1:1 null 1:0\n 2:99 1:2 3:low 1:{d}\n 3:100 1:2 4:high 1:0\n 3:101 1:{d} 4:high 1:{d}", .{ @intFromBool(!legacy_codec), source, @intFromBool(emitted) });
         try std.testing.expectEqualStrings(expected, rows.written());
         if (choice == .legacy_new_choice) {
-            try load(name, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES('d8mv7p',30,0,2,'reasoning_effort_refused',1793781802,'refused',99)", false);
+            try load(name, "UPDATE session_revision SET refused_operation_id=99,refused_position=30,refused_at=1793781802 WHERE session_ref='d8mv7p' AND revision=2", false);
             rows.clearRetainingCapacity();
             try writeResultNamed(comptime "SELECT " ++ @import("domain/configuration.zig").reasoningEffortOverrideSql("s") ++ " FROM " ++ name ++ ".session s WHERE s.session_ref='d8mv7p'", &rows.writer);
             try std.testing.expectEqualStrings("\n 5:xhigh", rows.written());
@@ -1513,7 +1513,7 @@ test "schema 75 MySQL pin migration handles fresh and historically upgraded kind
         try expectSameResults(&.{
             "SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM command ORDER BY command_seq",
             "SELECT command_key,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at,parent_caused FROM command WHERE session_ref IS NOT NULL ORDER BY command_key",
-            "SELECT count(*) FROM session_pin",
+            "SELECT count(*) FROM session WHERE pin_command_key IS NOT NULL",
             "SELECT count(*) FROM command WHERE pinned IS NOT NULL",
         }, &.{
             "SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM original_pin_commands ORDER BY command_seq",
@@ -1522,9 +1522,9 @@ test "schema 75 MySQL pin migration handles fresh and historically upgraded kind
             "SELECT 0",
         });
         try expectSameResults(&.{ "SELECT count(*) FROM command WHERE action_cutoff<>0", "SELECT count(*) FROM command WHERE missing_settings IS NOT NULL" }, &.{ "SELECT 0", "SELECT 0" });
-        try load(history_sql, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,pinned) VALUES('pin-upgrade',7,'d8mv7p',UNHEX(REPEAT('00',32)),1,'',0,0,100,1);INSERT INTO session_pin(session_ref,command_key) VALUES('d8mv7p','pin-upgrade');UPDATE session_pin SET command_key=NULL WHERE session_ref='d8mv7p'", false);
+        try load(history_sql, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,pinned) VALUES('pin-upgrade',7,'d8mv7p',UNHEX(REPEAT('00',32)),1,'',0,0,100,1);UPDATE session SET pin_command_key='pin-upgrade' WHERE session_ref='d8mv7p';UPDATE session SET pin_command_key=NULL WHERE session_ref='d8mv7p'", false);
         try expectSameResults(&.{
-            "SELECT count(*) FROM session_pin WHERE command_key IS NULL",
+            "SELECT count(*) FROM session WHERE session_ref='d8mv7p' AND pin_command_key IS NULL",
             "SELECT pinned FROM command WHERE command_key='pin-upgrade'",
         }, &.{ "SELECT 1", "SELECT 1" });
         done.migrations += 1;

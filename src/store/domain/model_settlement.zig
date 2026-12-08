@@ -328,9 +328,8 @@ const refused_effort_source = rsql.Read(.{
     .cardinality = .optional,
 });
 
-// The empty `provider_text` keeps the retained column's refusal CHECK true until a later format drops it; the report is its own row.
 const insert_effort_refusal = rsql.Write(.{
-    .sql = "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES(@session(?1),?2,0,?3,'reasoning_effort_refused',@now,'',?4)",
+    .sql = "UPDATE session_revision SET refused_operation_id=?4,refused_position=?2,refused_at=@now WHERE session_ref=@session(?1) AND revision=?3 AND refused_operation_id IS NULL",
     .Args = struct { session: rsql.SessionHead, position: u64, revision: u64, operation: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });

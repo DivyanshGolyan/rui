@@ -355,7 +355,7 @@ test "a Session moves to another account of its wire format, records the change,
             try std.testing.expectEqual(before.revision + 1, moved.accepted.revision);
             const after = try storage.inspectSessionForTesting(session.slice());
             try std.testing.expectEqualStrings("work", after.provider.?.slice());
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE field='provider' AND revision=?1", .{moved.accepted.revision}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE field='provider' AND revision=?1", .{moved.accepted.revision}));
 
             var other: wire_request.ConfigureCommand = .{};
             try other.key.set("switch-to-codex");
@@ -1912,10 +1912,10 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            // The value in effect at a revision is the latest change at or before it.
-            const at = "SELECT coalesce((SELECT c.byte_length FROM session_compaction_instructions i JOIN content c ON c.content_id=i.content_id WHERE i.session_ref=?1 AND i.revision=(SELECT max(l.revision) FROM session_compaction_instructions l WHERE l.session_ref=?1 AND l.revision<=?2)),0)";
-            const head = "SELECT coalesce((SELECT c.byte_length FROM session s JOIN session_compaction_instructions i ON i.session_ref=s.session_ref AND i.revision=(SELECT max(l.revision) FROM session_compaction_instructions l WHERE l.session_ref=s.session_ref AND l.revision<=s.revision) JOIN content c ON c.content_id=i.content_id WHERE s.session_ref=?1),0)";
-            const changes = "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='compaction_instructions'";
+            // Each revision holds the value in effect at it.
+            const at = "SELECT coalesce((SELECT c.byte_length FROM session_revision i JOIN content c ON c.content_id=i.compaction_instructions_content_id WHERE i.session_ref=?1 AND i.revision=?2),0)";
+            const head = "SELECT coalesce((SELECT c.byte_length FROM session s JOIN session_revision i ON i.session_ref=s.session_ref AND i.revision=s.revision JOIN content c ON c.content_id=i.compaction_instructions_content_id WHERE s.session_ref=?1),0)";
+            const changes = store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='compaction_instructions'";
 
             var create = try completeConfiguration("ledger-create", "", workspace, "model-a");
             create.configuration.compaction_instructions = try testingBytesContent(&tmp, "ledger-create-text", "keep the ledger");
@@ -1953,12 +1953,12 @@ test "compaction instructions are set at creation, kept, replaced and cleared li
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, at, .{ session.slice(), 4 }));
             try std.testing.expectEqual(@as(u64, 18), try store_testing.queryU64(&storage, at, .{ session.slice(), 3 }));
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, changes, .{session.slice()}));
-            // Rows record only the changes: creation, replacement and clearing.
-            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_compaction_instructions WHERE session_ref=?1", .{session.slice()}));
+            // Every revision before the clearing carries a value forward, the label's included.
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND compaction_instructions_content_id IS NOT NULL", .{session.slice()}));
 
             var plain = try completeConfiguration("ledger-none", "", workspace, "model-a");
             const other = (try storage.configure(&plain, .{})).accepted.session;
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_compaction_instructions WHERE session_ref=?1", .{other.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND compaction_instructions_content_id IS NOT NULL", .{other.slice()}));
         }
     }.run);
 }
@@ -1973,8 +1973,8 @@ test "Session metadata is saved per revision, refused unless a flat object of st
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            // The digest of the metadata in effect at a revision: the latest change at or before it, or none.
-            const at = "FROM session_metadata m WHERE m.session_ref=?1 AND m.revision=(SELECT max(l.revision) FROM session_metadata l WHERE l.session_ref=?1 AND l.revision<=?2)";
+            // The digest of the metadata in effect at a revision, or none.
+            const at = "FROM session_revision m WHERE m.session_ref=?1 AND m.revision=?2";
             const map = "{\"drift/map\":\"1234\"}";
             const moved = "{\"drift/map\":\"5678\",\"drift/wake\":\"w-9\"}";
 
@@ -1992,7 +1992,7 @@ test "Session metadata is saved per revision, refused unless a flat object of st
             try std.testing.expectEqual(@as(u64, 2), (try storage.configure(&update, .{})).accepted.revision);
             try expectDigestAt(&storage, at, root.slice(), 1, map);
             try expectDigestAt(&storage, at, root.slice(), 2, moved);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='metadata'", .{root.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='metadata'", .{root.slice()}));
 
             inline for (.{ "{\"n\":1}", "{\"o\":{\"a\":\"b\"}}", "[\"a\"]" }, 0..) |bytes, index| {
                 var refused: wire_request.ConfigureCommand = .{};
@@ -2019,7 +2019,7 @@ test "Session metadata is saved per revision, refused unless a flat object of st
             try own.configuration.parent.value.set(root.slice());
             own.configuration.metadata.state = .explicit_null;
             const bare = (try storage.configure(&own, .{})).accepted.session;
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_metadata WHERE session_ref=?1", .{bare.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND metadata_content_id IS NOT NULL", .{bare.slice()}));
 
             var cleared: wire_request.ConfigureCommand = .{};
             try cleared.key.set("metadata-cleared");
@@ -2032,10 +2032,10 @@ test "Session metadata is saved per revision, refused unless a flat object of st
 
         fn expectDigestAt(storage: *Store, comptime latest: []const u8, session: []const u8, revision: u64, bytes: ?[]const u8) !void {
             const value = bytes orelse {
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, "SELECT count(*) " ++ latest ++ " AND m.content_id IS NOT NULL", .{ session, revision }));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, "SELECT count(*) " ++ latest ++ " AND m.metadata_content_id IS NOT NULL", .{ session, revision }));
                 return;
             };
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) " ++ latest ++ " AND (SELECT c.digest FROM content c WHERE c.content_id=m.content_id)=?3", .{ session, revision, store_testing.Blob{ .bytes = &protocol.contentDigest(value) } }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) " ++ latest ++ " AND (SELECT c.digest FROM content c WHERE c.content_id=m.metadata_content_id)=?3", .{ session, revision, store_testing.Blob{ .bytes = &protocol.contentDigest(value) } }));
         }
     }.run);
 }

@@ -238,12 +238,12 @@ test "effort refusal requires an emitted Operation update across configure cycle
                 const emitted = !legacy_codec and (scenario == .genuine or scenario == .skipped_choice);
                 try std.testing.expectEqual(@intFromBool(emitted), try store_testing.queryU64(&storage, "SELECT effort_update FROM model_operation WHERE operation_id=?1", .{binding.operation_id}));
                 try storage.settleModelAttemptFailure(binding, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("unsupported_value: reasoning.effort") } }, .effort_change_refused, .{});
-                try std.testing.expectEqual(@intFromBool(emitted), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='reasoning_effort_refused'", .{session.slice()}));
+                try std.testing.expectEqual(@intFromBool(emitted), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='reasoning_effort_refused'", .{session.slice()}));
                 const expected = if (emitted) initial else selected;
                 try std.testing.expectEqual(expected, (try storage.inspectSessionForTesting(session.slice())).reasoning_effort);
                 try std.testing.expectEqual(@intFromBool(!emitted), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND resolution_code='provider_http_400'", .{binding.operation_id}));
                 if (emitted) {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE refused_operation_id=?1 AND revision=(SELECT effort_source_revision FROM model_operation WHERE operation_id=?1)", .{binding.operation_id}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE refused_operation_id=?1 AND revision=(SELECT effort_source_revision FROM model_operation WHERE operation_id=?1)", .{binding.operation_id}));
                     var retry = (try storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
                     const retried = try retry.permit.consume();
                     var view: TestingPage = undefined;
@@ -255,7 +255,7 @@ test "effort refusal requires an emitted Operation update across configure cycle
                     try std.testing.expect(!settings.effort_update);
                     try storage.settleModelAttemptFailure(retried, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("unsupported_value: reasoning.effort") } }, .effort_change_refused, .{});
                     try std.testing.expect(try storage.tryAdmitNextModelRetry(.empty(), .{}, null) == null);
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE refused_operation_id=?1", .{binding.operation_id}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE refused_operation_id=?1", .{binding.operation_id}));
                 } else try std.testing.expect(try storage.tryAdmitNextModelRetry(.empty(), .{}, null) == null);
             };
         }
@@ -371,7 +371,7 @@ test "effort provenance excludes refused Operations across unrelated revisions" 
                 const observed = try storage.inspectSessionForTesting(session.slice());
                 try std.testing.expectEqual(effort, observed.reasoning_effort);
                 try std.testing.expectEqual(override, observed.reasoning_effort_override);
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND revision=?2 AND field='reasoning_effort_refused'", .{ session.slice(), revision }));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, store_testing.session_changes ++ "SELECT count(*) FROM session_change WHERE session_ref=?1 AND revision=?2 AND field='reasoning_effort_refused'", .{ session.slice(), revision }));
                 var retry = (try storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
                 const retried = try retry.permit.consume();
                 try expectEffort(&storage, retried, effort);

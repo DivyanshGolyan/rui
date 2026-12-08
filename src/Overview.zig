@@ -26,6 +26,7 @@ const host_restart_all = @import("host_restart_all.zig");
 const host_link = @import("host_link.zig");
 const line_client = @import("line_client.zig");
 const OverviewLines = @import("OverviewLines.zig");
+const SessionRows = @import("overview_rows.zig");
 const client = @import("client.zig");
 const process_memory = @import("process_memory.zig");
 const protocol = @import("protocol.zig");
@@ -70,39 +71,29 @@ const feed_window = @import("feed_window.zig");
 
 const Self = @This();
 
-pub const Options = struct {
-    store: []const u8,
-    workspace: []const u8,
-    home: []const u8,
-    directory: []const u8,
-    provider: ?[]const u8 = null,
-    model: ?[]const u8 = null,
-    login_at: ?u64 = null,
-    sign_in: bool = false,
-    selectors: new_session_selection.Intent = .{},
-    open: ?view.Reference = null,
-    restoration: ?*const handoff.Payload = null,
-    /// The start New Session already tried and the person can retry from the Host line.
-    launch: ?HostLaunch = null,
-};
+pub const Options = @import("overview_options.zig");
 
 pub const Relaunch = struct {
     executable: []const u8,
     handoff: []const u8,
-    receipt: []const u8,
-    open: ?view.Reference,
-    departed: bool = false,
+    /// What to show if the new Rui cannot start; null when this window already wrote its parting guidance.
+    fallback: ?Fallback,
+
+    pub const Fallback = struct {
+        receipt: []const u8,
+        open: ?view.Reference,
+    };
 
     pub fn deinit(self: Relaunch, gpa: std.mem.Allocator) void {
         gpa.free(self.executable);
         gpa.free(self.handoff);
-        gpa.free(self.receipt);
+        if (self.fallback) |fallback| gpa.free(fallback.receipt);
     }
 
     pub fn writeFallback(self: Relaunch, store: []const u8) void {
-        if (self.departed) return;
-        _ = stderr.writeReceipt(self.receipt);
-        TerminalApp.detached(store, if (self.open) |*id| id else null, null);
+        const fallback = self.fallback orelse return;
+        _ = stderr.writeReceipt(fallback.receipt);
+        TerminalApp.detached(store, if (fallback.open) |*id| id else null, null);
     }
 };
 
@@ -175,73 +166,7 @@ pub const Left = struct {
     ended: anyerror!SessionFrontend.Outcome,
 };
 
-pub const Reply = struct {
-    outcome: enum { accepted, failed, unconfirmed } = .failed,
-    session: view.Reference = undefined,
-    archive_pending: bool = false,
-    text: protocol.Bounded(@max(protocol.max_code_bytes, client.Environment.too_large_bytes)) = .{},
-    handle: protocol.Bounded(protocol.max_key_bytes) = .{},
-
-    fn refused(code: []const u8) Reply {
-        var reply: Reply = .{};
-        reply.text.set(code[0..@min(code.len, protocol.max_code_bytes)]) catch {};
-        return reply;
-    }
-
-    fn record(self: *Reply, sent: anytype, handle: []const u8) error{CanonicalStoreFailure}!void {
-        const reply = switch (sent) {
-            .failed => {
-                self.* = unconfirmed(handle);
-                return;
-            },
-            .done => |reply| reply,
-        };
-        const answer = reply.answer catch |err| {
-            self.* = unconfirmed(handle);
-            return switch (err) {
-                error.CanonicalStoreFailure => |fenced| fenced,
-                else => {},
-            };
-        };
-        var result: Reply = switch (answer.result) {
-            .accepted => .{ .outcome = .accepted },
-            .rejected => |code| refused(code.slice()),
-            .conflict => refused("conflict"),
-        };
-        if (result.outcome == .accepted) {
-            const session = reply.context.session.slice();
-            const len = @typeInfo(view.Reference).array.len;
-            if (session.len == len) result.session = session[0..len].*;
-        }
-        if (answer.result == .accepted and answer.result.accepted == .session_archive)
-            result.archive_pending = answer.result.accepted.session_archive.completion == .pending;
-        result.handle.set(handle) catch {};
-        self.* = result;
-    }
-
-    fn unconfirmed(handle: []const u8) Reply {
-        var reply: Reply = .{ .outcome = .unconfirmed };
-        reply.text.set(handle) catch {};
-        reply.handle.set(handle) catch {};
-        return reply;
-    }
-
-    fn archive(self: *const Reply, request: view.ArchiveRequest) view.ArchiveResult {
-        return .{ .request = request, .outcome = switch (self.outcome) {
-            .accepted => .{ .requested = if (self.archive_pending) .pending else .completed },
-            .failed => .{ .failed = self.text.slice() },
-            .unconfirmed => .{ .unconfirmed = self.text.slice() },
-        } };
-    }
-
-    fn stop(self: *const Reply) view.StopOutcome {
-        return switch (self.outcome) {
-            .accepted => .stopped,
-            .failed => .{ .failed = self.text.slice() },
-            .unconfirmed => .{ .unconfirmed = self.text.slice() },
-        };
-    }
-};
+pub const Reply = @import("mutation_reply.zig");
 
 const DefaultsEdit = struct {
     edit: preferences.Edit,
@@ -276,7 +201,6 @@ const DefaultsEdit = struct {
 const MoveRequest = struct { name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction };
 
 const Prospect = struct {
-    restore_open: bool = false,
     creation: SessionFrontend.FirstCreation,
     input: @import("session_drafts.zig").Draft,
 };
@@ -389,8 +313,6 @@ search: overview_search.Search = .{},
 search_editor: @import("DraftEditor.zig") = .init(&.{}),
 search_bytes: [@typeInfo(@FieldType(overview_search.Query, "bytes")).array.len]u8 = undefined,
 search_worker: ?SearchWorker = null,
-/// Whether the last defaults save wrote them; null before the first one finishes.
-defaults_written: ?bool = null,
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
 /// How the last finished Host restart went; a queued or running one shows as running instead.
 restarted: ?@import("host_activation.zig").Category = null,
@@ -399,18 +321,11 @@ restart_words: protocol.Bounded(64) = .{},
 /// What the last finished reorder came to; a queued or running one shows as moving instead.
 last_move: ?struct { name: @import("connection.zig").Name, what: @import("connections_panel.zig").Moved } = null,
 caps: Caps,
-animation_time_ms: ?*const u64 = null,
 attention: *TerminalApp.Attention = undefined,
 /// The open chat draft's image thumbnails in the terminal; none while no chat is open.
 thumbnails: @import("composer_thumbnails.zig") = .{},
-/// Where pasted draft images are kept, named by digest; null without a home folder or when it could not be opened.
-image_store: ?draft_image_store.Store = null,
-image_directory: [std.Io.Dir.max_path_bytes]u8 = undefined,
-image_directory_len: usize = 0,
-/// Set once the store's descriptor is handed to the relaunched TUI, which then owns the folder and its lock.
-image_store_handed: bool = false,
-/// How many images the open chat's input held at the last draw, so a drop sweeps the store once.
-images_held: usize = 0,
+/// The draft image store and its bookkeeping.
+images: @import("overview_images.zig") = .{},
 root: Root = undefined,
 sign_in: SignIn = .{},
 app_screen: AppScreen.Overview = undefined,
@@ -420,7 +335,7 @@ session_drafts: @import("session_drafts.zig").Drafts = .{},
 prospect: ?Prospect = null,
 app_settings_line: OverviewLines.Settings = undefined,
 app_header: OverviewLines.Header = undefined,
-app_redraw_at: ?u64 = null,
+frames: @import("overview_frames.zig") = .{},
 app_host_hover: Hover = .{},
 session_screen: *SessionScreen = undefined,
 app_session: ?Left = null,
@@ -428,13 +343,11 @@ app_session: ?Left = null,
 reader_wake: vxfw.App.Wake = .{},
 follow: Follow = .{},
 retired: std.ArrayList(struct { left: Left, frame: u64 }) = .empty,
-/// Frames the root has drawn; a session retired before frame N is freed once N is drawn.
-frames_drawn: u64 = 0,
 interrupted: *client.Cancellation,
 worker: ClientTask = .{},
 upgrade_job: UpgradeJob = .{},
 release_watch: ReleaseWatch = .{},
-host_process: ?struct { started_at: u64, pid: i32 } = null,
+host_process: @import("host_pid.zig") = .{},
 memory_override: ?view.Memory,
 host: host_facts.HostFacts = .{},
 connections_seen: ?AppSettings.ConnectionsSnapshot = null,
@@ -443,17 +356,14 @@ line: ?line_client.Line = null,
 line_ticket: ?host_link.Ticket = null,
 /// The line broke while the shell wrote to it; the next tick tells host_link.
 line_lost: ?host_link.Ticket = null,
-upgrade_report: ?std.Io.Writer.Allocating = null,
-relaunch_build: ?[]const u8 = null,
-upgrade_guidance: bool = false,
-relaunch_line: [upgrade_status.max_line_bytes]u8 = undefined,
-relaunch_line_len: usize = 0,
+/// What finished Upgrades left: the build to relaunch into, its line, the report and owed guidance.
+kept: @import("upgrade_kept.zig") = .{},
 title: session_chrome.Title = .{},
 commands: Commands = .{},
 job: Job = .list,
 answer: Answer = .none,
-traversal: protocol_reply.SessionTraversal = .init(null),
-walk_since: bool = false,
+/// The chat list read in progress, page by page.
+walk: @import("list_walk.zig") = .{},
 scratch: ?std.Io.File = null,
 
 opened: view.Reference = @splat(0),
@@ -461,44 +371,29 @@ opening_notice: ?@import("marks.zig").Say = null,
 lent_failed: bool = false,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
-screen_fresh: bool = true,
-screen_ready: bool = false,
 
-pub fn launchIntent(options: Options) view.LaunchIntent {
-    if (options.open != null) return .explicit_session;
-    if (options.restoration != null) return .restoring;
-    if (options.selectors.namesBinding()) return .named;
-    return .defaults;
-}
-
-test "launch intent maps the command line to one launch choice" {
-    const payload: handoff.Payload = undefined;
-    const selector_cases = [_]struct { provider: ?[]const u8, model: ?[]const u8 }{
-        .{ .provider = null, .model = null },
-        .{ .provider = "codex", .model = null },
-        .{ .provider = null, .model = "gpt-6-luna" },
-        .{ .provider = "codex", .model = "gpt-6-luna" },
-    };
-    for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |restore| for (selector_cases) |case| {
-        const options: Options = .{
-            .store = "/store",
+test "a relaunch reopens the new-chat composer only when it was open" {
+    for ([_]bool{ false, true }) |active| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const payload: handoff.Payload = .{ .v = 3, .store = "/store", .overview = .{ .bytes = "", .cursor = 0 }, .drafts = &.{}, .line = "", .prospect = .{
+            .active = active,
+            .connection = "codex",
+            .model = "gpt-6-luna",
+            .effort = null,
             .workspace = "/work",
-            .home = "/home",
-            .directory = "/requests",
-            .selectors = .{ .provider = case.provider, .model = case.model },
-            .open = if (open) "abcdef".* else null,
-            .restoration = if (restore) &payload else null,
-        };
-        const expected: view.LaunchIntent = if (open)
-            .explicit_session
-        else if (restore)
-            .restoring
-        else if (case.provider != null or case.model != null)
-            .named
-        else
-            .defaults;
-        try std.testing.expectEqual(expected, launchIntent(options));
-    };
+            .preferred_effort = null,
+            .permission = null,
+            .snapshot = .{ .bytes = "hi", .cursor = 2 },
+        } };
+        rig.overview.options.restoration = &payload;
+        try rig.overview.restoreRelaunch();
+        try rig.overview.prepareLaunch(.restoring);
+        try std.testing.expect(rig.overview.prospect != null);
+        const next = rig.overview.initial_next;
+        try std.testing.expectEqual(active, next != null and next.? == .compose);
+    }
 }
 
 pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
@@ -511,16 +406,16 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     const prepared: anyerror!void = prepare: {
         self.scratch = hooks.scratch(init) catch |err| break :prepare err;
         self.initScreen(screen) catch |err| break :prepare err;
-        self.caps.width = screen.vx.caps.unicode;
+        self.caps.measuredAt(screen.vx.caps.unicode);
     };
     prepared catch |err| return self.failed(err, options.open);
-    defer if (self.screen_ready) screen.deinit();
+    defer screen.deinit();
     self.session_screen = screen;
     Signals.cancellation.stopped.store(false, .release);
     var app: TerminalApp = undefined;
     self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
     const ended = startup: {
-        self.prepareLaunch(launchIntent(options)) catch |err| break :startup @as(anyerror!void, err);
+        self.prepareLaunch(options.launchIntent()) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
         break :startup app.run(self.root.widget(), .{
             .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake },
@@ -535,7 +430,8 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
 }
 
 fn prepareLaunch(self: *Self, intent: view.LaunchIntent) !void {
-    self.initial_next = try self.event(.{ .launch_start = intent });
+    // A relaunch that restored an open new-chat composer has already asked to compose.
+    if (try self.event(.{ .launch_start = intent })) |next| self.initial_next = next;
 }
 
 fn notifyReader(raw: *anyopaque, io: std.Io) void {
@@ -566,8 +462,7 @@ fn stopApp(self: *Self) void {
 }
 
 fn initScreen(self: *Self, screen: *SessionScreen) !void {
-    try screen.init(self.init.io, self.init.environ_map, self.caps.depth != .none);
-    self.screen_ready = true;
+    try screen.init(self.init.io, self.init.environ_map, !self.caps.colourless());
 }
 
 fn holdInitialPresentation(raw: *anyopaque, width: u16) bool {
@@ -584,7 +479,7 @@ fn listWidget(self: *Self) vxfw.Widget {
 }
 
 fn paintCursor(self: *Self) !void {
-    if (self.caps.depth == .none) return;
+    if (self.caps.colourless()) return;
     const theme = @import("theme.zig");
     const mode: theme.Mode = if (self.caps.skin() == .day) .light else .dark;
     const colour = theme.text(mode, .direct, .strong, .ground).direct;
@@ -604,7 +499,6 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             try self.attention.queryGround(false);
             try self.paintCursor();
             try ctx.requestFocus(self.widget());
-            if (self.prospect) |retained| if (retained.restore_open) return self.openComposer(ctx, null);
             if (self.initial_next) |next| {
                 self.initial_next = null;
                 return self.appNext(ctx, next);
@@ -614,7 +508,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         },
         .focus_in => try ctx.requestFocus(self.widget()),
         .color_report => |report| if (report.kind == .bg) {
-            self.caps.background = report.value;
+            self.caps.backgroundReported(report.value);
             try self.paintCursor();
             try self.paintGround();
             ctx.redraw = true;
@@ -636,12 +530,12 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 .focused = self.root.input.listFocused() and self.root.input.onMain(),
                 .click_clock_ms = if (self.root.input.inPaste()) null else self.animationMs(),
             } }));
-            while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames_drawn) {
+            while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames.count()) {
                 self.disposeSession(self.retired.orderedRemove(0).left);
             }
             const revision = self.state.revision();
             const host_state = self.hostState();
-            const host_launch = self.host.launch;
+            const host_before = self.host;
             if (self.root.session != null) {
                 if (self.state.upgrading()) try self.appUpgrade(ctx) else {
                     _ = try service(self);
@@ -674,7 +568,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 _ = try self.event(.presentation_presented);
                 ctx.redraw = true;
             }
-            if (self.state.revision() != revision or self.hostState() != host_state or !std.meta.eql(self.host.launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
+            if (self.state.revision() != revision or self.hostState() != host_state or self.host.startChanged(host_before) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
         },
@@ -731,20 +625,24 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
 }
 
 /// A target carries the exact matching activity, including for the currently open Session.
+fn revealSearchMatch(frontend: *SessionFrontend, activity: overview_search.Activity) void {
+    frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
+}
+
 pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
     return self.search.step(.take_target).target;
 }
 
-pub fn acceptSearchPage(self: *Self, generation: u64, page: overview_search.Page) bool {
-    return self.search.step(.{ .page = .{ .generation = generation, .page = page } }).accepted;
+pub fn acceptSearchPage(self: *Self, asked: overview_search.Work, page: overview_search.Page) bool {
+    return self.search.step(.{ .page = .{ .work = asked, .page = page } }).accepted;
 }
 
 pub fn retrySearch(self: *Self) void {
     _ = self.search.step(.retry);
 }
 
-pub fn failSearch(self: *Self, generation: u64, status: overview_search.Status) bool {
-    return self.search.step(.{ .failure = .{ .generation = generation, .status = status, .at_ms = self.realMs() } }).accepted;
+pub fn failSearch(self: *Self, asked: overview_search.Work, status: overview_search.Status) bool {
+    return self.search.step(.{ .failure = .{ .work = asked, .status = status, .at_ms = self.realMs() } }).accepted;
 }
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -805,15 +703,15 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.search_worker) |*worker| if (worker.take()) |finished| {
         if (finished.outcome) |answer| {
             const accepted = switch (answer) {
-                .ready => |page| self.acceptSearchPage(finished.work.generation, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
-                .building => self.failSearch(finished.work.generation, .building),
-                .unsupported => self.failSearch(finished.work.generation, .unsupported),
-                .restart => self.search.step(.{ .restart = finished.work.generation }).accepted,
+                .ready => |page| self.acceptSearchPage(finished.work, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
+                .building => self.failSearch(finished.work, .building),
+                .unsupported => self.failSearch(finished.work, .unsupported),
+                .restart => self.search.step(.{ .restart = finished.work }).accepted,
             };
             if (accepted) ctx.redraw = true;
         } else |err| {
             if (err == error.CanonicalStoreFailure) return err;
-            if (self.failSearch(finished.work.generation, .failed)) ctx.redraw = true;
+            if (self.failSearch(finished.work, .failed)) ctx.redraw = true;
         }
     };
     const ready = if (decision.work) |request| request else self.search.step(.{ .poll = .{
@@ -824,28 +722,28 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     if (ready) |pending| {
         if (self.search_worker == null) {
             const file = self.hooks.scratch(self.init) catch {
-                _ = self.failSearch(pending.generation, .failed);
+                _ = self.failSearch(pending, .failed);
                 ctx.redraw = true;
                 return;
             };
             self.search_worker = .{ .io = self.init.io, .store = self.options.store, .file = file };
         }
         self.search_worker.?.start(pending) catch {
-            _ = self.failSearch(pending.generation, .failed);
+            _ = self.failSearch(pending, .failed);
             ctx.redraw = true;
         };
     }
     if (self.takeSearchTarget()) |target| {
         if (self.app_session) |current| if (current.frontend) |frontend| {
-            if (std.mem.eql(u8, &current.session, &target.session)) {
-                frontend.revealActivity(.{ .position = target.position, .ordinal = target.ordinal });
+            if (std.mem.eql(u8, &current.session, &target.chat())) {
+                revealSearchMatch(frontend, target.activity());
                 if (self.root.size.width < Root.split_at) try self.root.focusChat(ctx);
                 ctx.redraw = true;
                 return;
             }
         };
         _ = self.search.step(.{ .landing = target });
-        try self.appNext(ctx, try self.event(.{ .open = target.session }));
+        try self.appNext(ctx, try self.event(.{ .open = target.chat() }));
         if (self.app_session != null and self.follow.pending == null) _ = self.search.step(.abandon_landing);
     }
 }
@@ -985,7 +883,7 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
 
 fn frameDrawn(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.frames_drawn += 1;
+    self.frames.frameDrawn();
 }
 
 fn appListEntered(raw: *anyopaque) !void {
@@ -1070,15 +968,9 @@ fn defaultsRevision(raw: *anyopaque) !u64 {
 fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void {
     const failure: view.RememberChatFailure = settled: {
         const revision = confirmed.revision orelse break :settled .read;
-        const choice = confirmed.accepted.choice;
-        const remembered = preferences.rememberChat(self.options.home, revision, .{
-            .store = confirmed.accepted.store,
-            .connection = choice.connection,
-            .model = choice.model,
-            .effort = choice.effort,
-        }, confirmed.default_effort) catch break :settled .publish;
+        const remembered = preferences.rememberChat(self.options.home, revision, confirmed.lastChat(), confirmed.default_effort) catch break :settled .publish;
         if (remembered) {
-            const next = try self.event(.{ .defaults_saved = .{ .provider = choice.connection, .model = choice.model } });
+            const next = try self.event(.{ .defaults_saved = .confirmed(confirmed) });
             std.debug.assert(next == null);
         }
         return;
@@ -1118,32 +1010,20 @@ const StoredImages = struct {
     overview: *Self,
 
     pub fn read(self: StoredImages, gpa: std.mem.Allocator, digest: draft_image_store.Digest) ![]u8 {
-        const store = self.overview.image_store orelse return error.NoDraftImageStore;
+        const store = self.overview.images.store orelse return error.NoDraftImageStore;
         return store.read(gpa, self.overview.init.io, digest);
     }
 };
 
 fn openImageStore(self: *Self) void {
     if (self.options.home.len == 0) return;
-    const io = self.init.io;
-    const handed = if (self.options.restoration) |value| value.image_store else null;
-    const store = (if (handed) |held| draft_image_store.Store.inherit(io, self.options.home, held.owner, held.fd) else draft_image_store.Store.open(io, self.options.home)) catch |err| {
-        std.log.warn("opening the draft image store: {}", .{err});
-        return;
-    };
-    const directory = store.path(io, &self.image_directory) catch |err| {
-        std.log.warn("naming the draft image store: {}", .{err});
-        store.remove(io) catch {};
-        return;
-    };
-    self.image_directory_len = directory.len;
-    self.image_store = store;
+    self.images.open(self.init.io, self.options.home, if (self.options.restoration) |value| value.image_store else null);
 }
 
 /// Keeps a pasted image's bytes in the store under its digest, first deleting images no draft holds any more.
 fn keepImage(raw: *anyopaque, image: @import("SessionInput.zig").Image, bytes: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const store = self.image_store orelse return error.NoDraftImageStore;
+    const store = self.images.store orelse return error.NoDraftImageStore;
     self.sweepImages();
     try store.put(self.init.io, image.digest(), bytes);
 }
@@ -1152,14 +1032,13 @@ fn keepImage(raw: *anyopaque, image: @import("SessionInput.zig").Image, bytes: [
 fn sweepDroppedImages(self: *Self) void {
     const held = self.openHeldImages();
     const count = held[0].len + held[1].len;
-    defer self.images_held = count;
-    if (count < self.images_held) self.sweepImages();
+    if (self.images.dropped(count)) self.sweepImages();
 }
 
 /// The draft image store for a chat's history reads to write shown images into.
 fn storedImageStore(raw: *anyopaque) ?draft_image_store.Store {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.image_store;
+    return self.images.store;
 }
 
 fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Image {
@@ -1170,7 +1049,7 @@ fn openHeldImages(self: *const Self) [2][]const @import("SessionInput.zig").Imag
 
 /// Deletes every stored image that neither the open chat's input, a parked draft nor the new chat's draft holds.
 fn sweepImages(self: *Self) void {
-    const store = self.image_store orelse return;
+    const store = self.images.store orelse return;
     const gpa = self.init.gpa;
     var live: std.ArrayList(draft_image_store.Digest) = .empty;
     defer live.deinit(gpa);
@@ -1188,20 +1067,12 @@ fn sweepImages(self: *Self) void {
 }
 
 fn closeImageStore(self: *Self) void {
-    const store = self.image_store orelse return;
-    self.image_store = null;
-    if (self.image_store_handed) return;
-    store.remove(self.init.io) catch |err| std.log.warn("removing the draft image store: {}", .{err});
+    self.images.close(self.init.io);
 }
 
 fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Reference, creation: ?SessionFrontend.FirstCreation) !void {
     const screen = self.session_screen;
-    if (!self.screen_fresh) {
-        screen.deinit();
-        self.screen_ready = false;
-        try self.initScreen(screen);
-    }
-    self.screen_fresh = false;
+    try screen.lend(self.init.io, self.init.environ_map);
     var opened: [7]std.Io.File = undefined;
     var count: usize = 0;
     errdefer for (opened[0..count]) |file| file.close(self.init.io);
@@ -1211,7 +1082,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     }
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6] };
     const frontend = try self.init.gpa.create(SessionFrontend);
-    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.image_directory[0..self.image_directory_len], .image_store = storedImageStore, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
+    const lender: SessionFrontend.Lender = .{ .context = self, .image_directory = self.images.directory(), .image_store = storedImageStore, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels, .chat_reads = chatReads, .take_chat_read = takeChatRead };
     frontend.begin(self.init, self.options.store, if (reference != null) &self.opened else "", self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     frontend.reader.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     if (creation) |draft| {
@@ -1223,7 +1094,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
         self.follow.return_to = null;
-        frontend.revealActivity(.{ .position = target.position, .ordinal = target.ordinal });
+        revealSearchMatch(frontend, target.activity());
     };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref });
@@ -1247,7 +1118,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
         .ended => |ended| left.ended = ended,
         .overview => |recovery| {
             if (recovery != .none) _ = try self.event(.{ .unconfirmed = .{ .reference = left.session, .recovery = recovery } });
-            try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.frames_drawn });
+            try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.frames.count() });
             self.app_session = null;
             _ = try self.event(.{ .conversation = null });
             try self.root.closeSession(ctx);
@@ -1280,7 +1151,7 @@ fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
     const available = self.release_watch.poll(self.init, self.animationMs());
-    if (!std.meta.eql(available, self.state.upgradeFacts().available)) {
+    if (!std.meta.eql(available, self.state.availableUpgrade())) {
         _ = try self.event(.{ .available_upgrade = available });
         ctx.redraw = true;
     }
@@ -1291,7 +1162,7 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
     const done = job.life.started() and try job.advance();
     const stands = job.status();
-    if (!std.meta.eql(stands, self.state.upgradeFacts().run.?)) {
+    if (!std.meta.eql(stands, self.state.upgradeRun().?)) {
         try self.appNext(ctx, try self.event(.{ .upgrade = stands }));
         ctx.redraw = true;
     }
@@ -1303,13 +1174,10 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 fn leaveForUpgrade(self: *Self, ctx: *vxfw.EventContext, outcome: session_upgrade.Outcome) void {
-    if (self.relaunch_build == null) return;
-    if (session_upgrade.relaunch(outcome, self.upgrade_guidance or self.pendingDepartureGuidance())) {
+    if (self.kept.build == null) return;
+    if (session_upgrade.relaunch(outcome, self.kept.guidance or self.pendingDepartureGuidance())) {
         ctx.quit = true;
-    } else {
-        self.init.gpa.free(self.relaunch_build.?);
-        self.relaunch_build = null;
-    }
+    } else self.kept.forget(self.init.gpa);
 }
 
 noinline fn pendingDepartureGuidance(self: *const Self) bool {
@@ -1330,19 +1198,7 @@ fn conversationSettled(self: *const Self) bool {
 fn keepUpgrade(self: *Self) !void {
     const job = &self.upgrade_job;
     if (!job.life.started()) return;
-    self.upgrade_guidance = self.upgrade_guidance or job.hasWindowGuidance();
-    if (self.relaunch_build) |build| self.init.gpa.free(build);
-    self.relaunch_build = null;
-    if (job.relaunchBuild()) |build| {
-        self.relaunch_build = try self.init.gpa.dupe(u8, build);
-        const stands = job.status();
-        const line = upgrade_status.relaunchLine(stands, &self.relaunch_line, if (self.caps.unicode) .unicode else .ascii);
-        self.relaunch_line_len = line.len;
-    }
-    if (job.reports()) {
-        if (self.upgrade_report == null) self.upgrade_report = .init(self.init.gpa);
-        try job.writeAfter(&self.upgrade_report.?.writer);
-    }
+    try self.kept.keep(self.init.gpa, job, if (self.caps.drawsUnicode()) .unicode else .ascii);
     job.deinit();
 }
 
@@ -1413,18 +1269,14 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     var text = std.Io.Writer.fixed(&bytes);
     self.departureText(&text);
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
-    const guidance = has_failure or self.upgrade_guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
+    const guidance = has_failure or self.kept.guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
-    const outcome: session_upgrade.Outcome = if (self.state.upgradeFacts().run) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
-    if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
-        if (self.makeRelaunch(left)) |made| {
-            var request = made;
-            if (guidance) {
-                self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
-                    stderr.diagnostic("rui: leaving this window: {s}\n", .{@errorName(err)});
-                request.departed = true;
-            }
-            return request;
+    const outcome: session_upgrade.Outcome = if (self.state.upgradeRun()) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
+    if (session_upgrade.relaunch(outcome, guidance) and self.kept.build != null) {
+        if (self.makeRelaunch(left, guidance)) |made| {
+            if (guidance) self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
+                stderr.diagnostic("rui: leaving this window: {s}\n", .{@errorName(err)});
+            return made;
         } else |_| {}
     }
     try self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered());
@@ -1432,7 +1284,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
 }
 
 noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void, left: ?Left, departure: ?SessionFrontend.Departure, text: []const u8) !void {
-    if (self.upgrade_report) |*report| _ = stderr.writeReceipt(report.written());
+    if (self.kept.report != null) _ = stderr.writeReceipt(self.kept.receipt());
     _ = stderr.write(text);
     const reported = self.reportConnectionFailures();
     if (left) |held| {
@@ -1460,7 +1312,8 @@ fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
     for (self.connection_failures.items) |*failure| try failure.writeReport(writer);
 }
 
-fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
+/// `guided` says this window writes its parting guidance itself, so the relaunch carries no fallback.
+fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
     const gpa = self.init.gpa;
     if (left) |held| if (held.frontend) |frontend| {
         try frontend.keepDraft();
@@ -1477,40 +1330,40 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     }
     const draft_open = if (left) |held| held.session[0] == 0 else false;
     const open: ?view.Reference = if (left) |held| if (draft_open) null else held.session else null;
-    const prospect: ?handoff.Prospect = if (self.prospect) |*retained| .{
-        .active = draft_open,
-        .connection = retained.creation.route.connection.slice(),
-        .model = retained.creation.route.model.slice(),
-        .effort = retained.creation.route.effort,
-        .workspace = retained.creation.workspace.slice(),
-        .preferred_effort = retained.creation.preferences.reasoning_effort,
-        .permission = retained.creation.preferences.permission_mode,
-        .snapshot = retained.input.snapshot,
-        .images = try imageNames(temporary, retained.input.images.slice()),
+    const prospect: ?handoff.Prospect = if (self.prospect) |*retained| prospect: {
+        const creation: @import("chat_creation.zig").Saved = .of(&retained.creation);
+        break :prospect .{
+            .active = draft_open,
+            .connection = creation.connection,
+            .model = creation.model,
+            .effort = creation.effort,
+            .workspace = creation.workspace,
+            .preferred_effort = creation.preferred_effort,
+            .permission = creation.permission,
+            .snapshot = retained.input.snapshot,
+            .images = try imageNames(temporary, retained.input.images.slice()),
+        };
     } else null;
     // The relaunched TUI inherits the store still locked; without one, no draft holds an image.
-    const image_store: ?handoff.ImageStore = if (self.image_store) |store| .{ .owner = &store.owner, .fd = store.descriptor() } else null;
+    const image_store = self.images.handoffValue();
     const bytes = try handoff.encode(gpa, .{
         .v = if (prospect != null) 3 else version,
         .store = self.options.store,
         .open = if (open) |*ref| ref else null,
         .overview = .{ .bytes = "", .cursor = 0 },
         .drafts = entries.items,
-        .line = self.relaunch_line[0..self.relaunch_line_len],
+        .line = self.kept.line.slice(),
         .prospect = prospect,
         .image_store = image_store,
     });
     errdefer gpa.free(bytes);
-    const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.relaunch_build.?});
+    const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.kept.build.?});
     errdefer gpa.free(executable);
-    const receipt = try gpa.dupe(u8, if (self.upgrade_report) |*report| report.written() else "");
-    errdefer gpa.free(receipt);
+    const fallback: ?Relaunch.Fallback = if (guided) null else .{ .receipt = try gpa.dupe(u8, self.kept.receipt()), .open = open };
+    errdefer if (fallback) |value| gpa.free(value.receipt);
     // Last, so a failure before it leaves the folder private to this TUI and deleted when it exits.
-    if (self.image_store) |store| {
-        try store.handOver();
-        self.image_store_handed = true;
-    }
-    return .{ .executable = executable, .handoff = bytes, .receipt = receipt, .open = open };
+    try self.images.handOver();
+    return .{ .executable = executable, .handoff = bytes, .fallback = fallback };
 }
 
 fn restoreRelaunch(self: *Self) !void {
@@ -1524,17 +1377,20 @@ fn restoreRelaunch(self: *Self) !void {
     if (value.prospect) |saved| {
         var images = try self.restoreImages(saved.images);
         defer images.deinit();
-        const creation: SessionFrontend.FirstCreation = .{
-            .route = .{
-                .connection = view.Provider.parse(saved.connection) orelse return error.InvalidHandoffDraft,
-                .model = try .from(saved.model),
-                .effort = saved.effort,
-            },
-            .workspace = try .from(saved.workspace),
-            .preferences = .{ .reasoning_effort = saved.preferred_effort, .permission_mode = saved.permission },
+        const saved_creation: @import("chat_creation.zig").Saved = .{
+            .connection = saved.connection,
+            .model = saved.model,
+            .effort = saved.effort,
+            .workspace = saved.workspace,
+            .preferred_effort = saved.preferred_effort,
+            .permission = saved.permission,
+        };
+        const creation = saved_creation.restore() catch |err| return switch (err) {
+            error.InvalidConnection => error.InvalidHandoffDraft,
+            else => |other| other,
         };
         try keepProspect(self, &creation, saved.snapshot, images.slice());
-        self.prospect.?.restore_open = saved.active;
+        if (saved.active) self.initial_next = .{ .compose = null };
     }
     if (value.open) |id| self.options.open = id[0..session_id.bytes].*;
 }
@@ -1550,7 +1406,7 @@ fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.
     const Input = @import("SessionInput.zig");
     if (names.len > Input.max_images) return error.InvalidHandoffDraft;
     if (names.len == 0) return .{};
-    const store = self.image_store orelse return error.InvalidHandoffDraft;
+    const store = self.images.store orelse return error.InvalidHandoffDraft;
     const read = try self.init.gpa.alloc(Input.Image, names.len);
     defer self.init.gpa.free(read);
     for (names, read) |name, *image| {
@@ -1562,47 +1418,6 @@ fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.
     }
     return Input.Images.of(read);
 }
-
-const SessionRows = struct {
-    state: *const view.State,
-    width: u16,
-    caps: Caps,
-    frame: u64,
-
-    fn find(raw: *const anyopaque, target: view.Click) ?u32 {
-        const self: *const SessionRows = @ptrCast(@alignCast(raw));
-        return switch (target) {
-            .open => |reference| if (view.lineOfReference(self.state, reference)) |line| @intCast(line) else null,
-            .search_result => |choice| if (view.Lines.searchTarget(self.state, choice)) |line| @intCast(line) else null,
-            else => null,
-        };
-    }
-
-    fn count(raw: *const anyopaque, first: u32) u32 {
-        const self: *const SessionRows = @ptrCast(@alignCast(raw));
-        return @intCast(view.Lines.sessionsFrom(self.state, first));
-    }
-
-    fn edge(raw: *const anyopaque, side: @import("widgets/List.zig").List(view.Target).Edge, range: @import("widgets/List.zig").List(view.Target).Range, counts: @import("widgets/List.zig").List(view.Target).Counts, arena: std.mem.Allocator) std.mem.Allocator.Error!?@import("widgets/List.zig").List(view.Target).Marker {
-        const self: *const SessionRows = @ptrCast(@alignCast(raw));
-        const question_count = view.edgeAttention(self.state, if (side == .above) .above else .below, range.first, range.end);
-        const more_count = if (side == .above) counts.above else counts.below;
-        if (question_count == 0 and more_count == 0) return null;
-        const arrow = if (self.caps.unicode) if (side == .above) "↑" else "↓" else if (side == .above) "^" else "v";
-        if (question_count != 0) {
-            const text = try std.fmt.allocPrint(arena, "{s} {d} needs you", .{ arrow, question_count });
-            return .{ .line = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = .attention }) }}), .target = .next_question };
-        }
-        const text = try std.fmt.allocPrint(arena, "{s} {d} more", .{ arrow, more_count });
-        return .{ .line = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = .quiet }) }}) };
-    }
-
-    fn row(raw: *const anyopaque, index: usize, arena: std.mem.Allocator) std.mem.Allocator.Error!GroupedList.Row {
-        const self: *const SessionRows = @ptrCast(@alignCast(raw));
-        const built = (try view.Lines.at(arena, self.state, index, self.width, self.caps, self.frame)).?;
-        return .{ .segments = built.segments, .heading = built.heading, .target = built.target, .alternate_target = built.alternate };
-    }
-};
 
 fn rich(ctx: vxfw.DrawContext, caps: Caps, segments: []const view.Segment) !vxfw.Widget {
     const spans = try @import("widget_style.zig").segments(ctx.arena, caps, segments, null);
@@ -1617,13 +1432,11 @@ fn wantsFrame(self: *const Self) bool {
 
 fn wantsFrameAt(self: *const Self, awake_ms: u64) bool {
     if (!self.root.listVisible()) return false;
-    return if (self.app_redraw_at) |at| awake_ms >= at else false;
+    return self.frames.due(awake_ms);
 }
 
 fn animationMs(self: *const Self) u64 {
-    if (self.animation_time_ms) |time| return time.*;
-    const now = std.Io.Clock.awake.now(self.init.io).nanoseconds;
-    return @intCast(@divFloor(@max(now, 0), std.time.ns_per_ms));
+    return self.frames.nowMs(self.init.io);
 }
 
 fn bottomWidget(self: *Self) vxfw.Widget {
@@ -1721,8 +1534,8 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.app_settings_line.present(.{
         .selected = self.root.input.onSettingsRow() or (self.root.input.listFocused() and self.state.selection() == .settings),
         .memory = self.state.memoryShown(),
-        .run = self.state.upgradeFacts().run,
-        .available = self.state.upgradeFacts().available,
+        .run = self.state.upgradeRun(),
+        .available = self.state.availableUpgrade(),
         .caps = self.caps,
         .edge = card,
     });
@@ -1744,11 +1557,11 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.app_screen.host = host;
     self.app_header.drawn = false;
     var surface = try self.app_screen.drawPart(ctx.withConstraints(.{}, .{ .width = inner.width, .height = inner.height }), .whole);
-    self.app_redraw_at = view.nextRedrawAt(&self.state, .{
+    self.frames.dueAt(view.nextRedrawAt(&self.state, .{
         .first = self.app_sessions.shown.first,
         .end = self.app_sessions.shown.end,
         .header = self.app_header.drawn,
-    }, self.caps, awake_ms);
+    }, self.caps, awake_ms));
     const owner = if (part == .list) self.listWidget() else self.widget();
     const edge = card orelse {
         surface.widget = owner;
@@ -1884,7 +1697,7 @@ fn queuedOrRunning(self: *const Self, kind: Commands.Kind) ?Job {
 /// Pending while a save is queued or running; otherwise how the last one went.
 fn defaultsSave(self: *const Self) AppSettings.SaveState {
     if (self.queuedOrRunning(.defaults) != null) return .pending;
-    const written = self.defaults_written orelse return .idle;
+    const written = self.state.defaultsWritten() orelse return .idle;
     return if (written) .saved else .failed;
 }
 
@@ -1922,10 +1735,10 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return owner(raw).startUpgrade();
         }
         fn run(raw: *anyopaque) ?upgrade_status.Run {
-            return owner(raw).state.upgradeFacts().run;
+            return owner(raw).state.upgradeRun();
         }
         fn available(raw: *anyopaque) ?upgrade_status.Version {
-            return owner(raw).state.upgradeFacts().available;
+            return owner(raw).state.availableUpgrade();
         }
         fn signIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
             try owner(raw).openSignIn(ctx);
@@ -2018,8 +1831,7 @@ fn destroy(self: *Self) void {
     std.debug.assert(self.worker.thread == null);
     self.upgrade_job.deinit();
     self.release_watch.deinit();
-    if (self.relaunch_build) |build| self.init.gpa.free(build);
-    if (self.upgrade_report) |*report| report.deinit();
+    self.kept.deinit(self.init.gpa);
     self.job.deinit(self.init.gpa);
     for (self.commands.queued()) |job| job.deinit(self.init.gpa);
     self.closeLine();
@@ -2066,9 +1878,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
         .focus_chat => next = .focus_chat,
         .new_session => next = .new_session,
         .list => |request| {
-            self.traversal = .init(request.since);
-            self.traversal.archive = request.archive;
-            self.walk_since = request.since != null;
+            self.walk = .start(request);
             self.queue(.list);
         },
         .read_host => |ticket| self.queueHost(ticket),
@@ -2152,7 +1962,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .list => {
             self.answer = .{ .page = undefined };
-            if (try self.ops.list(self, requests, self.traversal.cursor, self.traversal.archive, &self.answer.page)) |failure| return failure.err();
+            if (try self.ops.list(self, requests, self.walk.traversal.cursor, self.walk.traversal.archive, &self.answer.page)) |failure| return failure.err();
         },
         .archived => |read| {
             self.answer = .{ .archived = undefined };
@@ -2274,7 +2084,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .list => {
             outcome catch return self.event(.{ .list = .failed });
             var rows: [view.max_page_rows]view.Listed = undefined;
-            const page: view.Page = .of(&self.traversal, &answer.page, &rows, self.walk_since);
+            const page = self.walk.page(&answer.page, &rows);
             if (page.answer == null) self.queue(.list);
             return self.event(.{ .list = .{ .page = page } });
         },
@@ -2292,11 +2102,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         .stop_action => |request| {
             return self.event(.{ .stop_action = .{ .request = request, .outcome = answer.reply.stop() } });
         },
-        .pin => |request| return self.event(.{ .pin = .{ .request = request, .outcome = switch (answer.reply.outcome) {
-            .accepted => .accepted,
-            .failed => .{ .failed = answer.reply.text.slice() },
-            .unconfirmed => .{ .unconfirmed = answer.reply.text.slice() },
-        } } }),
+        .pin => |request| return self.event(.{ .pin = answer.reply.pin(request) }),
         .archive => |request| {
             const result = answer.reply.archive(request);
             if (self.app_session) |attached| if (attached.frontend) |frontend| frontend.archiveAnswered(result);
@@ -2390,7 +2196,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
             const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
-            self.defaults_written = if (outcome) |_| true else |_| false;
+            const ended = try self.event(.{ .defaults_written = if (outcome) |_| true else |_| false });
+            std.debug.assert(ended == null);
             outcome catch |err| if (self.state.hasLeft()) return err;
         },
     }
@@ -2443,7 +2250,7 @@ fn observed(raw: *anyopaque, read: session_list.Snapshot, opening: bool) !void {
 fn service(raw: *anyopaque) !bool {
     const self: *Self = @ptrCast(@alignCast(raw));
     errdefer self.lent_failed = true;
-    if (self.state.upgradeFacts().after == .blocked) return false;
+    if (self.state.upgradeBlocks()) return false;
     const now_ms = self.realMs();
     if (self.state.wakeAt()) |at| if (now_ms >= at) {
         _ = try self.event(.{ .tick = now_ms });
@@ -2575,7 +2382,7 @@ fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     return self.event(.{ .host_seen = .{
         .ticket = ticket,
         .seen = read.observation.restartSeen(),
-        .instance = if (read.observation.facts()) |host| host.instance else null,
+        .instance = read.observation.instance(),
         .start_available = !self.hostStarting() and self.host.launchNext() != null,
     } });
 }
@@ -2651,42 +2458,26 @@ fn hostStarting(self: *const Self) bool {
     return self.commands.holds(.start_host);
 }
 
-const HostState = enum {
-    ready,
-    stopped,
-    paused,
-    incompatible,
-    unreadable,
-    starting,
+const HostState = host_facts.HostFacts.Shown;
 
-    fn line(self: HostState) struct { mark: marks.Mark, words: []const u8 } {
-        return switch (self) {
-            .ready => .{ .mark = .finished, .words = "Host ready" },
-            .stopped => .{ .mark = .stopped, .words = "Host stopped" },
-            .paused => .{ .mark = .stopped, .words = "Host paused" },
-            .incompatible => .{ .mark = .stopped, .words = "Host is a different Rui version" },
-            .unreadable => .{ .mark = .stopped, .words = "Host unreachable" },
-            .starting => .{ .mark = .active, .words = "Host starting" },
-        };
-    }
-};
+fn hostLine(state: HostState) struct { mark: marks.Mark, words: []const u8 } {
+    return switch (state) {
+        .ready => .{ .mark = .finished, .words = "Host ready" },
+        .stopped => .{ .mark = .stopped, .words = "Host stopped" },
+        .paused => .{ .mark = .stopped, .words = "Host paused" },
+        .incompatible => .{ .mark = .stopped, .words = "Host is a different Rui version" },
+        .unreadable => .{ .mark = .stopped, .words = "Host unreachable" },
+        .starting => .{ .mark = .active, .words = "Host starting" },
+    };
+}
 
 fn hostState(self: *const Self) HostState {
-    if (self.state.upgrading()) return .paused;
-    if (self.hostStarting()) return .starting;
-    return switch (self.host.observation) {
-        .unread => .ready,
-        .ready => |ready| if (ready.paused) .paused else .ready,
-        .unavailable => .paused,
-        .incompatible => .incompatible,
-        .unreadable => .unreadable,
-        .stopped => .stopped,
-    };
+    return self.host.shown(self.state.upgrading(), self.hostStarting());
 }
 
 fn hostHeld(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.host.observation.held();
+    return self.host.held();
 }
 
 /// The line says "Host paused" at once, and host_link hears the loss now: it drops any line and
@@ -2740,7 +2531,7 @@ fn requestedHostStart(self: *Self, ctx: *vxfw.EventContext, restore: bool) !void
 
 fn hostNotice(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.hostState() == .ready and self.host.launch == null) {
+    if (self.hostState() == .ready and self.host.failedStart() == null) {
         self.app_host_hover.targets = &.{};
         return null;
     }
@@ -2763,11 +2554,11 @@ fn hostNoticeEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) 
 fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const state = self.hostState();
-    const line = state.line();
-    const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else if (self.host.launch) |*launch| launch else null;
+    const line = hostLine(state);
+    const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.failedStart();
     const mark = marks.marks.get(if (detail != null and detail.?.* == .failed) .failed else line.mark);
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
-    const parts = .{ if (self.caps.unicode) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
+    const parts = .{ if (self.caps.drawsUnicode()) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
     const display_text = @import("display_text.zig");
     const max_width = ctx.max.width.?;
     // Restore shows only beside a retry that can start, for a refusal the applied document can answer.
@@ -2868,18 +2659,21 @@ fn hostFacts(self: *Self) HostRead {
     return .{ .observation = observation, .memory = self.liveMemory(if (observation.facts()) |host| host.started_at else null), .connections = connections };
 }
 
+/// Finds the running Host's process id, for its memory.
+const HostLookup = struct {
+    overview: *Self,
+
+    pub fn pid(self: HostLookup) ?i32 {
+        const process = client.observeHostProcess(self.overview.init.io, self.overview.options.store, null) catch return null;
+        return process.pid;
+    }
+};
+
 fn liveMemory(self: *Self, host_started_at: ?u64) view.Memory {
     if (self.memory_override) |memory| return memory;
-    if (host_started_at) |started_at| {
-        if (self.host_process == null or self.host_process.?.started_at != started_at) {
-            self.host_process = if (client.observeHostProcess(self.init.io, self.options.store, null)) |process|
-                .{ .started_at = started_at, .pid = process.pid }
-            else |_|
-                null;
-        }
-    } else self.host_process = null;
+    const host_pid = self.host_process.of(host_started_at, HostLookup{ .overview = self });
     var processes: host_identity.Processes = .{};
-    return process_memory.read(&processes, std.c.getpid(), if (self.host_process) |host| host.pid else null);
+    return process_memory.read(&processes, std.c.getpid(), host_pid);
 }
 
 fn listPage(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
@@ -3360,7 +3154,7 @@ test "startup model picker owns focus on its first frame and accepts a typed ID"
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "loopback", .model = "" }, fake_operations, &cancellation);
         defer rig.close();
         const root = &rig.overview.root;
-        try rig.overview.prepareLaunch(launchIntent(rig.overview.options));
+        try rig.overview.prepareLaunch(rig.overview.options.launchIntent());
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try root.widget().handleEvent(&ctx, .init);
@@ -3757,7 +3551,7 @@ test "overview state ages request one minute frame only while visible" {
     try std.testing.expect(try rig.settle() == null);
     var shown = try rig.shown(80, 24);
     shown.deinit();
-    const deadline = overview.app_redraw_at.?;
+    const deadline = overview.frames.due_at.?;
     try std.testing.expect(!overview.wantsFrameAt(deadline - 1));
     try std.testing.expect(overview.wantsFrameAt(deadline));
     overview.state.now_ms += 50_000;
@@ -3782,7 +3576,7 @@ test "SUI-110 quiet overview schedules tree hold release without a worker" {
     _ = try overview.event(.{ .input = .{ .key = .{ .action = .next }, .at_ms = start } });
     var shown = try rig.shown(80, 24);
     shown.deinit();
-    const deadline = overview.app_redraw_at.?;
+    const deadline = overview.frames.due_at.?;
     try std.testing.expect(!overview.wantsFrameAt(deadline - 1));
     try std.testing.expect(overview.wantsFrameAt(deadline));
     try std.testing.expect(overview.worker.thread == null);
@@ -3804,7 +3598,7 @@ test "the overview asks for frames only while a spinning mark is on screen" {
         fn after(from: *Rig, height: u16) !bool {
             var shown = try from.shown(80, height);
             defer shown.deinit();
-            const deadline = from.overview.app_redraw_at orelse return false;
+            const deadline = from.overview.frames.due_at orelse return false;
             if (deadline > from.overview.animationMs() + view.spin_interval_ms) return false;
             if (from.overview.wantsFrameAt(deadline - 1)) return error.TestUnexpectedResult;
             return from.overview.wantsFrameAt(deadline);
@@ -3819,43 +3613,6 @@ test "the overview asks for frames only while a spinning mark is on screen" {
     defer ctx.cmds.deinit(std.testing.allocator);
     try rig.overview.root.openSettings(&ctx);
     try std.testing.expect(!try Frames.after(rig, 24));
-}
-
-fn recorded(sent: anytype, handle: []const u8) Reply {
-    var reply: Reply = .{};
-    reply.record(sent, handle) catch {};
-    return reply;
-}
-
-test "a captured request is unconfirmed until the Host answers it" {
-    const Sent = client.Stepped(client.MutationSendError, protocol_reply.MutationReply);
-    var context: protocol_reply.MutationIdentity = .{ .kind = .configure };
-    context.session.set("n3w5es") catch unreachable;
-    const target: protocol_reply.MutationTarget = .configure;
-    const accepted: Sent = .{ .done = .{ .status = 200, .context = context, .target = target, .answer = .{ .result = .{ .accepted = .{ .configure = .{ .revision = 1, .created = true } } }, .replayed = false } } };
-    var started: Reply = .{};
-    try started.record(accepted, "h1");
-    try std.testing.expectEqual(.accepted, started.outcome);
-    try std.testing.expectEqualStrings("n3w5es", &started.session);
-    try std.testing.expectEqualStrings("h1", started.handle.slice());
-    var code: protocol.Bounded(protocol.max_code_bytes) = .{};
-    code.set("model_unsupported") catch unreachable;
-    const rejected: Sent = .{ .done = .{ .status = 200, .context = context, .target = target, .answer = .{ .result = .{ .rejected = code }, .replayed = false } } };
-    try std.testing.expectEqualStrings("model_unsupported", recorded(rejected, "h1").text.slice());
-    const unread: Sent = .{ .done = .{ .status = 200, .context = context, .target = target, .answer = error.InvalidResponse } };
-    var lost: Reply = .{};
-    try lost.record(unread, "h1");
-    try std.testing.expectEqualStrings("h1", lost.text.slice());
-    const unsent: Sent = .{ .failed = .{ .step = .connect, .err = error.FileNotFound } };
-    try std.testing.expectEqualStrings("h1", recorded(unsent, "h1").text.slice());
-    const uploaded: Sent = .{ .failed = .{ .step = .upload, .err = error.Cancelled } };
-    try std.testing.expectEqualStrings("h1", recorded(uploaded, "h1").text.slice());
-    try std.testing.expectEqualStrings("h1", recorded(uploaded, "h1").stop().unconfirmed);
-    try std.testing.expect(recorded(accepted, "h1").stop() == .stopped);
-    const fenced: Sent = .{ .done = .{ .status = 500, .context = context, .target = target, .answer = error.CanonicalStoreFailure } };
-    var unknown: Reply = .{};
-    try std.testing.expectError(error.CanonicalStoreFailure, unknown.record(fenced, "h1"));
-    try std.testing.expectEqualStrings("h1", unknown.text.slice());
 }
 
 fn readFailure(code: []const u8) protocol_reply.ReadFailure {
@@ -6120,7 +5877,7 @@ test "Esc while Upgrade waits for a held archive keeps the cancel: nothing check
     try std.testing.expect(overview.state.notice == null);
     var cancellation_line: [upgrade_status.max_line_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("Upgrade cancelled; nothing changed", upgrade_status.line(overview.state.upgrade.run.?, &cancellation_line, .unicode).text);
-    try std.testing.expect(overview.upgrade_report == null);
+    try std.testing.expect(overview.kept.report == null);
 }
 
 test "displayed memory override is captured at Overview initialization" {
@@ -6146,10 +5903,14 @@ test "memory counts this TUI alone while no Host runs, at open and after a Host 
     try std.testing.expect(first.observation.facts() == null);
     const alone = first.memory orelse return error.TestUnexpectedResult;
     try std.testing.expect(alone.rui > 0 and alone.tools == null);
-    overview.host_process = .{ .started_at = 1, .pid = std.c.getpid() };
+    try std.testing.expectEqual(@as(?i32, std.c.getpid()), overview.host_process.of(1, struct {
+        pub fn pid(_: @This()) ?i32 {
+            return std.c.getpid();
+        }
+    }{}));
     const second = overview.hostFacts();
     try std.testing.expect(second.observation.facts() == null);
-    try std.testing.expect(overview.host_process == null);
+    try std.testing.expect(overview.host_process.sampled == null);
     const after = second.memory orelse return error.TestUnexpectedResult;
     try std.testing.expect(after.rui > 0 and after.tools == null);
 }
@@ -6222,7 +5983,7 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     try std.testing.expect(overview.state.notice == null);
     var cancellation_line: [upgrade_status.max_line_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("Upgrade cancelled; nothing changed", upgrade_status.line(overview.state.upgrade.run.?, &cancellation_line, .unicode).text);
-    try std.testing.expect(overview.upgrade_report == null);
+    try std.testing.expect(overview.kept.report == null);
     frontend.presence = .{ .leaving = .returned };
     try appSessionLeft(overview, &ctx, .returned);
 }
@@ -6706,7 +6467,7 @@ test "App overview schedules spinning rows only while Root shows the list" {
             try std.testing.expect(if (idle) |at| at > awake_ms + view.spin_interval_ms else true);
             overview.state.rows.items[0].state = row_state;
             for (0..2) |_| {
-                overview.app_redraw_at = if (spinning) awake_ms else deadline;
+                overview.frames.dueAt(if (spinning) awake_ms else deadline);
                 ctx.redraw = false;
                 try overview.root.widget().handleEvent(&ctx, .tick);
                 try std.testing.expectEqual(spinning and layout.visible, ctx.redraw);
@@ -8144,11 +7905,11 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     };
                     overview.state.upgrade.run = overview.upgrade_job.status();
                     try overview.keepUpgrade();
-                    try std.testing.expectEqual(guidance, overview.upgrade_guidance);
+                    try std.testing.expectEqual(guidance, overview.kept.guidance);
                     var ending_buffer: [upgrade_status.max_line_bytes]u8 = undefined;
                     const ending = upgrade_status.relaunchLine(overview.state.upgrade.run.?, &ending_buffer, .unicode);
                     if (outcome == .incompatible) {
-                        const report = overview.upgrade_report.?.written();
+                        const report = overview.kept.receipt();
                         try std.testing.expect(std.mem.indexOf(u8, report, "This client cannot safely resume Host requests") != null);
                         try std.testing.expect(std.mem.indexOf(u8, report, "Next: inspect") == null);
                         try std.testing.expect(std.mem.indexOf(u8, ending, "restart rui") == null);
@@ -8175,8 +7936,11 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     if (request) |value| {
                         defer value.deinit(gpa);
                         try std.testing.expectEqualStrings("/published/build/bin/rui", value.executable);
-                        if (outcome == .incompatible) try std.testing.expect(std.mem.indexOf(u8, value.receipt, "This client cannot safely resume Host requests") != null);
-                        try std.testing.expectEqual(conversation, value.open != null);
+                        try std.testing.expectEqual(guidance, value.fallback == null);
+                        if (value.fallback) |fallback| {
+                            if (outcome == .incompatible) try std.testing.expect(std.mem.indexOf(u8, fallback.receipt, "This client cannot safely resume Host requests") != null);
+                            try std.testing.expectEqual(conversation, fallback.open != null);
+                        }
                         var parsed = try handoff.decode(gpa, value.handoff, "/store");
                         defer parsed.deinit();
                         try std.testing.expectEqual(conversation, parsed.value.open != null);
@@ -8269,8 +8033,8 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
         old.overview.openImageStore();
         try keepImage(old.overview, image, png);
         try old.overview.session_drafts.putDraft(gpa, "aaaaaa", .{ .bytes = "look", .cursor = 4 }, &.{image});
-        old.overview.relaunch_build = try gpa.dupe(u8, "/build");
-        const request = try old.overview.makeRelaunch(null);
+        old.overview.kept.build = try gpa.dupe(u8, "/build");
+        const request = try old.overview.makeRelaunch(null, false);
         defer request.deinit(gpa);
         break :parsed try handoff.decode(gpa, request.handoff, "/store");
     };
@@ -8280,7 +8044,7 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
     new.overview.options.restoration = &parsed.value;
     new.overview.openImageStore();
     try new.overview.restoreRelaunch();
-    const store = new.overview.image_store.?;
+    const store = new.overview.images.store.?;
     try std.testing.expectEqualStrings(parsed.value.image_store.?.owner, &store.owner);
     {
         const draft = new.overview.session_drafts.take(gpa, "aaaaaa").?;
@@ -8312,7 +8076,7 @@ test "a sweep keeps the images of held history rows and deletes the rest" {
     defer rig.close();
     const overview = rig.overview;
     overview.openImageStore();
-    const store = overview.image_store.?;
+    const store = overview.images.store.?;
     const held: draft_image_store.Digest = @splat(1);
     const stray: draft_image_store.Digest = @splat(2);
     try store.put(io, held, "held");
@@ -9965,8 +9729,8 @@ test "historical empty Session upgrade handoff preserves model draft and caret t
     try fixture.chooseModel();
     try std.testing.expect(try fixture.rig.press("Unsent café\x1b[D\x1b[D") == null);
     const cursor = fixture.frontend().input.composition().cursor;
-    fixture.rig.overview.relaunch_build = try std.testing.allocator.dupe(u8, "/published/build");
-    const request = try fixture.rig.overview.makeRelaunch(fixture.rig.overview.app_session);
+    fixture.rig.overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
+    const request = try fixture.rig.overview.makeRelaunch(fixture.rig.overview.app_session, false);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
     defer parsed.deinit();
@@ -10061,8 +9825,8 @@ test "a prospective composer survives upgrade handoff without a Session ID" {
     try std.testing.expect(try fixture.rig.press("Unsent café\x1b[D\x1b[D") == null);
     const cursor = fixture.frontend().input.composition().cursor;
     const overview = fixture.rig.overview;
-    overview.relaunch_build = try std.testing.allocator.dupe(u8, "/published/build");
-    const request = try overview.makeRelaunch(overview.app_session);
+    overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
+    const request = try overview.makeRelaunch(overview.app_session, false);
     defer request.deinit(std.testing.allocator);
     var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
     defer parsed.deinit();
@@ -10655,7 +10419,7 @@ test "overview redraw deadline includes quota header with failed row off screen"
         try std.testing.expect(!std.mem.eql(u8, &reference, &row.reference));
         try std.testing.expectEqual(view.Kind.working, std.meta.activeTag(row.state));
     }
-    const deadline = overview.app_redraw_at.?;
+    const deadline = overview.frames.due_at.?;
     try std.testing.expect(deadline >= before + 21_000 and deadline <= after + 21_000);
     try std.testing.expect(!overview.wantsFrameAt(deadline - 1));
     try std.testing.expect(overview.wantsFrameAt(deadline));
@@ -10859,10 +10623,10 @@ test "named launch waits for sign-in before choosing its binding" {
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .selectors = .{ .provider = "openai" }, .sign_in = true }, ops, &cancellation);
     defer rig.close();
-    try std.testing.expectEqual(view.LaunchIntent.named, launchIntent(rig.overview.options));
+    try std.testing.expectEqual(view.LaunchIntent.named, rig.overview.options.launchIntent());
     try std.testing.expectEqual(@as(?view.Default, null), rig.overview.state.default);
     try std.testing.expect(rig.overview.root.input.layer.signInOpen());
-    _ = try view.step(&rig.overview.state, .{ .launch_start = launchIntent(rig.overview.options) });
+    _ = try view.step(&rig.overview.state, .{ .launch_start = rig.overview.options.launchIntent() });
     var shown = try rig.shown(140, 40);
     defer shown.deinit();
     var ctx = rig.context();
@@ -11086,7 +10850,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
     defer rig.close();
     const overview = rig.overview;
     var animation_time_ms: u64 = 0;
-    overview.animation_time_ms = &animation_time_ms;
+    overview.frames.hold(&animation_time_ms);
     overview.hooks.scratch = Frames.scratch;
     defer {
         if (overview.app_session) |left| {
@@ -11443,9 +11207,9 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expectEqualStrings("needle", pending.request.start.slice());
     const first: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 1 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
     const second: overview_search.Row = .{ .target = .{ .session = "bbbbbb".*, .position = 9, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = true };
-    try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{}, .next = try overview_search.Cursor.from("empty"), .catching_up = false }));
+    try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{}, .next = try overview_search.Cursor.from("empty"), .catching_up = false }));
     try std.testing.expectEqualStrings("empty", overview.takeSearchWork().?.request.next.slice());
-    try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{ first, second }, .next = try overview_search.Cursor.from("more"), .catching_up = false }));
+    try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ first, second }, .next = try overview_search.Cursor.from("more"), .catching_up = false }));
     try std.testing.expect(overview.takeSearchWork() == null);
     try std.testing.expect(try rig.press("\x1b[B") == null);
     try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
@@ -11459,7 +11223,7 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expect(try rig.press("\x13n") == null);
     const newer = overview.takeSearchWork().?;
     try std.testing.expect(newer.generation != pending.generation);
-    try std.testing.expect(!overview.acceptSearchPage(pending.generation, .{ .rows = &.{first}, .next = null, .catching_up = false }));
+    try std.testing.expect(!overview.acceptSearchPage(pending, .{ .rows = &.{first}, .next = null, .catching_up = false }));
     overview.root.input.area = .main;
     {
         var frame = try rig.shown(46, 24);
@@ -11511,7 +11275,7 @@ test "overview search lists a chat found by its name first, its matched word bol
         const pending = overview.takeSearchWork().?;
         const name: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 7, .ordinal = 0 }, .label = try overview_search.Label.from("Schema cleanup"), .snippet = try overview_search.Snippet.from("Schema cleanup"), .highlight = .{ .offset = 0, .length = 6 }, .kind = .label, .archived = false };
         const said: overview_search.Row = .{ .target = .{ .session = "bbbbbb".*, .position = 3, .ordinal = 0 }, .label = try overview_search.Label.from("Fix login"), .snippet = try overview_search.Snippet.from("check the schema"), .highlight = .{ .offset = 10, .length = 6 }, .archived = false };
-        try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{ name, said }, .next = null, .catching_up = false }));
+        try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ name, said }, .next = null, .catching_up = false }));
         var frame = try rig.shown(width, 24);
         defer frame.deinit();
         const all = try frame.text();
@@ -11639,7 +11403,7 @@ test "overview search never acts on the hidden roster selection" {
             const request = overview.takeSearchWork().?;
             const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
             const rows: []const overview_search.Row = if (phase == .empty) &.{} else &.{row};
-            try std.testing.expect(overview.acceptSearchPage(request.generation, .{ .rows = rows, .next = null, .catching_up = false }));
+            try std.testing.expect(overview.acceptSearchPage(request, .{ .rows = rows, .next = null, .catching_up = false }));
         }
         const before = overview.state.cursor.selected;
         const notice = overview.state.notice;
@@ -11700,7 +11464,7 @@ test "search opens exact Activity and preserves a prospective composer" {
         const pending = overview.takeSearchWork().?;
         const target: overview_search.Target = .{ .session = reference, .position = 17, .ordinal = 2 };
         const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
-        try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{row}, .next = null, .catching_up = false }));
+        try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{row}, .next = null, .catching_up = false }));
         try std.testing.expect(try rig.press("\r") == null);
         {
             var ctx = rig.context();

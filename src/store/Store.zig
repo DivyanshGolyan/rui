@@ -1535,7 +1535,7 @@ pub const Store = struct {
             ready.distrust();
             return err;
         };
-        ready.settle(queued, store.servedSet());
+        try ready.settle(queued, store.servedSet());
     }
 
     noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
@@ -1932,31 +1932,34 @@ pub const Store = struct {
         defer entry.release();
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
-        var through: u64 = undefined;
         const ready = &self.identities().ready;
         const queued = self.catchUpReady(&access, false);
         var oracle: readiness_domain.Oracle = .{};
         defer if (@import("builtin").is_test) oracle.deinit();
-        if (@import("builtin").is_test) oracle.queue(&access, self.servedSet(), paused, capacity);
+        if (@import("builtin").is_test) {
+            oracle.queue(&access, self.servedSet(), paused, capacity);
+            oracle.queueChecks(&access, ready, queued);
+        }
         var reads: model_admission_domain.DispatchSurvey = .{};
-        reads.queue(&access, self.idleScope(&through));
-        const surveyed = entry.finish(Ordinary.none, self.concludeSurvey(&access, &reads, queued, paused, capacity)) catch |err| {
+        reads.queue(&access, queued == null or queued.? == .everything);
+        const work = entry.finish(Ordinary.none, self.concludeSurvey(&access, &reads, queued, &oracle, paused, capacity)) catch |err| {
             ready.distrust();
             return err;
         };
-        if (surveyed.clean) self.identities().idle_checked = through;
         if (@import("builtin").is_test) if (ready.trusted())
-            oracle.expectWork(ready, surveyed.work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| {
+            oracle.expectWork(ready, work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| {
                 oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity);
                 std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
             };
-        return surveyed.work;
+        return work;
     }
 
     /// Runs a survey's reads, applies its ready reads, and answers what it found.
-    fn concludeSurvey(self: *Store, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: ?readiness_domain.Ready.Queued, paused: bool, capacity: action_domain.Capacity) !model_admission_domain.Surveyed {
+    fn concludeSurvey(self: *Store, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: ?readiness_domain.Ready.Queued, oracle: *const readiness_domain.Oracle, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         try model_admission_domain.DispatchSurvey.run(access);
-        self.identities().ready.settle(queued, self.servedSet());
+        if (@import("builtin").is_test)
+            oracle.expectConsistent(&self.identities().ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
+        try self.identities().ready.settle(queued, self.servedSet());
         return survey.conclude(access, self.readyKept(paused, capacity));
     }
 
@@ -1973,21 +1976,6 @@ pub const Store = struct {
         self.lockChanges();
         defer self.unlockChanges();
         return self.identities().ready.catchUp(reader, self.servedSet(), self.changes, if (touching) &self.touched else null);
-    }
-
-    /// The open Turns a survey's idle check reads: those of the Sessions recorded since the last clean check, and the
-    /// Sessions this commit touched. `through` is the newest recorded generation the scope covers.
-    fn idleScope(self: *Store, through: *u64) model_admission_domain.IdleScope {
-        self.lockChanges();
-        defer self.unlockChanges();
-        through.* = self.changes.newest;
-        const since = self.identities().idle_checked orelse return .all;
-        if (!self.changes.covers(since) or self.touched.everything) return .all;
-        var sessions: model_admission_domain.IdleScope.Collector = .{ .room = &self.identities().idle_sessions };
-        var newer = self.changes.newer(since);
-        while (newer.next()) |visit| if (!sessions.add(&visit.session)) return .all;
-        for (self.touched.entries[0..self.touched.count]) |*touched| if (!sessions.add(&touched.session)) return .all;
-        return sessions.scope();
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2593,7 +2581,7 @@ const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_
 const accepted_settlement_growth = 16248;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 23584 or scratch_bytes != @sizeOf(command_domain.Configuring))
+    if (@sizeOf(command_domain.Configuring) > 23624 or scratch_bytes != @sizeOf(command_domain.Configuring))
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes and the configuring scratch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -2889,15 +2877,17 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     defer reads.deinit();
     if (follow) |after| after.queue(&reads);
     var survey: model_admission_domain.DispatchSurvey = .{};
-    var through: u64 = undefined;
-    if (surveyed) survey.queue(&reads, self.idleScope(&through));
+    if (surveyed) survey.queue(&reads, false);
     const ready = &self.identities().ready;
     const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
     // The oracle's full reads would crowd a batching engine's tail, which must stay the size production sends.
     const checked = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();
-    if (@import("builtin").is_test) if (checked) oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
+    if (@import("builtin").is_test) if (checked) {
+        oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
+        oracle.queueChecks(&reads, ready, queued);
+    };
     // A tail with no room is dropped: the set keeps `through`, and the next survey catches up from the ring.
     if (reads.failure != null) {
         self.engine.dropTail();
@@ -2912,7 +2902,12 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     }
     if (follow) |after| after.followed();
     if (!surveyed) return;
-    if (ready.trusted()) ready.settle(queued, self.servedSet());
+    if (@import("builtin").is_test) if (checked)
+        oracle.expectConsistent(ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
+    if (ready.trusted()) ready.settle(queued, self.servedSet()) catch |err| {
+        @as(anyerror!void, fence(self, err)) catch {};
+        return;
+    };
     const answered = self.readyKept(kept.asked == .paused, kept.capacity);
     if (checked and ready.trusted()) {
         if (@import("builtin").is_test)
@@ -2921,15 +2916,10 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
                 std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
             };
     }
-    const work = survey.work(answered) catch |err| {
-        @as(anyerror!void, fence(self, err)) catch {};
-        return;
-    };
-    if (survey.idle.clean(false)) self.identities().idle_checked = through;
-    const found = work orelse return;
     // An untrusted set answers `unknown`, which only the next survey's rebuild resolves; keeping it would answer
     // every kind of work until the next commit.
     if (!ready.trusted()) return;
+    const found = survey.work(answered);
     kept.core = found.core;
     kept.mcp = found.mcp;
     kept.bash = found.bash;
@@ -3135,10 +3125,6 @@ const HostValues = struct {
     /// Moves whenever a transaction writes an app call's wait, so the Host rereads the next deadline only then.
     /// Atomic: the Host's execution thread reads it outside the Store queue.
     app_call_waits: std.atomic.Value(u64) = .init(1),
-    /// The newest recorded generation through which every open Turn's continuation marker read clean; null before the first full check.
-    idle_checked: ?u64 = null,
-    /// Room for the Sessions an idle check reads; more than this many changed Sessions fall back to every open Turn.
-    idle_sessions: [256]change_ring.Id = undefined,
     ready: readiness_domain.Ready = .{},
     hand_edits: readiness_domain.HandEdits = .{},
 };

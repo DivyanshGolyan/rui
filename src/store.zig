@@ -159,6 +159,7 @@ test {
     _ = @import("store/domain/history_floor.zig");
     _ = @import("store/domain/model_admission.zig");
     _ = @import("store/domain/session_list_read.zig");
+    _ = @import("store/domain/reads.zig");
     _ = @import("store/domain/tool_fulfillment.zig");
     _ = @import("store/catalog.zig");
     _ = @import("store/tests.zig");
