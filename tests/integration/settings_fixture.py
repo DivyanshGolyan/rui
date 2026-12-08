@@ -48,7 +48,7 @@ def offered_tool_names(store):
     """The tool names the Host offers: the Host tool set its Store saved last, read as the Host wrote it."""
     with sqlite3.connect(f"file:{pathlib.Path(store) / 'rui.sqlite3'}?mode=ro", uri=True) as database:
         return {name for (name,) in database.execute(
-            "SELECT tool.name FROM host_tool_set host JOIN tool_set_member member ON member.tool_set_id=host.tool_set_id "
+            "SELECT tool.name FROM store host JOIN tool_set_member member ON member.tool_set_id=host.host_tool_set_id "
             "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id")}
 
 

@@ -156,7 +156,24 @@ fn buildSqlite(built: *Built, start: *const Start) !void {
 
 fn setSqliteFormat(database: *c.sqlite3, format: u32) !void {
     var buffer: [256]u8 = undefined;
-    try sqlite.exec(database, try std.fmt.bufPrintSentinel(&buffer, "PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ format, format }, 0));
+    try sqlite.exec(database, try std.fmt.bufPrintSentinel(&buffer, "PRAGMA user_version={d};", .{format}, 0));
+    try sqlite.exec(database, try formatWrite(&buffer, format));
+}
+
+/// The first format whose Store keeps its format and identity in the store row rather than store_meta.
+pub const store_row_format: u32 = blk: {
+    @setEvalBranchQuota(100_000);
+    const migrations = @import("migrations.zig");
+    for (migrations.steps, 0..) |step, index| {
+        if (step.sqlite.len != 0 and std.mem.startsWith(u8, step.sqlite[0], "CREATE TABLE store(")) break :blk migrations.baseline + index + 1;
+    }
+    @compileError("no step creates the store row");
+};
+
+/// The statement that records `format` as a built Store's format, in the table that format keeps it in.
+pub fn formatWrite(buffer: []u8, format: u32) ![:0]const u8 {
+    if (format >= store_row_format) return std.fmt.bufPrintSentinel(buffer, "UPDATE store SET format={d} WHERE slot=1", .{format}, 0);
+    return std.fmt.bufPrintSentinel(buffer, "UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{format}, 0);
 }
 
 fn buildMysql(built: *Built, start: *const Start) !void {
@@ -174,7 +191,7 @@ fn fillMysql(loader: mysql_dialect_check.Loader, shape: mysql_dialect_check.Shap
     for (stepsBelow(shape.format)) |step| for (step.mysql) |statement| try loader.load(statement, true);
 
     var format_buffer: [256]u8 = undefined;
-    try loader.load(try std.fmt.bufPrint(&format_buffer, "UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{shape.format}), false);
+    try loader.load(try formatWrite(&format_buffer, shape.format), false);
 }
 
 fn insertBaselineMeta(database: *c.sqlite3, root: []const u8) !void {
@@ -251,13 +268,14 @@ fn copySqliteHistory(seed: *const Built, tmp: *std.testing.TmpDir, format: u32) 
     {
         try sqlite.exec(database, "BEGIN");
         errdefer sqlite.rollback(database);
-        const selector = try sqlite.prepare(database, "UPDATE store_meta SET meta_value=?1 WHERE meta_key='store_selector'");
+        const row = format >= store_row_format;
+        const selector = try sqlite.prepare(database, if (row) "UPDATE store SET store_selector=?1" else "UPDATE store_meta SET meta_value=?1 WHERE meta_key='store_selector'");
         defer _ = c.sqlite3_finalize(selector);
         try sqlite.bindText(selector, 1, copy.root());
         try sqlite.expectDone(selector);
         // Prefixes after format 53 contain an ID. Each restored Store still
         // gets its own, as it would when replaying that migration in isolation.
-        try sqlite.exec(database, "UPDATE store_meta SET meta_value=lower(hex(randomblob(16))) WHERE meta_key='store_id'");
+        try sqlite.exec(database, if (row) "UPDATE store SET store_id=lower(hex(randomblob(16)))" else "UPDATE store_meta SET meta_value=lower(hex(randomblob(16))) WHERE meta_key='store_id'");
         try setSqliteFormat(database, format);
         try sqlite.exec(database, "COMMIT");
     }
@@ -307,6 +325,15 @@ const before_identity_mark: u32 = blk: {
     @compileError("no step creates identity_mark");
 };
 
+fn expectMarksAtRows(storage: *store_core.Store) !void {
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM store", .{}));
+    try std.testing.expect(try store_testing.queryU64(storage, "SELECT content_id_mark FROM store", .{}) != 0);
+    inline for (schema.issued_identities) |issued| try std.testing.expectEqual(
+        try store_testing.queryU64(storage, "SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table, .{}),
+        try store_testing.queryU64(storage, "SELECT " ++ comptime issued.mark() ++ " FROM store WHERE slot=1", .{}),
+    );
+}
+
 test "a Store from before identity_mark marks each identity at its table's highest row when it first opens" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -315,12 +342,42 @@ test "a Store from before identity_mark marks each identity at its table's highe
             var storage: store_core.Store = undefined;
             try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = before_identity_mark });
             defer storage.close() catch unreachable;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM identity_mark", .{}));
-            try std.testing.expect(try store_testing.queryU64(&storage, "SELECT content_id FROM identity_mark", .{}) != 0);
-            inline for (schema.issued_identities) |issued| try std.testing.expectEqual(
-                try store_testing.queryU64(&storage, "SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table, .{}),
-                try store_testing.queryU64(&storage, "SELECT " ++ issued.column ++ " FROM identity_mark WHERE slot=1", .{}),
-            );
+            try expectMarksAtRows(&storage);
+        }
+    }.run);
+}
+
+test "the store row keeps each single-row table's facts from the format before it" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+            const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+            // A database team deleted rows after the Host issued content identities up to the mark.
+            // A MySQL Store built from the DDL has no id until a Host opens it.
+            const facts = "DELETE FROM store_meta WHERE meta_key='store_id';INSERT INTO store_meta(meta_key,meta_value) VALUES('store_id','0123456789abcdef0123456789abcdef');" ++
+                "INSERT INTO identity_mark(slot,turn_id,operation_id,action_id,content_id,created_seq,command_seq,admission_id,tool_record_id,tool_set_id,forward_id) VALUES(1,0,0,0,1000000,0,0,0,0,0,0);" ++
+                "INSERT INTO model_catalog_source(slot,etag,generation,fetched_at) VALUES(1,'v1',3,1793781800);";
+            const start: Start = .{ .format = store_row_format - 1, .sql = .{ .per_engine = .{
+                .sqlite = facts ++ "UPDATE corpus_checkpoint SET generation='0123456789abcdef0123456789abcdef',skipping=1",
+                .mysql = facts ++ "INSERT INTO store_owner(owner_key,epoch,commit_seq) VALUES(1,7,9)",
+            } } };
+            var storage: store_core.Store = undefined;
+            try openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            try std.testing.expectEqual(@as(u64, schema.schema_version), try store_testing.queryU64(&storage, "SELECT format FROM store", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store WHERE store_id='0123456789abcdef0123456789abcdef' AND store_selector=?1", .{root}));
+            try std.testing.expect(try store_testing.queryU64(&storage, "SELECT content_id_mark FROM store", .{}) >= 1000000);
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 1000 AND 1000000", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store WHERE catalog_etag='v1' AND catalog_generation=3 AND catalog_fetched_at=1793781800", .{}));
+            try std.testing.expect(try storage.readModelCatalogSource() != null);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store s JOIN tool_set t ON t.tool_set_id=s.host_tool_set_id", .{}));
+            switch (case.engine) {
+                .sqlite => try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM store WHERE corpus_generation='0123456789abcdef0123456789abcdef' AND corpus_skipping=1 AND corpus_indexed IS NOT NULL", .{})),
+                // The open raised the epoch the step kept from store_owner.
+                .mysql => try std.testing.expectEqual(@as(u64, 8), try store_testing.queryU64(&storage, "SELECT epoch FROM store", .{})),
+            }
         }
     }.run);
 }
