@@ -406,9 +406,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
     const row: Row = @fromBackingInt(@intCast(field));
     try self.save(ctx, row, switch (row) {
         .effort => .{
-            .reasoning_effort = if (choice == 0) .clear else .{
-                .set = std.meta.stringToEnum(catalog.ReasoningEffort, self.effort_choices.labels[choice]).?,
-            },
+            .reasoning_effort = if (self.effort_choices.effortAt(choice)) |effort| .{ .set = effort } else .clear,
         },
         .permissions => .{ .permission_mode = .{ .set = setting_words.permissionAt(choice) } },
         .model, .notifications, .sign_in, .version, .memory, .keys, .connections => unreachable,
@@ -1060,10 +1058,10 @@ test "App settings choices submit typed edits and show saved values after the ba
 
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqualStrings("model default", page.effort_choices[0]);
+    try std.testing.expectEqualStrings("model default", page.effort_choices.slice()[0]);
     for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.supportsReasoningEffort(catalog.shipped, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
-    try std.testing.expect(page.effort_choices.len > 1);
-    const chosen_effort = std.meta.stringToEnum(catalog.ReasoningEffort, page.effort_choices.labels[1]).?;
+    try std.testing.expect(page.effort_choices.slice().len > 1);
+    const chosen_effort = page.effort_choices.effortAt(1).?;
     page.panel.cursor.point(1);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(chosen_effort, fixture.last_edit.?.reasoning_effort.set);

@@ -59,6 +59,12 @@ pub const EffortChoices = struct {
     pub fn slice(self: *const EffortChoices) []const []const u8 {
         return self.labels[0..self.len];
     }
+
+    /// The effort the person picked at `choice`; null for the model default.
+    pub fn effortAt(self: *const EffortChoices, choice: usize) ?catalog.ReasoningEffort {
+        if (choice == 0) return null;
+        return std.meta.stringToEnum(catalog.ReasoningEffort, self.labels[choice]).?;
+    }
 };
 
 pub fn effort(chosen: ?catalog.ReasoningEffort) []const u8 {
@@ -89,4 +95,6 @@ test "effort choices list the default and each supported effort, marking the one
     const last = EffortChoices.of(efforts[efforts.len - 1], supported);
     try std.testing.expectEqual(@as(?usize, 1), last.current);
     try std.testing.expectEqual(@as(?usize, null), EffortChoices.of(efforts[0], supported).current);
+    try std.testing.expectEqual(@as(?catalog.ReasoningEffort, null), last.effortAt(0));
+    try std.testing.expectEqual(@as(?catalog.ReasoningEffort, efforts[efforts.len - 1]), last.effortAt(1));
 }
