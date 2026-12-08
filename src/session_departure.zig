@@ -136,13 +136,19 @@ pub fn exit(settled: Settled, ended: anyerror!Outcome, leaving: Leaving) Exit {
 /// How leaving a chat ends: the error it returns and the one notice that says how to resume. The departure guide
 /// already names the resume command, so a failure that prints it gets no second hint.
 pub const Close = struct {
-    notice: enum { none, guide, hint },
+    pub const Notice = enum { none, guide, hint };
+
+    notice: Notice,
     err: ?anyerror = null,
 
-    /// `ended` is how the chat ended when no screen ran it; `departure` is what its screen reported.
-    pub fn of(ended: anyerror!void, departure: ?Exit) Close {
-        const settled = departure orelse return if (ended) |_| .{ .notice = .none } else |err| .{ .notice = .hint, .err = err };
-        const end = settled.end catch |err| return .{ .notice = if (settled.failure_notice) .guide else .hint, .err = err };
+    /// `chat` is how the chat itself ended when no screen ran it; `overview` is the overview's own
+    /// failure, if any; `departure` is what the chat's screen reported. A failure that is the
+    /// overview's alone gets no resume hint: the chat was fine.
+    pub fn of(chat: anyerror!void, overview: anyerror!void, departure: ?Exit) Close {
+        const failed: Notice = if (std.meta.isError(overview) and !std.meta.isError(chat)) .none else .hint;
+        const err: ?anyerror = if (overview) |_| (if (chat) |_| null else |e| e) else |e| e;
+        const settled = departure orelse return .{ .notice = if (err == null) .none else failed, .err = err };
+        const end = settled.end catch |e| return .{ .notice = if (settled.failure_notice) .guide else failed, .err = e };
         return switch (end) {
             .detached, .interrupted => .{ .notice = .guide },
             .returned, .new_session => unreachable,
@@ -151,18 +157,23 @@ pub const Close = struct {
 };
 
 test "leaving a chat prints one resume notice" {
-    const Case = struct { ended: anyerror!void = {}, end: ?(anyerror!Outcome) = null, failure_notice: bool = false, want: Close };
+    const Case = struct { chat: anyerror!void = {}, overview: anyerror!void = {}, end: ?(anyerror!Outcome) = null, failure_notice: bool = false, want: Close };
     const cases = [_]Case{
         .{ .want = .{ .notice = .none } },
-        .{ .ended = error.Lent, .want = .{ .notice = .hint, .err = error.Lent } },
+        .{ .chat = error.Lent, .want = .{ .notice = .hint, .err = error.Lent } },
         .{ .end = .detached, .want = .{ .notice = .guide } },
-        .{ .end = .interrupted, .ended = error.Ignored, .want = .{ .notice = .guide } },
+        .{ .end = .interrupted, .chat = error.Ignored, .want = .{ .notice = .guide } },
         .{ .end = error.Lent, .want = .{ .notice = .hint, .err = error.Lent } },
         .{ .end = error.Lent, .failure_notice = true, .want = .{ .notice = .guide, .err = error.Lent } },
+        .{ .overview = error.Listing, .want = .{ .notice = .none, .err = error.Listing } },
+        .{ .chat = error.Lent, .overview = error.Listing, .want = .{ .notice = .hint, .err = error.Listing } },
+        .{ .overview = error.Listing, .end = error.Listing, .want = .{ .notice = .none, .err = error.Listing } },
+        .{ .overview = error.Listing, .end = error.Listing, .failure_notice = true, .want = .{ .notice = .guide, .err = error.Listing } },
+        .{ .overview = error.Listing, .end = .detached, .want = .{ .notice = .guide } },
     };
     for (cases) |case| {
         const departure: ?Exit = if (case.end) |end| .{ .end = end, .action = 7, .failure = null, .recovery_before_notice = false, .failure_notice = case.failure_notice, .has_guidance = false } else null;
-        const got = Close.of(case.ended, departure);
+        const got = Close.of(case.chat, case.overview, departure);
         try std.testing.expectEqual(case.want.notice, got.notice);
         try std.testing.expectEqual(case.want.err, got.err);
     }

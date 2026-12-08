@@ -1239,27 +1239,21 @@ fn finishApp(self: *Self, ended: anyerror!void) !?Relaunch {
     defer if (left) |held| self.disposeSession(held);
     var departure: ?SessionFrontend.Departure = null;
     if (left) |*held| {
-        ended catch |err| {
-            held.ended = err;
-        };
-        if (answered) |_| {} else |err| {
-            held.ended = err;
-        }
-        saved catch |err| {
-            held.ended = err;
-        };
-        kept catch |err| {
-            held.ended = err;
-        };
-        sign_in_ended catch |err| {
-            held.ended = err;
-        };
         if (held.frontend) |frontend| {
-            departure = frontend.settleDeparture(held.ended, {});
+            departure = frontend.settleDeparture(if (overviewEnd(ended, answered, saved, kept, sign_in_ended)) |_| held.ended else |err| err, {});
             if (held.session[0] == 0 and !frontend.isDraft()) held.session = self.opened;
         }
     }
     return self.finishDeparture(ended, answered, saved, kept, sign_in_ended, left, departure);
+}
+
+/// The overview's own failure while leaving; when several failed, the last one stands.
+fn overviewEnd(ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void) anyerror!void {
+    var end: anyerror!void = {};
+    for ([_]anyerror!void{ ended, if (answered) |_| {} else |err| err, saved, kept, sign_in_ended }) |step| step catch |err| {
+        end = err;
+    };
+    return end;
 }
 
 noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void, left: ?Left, departure: ?SessionFrontend.Departure) !?Relaunch {
@@ -1286,7 +1280,7 @@ noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?
     _ = stderr.write(text);
     const reported = self.reportConnectionFailures();
     if (left) |held| {
-        try self.leaveFinished(held, departure);
+        try self.leaveFinished(held, departure, overviewEnd(ended, answered, saved, kept, sign_in_ended));
         return reported;
     }
     try reported;
@@ -2331,13 +2325,13 @@ fn departureText(self: *const Self, out: *std.Io.Writer) void {
     view.writeDeparture(&self.state, null, out) catch unreachable;
 }
 
-fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !void {
+fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure, overview: anyerror!void) !void {
     const session: ?[]const u8 = if (left.session[0] != 0) &left.session else null;
     const departure: ?SessionFrontend.Departure = if (left.frontend) |frontend| written: {
         frontend.writeDeparture(settled.?);
         break :written settled.?;
     } else null;
-    const leave = SessionFrontend.Close.of(if (left.ended) |_| {} else |err| err, departure);
+    const leave = SessionFrontend.Close.of(if (left.ended) |_| {} else |err| err, overview, departure);
     switch (leave.notice) {
         .none => {},
         .guide => TerminalApp.detached(self.options.store, session, departure.?.action),
