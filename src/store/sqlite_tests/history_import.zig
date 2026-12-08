@@ -272,6 +272,112 @@ test "user items of an import land in order, once each, only while it is open" {
     try store_testing.forEachEngine(userItemsLandInOrderOnce);
 }
 
+fn importedInstructions(key: []const u8, session: []const u8, text: []const u8) !wire_request.ConfigureCommand {
+    var command: wire_request.ConfigureCommand = .{};
+    try command.key.set(key);
+    try command.session.set(session);
+    command.configuration.instructions = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) };
+    return command;
+}
+
+/// Whether `text` is the system prompt the Session holds, by the content its head revision names.
+fn holdsInstructions(storage: *Store, session: []const u8, text: []const u8) !bool {
+    return 1 == try store_testing.queryU64(
+        storage,
+        "SELECT EXISTS(SELECT 1 FROM session s JOIN content c ON c.content_id=s.instructions_content_id WHERE s.session_ref=?1 AND c.digest=?2 AND c.byte_length=?3)",
+        .{ session, store_testing.Blob{ .bytes = &protocol.contentDigest(text) }, text.len },
+    );
+}
+
+/// How many entries of the Turn `turn` opened give the model `text` as its instructions.
+fn projectedInstructions(storage: *Store, session: []const u8, turn: u64, text: []const u8) !u64 {
+    return store_testing.queryU64(
+        storage,
+        "SELECT count(*) FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=?1 AND e.entry_kind=2 AND e.turn_id=?2 AND c.digest=?3",
+        .{ session, turn, store_testing.Blob{ .bytes = &protocol.contentDigest(text) } },
+    );
+}
+
+fn revisionCount(storage: *Store, session: []const u8) !u64 {
+    return store_testing.queryU64(storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session});
+}
+
+fn instructionItemsLandAsRevisions(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const tools = try importedSet(&storage);
+    const session = try configure(&storage, "import-instructions");
+    const s = session.slice();
+    const import = try begun(try storage.beginHistoryImport(s, source, 1, .{}));
+    const id = import.import_id;
+    var key: [history_import.Step.max_key_bytes]u8 = undefined;
+    const step = struct {
+        fn at(import_id: u64, ordinal: u64) history_import.Step {
+            return .{ .import_id = import_id, .ordinal = ordinal };
+        }
+    }.at;
+
+    // An instructions item is the Session's next instructions revision, and counts one item.
+    var first = try importedInstructions(step(id, 0).key(&key), s, "be brief");
+    try std.testing.expect(try storage.configureImported(&first, step(id, 0), .{}) == .accepted);
+    try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
+    try std.testing.expect(try holdsInstructions(&storage, s, "be brief"));
+    const revisions = try revisionCount(&storage, s);
+
+    // The same item again replays: no second revision, and the count stays where it is.
+    try std.testing.expect(try storage.configureImported(&first, step(id, 0), .{}) == .accepted);
+    try std.testing.expectEqual(revisions, try revisionCount(&storage, s));
+    try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
+
+    // An item out of order, or keyed as something else, is refused; its refusal saves nothing.
+    var second = try importedInstructions(step(id, 2).key(&key), s, "be bold");
+    try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, (try storage.configureImported(&second, step(id, 2), .{})).rejected.code);
+    var miskeyed = try importedInstructions("import-instructions-x", s, "be bold");
+    try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, (try storage.configureImported(&miskeyed, step(id, 1), .{})).rejected.code);
+
+    // An ordinary configure waits for the seal: only the import's own next item configures it.
+    var live = try importedInstructions("import-instructions-live", s, "mine");
+    try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, (try storage.configure(&live, .{})).rejected.code);
+    try std.testing.expectEqual(revisions, try revisionCount(&storage, s));
+    try std.testing.expect(try holdsInstructions(&storage, s, "be brief"));
+
+    // A question, then a second instructions item: the last one landed is what the Session holds.
+    var question = try importedMessage(&tmp, "import-instructions-1", step(id, 1).key(&key), s, "and now?");
+    defer question.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(storage.appendImportedMessage(&question, step(id, 1), .{}) == .accepted);
+    try std.testing.expect(try storage.configureImported(&second, step(id, 2), .{}) == .accepted);
+    try std.testing.expect(try holdsInstructions(&storage, s, "be bold"));
+    try std.testing.expectEqual(@as(u64, 3), try landedCount(&storage, s));
+    // Each item is an ordinary instructions change, so the chat says where the prompt changed.
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='instructions'", .{s}));
+
+    // The next assistant item opens over both revisions, so the model reads each of them where
+    // the source's model read it.
+    const opened = (try storage.openImportedOperation(s, step(id, 3), tools, .{})).opened;
+    try std.testing.expectEqual(@as(u64, 1), try projectedInstructions(&storage, s, opened.turn_id, "be brief"));
+    try std.testing.expectEqual(@as(u64, 1), try projectedInstructions(&storage, s, opened.turn_id, "be bold"));
+    try store_testing.settleImportedAnswerForTesting(&storage, &tmp, opened, "import-instructions-answer", &.{.{ .encoded = "hi", .decoded = "hi" }}, importedItem(s, id, 3, 0));
+    try std.testing.expectEqual(@as(u64, 4), try landedCount(&storage, s));
+
+    // Once sealed, the Session takes an ordinary configure again. The refused one keeps its
+    // answer, as every refused command key does, so a caller sends a new one.
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(id, 4, .{}));
+    const replayed = try storage.configure(&live, .{});
+    try std.testing.expectEqual(protocol.ConfigurationRejection.session_importing, replayed.rejected.code);
+    try std.testing.expect(replayed.rejected.replayed);
+    var later = try importedInstructions("import-instructions-later", s, "mine");
+    try std.testing.expect(try storage.configure(&later, .{}) == .accepted);
+    try std.testing.expect(try holdsInstructions(&storage, s, "mine"));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "instructions items of an import land as its Session's own revisions, and ordinary configure waits for the seal" {
+    try store_testing.forEachEngine(instructionItemsLandAsRevisions);
+}
+
 fn importedSet(storage: *Store) !u64 {
     const record: tool_record.Record = .{ .name = "read_file", .owner = .imported };
     const set: tool_record.HostToolSet = .{ .records = &.{record}, .digests = &.{tool_record.recordDigest(&record)} };

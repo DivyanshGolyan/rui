@@ -2,9 +2,10 @@
 """Imports one foreign conversation into a fresh Session over the Host's three import doors (#2081).
 
 Drives /v1/history-import-begin, /v1/history-import-item and /v1/history-import-seal against a real
-Host and canonical Store: a user item, an assistant item whose two calls the source recorded as one
-result and one loss, a final assistant answer, then the seal. Re-sends a landed item to show what a
-reader finds after a crash, and reads the Conversation back to show the history the import wrote.
+Host and canonical Store: an instructions item, a user item, an assistant item whose two calls the
+source recorded as one result and one loss, a final assistant answer, then the seal. Re-sends a
+landed item to show what a reader finds after a crash, and reads the Conversation back to show the
+history the import wrote.
 """
 
 import json
@@ -21,6 +22,7 @@ from host_fixture import conversation_rows, dispose_endpoint, request, row_kind
 LOST_RESULT = "The source of this imported history stopped before this call returned. Rui did not run it."
 SOURCE = {"system": "pi-durable", "version": "pi-durable-1.6.0", "id": "maps/conversation-1"}
 
+INSTRUCTIONS_ITEM = json.dumps({"kind": "instructions", "text": "be brief"})
 USER_ITEM = json.dumps({"kind": "user", "parts": [{"kind": "text", "text": "read notes.md and plan.md"}]})
 CALLS_ITEM = json.dumps({
     "kind": "assistant",
@@ -123,7 +125,6 @@ def main():
         # What this Host does not read or land yet is refused by name, and nothing lands.
         assert refusal(begin(socket_path, store, session, transcript_version="2")) == "unsupported_transcript_version"
         assert refusal(begin(socket_path, store, session, source={**SOURCE, "system": ""})) == "invalid_source"
-        assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"instructions","text":"be brief"}')) == "instructions_unsupported"
         assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"head","first_kept":0}')) == "head_unsupported"
         assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"user"')) == "malformed"
         assert refusal(land(socket_path, store, session, import_id, 0,
@@ -133,22 +134,25 @@ def main():
         assert refusal(land(socket_path, store, session, import_id, 1, USER_ITEM)) == "session_importing"
         assert refusal(seal(socket_path, store, str(int(import_id) + 1), 0)) == "import_not_found"
 
-        # One item per request, in order: a Message, then an assistant item over several commits.
-        landed(land(socket_path, store, session, import_id, 0, USER_ITEM), 0)
-        landed(land(socket_path, store, session, import_id, 1, CALLS_ITEM), 0)
-        landed(land(socket_path, store, session, import_id, 2, ANSWER_ITEM), 1)
+        # One item per request, in order: the source's system prompt, a Message, then an assistant
+        # item over several commits.
+        landed(land(socket_path, store, session, import_id, 0, INSTRUCTIONS_ITEM), 0)
+        landed(land(socket_path, store, session, import_id, 1, USER_ITEM), 0)
+        landed(land(socket_path, store, session, import_id, 2, CALLS_ITEM), 0)
+        landed(land(socket_path, store, session, import_id, 3, ANSWER_ITEM), 1)
 
         # What a reader finds after a crash: an item that fully landed is no longer next, and a
-        # user item it re-sends replays the Message its step already keyed.
-        assert refusal(land(socket_path, store, session, import_id, 1, CALLS_ITEM)) == "not_next"
-        landed(land(socket_path, store, session, import_id, 0, USER_ITEM), 0)
+        # user or instructions item it re-sends replays the commit its step already keyed.
+        assert refusal(land(socket_path, store, session, import_id, 2, CALLS_ITEM)) == "not_next"
+        landed(land(socket_path, store, session, import_id, 1, USER_ITEM), 0)
+        landed(land(socket_path, store, session, import_id, 0, INSTRUCTIONS_ITEM), 0)
 
         # A count that is not what landed leaves the import open and says how much landed.
-        assert seal(socket_path, store, import_id, 2) == (200, {"sealed": False, "landed": "3"}), "a short count seals nothing"
-        assert seal(socket_path, store, import_id, 3) == (200, {"sealed": True, "landed": "3"})
-        assert seal(socket_path, store, import_id, 3) == (200, {"sealed": True, "landed": "3"}), "sealing twice is sealed"
-        assert begin(socket_path, store, session)[1] == {"import_id": import_id, "next_ordinal": "3", "sealed": True}
-        assert refusal(land(socket_path, store, session, import_id, 3, USER_ITEM)) == "session_importing"
+        assert seal(socket_path, store, import_id, 3) == (200, {"sealed": False, "landed": "4"}), "a short count seals nothing"
+        assert seal(socket_path, store, import_id, 4) == (200, {"sealed": True, "landed": "4"})
+        assert seal(socket_path, store, import_id, 4) == (200, {"sealed": True, "landed": "4"}), "sealing twice is sealed"
+        assert begin(socket_path, store, session)[1] == {"import_id": import_id, "next_ordinal": "4", "sealed": True}
+        assert refusal(land(socket_path, store, session, import_id, 4, USER_ITEM)) == "session_importing"
 
         # The imported conversation reads back as the Session's own history.
         rows = conversation_rows(socket_path, store, session)
@@ -157,9 +161,13 @@ def main():
         ], [row_kind(row) for row in rows]
         texts = [content(socket_path, store, session, row) for row in rows]
         assert texts == ["read notes.md and plan.md", "Reading both.", "the notes", LOST_RESULT, "Here is the plan."], texts
-        assert rows[0]["value"]["user"]["key"] == f"rui.core/import/{import_id}/0", rows[0]
+        assert rows[0]["value"]["user"]["key"] == f"rui.core/import/{import_id}/1", rows[0]
         assert [row["value"]["tool_result"]["presentation"]["code"] for row in rows[2:4]] == ["succeeded", "indeterminate"], rows
         assert rows[-1]["value"]["assistant"]["final"], rows[-1]
+
+        # The imported system prompt is the Session's own instructions, read where its model read them.
+        instructions = conversation_rows(socket_path, store, session, kinds=("instruction",))
+        assert [content(socket_path, store, session, row) for row in instructions] == ["be brief"], instructions
 
         # An item stopped between commits lands only what is missing when it is sent again: its
         # second call's result was refused after its settlement and its first result had landed.

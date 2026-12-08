@@ -23,7 +23,8 @@ To use another wire format, create a new Session: V1 has no fork or cross-provid
 A fresh Session can import another harness's conversation; until the import is sealed it refuses Messages and new agents under it with `session_importing`, and other agents' messages to it fail.
 The Host transfers that history over three doors (`/v1/history-import-begin`, `-item`, `-seal`), one `transcript/1` item per request, and a reader that crashed resumes from the `next_ordinal` a repeated begin answers.
 An item carries no key of its own: its step, the import and the ordinal, is the key. A reader resumes only through begin: the item at `next_ordinal` lands only what is still missing, and an item before it answers `not_next`.
-The Host reads `transcript/1` alone, and refuses by the name of the rule that refused it: an `instructions` or `head` item, and an imported image in a Message or a tool result, until each has a Store door.
+An imported `instructions` item is the Session's own next instructions revision, so the last one landed is its system prompt and the model reads each where the source's model read it; while the import runs, an ordinary configure of that Session is refused `session_importing` too.
+The Host reads `transcript/1` alone, and refuses by the name of the rule that refused it: a `head` item, and an imported image in a Message or a tool result, until each has a Store door.
 `parent` is a Session ID relation, never a revisioned setting (D178).
 Message admission validates the command and immutable content without provider I/O; acceptance guarantees valid canonical Conversation input if later selected.
 No separate creation, reservation, attachment or must-be-new operation is selected.

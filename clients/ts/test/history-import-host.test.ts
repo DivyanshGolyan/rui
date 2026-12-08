@@ -14,9 +14,11 @@ const SOURCE = { system: "pi-durable", version: "pi-durable-1.6.0", id: "maps/co
 /** What the Store resolves a call the source lost with (`src/store` writes it, not this client). */
 const LOST_RESULT = "The source of this imported history stopped before this call returned. Rui did not run it.";
 
-/** A user turn, an assistant item whose two calls the source recorded as one result and one loss,
- * and a final answer whose reasoning another provider's dialect wrote, so the Host drops it. */
+/** The source's system prompt, a user turn, an assistant item whose two calls the source recorded
+ * as one result and one loss, and a final answer whose reasoning another provider's dialect wrote,
+ * so the Host drops it. */
 const CONVERSATION: TranscriptItem[] = [
+	{ kind: "instructions", text: "be brief" },
 	{ kind: "user", parts: [{ kind: "text", text: "read notes.md and plan.md" }] },
 	{
 		kind: "assistant", dialect: "openai_responses", model: SCRIPTED_MODEL, replies: [
@@ -46,7 +48,6 @@ const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z
  * it. Reaching that name, rather than a shape rule such as `malformed` or `wrong_members`, is what
  * says these types still mirror the hub (`src/import_transcript.zig`). */
 const UNDOORED: readonly [TranscriptItem, string][] = [
-	[{ kind: "instructions", text: "be brief" }, "instructions_unsupported"],
 	[{ kind: "head", first_kept: 0, summary: "earlier work" }, "head_unsupported"],
 	[{ kind: "user", parts: [{ kind: "image", media_type: "image/png", data: PIXEL_PNG }] }, "image_part_unsupported"],
 ];
@@ -75,6 +76,17 @@ async function freshSession(rui: Rui, root: string): Promise<Session> {
 		workspace: root, connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000,
 		tools: [], permissionMode: "bypass",
 	}, { idempotencyKey: "session" });
+}
+
+/** The instructions the import landed, as the Session's own feed reads them back: one row per
+ * revision, where the source's model read it. */
+async function instructionsOf(session: Session, t: TestContext): Promise<string[]> {
+	const read: string[] = [];
+	for await (const entry of session.listActivity({ kinds: ["instruction"], signal: t.signal })) {
+		if (entry.kind !== "instruction") continue;
+		read.push(entry.text ?? await session.readContent(entry));
+	}
+	return read;
 }
 
 /** The imported history as the Session's own feed reads it back. */
@@ -108,11 +120,13 @@ test("IMP-1 one call imports a foreign conversation into a fresh Session, which 
 		assert.match(imported.importId, /^[0-9]+$/);
 		assert.deepEqual(
 			{ sealed: imported.sealed, landed: imported.landed, sent: imported.sent, skipped: imported.skipped },
-			{ sealed: true, landed: 3, sent: 3, skipped: 0 },
+			{ sealed: true, landed: 4, sent: 4, skipped: 0 },
 		);
 		// The answer item's reasoning came from another dialect, so the Host left it out and said so.
 		assert.equal(imported.droppedReasoning, 1);
 		assert.deepEqual(await historyOf(session, t), HISTORY);
+		// The system prompt the source's model saw is the Session's own, where it read it.
+		assert.deepEqual(await instructionsOf(session, t), ["be brief"]);
 		assert.equal(provider.requests.length, 0, "an import asks the provider for nothing");
 	} finally {
 		try { await rui?.close(); } finally { await provider.close(); }
@@ -139,15 +153,16 @@ test("IMP-2 a reader that stopped mid-import resumes through begin, seals, and f
 		const resumed = await rui.importHistory({ session: session.id, source: SOURCE, items: CONVERSATION });
 		assert.deepEqual(
 			{ sealed: resumed.sealed, landed: resumed.landed, sent: resumed.sent, skipped: resumed.skipped, dropped: resumed.droppedReasoning },
-			{ sealed: true, landed: 3, sent: 2, skipped: 1, dropped: 1 },
+			{ sealed: true, landed: 4, sent: 3, skipped: 1, dropped: 1 },
 		);
 		// The same end state the uninterrupted import leaves: the stop cost the history nothing.
 		assert.deepEqual(await historyOf(session, t), HISTORY);
+		assert.deepEqual(await instructionsOf(session, t), ["be brief"]);
 
 		const again = await rui.importHistory({ session: session.id, source: SOURCE, items: CONVERSATION });
 		assert.deepEqual(
 			{ id: again.importId, sealed: again.sealed, landed: again.landed, sent: again.sent },
-			{ id: resumed.importId, sealed: true, landed: 3, sent: 0 },
+			{ id: resumed.importId, sealed: true, landed: 4, sent: 0 },
 		);
 		assert.equal(provider.requests.length, 0, "an import asks the provider for nothing");
 	} finally {
