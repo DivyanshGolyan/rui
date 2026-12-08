@@ -209,12 +209,14 @@ def missing_assistant_entries():
                     }
                     path, kind, fields = paths[route]
                     head, body = request(process.rui_ready_fields["socket"], store, "/v1/" + path, kind, session, **fields)
-                    fenced = head.startswith(b"HTTP/1.1 500 ") and json.loads(body).get("code") == "canonical_store_failure"
+                    damaged = head.startswith(b"HTTP/1.1 500 ") and json.loads(body).get("code") == "SessionDamaged"
                     print(f"message certificate {fault}/{route}: {head.splitlines()[0].decode()}", flush=True)
-                    if not fenced:
+                    if not damaged:
                         failures.append((fault, route, head, body))
                     else:
-                        assert process.wait(timeout=5) == 1, "canonical corruption did not shut down Host"
+                        # A damaged Session answers its own reads and leaves the Host serving (#3338).
+                        assert process.poll() is None, "a damaged Session's read shut down the Host"
+                        assert f.read_result(store, "first") == b"Selected answer"
                 except BaseException:
                     if process is not None:
                         print(f"message certificate {fault}/{route}: Host exit={process.poll()} "
