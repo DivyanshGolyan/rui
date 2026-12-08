@@ -217,15 +217,10 @@ pub const Ingress = struct {
                 },
                 error.NeedPartEnd => {
                     const capture = if (self.parts_capture) |*value| value else return error.InvalidMessage;
+                    // The capture names its own refusal of this input (`InputCapture.zig`).
                     if (self.part_image) {
-                        capture.endImage(self.part_format orelse return error.InvalidMessage) catch |failure| switch (failure) {
-                            error.ScratchCapacityExceeded => return error.ScratchCapacityExhausted,
-                            else => return failure,
-                        };
-                    } else capture.end() catch |failure| switch (failure) {
-                        error.ScratchCapacityExceeded => return error.ScratchCapacityExhausted,
-                        else => return failure,
-                    };
+                        capture.endImage(self.part_format orelse return error.InvalidMessage) catch |failure| return partRefusal(failure);
+                    } else capture.end() catch |failure| return partRefusal(failure);
                     self.part_finished += 1;
                     continue;
                 },
@@ -363,14 +358,18 @@ const PartSink = struct {
     fn flush(self: *PartSink) !void {
         if (self.used == 0) return;
         var allowance = self.used;
-        const count = self.capture.append(self.buffer[0..self.used], &allowance, false) catch |err| switch (err) {
-            error.ScratchCapacityExceeded => return error.ScratchCapacityExhausted,
-            else => return err,
-        };
+        const count = self.capture.append(self.buffer[0..self.used], &allowance, false) catch |err| return partRefusal(err);
         std.debug.assert(count == self.used);
         self.used = 0;
     }
 };
+
+/// What this door answers for a fault of its parts capture: the capture owns which of its faults
+/// refuse the caller's own input, and under what name (`InputCapture.inputRefusal`). Any other
+/// fault keeps its own name.
+fn partRefusal(err: anyerror) anyerror {
+    return @import("InputCapture.zig").inputRefusal(err) orelse err;
+}
 
 fn anonymousPartFile(options: ParseOptions, ordinal: u8) !std.Io.File {
     var file: ContentCapture = undefined;

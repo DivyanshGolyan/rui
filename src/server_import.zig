@@ -13,6 +13,9 @@
 //! Every refusal answers under the name of the rule that refused it: the hub's own reasons
 //! (`import_transcript.Refusal`), the Store's (`history_import`, `import_open`, `import_result`,
 //! `protocol.MessageRejection`), or `Refusal` below for what this importer does not land yet.
+//! A fault of the capture an item's parts take is none of these: it refuses the request itself,
+//! under the name the capture gives it (`InputCapture.inputRefusal`), so an imported input past
+//! the capture's limits and a live Message past them are refused alike.
 //! A reader resumes through begin, at `next_ordinal`; the item there, re-sent after a crash, finds
 //! each commit that already landed answering so, and lands what is left: an opening answering `nothing_to_answer` means the settlement landed, and the
 //! results are what remains; a result answering `unknown_call` already landed, and is skipped.
@@ -301,7 +304,9 @@ pub const Importer = struct {
         var metadata_buffer: [96]u8 = undefined;
         const response_name = named_scratch.NumericName.response.format(&response_buffer, binding.operation_id, binding.attempt_ordinal) catch unreachable;
         const metadata_name = named_scratch.NumericName.@"response-metadata".format(&metadata_buffer, binding.operation_id, binding.attempt_ordinal) catch unreachable;
-        if (!self.budget.allocate(framed.bytes.len)) return error.ImportScratchExhausted;
+        // A full shared budget is the Host's own storage limit, under the name every door that
+        // spools a caller's bytes answers it by (`wire_request.zig`), which is answered 507.
+        if (!self.budget.allocate(framed.bytes.len)) return error.ScratchCapacityExhausted;
         defer self.budget.release(framed.bytes.len);
         const source = try self.openScratch(response_name);
         defer source.close(self.io);
