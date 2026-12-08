@@ -76,9 +76,11 @@ def inventory():
             "expected": "one\ntwo"},
         {"name": "mouse-x10-split", "scenario": "editor", "chunks":
             [chunk(b"a\x1b[M"), chunk(b" isZ\r", 0.02)], "expected": "aZ"},
+        # A bare Esc with text asks to clear: the notice proves the Esc expired alone before any other key, since an
+        # Esc joined to a later key reads as Alt+that key and shows no notice. Left at the draft's start then leaves.
         {"name": "bare-esc-expiry", "scenario": "editor", "chunks":
-            [chunk(b"ab\x1b"), chunk(b"", 0.15)],
-            "reopen_draft": "ab", "submit_chunks": [chunk(b"Z\r")], "expected": "abZ"},
+            [chunk(b"ab\x1b"), chunk(b"", 0.15)], "esc_notice": "esc again to clear",
+            "leave_chunks": [chunk(b"\x1b[D\x1b[D\x1b[D")], "reopen_draft": "ab", "reopen_caret": 0, "submit_chunks": [chunk(b"Z\r")], "expected": "Zab"},
         {"name": "resize", "scenario": "editor", "chunks":
             [chunk("A中bc\x1b[D".encode()), {"resize": [32, 12]}, chunk(b"Z\r", 0.1)], "expected": "A中bZc"},
     ]
