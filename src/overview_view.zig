@@ -3127,7 +3127,8 @@ fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCur
 }
 
 fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
-    if (state.archive != .archived) return null;
+    // Windowed lists page by what is on screen: the archived tab always, the active list once it holds a band.
+    if (state.archive != .archived and !(state.older or state.newer)) return null;
     var first: ?usize = null;
     var last: usize = 0;
     var line = span.first;
@@ -12760,4 +12761,19 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     try std.testing.expect(state.band == .head);
     try std.testing.expect(state.find(refs[0]) != null);
     try std.testing.expect(!state.newer and state.older);
+}
+
+test "scrolling the mouse to the end of the held chats pages too" {
+    const total = max_rows + 8;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "m{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
+    var state = try opened(rows);
+    defer state.deinit();
+    state.cursor.selected = .{ .session = refs[0] };
+    const lines = Lines.count(&state);
+    _ = try step(&state, .{ .viewport = .{ .first = lines - 10, .end = lines } });
+    try std.testing.expect(state.band == .below);
 }
