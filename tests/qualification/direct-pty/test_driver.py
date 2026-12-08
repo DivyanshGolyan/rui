@@ -124,22 +124,26 @@ class NavigationTests(unittest.TestCase):
 
     def test_all_navigation_vectors_keep_their_input_intent(self):
         rows = inventory()
-        self.assertEqual(len(rows), 51)
+        self.assertEqual(len(rows), 50)
         navigation = {row["name"]: row for row in rows if row["scenario"] == "navigation"}
         self.assertEqual(set(navigation), {
             "key-pgup", "key-pgdn", "key-shift-pgup", "key-shift-up",
             "key-up-csi", "key-up-ss3", "key-end-csi-f", "key-end-ss3-f",
-            "key-end-csi-4", "key-esc", "wheel-alt-scroll", "chat-info"})
+            "key-end-csi-4", "key-esc", "chat-info"})
         self.assertTrue(navigation["chat-info"]["chat_info"])
         self.assertEqual(navigation["chat-info"]["chunks"][0]["hex"], "")
         self.assertEqual(navigation["chat-info"]["return_chunks"][0]["hex"], b"\x1b".hex())
+        for name, encoded in (("key-up-csi", b"\x1b[A"), ("key-up-ss3", b"\x1bOA")):
+            self.assertEqual(navigation[name]["recall"], "seed history")
+            self.assertNotIn("back", navigation[name])
+            self.assertEqual(navigation[name]["chunks"][0]["hex"], encoded.hex())
+            self.assertEqual(navigation[name]["return_chunks"][0]["hex"], b"\x1b[B".hex())
         for name, encoded in (("key-end-csi-f", b"\x1b[F"),
                               ("key-end-ss3-f", b"\x1bOF"),
                               ("key-end-csi-4", b"\x1b[4~")):
             self.assertEqual(navigation[name]["return_chunks"][0]["hex"], encoded.hex())
         self.assertEqual([step["back"] for step in navigation["key-pgdn"]["middle"]], [{"pages": 1, "lines": 0}])
-        self.assertEqual([step["back"] for step in navigation["wheel-alt-scroll"]["middle"]],
-                         [{"pages": 0, "lines": 2}, {"pages": 0, "lines": 1}])
+        self.assertEqual(navigation["key-shift-up"]["back"], {"pages": 1, "lines": 0})
 
 
 class OverviewTests(unittest.TestCase):
