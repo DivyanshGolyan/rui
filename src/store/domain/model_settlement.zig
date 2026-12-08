@@ -1843,7 +1843,7 @@ const Settlement = struct {
             .timeout_ms = if (call_facts.bashArguments()) |arguments| arguments.timeout_ms else null,
             .approval_position = if (authorized) null else s.first_item_position + record.ordinal,
         });
-        if (tool.owner == .app) app_call_domain.record(a, action_id, s.binding.operation_id, tool.name, authorized);
+        if (tool.owner == .app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, tool.name, authorized);
         if (!authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
     }
 };

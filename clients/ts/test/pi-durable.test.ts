@@ -231,7 +231,7 @@ for (const { name, entries, items, skipped } of KINDS) {
 	});
 }
 
-test("PID-2 an item the Host has a door for goes whole, and what it has none for is left out and counted", () => {
+test("PID-2 an item the Host has a door for goes whole, images included, and a head is left out and counted", () => {
 	const skipped = noneSkipped();
 	const kept = [
 		{ kind: "instructions", text: "be brief" },
@@ -249,14 +249,10 @@ test("PID-2 an item the Host has a door for goes whole, and what it has none for
 		// A system prompt has a door of its own, so it goes as it stands.
 		{ kind: "instructions", text: "be brief" },
 		undefined,
-		{ kind: "user", parts: [{ kind: "text", text: "see this" }] },
-		undefined,
-		{
-			kind: "assistant", dialect: "openai_responses", model: "gpt-6-sol",
-			replies: [{ kind: "call", call_id: "c1", name: "read_file", arguments: "{}", result: { outcome: "succeeded", parts: [{ kind: "text", text: "a page" }] } }],
-		},
+		// Images land in a user Message and in a call's result alike, so those items go whole.
+		...kept.slice(2),
 	]);
-	assert.deepEqual(fired(skipped), { head: 1, imagePart: 3 });
+	assert.deepEqual(fired(skipped), { head: 1 });
 });
 
 const OPTIONS: PiImportOptions = {

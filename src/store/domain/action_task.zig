@@ -36,15 +36,16 @@ const hand_facts = rsql.Read(.{
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND " ++ attempted_sql ++ " AND action.resolution_code IS NULL " ++
-        "AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id)",
+        "AND action.task_handed_at IS NULL",
     .Args = struct { action_id: u64, parent_operation_id: u64 },
     .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, stopped: bool },
     .cardinality = .optional,
 });
 
 const insert = rsql.Write(.{
-    .sql = "INSERT INTO action_task(action_id,server,task_id,ttl_ms,poll_interval_ms,handed_at) VALUES(?1,?2,?3,?4,?5,@now)",
-    .Args = struct { action_id: u64, server: []const u8, task_id: []const u8, ttl_ms: ?u64, poll_interval_ms: ?u64 },
+    .sql = "UPDATE action_operation SET task_server=?2,task_id=?3,task_ttl_ms=?4,task_poll_interval_ms=?5,task_handed_at=@now " ++
+        "WHERE action_id=?1 AND session_ref=@session(?6) AND task_handed_at IS NULL",
+    .Args = struct { action_id: u64, server: []const u8, task_id: []const u8, ttl_ms: ?u64, poll_interval_ms: ?u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleActionAttemptBinding } },
 });
 
@@ -85,7 +86,7 @@ pub const HandToServer = struct {
         if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
         if (found.stopped) return error.SupersededByControl;
         const handle = t.input.handle;
-        r.write(insert, .{ .action_id = binding.action_id, .server = handle.server, .task_id = handle.task_id, .ttl_ms = handle.ttl_ms, .poll_interval_ms = handle.poll_interval_ms });
+        r.write(insert, .{ .action_id = binding.action_id, .server = handle.server, .task_id = handle.task_id, .ttl_ms = handle.ttl_ms, .poll_interval_ms = handle.poll_interval_ms, .session = found.session });
         if (!found.background) _ = try action_control.background(r, .{ .action_id = binding.action_id, .turn_id = binding.turn_id, .session = found.session }, &t.receipt, t.text);
         return .commit;
     }
@@ -104,10 +105,10 @@ pub const Open = struct {
 };
 
 const open_tasks = rsql.Read(.{
-    .sql = "SELECT task.action_id,action.parent_operation_id,operation.turn_id,task.server,task.task_id,task.ttl_ms,task.poll_interval_ms,task.handed_at " ++
-        "FROM action_task task JOIN action_operation action ON action.action_id=task.action_id " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE task.action_id>?1 AND action.resolution_code IS NULL AND " ++ attempted_sql ++ " ORDER BY task.action_id",
+    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,action.task_server AS server,action.task_id,action.task_ttl_ms AS ttl_ms," ++
+        "action.task_poll_interval_ms AS poll_interval_ms,action.task_handed_at AS handed_at " ++
+        "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        "WHERE action.action_id>?1 AND action.task_handed_at IS NOT NULL AND action.resolution_code IS NULL AND " ++ attempted_sql ++ " ORDER BY action.action_id",
     .Args = struct { after: u64 },
     .Row = struct {
         action_id: rsql.Positive,

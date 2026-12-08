@@ -574,7 +574,7 @@ fn runTask(case: TaskCase) !void {
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), drive, Drive.held);
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
     const sql = store.testing.sqlite_only;
-    try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_task", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE task_handed_at IS NOT NULL", .{}));
     try std.testing.expectEqual(@as(u64, 0), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
     switch (case) {
         .restart => {
