@@ -288,7 +288,6 @@ test "GroupedList quiet rows normalize whole lines before selection and hover in
         const listed: view.Listed = .{
             .reference = "quiet1".*,
             .read_version = token,
-            .workspace = "/work/quiet",
             .provider = @import("connection.zig").Name.parse("codex").?,
             .label = "Quiet row",
             .state = .{ .finished = .{ .since = 100 } },
