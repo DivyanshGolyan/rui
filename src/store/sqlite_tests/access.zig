@@ -76,7 +76,7 @@ test "a statement that fails after an entry point touched its Session fails and 
         }
         try std.testing.expect(fault.failed > 0);
         try std.testing.expect(storage.isFenced());
-        try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key IN ('key-fault-relabel','key-fault-message')", .{}));
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key IN ('key-fault-relabel','key-fault-message')", .{}));
     }
 }
 
@@ -87,7 +87,7 @@ fn takeEveryIdentityForTesting(storage: *Store) ![std.enums.values(store_core.Id
         "SELECT max(action_id) FROM action_operation",
         "SELECT max(content_id) FROM content",
         "SELECT max(created_seq) FROM session",
-        "SELECT max(command_seq) FROM core_command",
+        "SELECT max(command_seq) FROM command",
         "SELECT max(admission_id) FROM message_admission",
         "SELECT max(tool_record_id) FROM tool_record",
         "SELECT max(tool_set_id) FROM tool_set",
@@ -262,7 +262,7 @@ test "every transition dates its fact from the Host clock" {
         .{ .table = "action_operation", .column = "decided_at" },
         .{ .table = "action_operation", .column = "attempt_at" },
         .{ .table = "action_operation", .column = "resolved_at" },
-        .{ .table = "session_stop", .column = "stopped_at" },
+        .{ .table = "command", .column = "stopped_at" },
         .{ .table = "turn", .column = "outcome_at" },
     };
     for (columns) |column| {

@@ -453,7 +453,7 @@ test "refused creation and addressed sends keep their command identity and repla
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key=?1 AND target='' AND kind=2 AND accepted=0 AND code='unsupported_reasoning_effort'", .{message.key.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1 AND target='' AND kind=2 AND accepted=0 AND code='unsupported_reasoning_effort'", .{message.key.slice()}));
             const observed = try store_testing.observeCommandForTesting(&storage, message.key.slice());
             try std.testing.expect(observed.status == .rejected);
             try std.testing.expect(observed.kind.message == null);
@@ -473,7 +473,7 @@ test "refused creation and addressed sends keep their command identity and repla
                 try std.testing.expect(answer == .rejected);
                 try std.testing.expect(!answer.rejected.replayed);
                 try std.testing.expectEqual(protocol.MessageRejection.invalid_session_reference, answer.rejected.code);
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key=?1 AND target=?2 AND input_digest=?3 AND kind=2 AND accepted=0 AND code='invalid_session_reference' AND created=0 AND revision=0", .{ invalid.key.slice(), attempted, store_testing.Blob{ .bytes = &digest } }));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1 AND target=?2 AND input_digest=?3 AND kind=2 AND accepted=0 AND code='invalid_session_reference' AND created=0 AND revision=0", .{ invalid.key.slice(), attempted, store_testing.Blob{ .bytes = &digest } }));
             }
             try std.testing.expectEqual(@as(usize, 0), commits.count);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
@@ -504,7 +504,7 @@ test "refused creation and addressed sends keep their command identity and repla
             try changed.configuration.?.reasoning_effort.value.set("low");
             try std.testing.expect(storage.submitMessageWithModel(&changed, commits.callback(), .{}) == .conflict);
             const original_digest = message.semanticDigest();
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key=?1 AND target='' AND input_digest=?2 AND kind=2 AND accepted=0 AND code='unsupported_reasoning_effort' AND created=0 AND revision=0", .{ message.key.slice(), store_testing.Blob{ .bytes = &original_digest } }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1 AND target='' AND input_digest=?2 AND kind=2 AND accepted=0 AND code='unsupported_reasoning_effort' AND created=0 AND revision=0", .{ message.key.slice(), store_testing.Blob{ .bytes = &original_digest } }));
             try std.testing.expectEqual(@as(usize, 1), commits.count);
         }
     }.run);
@@ -893,7 +893,7 @@ test "failed message import rolls back content command and admission" {
 test "INS-12 every public reader projects parts with their owner" {
     comptime {
         const expected = [_][]const u8{
-            "core_command.primary_content_id",
+            "command.primary_content_id",
             "message_admission.content_id",
             "conversation_entry.content_id",
             "action_operation.resolution_content_id",
@@ -1005,7 +1005,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expect(replay.replayed);
             try std.testing.expectEqual(admission, replay.admission_id);
             try std.testing.expectEqualDeep(parts_value, replay.content);
-            const id = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM core_command WHERE command_key=?1", .{command.key.slice()});
+            const id = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key=?1", .{command.key.slice()});
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT form FROM content WHERE content_id=?1", .{id}));
             try std.testing.expectError(error.ContentIsParts, storage.openContent(accepted.accepted.content.identity()));
             const observed = try store_testing.observeCommandForTesting(&storage, command.key.slice());
@@ -1073,7 +1073,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expect(rejected == .rejected and !rejected.rejected.replayed);
             try std.testing.expectEqual(.parts, rejected.rejected.form);
             try std.testing.expectEqualDeep(manifest, rejected.rejected.content);
-            try std.testing.expectEqual(id, try store_testing.queryU64(&storage, "SELECT primary_content_id FROM core_command WHERE command_key=?1", .{command.key.slice()}));
+            try std.testing.expectEqual(id, try store_testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key=?1", .{command.key.slice()}));
             const refused_replay = (try storage.submitMessageParts(&command, loan, null, .{})).rejected;
             try std.testing.expect(refused_replay.replayed);
             try std.testing.expectEqual(.parts, refused_replay.form);
@@ -1169,7 +1169,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expect(replayed_single == .accepted and replayed_single.accepted.replayed);
             const single_value: content_value.Value = .{ .text = .{ .length = single_text.len, .digest = protocol.contentDigest(single_text) } };
             try std.testing.expectEqualDeep(single_value, replayed_single.accepted.content);
-            const single_id = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM core_command WHERE command_key='single-text-key'", .{});
+            const single_id = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key='single-text-key'", .{});
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT form FROM content WHERE content_id=?1", .{single_id}));
 
             const second_session = try configureTestSession(&storage, "deduplicated-parts-config");
@@ -1375,7 +1375,7 @@ test "creating captured Messages reuse matching configuration content" {
                     try std.testing.expect(reply == .accepted and !reply.accepted.replayed);
                     try std.testing.expect(!storage.isFenced());
                     try std.testing.expect((try storage.submitMessageParts(&message, loan, null, .{})).accepted.replayed);
-                    const saved = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM core_command WHERE command_key='matching-message'", .{});
+                    const saved = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key='matching-message'", .{});
                     const input = if (compound) try store_testing.queryU64(&storage, "SELECT part_content_id FROM content_part WHERE content_id=?1 AND ordinal=0", .{saved}) else saved;
                     const configured = if (field == .output_schema)
                         try store_testing.queryU64(&storage, "SELECT output_schema_content_id FROM session WHERE session_ref=?1", .{reply.accepted.session.slice()})
@@ -1590,7 +1590,7 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
                 try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT compaction_trigger FROM session_revision WHERE session_ref=?1 AND revision=1", .{message_session.slice()}));
                 try store_testing.exec(&storage, "UPDATE session_revision SET compaction_trigger=NULL WHERE session_ref=?1 AND revision=1", .{configured_session.slice()});
                 try store_testing.exec(&storage, "UPDATE session_revision SET compaction_trigger=NULL WHERE session_ref=?1 AND revision=1", .{message_session.slice()});
-                try store_testing.exec(&storage, "UPDATE core_command SET created=0 WHERE command_key=?1", .{message.key.slice()});
+                try store_testing.exec(&storage, "UPDATE command SET created=0 WHERE command_key=?1", .{message.key.slice()});
             }
             {
                 var storage: Store = undefined;
@@ -1918,7 +1918,7 @@ test "fresh creation rejects reused corrupt tool sets" {
                         }
                         try std.testing.expect(storage.isFenced());
                         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
-                        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key=?1", .{"reuse-target"}));
+                        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{"reuse-target"}));
                     }
                 }
             }

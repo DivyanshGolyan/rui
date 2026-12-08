@@ -400,31 +400,38 @@ def check_schema(database_path):
     database = sqlite3.connect(database_path)
     try:
         assert database.execute("PRAGMA user_version").fetchone()[0] == STORE_SCHEMA
-        stop_columns = [
-            row[1:] for row in database.execute("PRAGMA table_info(session_stop)")
-        ]
-        interruption_columns = [
-            row[1]
-            for row in database.execute("PRAGMA table_info(model_interruption_command)")
+        command_columns = [
+            row[1:] for row in database.execute("PRAGMA table_info(command)")
         ]
         operation_columns = [
             row[1] for row in database.execute("PRAGMA table_info(model_operation)")
         ]
-        assert stop_columns == [
-            ("command_key", "TEXT", 1, None, 1),
-            ("session_ref", "TEXT", 1, None, 0),
+        # One command row per request: an interruption names its Turn and Operation, a stop carries its selection.
+        assert [
+            column
+            for column in command_columns
+            if column[0]
+            in (
+                "turn_id",
+                "operation_id",
+                "session_ref",
+                "selected_turn_id",
+                "stop_position",
+                "admission_cutoff",
+                "stopped_at",
+                "parent_caused",
+                "action_cutoff",
+            )
+        ] == [
+            ("turn_id", "INTEGER", 0, None, 0),
+            ("operation_id", "INTEGER", 0, None, 0),
+            ("session_ref", "TEXT", 0, None, 0),
             ("selected_turn_id", "INTEGER", 0, None, 0),
-            ("position", "INTEGER", 0, None, 0),
-            ("admission_cutoff", "INTEGER", 1, None, 0),
-            ("stopped_at", "INTEGER", 1, None, 0),
-            ("parent_caused", "INTEGER", 1, "0", 0),
-            ("action_cutoff", "INTEGER", 1, "0", 0),
-        ]
-        assert interruption_columns == [
-            "command_key",
-            "session_ref",
-            "turn_id",
-            "operation_id",
+            ("stop_position", "INTEGER", 0, None, 0),
+            ("admission_cutoff", "INTEGER", 0, None, 0),
+            ("action_cutoff", "INTEGER", 0, None, 0),
+            ("stopped_at", "INTEGER", 0, None, 0),
+            ("parent_caused", "INTEGER", 0, None, 0),
         ]
         assert "interrupted_by_command_key" in operation_columns
         provenances = database.execute(
