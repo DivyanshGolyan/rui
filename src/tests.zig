@@ -46,6 +46,7 @@ test {
     _ = @import("card_box.zig");
     _ = @import("InputArea.zig");
     _ = @import("GroupedList.zig");
+    _ = @import("connection_receipts.zig");
     _ = @import("GroupedList_press_tests.zig");
     _ = @import("OverviewLines.zig");
     _ = @import("overview_frames.zig");

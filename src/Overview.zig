@@ -12,7 +12,6 @@ const AppSettings = @import("app_settings.zig");
 const connection_editor = @import("connection_edit_job.zig");
 const SavedConnections = @import("host_start.zig").SavedConnections;
 const ConnectionChange = @import("host_start.zig").ConnectionChange;
-const ConnectionFailure = @import("host_start.zig").ConnectionFailure;
 const ConnectionName = @import("connection.zig").Name;
 const SignIn = @import("SignIn.zig");
 const AppScreen = @import("AppScreen.zig");
@@ -319,7 +318,7 @@ const Signals = struct {
 init: std.process.Init,
 options: Options,
 signed_in_store: protocol.Bounded(protocol.max_store_bytes) = .{},
-connection_failures: std.ArrayList(ConnectionFailure) = .empty,
+connection_failures: @import("connection_receipts.zig") = .{},
 hooks: Hooks,
 ops: Operations,
 state: view.State,
@@ -1314,7 +1313,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     var text = std.Io.Writer.fixed(&bytes);
     self.departureText(&text);
     const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
-    const guidance = has_failure or self.upgrade_guidance or self.connection_failures.items.len != 0 or text.buffered().len != 0 or
+    const guidance = has_failure or self.upgrade_guidance or self.connection_failures.any() or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
     const outcome: session_upgrade.Outcome = if (self.state.upgradeRun()) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
     if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
@@ -1346,7 +1345,7 @@ noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?
 }
 
 fn reportConnectionFailures(self: *const Self) !void {
-    if (self.connection_failures.items.len == 0) return;
+    if (!self.connection_failures.any()) return;
     var bytes: [1024]u8 = undefined;
     var output = std.Io.File.stderr().writerStreaming(self.init.io, &bytes);
     try self.writeConnectionFailures(&output.interface);
@@ -1354,7 +1353,7 @@ fn reportConnectionFailures(self: *const Self) !void {
 }
 
 fn writeConnectionFailures(self: *const Self, writer: *std.Io.Writer) !void {
-    for (self.connection_failures.items) |*failure| try failure.writeReport(writer);
+    try self.connection_failures.write(writer);
 }
 
 /// `guided` says this window writes its parting guidance itself, so the relaunch carries no fallback.
@@ -1814,7 +1813,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             // Reserve the recovery receipt before a write can stage a private key.
-            try overview.connection_failures.ensureUnusedCapacity(overview.init.gpa, 1);
+            try overview.connection_failures.reserve(overview.init.gpa);
             const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
             overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change) } });
         }
@@ -2193,7 +2192,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 self.root.updateConnections(.{ .saved = answer.connection_edit.saved });
             } else |_| {}
             if (result == .answered and result.answered == .failed) {
-                self.connection_failures.appendAssumeCapacity(result.answered.failed);
+                self.connection_failures.record(result.answered.failed);
             }
             self.root.updateConnections(.{ .edited = .{ .kind = edit.kind, .result = result } });
             if (self.state.hasLeft()) switch (result) {
