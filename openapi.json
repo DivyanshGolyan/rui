@@ -915,6 +915,144 @@
         }
       }
     },
+    "/v1/history-import-begin": {
+      "post": {
+        "operationId": "historyImportBegin",
+        "summary": "Binds a fresh Session to one foreign conversation, or answers the import already bound to it. Send items from `next_ordinal` on; `transcript_version` is the hub version their reader writes, and only 1 is read.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WireVersion"
+          },
+          {
+            "$ref": "#/components/parameters/HostInstance"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HistoryImportBeginRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryImportBeginReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A refusal or failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/history-import-item": {
+      "post": {
+        "operationId": "historyImportItem",
+        "summary": "Lands one `transcript/1` item of an open import at `ordinal`. A 200 means it landed; an item re-sent after a crash lands what is still missing. Every rule the item breaks and every Store refusal answers 409 with that rule's own name.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WireVersion"
+          },
+          {
+            "$ref": "#/components/parameters/HostInstance"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HistoryImportItemRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryImportItemReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A refusal or failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/history-import-seal": {
+      "post": {
+        "operationId": "historyImportSeal",
+        "summary": "Ends an import once `item_count` items have landed. `sealed` is false when another count landed, and the import stays open.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WireVersion"
+          },
+          {
+            "$ref": "#/components/parameters/HostInstance"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HistoryImportSealRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryImportSealReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A refusal or failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/read-action": {
       "post": {
         "operationId": "readAction",
@@ -5518,6 +5656,189 @@
           "admitted_at",
           "sender",
           "content"
+        ],
+        "additionalProperties": false
+      },
+      "HistoryImportBeginReply": {
+        "type": "object",
+        "properties": {
+          "import_id": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "next_ordinal": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "sealed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "import_id",
+          "next_ordinal",
+          "sealed"
+        ],
+        "additionalProperties": false
+      },
+      "HistoryImportBeginRequest": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "$ref": "#/components/schemas/WireVersion"
+          },
+          "kind": {
+            "const": "history_import_begin"
+          },
+          "store": {
+            "type": "string",
+            "maxLength": 492,
+            "x-rui-max-bytes": 492
+          },
+          "session": {
+            "type": "string",
+            "maxLength": 128,
+            "x-rui-max-bytes": 128
+          },
+          "source": {
+            "type": "object",
+            "properties": {
+              "system": {
+                "type": "string",
+                "maxLength": 64,
+                "x-rui-max-bytes": 64
+              },
+              "version": {
+                "type": "string",
+                "maxLength": 64,
+                "x-rui-max-bytes": 64
+              },
+              "id": {
+                "type": "string",
+                "maxLength": 256,
+                "x-rui-max-bytes": 256
+              }
+            },
+            "required": [
+              "system",
+              "version",
+              "id"
+            ],
+            "additionalProperties": false
+          },
+          "transcript_version": {
+            "$ref": "#/components/schemas/Decimal"
+          }
+        },
+        "required": [
+          "version",
+          "kind",
+          "store",
+          "session",
+          "source",
+          "transcript_version"
+        ],
+        "additionalProperties": false
+      },
+      "HistoryImportItemReply": {
+        "type": "object",
+        "properties": {
+          "landed": {
+            "type": "boolean"
+          },
+          "dropped_reasoning": {
+            "$ref": "#/components/schemas/Decimal"
+          }
+        },
+        "required": [
+          "landed",
+          "dropped_reasoning"
+        ],
+        "additionalProperties": false
+      },
+      "HistoryImportItemRequest": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "$ref": "#/components/schemas/WireVersion"
+          },
+          "kind": {
+            "const": "history_import_item"
+          },
+          "store": {
+            "type": "string",
+            "maxLength": 492,
+            "x-rui-max-bytes": 492
+          },
+          "session": {
+            "type": "string",
+            "maxLength": 128,
+            "x-rui-max-bytes": 128
+          },
+          "import_id": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "ordinal": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 8388608,
+            "x-rui-max-bytes": 8388608
+          }
+        },
+        "required": [
+          "version",
+          "kind",
+          "store",
+          "session",
+          "import_id",
+          "ordinal",
+          "value"
+        ],
+        "additionalProperties": false
+      },
+      "HistoryImportSealReply": {
+        "type": "object",
+        "properties": {
+          "sealed": {
+            "type": "boolean"
+          },
+          "landed": {
+            "$ref": "#/components/schemas/Decimal"
+          }
+        },
+        "required": [
+          "sealed",
+          "landed"
+        ],
+        "additionalProperties": false
+      },
+      "HistoryImportSealRequest": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "$ref": "#/components/schemas/WireVersion"
+          },
+          "kind": {
+            "const": "history_import_seal"
+          },
+          "store": {
+            "type": "string",
+            "maxLength": 492,
+            "x-rui-max-bytes": 492
+          },
+          "import_id": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "item_count": {
+            "$ref": "#/components/schemas/Decimal"
+          }
+        },
+        "required": [
+          "version",
+          "kind",
+          "store",
+          "import_id",
+          "item_count"
         ],
         "additionalProperties": false
       },

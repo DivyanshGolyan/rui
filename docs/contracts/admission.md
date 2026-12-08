@@ -21,6 +21,9 @@ A Skills reload carrying a preset is refused `preset_on_update` before the Store
 A connection switch exists so a person can move a chat to another account (#2362).
 To use another wire format, create a new Session: V1 has no fork or cross-provider handoff.
 A fresh Session can import another harness's conversation; until the import is sealed it refuses Messages and new agents under it with `session_importing`, and other agents' messages to it fail.
+The Host transfers that history over three doors (`/v1/history-import-begin`, `-item`, `-seal`), one `transcript/1` item per request, and a reader that crashed resumes from the `next_ordinal` a repeated begin answers.
+An item carries no key of its own: its step, the import and the ordinal, is the key, so a re-sent item lands only what is still missing and every other commit answers that it already landed.
+The Host reads `transcript/1` alone, and refuses by the name of the rule that refused it: an `instructions` or `head` item, and an imported image in a Message or a tool result, until each has a Store door.
 `parent` is a Session ID relation, never a revisioned setting (D178).
 Message admission validates the command and immutable content without provider I/O; acceptance guarantees valid canonical Conversation input if later selected.
 No separate creation, reservation, attachment or must-be-new operation is selected.
