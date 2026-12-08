@@ -172,6 +172,32 @@ Commits the Host makes, from this instance or any other client, reach every watc
 A Store failure ends every watcher with `RuiStoreFailedError`, as it ends every call. A refused line that answers `503 line_capacity_exhausted` ends its watchers with `RuiRequestError` (code `line_capacity_exhausted`); the client does not retry it.
 Pass an AbortSignal as `signal` to end the iterator immediately, even while it waits.
 
+## Import pi-durable conversations
+
+`ruicode/pi-durable` reads the chats of a [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable) app through that library's own `Storage` methods and lands each one in a Rui Session of its own, so a storage backend of your own works unchanged. It runs no pi-durable code: pass your already-open `Storage` and the `Context` your pi-durable gives it.
+
+One conversation is one Session, found by the same key on every run, so a run that stopped resumes where it left off and a run over conversations already imported sends nothing. Items the Host has no door for yet — a system prompt, a context head and image parts — are counted under the refusal that holds them, never dropped silently.
+
+```ts
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Rui } from "ruicode";
+import { importAll } from "ruicode/pi-durable";
+
+const storage = await openYourPiDurableStorage(); // whatever `Harness.open` was given
+const rui = await Rui.connect({ store: { sqlite: { dir: "/tmp/app" } }, providers: { openai: { endpoint: "https://api.openai.com/v1/responses", key: process.env.OPENAI_API_KEY! } } });
+const run = await importAll(rui, storage, {
+	namespace: "maps",
+	context: BACKGROUND_CONTEXT,
+	session: { workspace: "/srv/app", connection: "openai", model: "gpt-5.1", effort: null, compactAt: 100000, tools: ["bash"], permissionMode: "ask" },
+});
+run.conversations; // each conversation's Session, what landed, and what it left behind
+run.failed; // conversations a later run retries
+```
+
+Pass the same `session` spec on every run of a namespace: a Session is found by its idempotency key, and the Host refuses a repeat of a key whose content changed.
+
+The same run from a shell is `npx ruicode-pi-durable-import --plan ./import-plan.mjs`, whose plan module default-exports the `storage`, `context`, `settings`, `session` and `namespace` above, or a function returning them. Run it with `--help` for the rest.
+
 ## Test with a scripted model
 
 `ruicode/testing` starts a local provider that answers each model request with the reply your test queued, over the same Responses wire as a real provider. It needs no network, key or certificate.

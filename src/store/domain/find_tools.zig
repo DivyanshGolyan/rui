@@ -366,7 +366,7 @@ pub const FindTools = struct {
             t.outcome_id = outcome_id;
             return .{ .round = .selection };
         }
-        try command.queueCommand(r, t.key, .configure, &found.session.ref, &t.digest, null, null, &t.answer);
+        try command.queueCommand(r, t.key, .configure, &found.session.ref, &t.digest, null, null, &t.answer, .{});
         return t.resolve(r, outcome_id);
     }
 

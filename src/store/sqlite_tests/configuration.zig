@@ -360,7 +360,7 @@ test "configuration rejections bypass content effects and replay committed answe
         try std.testing.expectEqual(protocol.ConfigurationRejection.invalid_session_reference, rejected.rejected.code);
         const committed_content = try sqlite.prepare(
             storage.sqliteDatabase(),
-            "SELECT COUNT(*) FROM core_command WHERE command_key='rejected-content' " ++
+            "SELECT COUNT(*) FROM command WHERE command_key='rejected-content' " ++
                 "AND primary_content_id IS NULL AND secondary_content_id IS NULL",
         );
         defer _ = c.sqlite3_finalize(committed_content);

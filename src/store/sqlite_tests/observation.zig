@@ -102,7 +102,7 @@ test "SH-68 compound observations project identity and parts listing certifies c
         },
         .{ .mutation = "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')" },
         .{ .mutation = "UPDATE content SET form=255 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')" },
-        .{ .mutation = "UPDATE core_command SET primary_content_id=(SELECT min(part_content_id) FROM content_part) WHERE command_key='observe-parts'" },
+        .{ .mutation = "UPDATE command SET primary_content_id=(SELECT min(part_content_id) FROM content_part) WHERE command_key='observe-parts'" },
     };
     for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});
