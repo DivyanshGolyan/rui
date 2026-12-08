@@ -1,5 +1,4 @@
 const std = @import("std");
-const keymap = @import("keymap.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const Reference = @import("change_ring.zig").Id;
 
@@ -53,11 +52,6 @@ pub const Presentation = struct {
 /// What a key does in search besides editing the query. The shell's editor, the one the chat box uses,
 /// owns editing and reports the query it holds as `typed`.
 pub const Action = enum { previous, next, enter, refresh };
-pub const keys: keymap.Keymap(Action) = blk: {
-    var map: keymap.Keymap(Action) = .{ .meanings = .initFill(null) };
-    for ([_]struct { keymap.Key, Action }{ .{ .up, .previous }, .{ .down, .next }, .{ .alt_up, .previous }, .{ .alt_down, .next }, .{ .ctrl_r, .refresh } }) |pair| map.meanings.set(pair[0], pair[1]);
-    break :blk map;
-};
 
 pub const Event = union(enum) {
     open: bool,

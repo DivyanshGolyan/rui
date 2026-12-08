@@ -10,7 +10,6 @@ const host_link = @import("host_link.zig");
 const failure_class = @import("failure_class.zig");
 const state_marks = @import("marks.zig");
 const say_text = @import("testing/say_text.zig");
-const keymap = @import("keymap.zig");
 const lit = @import("widgets/lit.zig");
 const model_capability = @import("model_capability.zig");
 const model_picker = @import("model_picker.zig");
@@ -132,38 +131,6 @@ pub const Action = enum {
     search,
     new_session,
 };
-
-pub const keys: keymap.Keymap(Action) = .init(.{
-    .escape = .clear,
-    .ctrl_c = .exit,
-    .ctrl_d = .exit,
-    .ctrl_n = .new_session,
-    .ctrl_o = null,
-    .ctrl_r = null,
-    .ctrl_s = .search,
-    .ctrl_x = .stop,
-    .alt_up = .previous_session,
-    .alt_down = .next_session,
-    .up = .previous,
-    .down = .next,
-    .left = null,
-    .right = .open_session,
-    .tab = null,
-    .shift_tab = null,
-    .shift_up = .select_previous,
-    .shift_down = .select_next,
-    .alt_left = .collapse_tree,
-    .alt_right = .expand_tree,
-    .page_up = null,
-    .page_down = null,
-    .home = .first,
-    .end = .last,
-    .ctrl_end = null,
-});
-
-test "keys list covers both screens without unbound or duplicate keys" {
-    try std.testing.expectEqual(@as(?keymap.ListError, null), keymap.listError(.{ keys, @import("session_keys.zig").keys, @import("app_input.zig").keys }));
-}
 
 pub const Input = union(enum) { action: Action, enter, left, ignored };
 

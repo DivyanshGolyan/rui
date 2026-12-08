@@ -60,6 +60,7 @@ const held_failure = @import("held_failure.zig");
 const session_id = @import("session_id.zig");
 const session_drafts = @import("session_drafts.zig");
 const session_keys = @import("session_keys.zig");
+const tui_keys = @import("tui_keys.zig");
 const stderr = @import("stderr.zig");
 const TerminalText = @import("TerminalText.zig");
 const session_upgrade = @import("session_upgrade.zig");
@@ -1124,12 +1125,10 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     if (self.keptViewing()) |viewing| return self.viewerKey(ctx, event, viewing);
     const quote_held = self.app_content.cancelQuote();
     if (quote_held) ctx.redraw = true;
-    const input: session_keys.Input = .{
-        .key = sessionKey(event),
-        .pasted = delivery.pasted,
-        .finishes_paste = event == .paste_end and self.input.isPasting(),
-    };
-    const tab = input.key == .named and input.key.named == .tab;
+    var input = sessionKey(event);
+    input.pasted = delivery.pasted;
+    input.finishes_paste = event == .paste_end and self.input.isPasting();
+    const tab = input.key == .intent and input.key.intent == .next;
     const how: ?slash_menu.How = if (input.pasted)
         null
     else if (tab)
@@ -1379,13 +1378,14 @@ fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
     }
 }
 
-fn sessionKey(event: vxfw.Event) session_keys.Key {
+/// The chat box's input for an event: what the key means, and the action the session table binds it to.
+fn sessionKey(event: vxfw.Event) session_keys.Input {
     return switch (event) {
-        .paste_start => .paste_start,
-        .paste_end => .paste_end,
-        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (hostStartKey(key)) .host_start else if (key.matchExact(vaxis.Key.backspace, .{})) .backspace else if (keypress.isDelete(key)) .delete else switch (keypress.selectKey(conversation_keys, key)) {
-            .text => .text,
-            else => .other,
+        .paste_start => .{ .key = .paste_start },
+        .paste_end => .{ .key = .paste_end },
+        .key_press => |key| if (imagePasteKey(key)) .{ .key = .paste_image } else if (keypress.named(key)) |name| tui_keys.sessionInput(name) else if (keypress.isEnter(key)) .{ .key = .enter } else if (hostStartKey(key)) .{ .key = .host_start } else if (key.matchExact(vaxis.Key.backspace, .{})) .{ .key = .backspace } else if (keypress.isDelete(key)) .{ .key = .delete } else switch (keypress.selectKey(conversation_keys, key)) {
+            .text => .{ .key = .text },
+            else => .{ .key = .other },
         },
         else => unreachable,
     };
@@ -3614,7 +3614,7 @@ fn commandActive(self: *const Self) bool {
 }
 
 const ConversationAction = session_keys.Action;
-const conversation_keys = session_keys.keys;
+const conversation_keys = tui_keys.session;
 
 /// Runs what the session core decided for an editor outcome: a recall step, or the action itself.
 fn editorOutcome(self: *Self, outcome: keymap.Outcome(ConversationAction), facts: session_keys.Facts) !void {

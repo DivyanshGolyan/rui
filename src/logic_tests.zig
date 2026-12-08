@@ -349,6 +349,7 @@ const cores = .{
     .{ "tool_record.zig", @import("tool_record.zig") },
     .{ "tool_schema.zig", @import("tool_schema.zig") },
     .{ "transport_policy.zig", @import("transport_policy.zig") },
+    .{ "tui_keys.zig", @import("tui_keys.zig") },
     .{ "tui_settle.zig", @import("tui_settle.zig") },
     .{ "turn_ending.zig", @import("turn_ending.zig") },
     .{ "turn_policy.zig", @import("turn_policy.zig") },
@@ -440,6 +441,20 @@ test "functional cores stay within the core boundary" {
         if (core_boundary.check(@embedFile(core[0]), &names)) |violation| {
             std.debug.print("{s}:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ core[0], violation.line, violation.text });
             return error.CoreBoundaryViolation;
+        }
+    }
+}
+
+// Which key means what belongs to the terminal client alone (src/tui_keys.zig), so another client binds its own keys to the
+// same actions. The cores that decide what a key does take intents and actions and cannot name a key at all.
+test "only tui_keys binds keys to actions" {
+    inline for (.{ "session_keys.zig", "app_input.zig", "overview_view.zig", "overview_search.zig" }) |core| {
+        const source = @embedFile(core);
+        inline for (.{ "keymap.zig", "keypress.zig", "tui_keys.zig", "vaxis" }) |banned| {
+            if (std.mem.indexOf(u8, source, "@import(\"" ++ banned ++ "\")")) |found| {
+                std.debug.print("{s}:{d}: imports {s}; key names belong in src/tui_keys.zig\n", .{ core, 1 + std.mem.count(u8, source[0..found], "\n"), banned });
+                return error.KeyNamesInCore;
+            }
         }
     }
 }
