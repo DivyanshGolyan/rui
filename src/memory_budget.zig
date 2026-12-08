@@ -5,4 +5,4 @@
 pub const per_agent = 4_096;
 /// The README headline: this many waiting agents fit in `headline` bytes.
 pub const headline_agents = 1_000;
-pub const headline = 8_000_000;
+pub const headline = 8_500_000;
