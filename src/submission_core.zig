@@ -6,6 +6,7 @@ const original_state = @import("submission_state.zig");
 const queue_lifecycle = @import("queue_lifecycle.zig");
 const protocol = @import("protocol.zig");
 const session_id = @import("session_id.zig");
+const mutation_answer = @import("mutation_answer.zig");
 
 pub const FirstCreation = @import("chat_creation.zig").FirstCreation;
 
@@ -127,6 +128,15 @@ pub fn Core(comptime Loan: type) type {
             quiesce,
             /// The send is over: its intent and error go, and the shell closes its capture.
             retire,
+            /// A new send starts; `before` is the queue it was typed after.
+            begin: struct { intent: Intent(Loan), before: ?queue_lifecycle.Queue },
+            /// The shell reserved the send's key in `key`.
+            reserved,
+            /// The shell started the send worker.
+            launched,
+            /// Starting failed: a first chat's draft goes back.
+            abandon,
+            joined: Joined,
         };
 
         /// What the shell does after a step: give the draft loan back, close the capture, and what the queue saw.
@@ -137,6 +147,10 @@ pub fn Core(comptime Loan: type) type {
             stopped: bool = false,
             /// A `settle` named the settled message.
             settled: bool = false,
+            /// Put this loan's text back in the draft (a first chat that was not created).
+            restore: ?Loan = null,
+            /// How a `joined` send ended.
+            end: End = .absent,
         };
 
         /// Applies `event`; `running` says the send worker is out.
@@ -149,12 +163,12 @@ pub fn Core(comptime Loan: type) type {
                     return .{};
                 },
                 .observe => |queue_event| return self.observe(queue_event),
-                .settle => |answer| {
+                .settle => |asked| {
                     const settled = self.settled_message orelse return .{};
-                    if (!std.mem.eql(u8, &settled.key, &answer.key)) return .{};
-                    var effect: Effect = switch (answer.verdict) {
-                        .taken => self.observe(.{ .applied = answer.key }),
-                        .stopped => self.observe(.{ .excluded = answer.key }),
+                    if (!std.mem.eql(u8, &settled.key, &asked.key)) return .{};
+                    var effect: Effect = switch (asked.verdict) {
+                        .taken => self.observe(.{ .applied = asked.key }),
+                        .stopped => self.observe(.{ .excluded = asked.key }),
                         .queued, .unverified, .elsewhere => .{},
                     };
                     effect.settled = true;
@@ -178,7 +192,99 @@ pub fn Core(comptime Loan: type) type {
                     return .{};
                 },
                 .retire => return self.retire(),
+                .begin => |start| {
+                    std.debug.assert(self.intent == null and !running);
+                    std.debug.assert(start.intent.ticket() == null or self.settled_message == null);
+                    std.debug.assert((start.intent == .first_message) == (self.destination == .prospective));
+                    self.intent = start.intent;
+                    self.progress.update(.begin);
+                    self.key = @splat(0);
+                    if (start.intent.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .begin = .{ .key = self.key, .before = start.before } }).state;
+                    return .{};
+                },
+                .reserved => {
+                    if (self.intent.?.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .reserved = .{ .before = @splat(0), .key = self.key } }).state;
+                    return .{};
+                },
+                .launched => {
+                    self.progress.update(.launched);
+                    return .{};
+                },
+                .abandon => return if (self.intent.? == .first_message) self.restoreFirst() else .{},
+                .joined => |joined| {
+                    const answered = joined.result catch |err| return self.fail(err, joined.sealed);
+                    return self.answer(answered) catch |err| self.fail(err, joined.sealed);
+                },
             }
+        }
+
+        fn fail(self: *Self, err: anyerror, sealed: bool) Effect {
+            if (self.intent.? == .first_message and !sealed) {
+                var effect = self.restoreFirst();
+                effect.end = .{ .failed = .{ .err = err, .first_not_sent = true } };
+                return effect;
+            }
+            self.last_error = err;
+            self.progress.update(.failed);
+            return .{ .end = .{ .failed = .{ .err = err } } };
+        }
+
+        fn answer(self: *Self, answered: Answered) !Effect {
+            const reply = answered.answer;
+            self.last_error = null;
+            const intent = self.intent.?;
+            const kind = intent.kind();
+            if (reply.result == .accepted) {
+                const created: ?Created = if (intent == .first_message) blk: {
+                    const message = reply.result.accepted.message;
+                    const configuration = message.configuration orelse return error.RequestBindingMismatch;
+                    const expected = intent.first_message.creation.route;
+                    if (!configuration.connection.eql(expected.connection) or !configuration.model.eql(expected.model.slice())) return error.RequestBindingMismatch;
+                    if (!session_id.valid(answered.session)) return error.RequestBindingMismatch;
+                    break :blk .{ .reference = answered.session[0..session_id.bytes].*, .store = answered.store, .defaults_revision = intent.first_message.creation.defaults_revision, .route = .{
+                        .connection = configuration.connection,
+                        .model = configuration.model,
+                        .effort = configuration.reasoning_effort,
+                    } };
+                } else null;
+                if (created) |receipt| {
+                    std.debug.assert(self.destination == .prospective);
+                    self.destination = .{ .created = receipt.reference };
+                }
+                const confirmed = self.progress.state == .unconfirmed;
+                self.accepted = .{ .kind = kind, .key = self.key };
+                const admission: ?u64 = switch (reply.result.accepted) {
+                    .message => |message| message.admission,
+                    else => null,
+                };
+                const denies: ?u64 = if (intent == .message_then_deny) intent.message_then_deny.action else null;
+                if (intent.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .receipt = .{ .key = self.key, .admission = admission } }).state;
+                var effect: Effect = if (self.retain_message and intent.ticket() != null and !queue_lifecycle.accounted(self.queue, self.key)) hold: {
+                    self.settled_message = .{ .ticket = intent.ticket().?, .key = self.key, .store = answered.store };
+                    break :hold self.retire();
+                } else release: {
+                    var released = self.retire();
+                    released.release = intent.ticket();
+                    break :release released;
+                };
+                effect.end = .{ .accepted = .{ .kind = kind, .confirmed = confirmed, .admission = admission, .denies = denies, .created = created } };
+                return effect;
+            }
+            self.progress.update(.rejected);
+            var code: protocol.Bounded(protocol.max_code_bytes) = .{};
+            if (reply.result == .rejected) code = reply.result.rejected else try code.set("request conflict");
+            const first_key = if (intent == .first_message) self.key else null;
+            var effect: Effect = if (first_key != null) self.restoreFirst() else .{};
+            effect.end = .{ .rejected = .{ .kind = kind, .code = code, .first_key = first_key } };
+            return effect;
+        }
+
+        fn restoreFirst(self: *Self) Effect {
+            const loan = self.intent.?.first_message.ticket;
+            self.queue = queue_lifecycle.step(self.queue, .{ .discard = self.key }).state;
+            var effect = self.retire();
+            effect.restore = loan;
+            return effect;
         }
 
         fn observe(self: *Self, event: queue_lifecycle.Event) Effect {
@@ -212,6 +318,31 @@ pub fn Core(comptime Loan: type) type {
 }
 
 pub const View = struct { kind: original_state.Kind, state: original_state.State, key: [36]u8, last_error: ?anyerror };
+pub const Created = struct {
+    reference: [session_id.bytes]u8,
+    store: protocol.Bounded(protocol.max_store_bytes),
+    route: @import("chat_choice.zig").Choice,
+    defaults_revision: ?u64 = null,
+};
+
+/// How a joined send ended, for the chat screen to report.
+pub const End = union(enum) {
+    absent,
+    accepted: struct { kind: original_state.Kind, confirmed: bool, admission: ?u64 = null, denies: ?u64 = null, created: ?Created = null },
+    rejected: struct { kind: original_state.Kind, code: protocol.Bounded(protocol.max_code_bytes), first_key: ?[36]u8 = null },
+    failed: struct { err: anyerror, first_not_sent: bool = false },
+
+    pub fn failure(self: End) ?anyerror {
+        return if (self == .failed) self.failed.err else null;
+    }
+};
+
+/// The Host's answer to a send, with the chat and Store it named.
+pub const Answered = struct { answer: mutation_answer.Answer, session: []const u8, store: protocol.Bounded(protocol.max_store_bytes) };
+
+/// What the shell saw when the send worker ended. `sealed` says a first chat's capture was sealed, so the chat may exist.
+pub const Joined = struct { result: anyerror!Answered, sealed: bool };
+
 /// What the Host said of a settled message it was asked about.
 pub const Verdict = enum { taken, queued, stopped, unverified, elsewhere };
 /// Where to look for a settled message the Host already accepted: its Store and key.
@@ -275,4 +406,41 @@ test "a send's steps arm retries by key, discard only what may go, and hand back
     try std.testing.expectEqual(@as(?u64, 5), (try core.step(.dispose, false)).release);
     try std.testing.expect(core.settled_message == null);
     try std.testing.expectEqual(@as(?u64, null), (try core.step(.dispose, false)).release);
+}
+
+test "a joined send ends accepted, held, rejected or failed, and hands back the loan only when it is done with it" {
+    const Test = Core(u64);
+    const accepted: Answered = .{ .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } }, .session = "", .store = .{} };
+    for ([_]bool{ false, true }) |retain| {
+        var core: Test = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = retain };
+        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 4 }, .before = null } }, false);
+        _ = try core.step(.reserved, false);
+        _ = try core.step(.launched, false);
+        const effect = try core.step(.{ .joined = .{ .result = accepted, .sealed = true } }, false);
+        try std.testing.expectEqual(@as(?u64, 37), effect.end.accepted.admission);
+        try std.testing.expect(effect.retired and core.intent == null);
+        try std.testing.expectEqual(@as(?u64, if (retain) null else 4), effect.release);
+        try std.testing.expectEqual(retain, core.facts(false).message_settled);
+    }
+    var core: Test = .{ .destination = .{ .existing = "k7m2qx" } };
+    _ = try core.step(.{ .begin = .{ .intent = .{ .message = 5 }, .before = null } }, false);
+    const rejected = try core.step(.{ .joined = .{ .result = .{ .answer = .{ .replayed = false, .result = .{ .rejected = .{} } }, .session = "", .store = .{} }, .sealed = true } }, false);
+    try std.testing.expect(rejected.end == .rejected and rejected.release == null and !rejected.retired);
+    try std.testing.expectEqual(original_state.State.rejected, core.progress.state);
+    _ = try core.step(.discard, false);
+    _ = try core.step(.{ .begin = .{ .intent = .{ .message = 6 }, .before = null } }, false);
+    const failed = try core.step(.{ .joined = .{ .result = error.ConnectionResetByPeer, .sealed = false } }, false);
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionResetByPeer), failed.end.failed.err);
+    try std.testing.expect(!failed.end.failed.first_not_sent and failed.release == null);
+    try std.testing.expectEqual(@as(?anyerror, error.ConnectionResetByPeer), core.last_error);
+
+    const creation: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    for ([_]bool{ false, true }) |sealed| {
+        var first: Test = .{ .destination = .prospective };
+        _ = try first.step(.{ .begin = .{ .intent = .{ .first_message = .{ .ticket = 8, .creation = creation } }, .before = null } }, false);
+        const ended = try first.step(.{ .joined = .{ .result = error.ConnectionResetByPeer, .sealed = sealed } }, false);
+        try std.testing.expectEqual(!sealed, ended.end.failed.first_not_sent);
+        try std.testing.expectEqual(@as(?u64, if (sealed) null else 8), ended.restore);
+        try std.testing.expectEqual(sealed, first.intent != null);
+    }
 }
