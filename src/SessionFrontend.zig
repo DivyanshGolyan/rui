@@ -582,6 +582,7 @@ fn openFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
     } }) orelse return;
     const choice_was_open = self.app_info.standaloneOpen();
     defer if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
+    self.app_info.present(self.infoProps(self.nowMs()));
     try self.app_info.openStandaloneChoice(ctx, switch (field) {
         .connection => .connection,
         .model => .model,
@@ -678,12 +679,6 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             if (try frontend.reserveConfigure(configureIntent(&intent_buffer, held), held == .model or held == .effort) != .admitted) return error.Busy;
             frontend.toPanel(.{ .save = .{ .started = .edit } });
         }
-        fn draft(raw: *anyopaque) ?ChatInfo.DraftChoice {
-            const frontend = owner(raw);
-            const creation = if (frontend.prospective) |*value| value else return null;
-            const facts = frontend.footerFacts().?;
-            return .{ .connection = creation.route.connection, .model = creation.route.model.slice(), .effort = facts.effort, .served = frontend.servedConnections() };
-        }
         fn chooseDraft(raw: *anyopaque, edit: ChatInfo.DraftEdit) !void {
             const frontend = owner(raw);
             if (frontend.firstPending() or frontend.upgradeHeld()) return error.Busy;
@@ -711,26 +706,6 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             try frontend.clickCommand("/copy");
             frontend.toPanel(.{ .save = .{ .started = .copy } });
         }
-        fn state(raw: *anyopaque) ChatInfo.SaveState {
-            const frontend = owner(raw);
-            if (frontend.panel.saveEffect() == .archive) return if (frontend.lender.archive_state) |read_state| switch (read_state(frontend.lender.context)) {
-                .idle, .pending => .pending,
-                .saved => .saved,
-                .failed, .unconfirmed => .failed,
-            } else .pending;
-            return switch (info_save.saveState(frontend.panel.saveEffect())) {
-                .idle => .idle,
-                .pending => .pending,
-                .saved => .saved,
-                .failed => .failed,
-                .unconfirmed => .unconfirmed,
-            };
-        }
-        fn unconfirmedKey(raw: *anyopaque) ?@import("configure_outcome.zig").Original {
-            const frontend = owner(raw);
-            const latest = frontend.lender.configure_latest orelse return null;
-            return latest(frontend.lender.context);
-        }
         fn models(raw: *anyopaque) ModelChoice.Snapshot {
             const frontend = owner(raw);
             return if (frontend.lender.models) |read_models| read_models(frontend.lender.context) else .{};
@@ -740,11 +715,26 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             if (frontend.lender.ask_models) |ask| ask(frontend.lender.context);
         }
     };
-    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .ask_models = Backend.askModels, .draft = Backend.draft, .choose_draft = Backend.chooseDraft };
+    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .models = Backend.models, .ask_models = Backend.askModels, .choose_draft = Backend.chooseDraft };
 }
 
 fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
-    return .{ .caps = self.viewCaps(), .copied = self.notice.showsPanelCopy(now_ms) };
+    return .{
+        .caps = self.viewCaps(),
+        .copied = self.notice.showsPanelCopy(now_ms),
+        .draft = if (self.prospective) |*creation| .{ .connection = creation.route.connection, .model = creation.route.model.slice(), .effort = self.footerFacts().?.effort, .served = self.servedConnections() } else null,
+        .save = self.infoSaveState(),
+        .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context) else null,
+    };
+}
+
+fn infoSaveState(self: *Self) ChatInfo.SaveState {
+    if (self.panel.saveEffect() == .archive) return if (self.lender.archive_state) |read_state| switch (read_state(self.lender.context)) {
+        .idle, .pending => .pending,
+        .saved => .saved,
+        .failed, .unconfirmed => .failed,
+    } else .pending;
+    return info_save.saveState(self.panel.saveEffect());
 }
 
 pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
@@ -794,6 +784,7 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
                 .footer => |field| try self.footerClick(ctx, field),
                 .footer_close => try self.closeStandaloneChoice(ctx),
                 .footer_pick => if (self.app_info.standaloneOpen()) {
+                    self.app_info.present(self.infoProps(self.nowMs()));
                     try self.app_info.standaloneWidget().handleEvent(ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
                 },
                 .tools => {
@@ -1193,7 +1184,10 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         },
         .taken => {},
         .close_choice => try self.closeStandaloneChoice(ctx),
-        .panel => try self.app_info.widget().handleEvent(ctx, event),
+        .panel => {
+            self.app_info.present(self.infoProps(self.nowMs()));
+            try self.app_info.widget().handleEvent(ctx, event);
+        },
         .cancel_panel_choice => self.app_info.cancelChoice(),
         .close_info => {
             self.closePresentation();
@@ -1388,6 +1382,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             try self.updateReaderPresentation(ctx, .allow_margin);
             try self.app_card.widget().handleEvent(ctx, .tick);
             const choice_was_open = self.app_info.standaloneOpen();
+            self.app_info.present(self.infoProps(self.nowMs()));
             try self.app_info.widget().handleEvent(ctx, .tick);
             if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
             try self.openFooterChoice(ctx);
@@ -7020,6 +7015,7 @@ test "chat info saves typed edits without touching the draft and reports refusal
     held.self.panel.save = .saved;
     try captureInfo(held, "Renamed");
     var ctx = held.context();
+    held.self.app_info.present(held.self.infoProps(held.self.nowMs()));
     try held.self.app_info.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(held.self.app_info.rows.saving == null);
     try held.clickStatus();
@@ -11051,6 +11047,7 @@ test "chat info Archive delegates once and settles only its exact Session answer
         try std.testing.expectEqual(.archive, held.self.panel.saveEffect());
         held.self.archiveAnswered(result);
         var ctx = held.context();
+        held.self.app_info.present(held.self.infoProps(held.self.nowMs()));
         try held.self.app_info.widget().handleEvent(&ctx, .tick);
         try std.testing.expect(held.self.app_info.rows.saving == null);
         try std.testing.expectEqual(ending != 0, held.self.app_info.rows.notes[8] != null);
@@ -11117,9 +11114,11 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         other.request.reference = "zzzzzz".*;
         held.self.archiveAnswered(other);
         var ctx = held.context();
+        held.self.app_info.present(held.self.infoProps(held.self.nowMs()));
         try held.self.app_info.widget().handleEvent(&ctx, .tick);
         try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
         held.self.archiveAnswered(result);
+        held.self.app_info.present(held.self.infoProps(held.self.nowMs()));
         try held.self.app_info.widget().handleEvent(&ctx, .tick);
         try std.testing.expect(held.self.app_info.rows.saving == null);
         try std.testing.expect(held.self.app_info.rows.notes[8] == null);
