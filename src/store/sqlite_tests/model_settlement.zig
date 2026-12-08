@@ -165,8 +165,8 @@ test "Core classifies trustworthy calls atomically without Action-shaped rejecti
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&reopened, "SELECT count(*) FROM action_operation WHERE action_id=(SELECT min(action_id) FROM action_operation) " ++
         "AND parent_operation_id=(SELECT min(parent_operation_id) FROM action_operation) " ++
         "AND call_ordinal=0 AND resolution_code='denied'", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&reopened, "SELECT count(*) FROM permission_decision_command WHERE command_key='mixed-deny' " ++
-        "AND action_id=CAST((SELECT min(action_id) FROM action_operation) AS TEXT)", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&reopened, "SELECT count(*) FROM command WHERE command_key='mixed-deny' " ++
+        "AND action_id=(SELECT min(action_id) FROM action_operation)", .{}));
     try expectContent(&reopened, try reopened.actionCallId(allocated_session_0.slice(), first_action_id), "call-1");
     try expectContent(&reopened, try reopened.actionArguments(allocated_session_0.slice(), first_action_id), "{\"description\":\"Run first command\",\"cmd\":\"one\",\"timeout_ms\":null}");
     const recovered_bytes = try testingSessionReport(&reopened, &tmp, allocated_session_0.slice(), 1024 * 1024);
@@ -351,9 +351,9 @@ test "a success settlement whose pending Messages read fails reports main's Sess
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try submitTestMessage(&storage, &tmp, "stop-read-second", "stop-read-second-key", session.slice(), "second");
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES('stop-read-stop',?1,NULL,0,1)", .{session.slice()});
+    try store_testing.sqlite_only.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) VALUES('stop-read-stop',3,?1,zeroblob(32),1,'',0,0,1000000,?1,NULL,0,0,NULL,1,0)", .{session.slice()});
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-    try store_testing.failReadsOf(&storage, "session_stop");
+    try store_testing.failReadsOf(&storage, "command");
     try std.testing.expectError(error.SessionStopReadFailed, settleMessagesForTesting(&storage, &tmp, binding, 1, false, null));
     try std.testing.expect(storage.isFenced());
 }

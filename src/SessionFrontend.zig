@@ -1168,7 +1168,9 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .tiles = .{
             .shown = tiles_shown,
             .selected = self.tiles.selected(tiles_shown),
-            .first_line = self.input.editor().onFirstLine(),
+            // Finding the caret's row lays the draft out up to the caret, so it is asked only when tiles
+            // show, the one case the step reads it; asked on every key it made typing quadratic (#3398).
+            .first_line = tiles_shown != 0 and self.input.editor().onFirstLine(),
             .menu_pick = self.menu.drawnPick() != null,
         },
     };

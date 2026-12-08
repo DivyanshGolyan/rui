@@ -559,14 +559,12 @@ test "Full Message projection work does not multiply Messages by stops, in round
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,admission_position,source_kind) " ++
                     "VALUES(?1,?2,?3,1,1,?4,1)", .{ index, session.slice(), command_key, 1000 + index });
             }
-            const last_command = try store_testing.queryU64(&storage, "SELECT coalesce(max(command_seq),0) FROM core_command", .{});
+            const last_command = try store_testing.queryU64(&storage, "SELECT coalesce(max(command_seq),0) FROM command", .{});
             for (1..stop_count + 1) |index| {
                 var key: [32]u8 = undefined;
                 const command = try std.fmt.bufPrint(&key, "stop-{d}", .{index});
-                try store_testing.withoutForeignKeys(&storage, "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) " ++
-                    "VALUES(?1,3,?2,zeroblob(32),NULL,NULL,1,'accepted',0,0,?3)", .{ command, session.slice(), last_command + index });
-                try store_testing.withoutForeignKeys(&storage, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,position,stopped_at) " ++
-                    "VALUES(?1,?2,NULL,?3,?4,1)", .{ command, session.slice(), message_count, index });
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
+                    "VALUES(?1,3,?2,zeroblob(32),1,'accepted',0,0,?3,?2,NULL,?4,0,?5,1,0)", .{ command, session.slice(), last_command + index, message_count, index });
             }
             const counter = TwinRounds.start(&storage);
             const full = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 8 * 1024 * 1024, .full);

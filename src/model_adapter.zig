@@ -6685,7 +6685,7 @@ test "canonical ordered Message payload corruption fences after cancellation and
         try setup.storage.close();
         try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
         try store.testing.zeroContent(&setup.storage, "SELECT part_content_id FROM content_part WHERE content_id=" ++
-            "(SELECT primary_content_id FROM core_command WHERE command_key='ordered-payload') AND ordinal=1");
+            "(SELECT primary_content_id FROM command WHERE command_key='ordered-payload') AND ordinal=1");
         prep.page.open(binding);
         try prep.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
         try std.testing.expectError(error.CorruptStore, drainLivePreparation(&prep, &setup.storage, 7, 3, 1 << 16));
