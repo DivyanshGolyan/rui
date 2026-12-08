@@ -1369,6 +1369,11 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
 
 pub const ConnectionResolution = union(enum) { admission, serving: struct { deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool) } };
 
+/// The directory of MCP sign-in records, or null without a home directory, where no sign-in can be kept.
+pub fn mcpSignIns(environ: *const std.process.Environ.Map, buffer: []u8) ?[]const u8 {
+    return credential_location.mcpDirectory(environ, buffer) catch null;
+}
+
 pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution) !void {
     connected.wipe();
     for (settings.connections.entries) |*entry| try resolveConnection(init, settings, &entry.value, connected, failure, mode, null);

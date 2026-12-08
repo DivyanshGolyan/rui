@@ -1,7 +1,6 @@
 //! Owns the lifecycle of a serving Host after settings admission.
 const std = @import("std");
 const caller_exit = @import("caller_exit.zig");
-const credential_location = @import("credential_location.zig");
 const entry = @import("host_serve_entry.zig");
 const host_start = @import("host_start.zig");
 const providers = @import("providers.zig");
@@ -36,8 +35,7 @@ pub fn run(init: std.process.Init, request: entry.Request, comptime settle: anyt
 
     var tuning = request.tuning;
     var sign_ins: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    // Without a home directory no sign-in can be kept, so servers without a token go without one.
-    tuning.mcp_sign_ins = credential_location.mcpDirectory(init.environ_map, &sign_ins) catch null;
+    tuning.mcp_sign_ins = host_start.mcpSignIns(init.environ_map, &sign_ins);
     var failure: ?start_report.Failure = null;
     const result = server.serve(io, std.heap.c_allocator, request.directory, request.prepared, &connected, tuning, &failure, &startup);
     return settle(io, finish(lifetime, store, failure, result));
