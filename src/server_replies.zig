@@ -174,9 +174,9 @@ pub const Replies = struct {
             .action_publish => |*command| try Replies.replyActionPublish(self, reply, command),
             .app_call_claim => |*command| try Replies.replyAppCallClaim(self, reply, command),
             .app_call_result => |*command| try Replies.replyAppCallResult(self, reply, command),
-            .history_import_begin => |*command| try Replies.replyHistoryImportBegin(self, reply, command, prepared.retained_scratch),
-            .history_import_item => |*command| try Replies.replyHistoryImportItem(self, reply, command, prepared.retained_scratch),
-            .history_import_seal => |*command| try Replies.replyHistoryImportSeal(self, reply, command, prepared.retained_scratch),
+            .history_import_begin => |*command| try Replies.replyHistoryImportBegin(self, reply, command, prepared.retained_scratch, number),
+            .history_import_item => |*command| try Replies.replyHistoryImportItem(self, reply, command, prepared.retained_scratch, number),
+            .history_import_seal => |*command| try Replies.replyHistoryImportSeal(self, reply, command, prepared.retained_scratch, number),
             .observe_command => |*command| try Replies.replyObserveCommand(self, reply, command),
             .read_result => |*command| try Replies.replyReadResult(self, reply, command),
             .read_action => |*command| try Replies.replyReadAction(self, reply, command),
@@ -462,7 +462,7 @@ pub const Replies = struct {
 
     /// The three history-import doors (#2081). `server_import.zig` owns the lowering onto the
     /// Store's import calls; each refusal answers 409 under the name of the rule that refused it.
-    fn importer(self: *Replies, retained: *?named_scratch.Owner) server_import.Importer {
+    fn importer(self: *Replies, retained: *?named_scratch.Owner, request_number: u64) server_import.Importer {
         return .{
             .io = self.io,
             .allocator = self.allocator,
@@ -471,12 +471,13 @@ pub const Replies = struct {
             .budget = self.retention.sharedBudget(),
             .retained_scratch = retained,
             .served = &self.served,
+            .request_number = request_number,
             .faults = self.probes.storeFaults(.command),
         };
     }
 
-    noinline fn replyHistoryImportBegin(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_begin"), retained: *?named_scratch.Owner) !void {
-        var doors = Replies.importer(self, retained);
+    noinline fn replyHistoryImportBegin(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_begin"), retained: *?named_scratch.Owner, request_number: u64) !void {
+        var doors = Replies.importer(self, retained, request_number);
         const answer = doors.begin(command) catch |err| return Replies.refuseRead(self, fd, "history import begin", err);
         switch (answer) {
             .refused => |code| return refuse(fd, 409, .invocation_error, code),
@@ -484,8 +485,8 @@ pub const Replies = struct {
         }
     }
 
-    noinline fn replyHistoryImportItem(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_item"), retained: *?named_scratch.Owner) !void {
-        var doors = Replies.importer(self, retained);
+    noinline fn replyHistoryImportItem(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_item"), retained: *?named_scratch.Owner, request_number: u64) !void {
+        var doors = Replies.importer(self, retained, request_number);
         const answer = doors.landItem(command) catch |err| return Replies.refuseRead(self, fd, "history import item", err);
         switch (answer) {
             .refused => |code| return refuse(fd, 409, .invocation_error, code),
@@ -496,8 +497,8 @@ pub const Replies = struct {
         }
     }
 
-    noinline fn replyHistoryImportSeal(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_seal"), retained: *?named_scratch.Owner) !void {
-        var doors = Replies.importer(self, retained);
+    noinline fn replyHistoryImportSeal(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_seal"), retained: *?named_scratch.Owner, request_number: u64) !void {
+        var doors = Replies.importer(self, retained, request_number);
         const answer = doors.seal(command) catch |err| return Replies.refuseRead(self, fd, "history import seal", err);
         switch (answer) {
             .refused => |code| return refuse(fd, 409, .invocation_error, code),
