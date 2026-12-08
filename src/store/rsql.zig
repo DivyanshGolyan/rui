@@ -335,7 +335,7 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
             .at_most => |max| Rows(Row, max),
             .each => void,
         };
-        pub const sql = if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args));
+        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args)));
         pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(spec.sql);
         pub const uses_now = facts.uses_now;
         pub const single_row = facts.single_row;
@@ -356,7 +356,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const expect = spec.expect;
         pub const guarded = facts.shape != .insert_row;
         pub const bound_columns = facts.bound;
-        pub const sql = if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args));
+        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args)));
         pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(spec.sql);
         pub const uses_now = facts.uses_now;
         pub const session_fields: []const []const u8 = sessionFields(Args);
@@ -779,7 +779,7 @@ pub fn ObligationProjection(comptime spec: ObligationProjectionSpec) type {
         pub const expect: Expect = .{ .at_most = std.math.maxInt(u32) };
         pub const guarded = true;
         pub const bound_columns: []const BoundColumn = &.{};
-        pub const sql = renderStatement(text, fieldCount(Args));
+        pub const sql = statementText(renderStatement(text, fieldCount(Args)));
         pub const mysql: Template = mysqlTemplate(mysql_text);
         pub const uses_now = R.uses_now;
         pub const session_fields: []const []const u8 = &.{};
@@ -986,6 +986,16 @@ fn isFixtureWordByte(byte: u8) bool {
 }
 
 pub const max_parameters = 65;
+
+/// The longest statement text a SQLite Store prepares (its SQLITE_LIMIT_SQL_LENGTH). Every statement is a compile-time
+/// constant, so `statementText` refuses a longer one at compile time instead of the Store failing to prepare it at run
+/// time. The ready-set read, which folds each lane's readiness into one row, is the longest at about 16 KiB.
+pub const max_sql_bytes = 32 * 1024;
+
+fn statementText(comptime text: anytype) @TypeOf(text) {
+    if (text.len > max_sql_bytes) @compileError(std.fmt.comptimePrint("statement is {d} bytes, over the {d}-byte SQLite statement limit: ", .{ text.len, max_sql_bytes }) ++ text[0..200]);
+    return text;
+}
 
 const Parsed = struct {
     statement: Statement,
