@@ -739,15 +739,12 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             const frontend = owner(raw);
             if (frontend.lender.ask_models) |ask| ask(frontend.lender.context);
         }
-        fn copied(raw: *anyopaque) bool {
-            const frontend = owner(raw);
-            return frontend.notice.showsPanelCopy(frontend.nowMs());
-        }
-        fn caps(raw: *anyopaque) Caps {
-            return owner(raw).viewCaps();
-        }
     };
-    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .ask_models = Backend.askModels, .caps = Backend.caps, .copied = Backend.copied, .draft = Backend.draft, .choose_draft = Backend.chooseDraft };
+    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .ask_models = Backend.askModels, .draft = Backend.draft, .choose_draft = Backend.chooseDraft };
+}
+
+fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
+    return .{ .caps = self.viewCaps(), .copied = self.notice.showsPanelCopy(now_ms) };
 }
 
 pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
@@ -1615,6 +1612,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         palette = self.app_palette.widget();
     }
     const now_ms = self.nowMs();
+    self.app_info.present(.{ .caps = caps, .copied = self.notice.showsPanelCopy(now_ms) });
     const said = self.lender.line(self.lender.context, self.live.work.stoppable());
     const browsing = screen.view != .feed or !screen.anchor.following();
     self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
@@ -12717,13 +12715,11 @@ test "App Session copy button feedback follows only its own clipboard completion
     defer held.destroy();
     const self = &held.self;
     self.app_hooks.copy = Copies.take;
-    const backend = self.infoBackend();
-
     try Copies.run(self, .answer, .copy, clipboard);
     try std.testing.expectEqual(.saved, self.panel.saveEffect());
-    try std.testing.expect(backend.copied(backend.context));
+    try std.testing.expect(self.infoProps(self.nowMs()).copied);
     self.notice.update(.dismiss);
-    try std.testing.expect(!backend.copied(backend.context));
+    try std.testing.expect(!self.infoProps(self.nowMs()).copied);
 
     for ([_]@TypeOf(self.panel.saveEffect()){ .idle, .saved }) |before| {
         for ([_]reads.Copy{ .code, .answer }) |copy| {
@@ -12731,20 +12727,20 @@ test "App Session copy button feedback follows only its own clipboard completion
             try Copies.run(self, copy, before, clipboard);
             try say_text.expect("Sent to clipboard", self.notice.current(self.nowMs()).?);
             try std.testing.expectEqual(before, self.panel.saveEffect());
-            try std.testing.expect(!backend.copied(backend.context));
+            try std.testing.expect(!self.infoProps(self.nowMs()).copied);
         }
     }
 
     try Copies.run(self, .answer, .copy, .no_answer);
     try std.testing.expectEqual(.failed, self.panel.saveEffect());
-    try std.testing.expect(!backend.copied(backend.context));
+    try std.testing.expect(!self.infoProps(self.nowMs()).copied);
 
     self.app_hooks.copy = Copies.refuse;
     try std.testing.expectError(error.AccessDenied, Copies.run(self, .code, .saved, clipboard));
     try std.testing.expectEqual(.saved, self.panel.saveEffect());
     try std.testing.expectError(error.AccessDenied, Copies.run(self, .answer, .copy, clipboard));
     try std.testing.expectEqual(.failed, self.panel.saveEffect());
-    try std.testing.expect(!backend.copied(backend.context));
+    try std.testing.expect(!self.infoProps(self.nowMs()).copied);
 }
 
 test "App Session Left on an empty draft alone focuses the list while Esc leaves at every width" {
