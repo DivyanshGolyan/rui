@@ -642,7 +642,7 @@ fn runBeginPastImageBytes(capture: *InputCapture) anyerror!void {
 }
 
 fn runAppendPastScratchBudget(capture: *InputCapture) anyerror!void {
-    capture.resources.?.budget.limit = 2;
+    capture.resources.?.budget = capture.resources.?.budget.narrowed(2);
     try capture.begin(.text, 3);
     var allowance: usize = 3;
     _ = try capture.append("abc", &allowance, false);
