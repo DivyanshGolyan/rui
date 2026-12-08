@@ -1955,9 +1955,37 @@ pub const Store = struct {
     fn nextCoreWorkHeld(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.none, action_domain.nextCoreWork(&access, capacity));
+        return entry.finish(Ordinary.none, readPicked(&entry, capacity, CoreWork, action_domain.nextCoreWork, .{}));
+    }
+
+    /// Runs `read` on what the ready set picked for the action lanes, while it is trusted, else on every Session.
+    /// A pick whose read finds nothing (its work ended in a commit that did not touch its Session) is read again,
+    /// applied, and picked anew; a second miss forgets the set and reads the Store.
+    fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime T: type, comptime read: anytype, extra: anytype) !?T {
+        const store = entry.store;
+        const ready = &store.identities().ready;
+        var refreshed = false;
+        while (true) {
+            const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
+            const picks: ?action_domain.Picks = if (ready.trusted()) .{
+                .call = if (answers.call) |pick| pick.key else null,
+                .declined = if (answers.declined) |pick| pick.key else null,
+            } else null;
+            var missed: action_domain.Picks.Miss = .{};
+            const found = found: {
+                var access: ReadAccess = .open(entry);
+                defer access.deinit();
+                break :found try @call(.auto, read, .{&access} ++ extra ++ .{ capacity, if (picks) |*chosen| chosen else null, &missed });
+            };
+            if (!missed.any()) return found;
+            if (refreshed) {
+                ready.distrust();
+                continue;
+            }
+            if (missed.declined) try refreshStale(entry, answers.declined.?.session);
+            if (missed.call) try refreshStale(entry, answers.call.?.session);
+            refreshed = true;
+        }
     }
 
     pub fn deliverAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !AgentDelivery {
@@ -2055,10 +2083,8 @@ pub const Store = struct {
     fn nextActionHeld(self: *Store, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
         return entry.finish(Ordinary.none, switch (runner) {
-            inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| action_domain.nextAction(&access, action_runner, capacity),
+            inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| readPicked(&entry, capacity, ReadyAction, action_domain.nextAction, .{action_runner}),
             .core, .provider, .app, .imported => unreachable,
         });
     }
@@ -2854,6 +2880,9 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     };
     if (survey.idle.clean(false)) self.identities().idle_checked = through;
     const found = work orelse return;
+    // An untrusted set answers `unknown`, which only the next survey's rebuild resolves; keeping it would answer
+    // every kind of work until the next commit.
+    if (!ready.trusted()) return;
     kept.core = found.core;
     kept.mcp = found.mcp;
     kept.bash = found.bash;

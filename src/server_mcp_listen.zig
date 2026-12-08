@@ -23,7 +23,7 @@ pub const Listen = struct {
 
         fn open(allocator: std.mem.Allocator, server: *const mcp_servers.Server, id: u64) ?Cell {
             return switch (server.link()) {
-                .http => .{ .http = Subscription.open(allocator, server.httpTarget() orelse return null, mcp_servers.client, id) orelse return null },
+                .http => .{ .http = Subscription.open(allocator, server.sendable() orelse return null, mcp_servers.client, id) orelse return null },
                 .connected => |connection| .{ .stdio = .{ .connection = connection, .ticket = connection.queue(.subscribe_tools) catch return null } },
                 .probing, .unavailable => null,
             };

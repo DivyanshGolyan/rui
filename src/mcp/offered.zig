@@ -3,6 +3,7 @@ const tools = @import("../tools.zig");
 const hs = @import("../host_settings.zig");
 const post = @import("post.zig");
 const Listing = @import("Listing.zig");
+const Transport = @import("Transport.zig");
 const pages = @import("../os/pages.zig");
 
 pub const list_timeout_ms = 10_000;
@@ -180,7 +181,7 @@ pub const Pending = struct {
     pub const Step = union(enum) { waiting, listed, failed };
 
     pub fn start(scratch: std.mem.Allocator, target: Listing.Target, label: []const u8, client: post.Client, now_ms: u64) ?*Pending {
-        const extra_room: usize = if (target == .http) answer_bytes + request_bytes else 0;
+        const extra_room: usize = if (target == .http) answer_bytes + request_bytes + target.http.bearer_token.len else 0;
         const entries = scratch.alloc(Listing.Entry, entries_per_server) catch return null;
         const room = pages.mapZeroed(u8, arena_bytes + extra_room) catch {
             scratch.free(entries);
@@ -240,8 +241,8 @@ pub const Pending = struct {
         return self.listing.ttlMs();
     }
 
-    pub fn overHttp(self: *const Pending) bool {
-        return self.listing.overHttp();
+    pub fn httpClient(self: *const Pending) ?*Transport {
+        return self.listing.httpClient();
     }
 
     pub fn expired(self: *const Pending, now_ms: u64) bool {

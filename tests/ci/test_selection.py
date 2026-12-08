@@ -1258,9 +1258,10 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("chatgpt-plan-integration", result["native_targets"])
 
     def test_codex_credential_values_keep_portable_and_native_owner_checks(self):
+        # The Host reads MCP sign-in records through codex_credentials' private files, so the server suite owns these too.
         for path in ("src/codex_credential_policy.zig", "src/codex_token_wire.zig"):
             result = select([path], "review", AVAILABLE)
-            native = ["codex-credential-integration", "test-logic", "test-native"]
+            native = ["codex-credential-integration", "test", "test-logic"]
             self.assertEqual(result["native_targets"], native)
             self.assertEqual(result["targets"], sorted(native + ["deep-modules"]))
 
