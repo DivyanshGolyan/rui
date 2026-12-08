@@ -345,6 +345,7 @@ const cores = .{
     .{ "widgets/Feed.zig", @import("widgets/Feed.zig") },
     .{ "widgets/key_list_step.zig", @import("widgets/key_list_step.zig") },
     .{ "widgets/lit.zig", @import("widgets/lit.zig") },
+    .{ "widgets/panel_cursor.zig", @import("widgets/panel_cursor.zig") },
     .{ "wire_field.zig", @import("wire_field.zig") },
     .{ "wire_version.zig", @import("wire_version.zig") },
     .{ "word_search.zig", @import("word_search.zig") },

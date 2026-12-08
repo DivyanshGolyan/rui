@@ -1187,7 +1187,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 .rule = look.rule(.horizontal),
             },
         },
-        .selected = selected,
+        .cursor = .{ .selected = selected },
         .scroll = self.scroll,
     };
     const panel_surface = try panel.widget().draw(ctx.withConstraints(.{}, .{ .width = width, .height = fit.height - footer_height }));

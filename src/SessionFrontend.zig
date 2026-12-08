@@ -7019,7 +7019,7 @@ test "chat footer background click and the status click share natural panel open
         const footer_row: i16 = @intCast(draft.origin.row + draft.surface.children[1].origin.row);
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, clicked, .{ .row = footer_row, .col = col, .button = .left, .mods = .{}, .type = kind });
         try std.testing.expect(held.self.panel.open and !held.self.app_info.hasChoice());
-        try std.testing.expectEqual(@as(usize, 0), held.self.app_info.panel.selected);
+        try std.testing.expectEqual(@as(usize, 0), held.self.app_info.panel.cursor.selected);
         try held.keys("\x1b");
         try std.testing.expect(!held.self.panel.open and held.left == null);
         try held.clickStatus();
@@ -7028,7 +7028,7 @@ test "chat footer background click and the status click share natural panel open
         const keyed_panel = try held.drawnPanel(keyed.children[0].surface);
         try std.testing.expectEqual(panel.origin, keyed_panel.origin);
         try std.testing.expectEqual(panel.surface.size, keyed_panel.surface.size);
-        held.self.app_info.panel.selected = 4;
+        held.self.app_info.panel.cursor.selected = 4;
         held.self.app_info.model_choice.open(&menu, provider_route.nameOf(.codex), "model-2");
         const expanded_frame = try held.draw();
         const expanded_input = try held.drawnInput(expanded_frame.children[0].surface);
@@ -7089,7 +7089,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
         defer held.self.app_hooks.host = null;
         try held.clickStatus();
         const page = &held.self.app_info;
-        page.panel.selected = switch (mode) {
+        page.panel.cursor.selected = switch (mode) {
             .rows, .effort => 0,
             .permissions => 1,
             .tools => 2,
@@ -7097,14 +7097,14 @@ test "chat info owns typed keys before Host restart across every modal editor an
             .rename => 7,
         };
         if (mode != .rows) try held.keys("\r");
-        const selected = page.panel.selected;
+        const selected = page.panel.cursor.selected;
         for ("rra") |key| {
             try held.keys(&.{key});
             try std.testing.expectEqual(@as(usize, 0), host.starts);
             try std.testing.expectEqual(stopped, host.stopped);
             try std.testing.expect(held.self.panel.open and held.left == null);
             try std.testing.expect(held.self.submission.core.intent == null and held.self.pending.edit() == null);
-            try std.testing.expectEqual(selected, page.panel.selected);
+            try std.testing.expectEqual(selected, page.panel.cursor.selected);
             try std.testing.expectEqualStrings(if (draft) "kept draft" else "", held.self.input.composition().bytes);
         }
         switch (mode) {
@@ -7117,7 +7117,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
                 try std.testing.expectEqualStrings("rra", page.model_choice.editor.text());
             },
             .rows => try std.testing.expect(!page.hasChoice()),
-            .effort, .permissions, .tools => try std.testing.expect(page.panel.choice != null),
+            .effort, .permissions, .tools => try std.testing.expect(page.panel.cursor.choice != null),
         }
         page.cancelChoice();
         try held.keys("\x1b");
@@ -11261,7 +11261,7 @@ test "chat info Archive delegates once and settles only its exact Session answer
         try held.keys("draft");
         try held.clickStatus();
         _ = try held.draw();
-        held.self.app_info.panel.selected = 8;
+        held.self.app_info.panel.cursor.selected = 8;
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
         try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
@@ -11316,7 +11316,7 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         try held.keys("kept draft");
         try held.clickStatus();
         _ = try held.draw();
-        held.self.app_info.panel.selected = 8;
+        held.self.app_info.panel.cursor.selected = 8;
         try held.keys("\r");
         try std.testing.expectEqual(@as(usize, @intFromBool(!refused)), overview.archives);
         try std.testing.expectEqual(before + @intFromBool(!refused), overview.state.request_count);
@@ -11327,12 +11327,12 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         try held.clickStatus();
         _ = try held.draw();
         if (refused) {
-            held.self.app_info.panel.selected = 7;
+            held.self.app_info.panel.cursor.selected = 7;
             try held.keys("\r");
             try std.testing.expect(held.self.app_info.renaming);
             try held.keys("\x1b");
             overview.state.request_count = 0;
-            held.self.app_info.panel.selected = 8;
+            held.self.app_info.panel.cursor.selected = 8;
             try held.keys("\r");
             try std.testing.expectEqual(@as(usize, 1), overview.archives);
             try std.testing.expectEqual(@as(?usize, 8), held.self.app_info.rows.saving);
@@ -11368,7 +11368,7 @@ test "chat info archive owner errors propagate instead of becoming ordinary admi
     try held.clickStatus();
     _ = try held.draw();
     held.self.lender.step = Failed.step;
-    held.self.app_info.panel.selected = 8;
+    held.self.app_info.panel.cursor.selected = 8;
     try std.testing.expectError(error.TestArchiveDispatchFailed, held.keys("\r"));
     try std.testing.expect(held.self.app_info.rows.saving == null);
     try std.testing.expect(held.self.app_info.rows.notes[8] == null);
@@ -11709,7 +11709,7 @@ test "chat info retains Session detach keys with full-page and standalone choice
         } else try held.clickStatus();
         _ = try held.draw();
         if (choice != 0 and choice < 4) {
-            held.self.app_info.panel.selected = switch (choice) {
+            held.self.app_info.panel.cursor.selected = switch (choice) {
                 1 => 0,
                 2 => 4,
                 else => 7,
@@ -12446,8 +12446,8 @@ test "chat footer navigation opens existing standalone choices and preserves dra
         if (effort != null) {
             try held.frame();
             try held.keys("\t\t\t\r");
-            try std.testing.expect(self.app_info.standaloneOpen() and self.app_info.panel.choice != null);
-            try std.testing.expectEqual(@as(usize, 0), self.app_info.panel.choice.?.field);
+            try std.testing.expect(self.app_info.standaloneOpen() and self.app_info.panel.cursor.choice != null);
+            try std.testing.expectEqual(@as(usize, 0), self.app_info.panel.cursor.choice.?.field);
             try held.keys("\x1b");
         }
         try held.keys("\t!");
@@ -12610,15 +12610,15 @@ test "chat footer enter pick hint clicks the existing choice without opening Cha
     const cursor = self.input.composition().cursor;
     var ctx = held.context();
     try chromeClick(.{ .footer = .effort })(self, &ctx);
-    const low = for (self.app_info.panel.choice.?.labels, 0..) |label, index| {
+    const low = for (self.app_info.panel.cursor.choice.?.list.labels, 0..) |label, index| {
         if (std.mem.eql(u8, label, "low")) break index;
     } else return error.TestExpectedLowChoice;
-    for (0..self.app_info.panel.choice.?.labels.len) |_| {
-        const selected = self.app_info.panel.choice.?.selected;
+    for (0..self.app_info.panel.cursor.choice.?.list.labels.len) |_| {
+        const selected = self.app_info.panel.cursor.choice.?.selected;
         if (selected == low) break;
         try held.keys(if (selected < low) "\x1b[B" else "\x1b[A");
     }
-    try std.testing.expectEqual(low, self.app_info.panel.choice.?.selected);
+    try std.testing.expectEqual(low, self.app_info.panel.cursor.choice.?.selected);
     try chromeClick(.footer_pick)(self, &ctx);
     try std.testing.expectEqual(ChatInfo.Edit{ .effort = .low }, self.pending.edit().?);
     try std.testing.expectEqual(.configure, self.panel.saveEffect());
@@ -13121,11 +13121,11 @@ test "App Session Tab projection visits only drawn input and chrome controls at 
         try chromeClick(.status)(&held.self, &events);
         _ = try held.root.widget().draw(ctx);
         try std.testing.expect(held.root.focus_frame.modal);
-        const selected = held.self.app_info.panel.selected;
+        const selected = held.self.app_info.panel.cursor.selected;
         try held.keys("\t");
-        try std.testing.expect(selected != held.self.app_info.panel.selected);
+        try std.testing.expect(selected != held.self.app_info.panel.cursor.selected);
         try held.keys("\x1b[Z");
-        try std.testing.expectEqual(selected, held.self.app_info.panel.selected);
+        try std.testing.expectEqual(selected, held.self.app_info.panel.cursor.selected);
         try std.testing.expectEqualStrings("draft", held.self.input.composition().bytes);
     }
 }
