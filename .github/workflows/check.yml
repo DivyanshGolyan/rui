@@ -453,6 +453,7 @@ jobs:
           FULL_SELECTION: ${{ inputs.full_selection || inputs.cache_profile || false }}
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
@@ -764,6 +765,7 @@ jobs:
         if: ${{ success() && github.event_name == 'pull_request' }}
         with:
           name: pr-results
+          overwrite: true
           path: ${{ runner.temp }}/pr-results.json
           retention-days: 14
       - name: Retain bounded failed-fixture diagnostics

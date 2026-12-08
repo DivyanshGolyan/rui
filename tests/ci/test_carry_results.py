@@ -50,19 +50,33 @@ class CarryPlanTest(unittest.TestCase):
         self.assertEqual(result.outputs["carried"], [])
 
 
-class PreviousTest(unittest.TestCase):
-    def test_skips_this_run_and_runs_without_a_record(self):
-        def api(path):
-            if "/workflows/" in path:
-                return {"workflow_runs": [{"id": 3}, {"id": 2}, {"id": 1}]}
-            run = int(path.split("/runs/")[1].split("/")[0])
-            return {"artifacts": [{"expired": False, "archive_download_url": f"u{run}"}] if run == 1 else []}
-        self.assertEqual(carry_results.previous(api, "o/r", "b", 3), ("u1", 1))
+def run(number, pr=7, repo="o/r"):
+    return {"id": number, "head_repository": {"full_name": repo}, "pull_requests": [{"number": pr}]}
 
-    def test_none_when_no_run_recorded(self):
-        def api(path):
-            return {"workflow_runs": [{"id": 2}]} if "/workflows/" in path else {"artifacts": []}
-        self.assertEqual(carry_results.previous(api, "o/r", "b", 3), (None, None))
+
+def lookup(runs, recorded, expired=()):
+    def api(path):
+        if "/workflows/" in path:
+            return {"workflow_runs": runs}
+        found = int(path.split("/runs/")[1].split("/")[0])
+        return {"artifacts": [{"expired": found in expired, "archive_download_url": f"u{found}"}]
+                if found in recorded else []}
+    return carry_results.previous(api, "o/r", "b", 9, 7)
+
+
+class PreviousTest(unittest.TestCase):
+    def test_newest_earlier_recorded_run_of_this_pr(self):
+        self.assertEqual(lookup([run(9), run(3), run(2), run(1)], {9, 2, 1}), ("u2", 2))
+
+    def test_never_another_pr_or_a_fork(self):
+        self.assertEqual(lookup([run(3, pr=8), run(2, repo="fork/r")], {3, 2}), (None, None))
+
+    def test_never_an_expired_record(self):
+        self.assertEqual(lookup([run(2)], {2}, expired={2}), (None, None))
+
+    def test_a_record_must_name_commits(self):
+        with self.assertRaises(ValueError):
+            carry_results.candidate({"head": "--upload-pack=x", "main": "0" * 40})
 
 
 if __name__ == "__main__":

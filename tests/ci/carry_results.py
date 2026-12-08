@@ -11,6 +11,7 @@ import argparse
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -19,6 +20,10 @@ import zipfile
 
 ARTIFACT = "pr-results"
 LOOKBACK = 10
+SHA = re.compile(r"[0-9a-f]{40}")
+# The plan job has no git identity; commit-tree needs one.
+IDENTITY = {"GIT_AUTHOR_NAME": "rui-ci", "GIT_AUTHOR_EMAIL": "rui-ci@invalid",
+            "GIT_COMMITTER_NAME": "rui-ci", "GIT_COMMITTER_EMAIL": "rui-ci@invalid"}
 
 
 def record(path, head, main, targets):
@@ -26,14 +31,17 @@ def record(path, head, main, targets):
 
 
 def git(*args):
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True,
+                          env={**os.environ, **IDENTITY}).stdout.strip()
 
 
-def previous(api, repo, branch, run_id):
+def previous(api, repo, branch, run_id, number):
+    """The newest earlier run of this same-repository PR that recorded a green linux pr."""
     runs = api(f"repos/{repo}/actions/workflows/check.yml/runs?event=pull_request&branch={branch}"
                f"&status=completed&per_page={LOOKBACK}")["workflow_runs"]
     for run in runs:
-        if run["id"] == run_id:
+        if (run["id"] == run_id or (run.get("head_repository") or {}).get("full_name") != repo
+                or number not in [pr["number"] for pr in run.get("pull_requests", [])]):
             continue
         found = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={ARTIFACT}")["artifacts"]
         if found and not found[0]["expired"]:
@@ -42,6 +50,8 @@ def previous(api, repo, branch, run_id):
 
 
 def candidate(entry):
+    if not (SHA.fullmatch(entry["head"]) and SHA.fullmatch(entry["main"])):
+        raise ValueError("The record names no commit")
     git("fetch", "--quiet", "--no-tags", "origin", entry["head"], entry["main"])
     tree = git("merge-tree", "--write-tree", entry["main"], entry["head"])
     return git("commit-tree", tree, "-p", entry["main"], "-p", entry["head"], "-m", "tested candidate")
@@ -96,7 +106,8 @@ def main():
         return
     selection = json.loads(Path(args.selection).read_text())
     api, download = github(os.environ["GH_TOKEN"])
-    url, run = previous(api, os.environ["GITHUB_REPOSITORY"], os.environ["HEAD_REF"], int(os.environ["GITHUB_RUN_ID"]))
+    url, run = previous(api, os.environ["GITHUB_REPOSITORY"], os.environ["HEAD_REF"], int(os.environ["GITHUB_RUN_ID"]),
+                        int(os.environ["PR_NUMBER"]))
     result = {"carried": [], "from_run": None}
     if url:
         try:
