@@ -26,6 +26,8 @@ pub const Span = struct { x: u16, width: u16 };
 pub const Said = enum { sent, answer };
 /// Where one printed line sits in a view `width` wide. Pure; draw, lineRows and selection reach it only via printLine.
 pub const Box = struct { band: Span, text: Span };
+/// Where a line's tile band starts (`top` rows below the line's first row) and the columns its tiles are laid out in.
+pub const TileBand = struct { top: u16, text: Span };
 
 /// A view is exactly the feed column (`feedColumn` places it), so a line fills it and nothing it paints can pass the column's edges.
 /// A line without `message` has its text and band fill the view. A sent message (`message` = its shown cells) is a bubble on the
@@ -652,8 +654,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (styled and kind == .user_message) {
                 top = self.lineHas(offset, user_start_bit);
                 lower_cap = self.lineHas(offset, user_end_bit) or (after == self.length and self.style & user_message_bit != 0);
-                if (self.lineHas(offset, tiles_bit)) tile_rows = tile_layout.band_rows;
             }
+            if (styled and self.lineHas(offset, tiles_bit)) tile_rows = tile_layout.band_rows;
             const band_row = row + @as(i17, @intFromBool(top));
             const body_row = band_row + @as(i17, tile_rows);
             const can_colour = colour and !colours.no_depth;
@@ -854,9 +856,20 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return if (stop > start) self.bytes[start..stop] else null;
         }
 
-        /// Whether the line at `offset` is a sent message whose images are drawn as tiles above its text.
+        /// Whether the line at `offset` opens a band of image tiles: a sent message's, or an opened tool output's.
         pub fn tiled(self: *const Self, offset: usize) bool {
             return self.lineHas(offset, tiles_bit);
+        }
+
+        /// Where the tile band of the line at `offset` sits in a view `width` wide: `top` rows below the line's first row, and
+        /// the columns of its tiles. A sent message's band follows its top cap, inside the bubble; an output's band opens the output.
+        pub fn tileBand(self: *const Self, offset: usize, width: u16) ?TileBand {
+            if (!self.tiled(offset)) return null;
+            if (self.lineKind(offset, self.lineMarker(offset)) == .user_message) return .{
+                .top = @intFromBool(self.lineHas(offset, user_start_bit)),
+                .text = box(width, bubble_text_width).text,
+            };
+            return .{ .top = 0, .text = box(width, null).text };
         }
 
         pub fn lineRows(self: *const Self, layout: Layout, offset: usize) u16 {

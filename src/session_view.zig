@@ -1286,9 +1286,11 @@ fn stream(reads: client.SessionReads, display: *const value_reads.Display, targe
     if (try display.streamBound(target)) |failure| return reads.failRead(failure);
 }
 
-fn content(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value, target: anytype) !void {
-    const display = try open(reads, scratch, item, value, false);
+/// Streams `value` into `target`; returns whether its images are drawn as tiles outside the text, which `tiles` asks for.
+fn content(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value, target: anytype, tiles: bool) !bool {
+    const display = try open(reads, scratch, item, value, tiles);
     try stream(reads, &display, target);
+    return display.tiled;
 }
 
 pub fn toolResult(presentation: protocol.ToolPresentation, sink: anytype, colour: bool) !void {
@@ -1688,7 +1690,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             .open => |output| {
                 output.* = .{};
                 switch (body.*) {
-                    .value => |value| try content(reads, scratch, item, value, output),
+                    .value => |value| output.tiled = try content(reads, scratch, item, value, output, tiles),
                     // A tool result a database team deleted opens to say so (#2371).
                     .unavailable => try output.feed(unavailable_words),
                 }
@@ -1699,7 +1701,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
                         pub fn feed(_: *@This(), _: []const u8) !void {}
                     };
                     var discard: Discard = .{};
-                    try content(reads, scratch, item, value, &discard);
+                    _ = try content(reads, scratch, item, value, &discard, false);
                 },
                 .unavailable => {},
             },
@@ -1731,7 +1733,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             .value => |value| {
                 var answer: Answer(@TypeOf(sink)) = undefined;
                 answer.init(sink, home, colour, destination);
-                try content(reads, scratch, item, value, &answer);
+                _ = try content(reads, scratch, item, value, &answer, false);
                 try answer.finish();
                 if (value.identity().length != 0) try Text.writeBody(sink, "\n");
             },

@@ -4102,6 +4102,31 @@
       ]
     },
     {
+      "name": "chat-tool-image",
+      "note": "an opened read_image step whose result is an image: its tile (or the [Image 1] label without kitty graphics) draws in the step's output, and the output text keeps no image label",
+      "open": "Checkout image",
+      "cast": [
+        {
+          "label": "Checkout image",
+          "workspace": "code/shop",
+          "image": "design/checkout.png",
+          "mode": "bypass",
+          "messages": ["Review the checkout design with an image consent check."],
+          "settle": "answered"
+        }
+      ],
+      "steps": [
+        {"wait": "Read an image"},
+        {"mouse": {"at": "Read an image", "do": "click"}},
+        {"wait": "[Image 1]"}
+      ],
+      "expect": ["Read an image", "[Image 1]"],
+      "absent": ["[image 1"],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "chat-image-tiles-keys",
       "note": "the caret on the first line of a draft with three pasted images: Up selects the last tile, which draws its line and strong ✕ and the key hint in the foot",
       "open": "Fix retry deadline",

@@ -449,25 +449,26 @@ fn tileAt(self: *const Self, at: Cell) ?Opened {
     return null;
 }
 
-/// The images a sent message's row shows, found by its first line's offset.
+/// The images of the row whose text holds the line at `offset`: a sent message's first line, or an opened tool output's line.
 fn imagesAt(self: *const Self, offset: usize) ?resident.Images {
     for (self.window.entries[0..self.window.count]) |entry| {
-        if (entry.offset == offset) return entry.images;
+        if (offset >= entry.offset and offset < entry.offset + entry.length) return entry.images;
     }
     return null;
 }
 
-/// Whether `band` holds a history band's rows whose positions are all on screen: row 1 of the message at `offset`, then rows 2 and on.
-fn bandOnScreen(band: []const ?viewport.Position, offset: usize) bool {
+/// Whether `band` holds a tile band's rows whose positions are all on screen: the band's `top` row of the line at `offset`, then the rows after it.
+fn bandOnScreen(band: []const ?viewport.Position, offset: usize, top: u16) bool {
     if (band.len < tile_layout.band_rows) return false;
     for (band[0..tile_layout.band_rows], 0..) |slot, index| {
         const at = slot orelse return false;
-        if (at.offset != offset or at.row != @as(u16, @intCast(index + 1))) return false;
+        if (at.offset != offset or at.row != top + @as(u16, @intCast(index))) return false;
     }
     return true;
 }
 
-/// Draws each sent message's image tiles over its history band, one sub-surface per tile, when the whole band is on screen.
+/// Draws each tiled line's image tiles over its band, one sub-surface per tile, when the whole band is on screen.
+/// The viewport owns where a band sits and how wide its tiles may be: a sent message's inside its bubble, an opened output's at its left edge.
 /// This is the one owner of what a slot shows: its tile when the thumbnail is known, else its compact "[Image N]" label in the same place.
 /// A row that lists no images draws labels for its `total` images, or one "[Image 1]" when the total is unknown.
 /// A band cut by the top or bottom edge stays blank.
@@ -480,11 +481,12 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     @memset(rows, null);
     var iterator = self.laidRows();
     for (rows) |*slot| slot.* = iterator.next() orelse break;
-    const text = viewport.box(self.layout().width, viewport.bubble_text_width).text;
     var tiles: std.ArrayList(vxfw.SubSurface) = .empty;
     for (rows, 0..) |first, r| {
         const at = first orelse continue;
-        if (at.row != 1 or !self.window.document.tiled(at.offset) or !bandOnScreen(rows[r..], at.offset)) continue;
+        const band = self.window.document.tileBand(at.offset, self.layout().width) orelse continue;
+        if (at.row != band.top or !bandOnScreen(rows[r..], at.offset, band.top)) continue;
+        const text = band.text;
         const images = self.imagesAt(at.offset) orelse resident.Images{};
         const held = images.slice();
         const slots: usize = if (held.len > 0) held.len else @min(@max(images.total, 1), resident.max_row_images);
@@ -3090,6 +3092,54 @@ test "a history slot shows its tile, or its [Image N] label where no thumbnail i
         }
         try std.testing.expectEqual(case.kept, view.tileImages().len);
     }
+}
+
+test "an opened tool output draws its tile over the band at its left edge and a click opens it, or its [Image 1] label where no thumbnail is known" {
+    // An output's band opens the output, so it spans the whole width: the tile is 8 columns at column 0 on row 0, and its label sits on row 1.
+    // The band is four rows and the output's text sits under it on row 4, so a frame five rows tall shows the whole band.
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(PendingText.tiles_on ++ "first output line\n");
+    try document.prepare();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var images: resident.Images = .{};
+    images.add(.{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    images.total = 1;
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document), .images = images }});
+    var anchor: Feed = .{};
+    var clicks: TileClicks = .{};
+    var none: u8 = 0;
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .none }, .thumbnails = .{ .userdata = &none, .at = TestThumbnails.at } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const frame = try testFrameCell(&view, arena.allocator(), 80, 5, .{ .width = 10, .height = 20 });
+    try std.testing.expectEqual(@as(usize, 1), frame.children.len);
+    const tile = frame.children[0];
+    try std.testing.expectEqual(@as(u16, 0), tile.origin.row);
+    try std.testing.expectEqual(@as(u16, 0), tile.origin.col);
+    try std.testing.expectEqual(@as(u16, 8), tile.surface.size.width);
+    try std.testing.expectEqual(@as(u16, 3), tile.surface.size.height);
+    try std.testing.expectEqual(@as(u32, 7), tile.surface.buffer[0].image.?.img_id);
+
+    // Press and release on the tile open its image in the history viewer, once.
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 2 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 2 }, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+    try std.testing.expectEqual(@as(u8, 1), clicks.first);
+    try std.testing.expectEqual(@as(usize, 0), clicks.at);
+    try std.testing.expectEqual(@as(usize, 1), clicks.total);
+
+    // Without a thumbnail the same slot is the label "[Image 1]" on row 1 at column 0, and no tile is drawn.
+    var labelled: Self = .{ .window = window, .anchor = &anchor };
+    labelled.present(.{ .caps = .{ .width = .unicode, .depth = .none } });
+    const label_frame = try testFrameCell(&labelled, arena.allocator(), 80, 5, .{ .width = 10, .height = 20 });
+    try std.testing.expectEqual(@as(usize, 0), label_frame.children.len);
+    try std.testing.expectEqualStrings("[", testCell(label_frame, 1, 0));
+    try std.testing.expectEqualStrings("1", testCell(label_frame, 1, 7));
+    try std.testing.expectEqualStrings("]", testCell(label_frame, 1, 8));
 }
 
 test "on a mixed row a label opens nothing, and the known tile opens once" {
