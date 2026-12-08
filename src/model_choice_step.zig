@@ -1,10 +1,13 @@
-//! Replacement and filter policy of the Model choice picker as plain values. The widget reads its source, asks
-//! `settle` what the picker does, applies the answer and draws. No cells, widths or key codes cross this boundary.
+//! The Model choice picker as plain values: what the person opened, focused and was told (`State`), and the
+//! replacement and filter policy. The widget reads its source, asks `settle` what the picker does, sends what
+//! the person did and draws. No cells, widths or key codes cross this boundary.
 const std = @import("std");
 const connection = @import("connection.zig");
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const picker = @import("model_picker.zig");
+const app_input = @import("app_input.zig");
+const capability = @import("model_capability.zig");
 
 /// The filter text, provider and current model that decide which entries are rows.
 pub const Context = struct {
@@ -77,7 +80,7 @@ pub const Edit = union(enum) {
     select: usize,
 };
 
-pub fn edit(focused: ?usize, entries: []const picker.Entry, context: Context) Edit {
+fn edit(focused: ?usize, entries: []const picker.Entry, context: Context) Edit {
     var first: ?usize = null;
     var kept = false;
     for (entries, 0..) |entry, at| if (row(context, entry) != null) {
@@ -87,6 +90,121 @@ pub fn edit(focused: ?usize, entries: []const picker.Entry, context: Context) Ed
     const match = first orelse return if (context.accept_typed) .clear else .revert;
     return if (kept) .keep else .{ .select = match };
 }
+
+/// What the person has open in the picker: whether it is open, which row or the filter has focus, and the
+/// notes the last edit or pick left. The menu itself is fetched data the widget keeps beside it.
+pub const State = struct {
+    active: bool = false,
+    /// A startup picker also takes a typed model ID that no row lists.
+    accept_typed: bool = false,
+    provider: connection.Name = provider_route.nameOf(.codex),
+    current: []const u8 = "",
+    focus: app_input.ChoiceFocus = .{ .filter = null },
+    /// The last edit matched no row.
+    no_match: bool = false,
+    failure: ?[]const u8 = null,
+
+    /// Opens on `entries` with an empty filter, focused on the current model or else the first row.
+    pub fn opened(entries: []const picker.Entry, provider: connection.Name, current: []const u8, accept_typed: bool) State {
+        var state: State = .{ .provider = provider, .current = current };
+        for (entries, 0..) |entry, at| if (row(state.context(""), entry) != null) {
+            if (state.focus.selected() == null or std.mem.eql(u8, entry.id, current)) state.focus.select(at);
+        };
+        state.accept_typed = accept_typed;
+        state.active = accept_typed or state.focus.selected() != null;
+        return state;
+    }
+
+    pub fn context(self: *const State, query: []const u8) Context {
+        return .{ .query = query, .provider = self.provider, .current = self.current, .accept_typed = self.accept_typed };
+    }
+
+    /// What the person did in the open picker, or what the widget read for it.
+    pub const Event = union(enum) {
+        cancel,
+        /// `settle` chose to bind a replacement menu.
+        bind: Bound,
+        /// The filter took a key or a paste; focus returns to it.
+        edited,
+        /// The filter text changed to `query`.
+        typed: struct { entries: []const picker.Entry, query: []const u8 },
+        /// Up or down: the next row, or from the filter with nothing focused the first or last shown row.
+        move: struct { entries: []const picker.Entry, query: []const u8, hits: []const usize, down: bool },
+        /// Tab walks the filter and the shown rows (`hits`); without a drawn filter it walks the rows alone.
+        tab: struct { hits: []const usize, filter_drawn: bool, reverse: bool },
+        /// A click on the row at entry index.
+        click: usize,
+        /// The filter editor set or cleared its note, such as a refused paste.
+        noted: ?[]const u8,
+    };
+
+    /// `.revert` asks the widget to undo the edit: a picker that takes no typed ID would match nothing.
+    pub const Effect = enum { none, revert };
+
+    pub fn update(self: *State, event: Event) Effect {
+        switch (event) {
+            .cancel => self.active = false,
+            .bind => |bound| {
+                self.no_match = bound.no_match;
+                self.focus.select(bound.focus);
+            },
+            .edited => self.focus.edit(),
+            .typed => |typed| switch (edit(self.focus.selected(), typed.entries, self.context(typed.query))) {
+                .revert => {
+                    self.no_match = true;
+                    return .revert;
+                },
+                .clear => {
+                    self.no_match = true;
+                    self.focus.select(null);
+                },
+                .keep => self.no_match = false,
+                .select => |at| {
+                    self.no_match = false;
+                    self.focus.select(at);
+                },
+            },
+            .move => |move| {
+                self.focus.browse();
+                if (self.moved(move.entries, move.query, move.hits, move.down)) |at| self.focus = .{ .row = at };
+            },
+            .tab => |tab| if (tab.filter_drawn) self.focus.tab(tab.hits, tab.reverse) else if (self.focus.selected()) |current| {
+                if (app_input.tabNextValue(usize, tab.hits, current, tab.reverse)) |next| self.focus = .{ .row = next };
+            },
+            .click => |at| self.focus = .{ .row = at },
+            .noted => |note| self.failure = note,
+        }
+        return .none;
+    }
+
+    fn moved(self: *const State, entries: []const picker.Entry, query: []const u8, hits: []const usize, down: bool) ?usize {
+        var at = self.focus.selected() orelse {
+            if (self.no_match or hits.len == 0) return null;
+            return if (down) hits[0] else hits[hits.len - 1];
+        };
+        while (if (down) at + 1 < entries.len else at > 0) {
+            at = if (down) at + 1 else at - 1;
+            if (row(self.context(query), entries[at]) != null) return at;
+        }
+        return null;
+    }
+
+    pub const Pick = union(enum) { none, refused, typed, entry: usize };
+
+    /// What Enter or a click picks: the typed ID when the startup filter has focus and holds text (or no row is
+    /// focused), else the focused row. A typed ID that is not a model ID is refused with a note.
+    pub fn pick(self: *State, query: []const u8, filter_drawn: bool) Pick {
+        const use_input = self.accept_typed and filter_drawn and self.focus == .filter and (query.len != 0 or self.focus.selected() == null);
+        if (use_input) {
+            if (!capability.validModelSyntax(query)) {
+                _ = self.update(.{ .noted = " · enter a model ID" });
+                return .refused;
+            }
+            return .typed;
+        }
+        return .{ .entry = self.focus.selected() orelse return .none };
+    }
+};
 
 const Fixture = struct {
     const provider = provider_route.nameOf(.codex);
@@ -189,4 +307,115 @@ test "Model choice step keeps an unchanged source" {
     const old_menu = Fixture.menu(&Fixture.old);
     const held: Held = .{ .menu = &old_menu, .revision = 4, .fallback = false, .focused = true, .kept = "old-a" };
     try std.testing.expectEqual(Decision.keep, settle(held, .{ .menu = &old_menu, .released = false, .revision = 4 }, Fixture.context));
+}
+
+test "Model choice state opens on the current model, else the first row, and opens empty only for a typed ID" {
+    const mixed = Fixture.home_only ++ Fixture.old;
+    const Case = struct { entries: []const picker.Entry, current: []const u8, accept_typed: bool, focus: ?usize, active: bool };
+    for ([_]Case{
+        .{ .entries = &mixed, .current = "old-b", .accept_typed = false, .focus = 2, .active = true },
+        .{ .entries = &mixed, .current = "gone", .accept_typed = false, .focus = 1, .active = true },
+        .{ .entries = &Fixture.home_only, .current = "", .accept_typed = false, .focus = null, .active = false },
+        .{ .entries = &Fixture.home_only, .current = "", .accept_typed = true, .focus = null, .active = true },
+    }) |case| {
+        const state: State = .opened(case.entries, Fixture.provider, case.current, case.accept_typed);
+        try std.testing.expectEqual(case.focus, state.focus.selected());
+        try std.testing.expectEqual(case.active, state.active);
+        try std.testing.expect(state.focus == .filter and !state.no_match and state.failure == null);
+    }
+}
+
+test "Model choice state moves over rows only, stops at the ends, and enters the shown rows from an empty filter" {
+    // Entry 1 is listed only for another provider, so it is never a row here.
+    const entries = [_]picker.Entry{ Fixture.old[0], Fixture.home_only[0], Fixture.old[1] };
+    const hits = [_]usize{ 0, 2 };
+    const Case = struct { from: ?usize, no_match: bool = false, down: bool, to: ?usize };
+    for ([_]Case{
+        .{ .from = 0, .down = true, .to = 2 },
+        .{ .from = 2, .down = false, .to = 0 },
+        .{ .from = 2, .down = true, .to = 2 },
+        .{ .from = 0, .down = false, .to = 0 },
+        .{ .from = null, .down = true, .to = 0 },
+        .{ .from = null, .down = false, .to = 2 },
+        .{ .from = null, .no_match = true, .down = true, .to = null },
+    }) |case| {
+        var state: State = .{ .active = true, .focus = .{ .filter = case.from }, .no_match = case.no_match };
+        try std.testing.expectEqual(State.Effect.none, state.update(.{ .move = .{ .entries = &entries, .query = "", .hits = &hits, .down = case.down } }));
+        try std.testing.expectEqual(case.to, state.focus.selected());
+        // A move browses the rows: the filter loses focus once a row has it.
+        try std.testing.expectEqual(case.to == null, state.focus == .filter);
+    }
+}
+
+test "Model choice state tabs through the filter only when it is drawn" {
+    const hits = [_]usize{ 3, 5 };
+    var state: State = .{ .active = true, .focus = .{ .filter = 3 } };
+    _ = state.update(.{ .tab = .{ .hits = &hits, .filter_drawn = true, .reverse = false } });
+    try std.testing.expectEqualDeep(app_input.ChoiceFocus{ .row = 3 }, state.focus);
+    _ = state.update(.{ .tab = .{ .hits = &hits, .filter_drawn = false, .reverse = false } });
+    try std.testing.expectEqualDeep(app_input.ChoiceFocus{ .row = 5 }, state.focus);
+    _ = state.update(.{ .tab = .{ .hits = &hits, .filter_drawn = false, .reverse = false } });
+    try std.testing.expectEqualDeep(app_input.ChoiceFocus{ .row = 3 }, state.focus);
+    _ = state.update(.{ .tab = .{ .hits = &hits, .filter_drawn = true, .reverse = true } });
+    try std.testing.expectEqualDeep(app_input.ChoiceFocus{ .filter = 3 }, state.focus);
+    _ = state.update(.edited);
+    _ = state.update(.{ .click = 5 });
+    try std.testing.expectEqualDeep(app_input.ChoiceFocus{ .row = 5 }, state.focus);
+    _ = state.update(.cancel);
+    try std.testing.expect(!state.active);
+}
+
+test "Model choice state typing refocuses a match, reverts a closed list's dead end, and clears a typed-ID list's focus" {
+    const Case = struct { query: []const u8, accept_typed: bool, effect: State.Effect, focus: ?usize, no_match: bool };
+    for ([_]Case{
+        .{ .query = "two", .accept_typed = false, .effect = .none, .focus = 1, .no_match = false },
+        .{ .query = "alpha", .accept_typed = false, .effect = .none, .focus = 0, .no_match = false },
+        .{ .query = "zzz", .accept_typed = false, .effect = .revert, .focus = 0, .no_match = true },
+        .{ .query = "zzz", .accept_typed = true, .effect = .none, .focus = null, .no_match = true },
+    }) |case| {
+        var state: State = .{ .active = true, .accept_typed = case.accept_typed, .focus = .{ .filter = 0 }, .no_match = !case.no_match };
+        try std.testing.expectEqual(case.effect, state.update(.{ .typed = .{ .entries = &Fixture.alpha, .query = case.query } }));
+        try std.testing.expectEqual(case.focus, state.focus.selected());
+        try std.testing.expectEqual(case.no_match, state.no_match);
+    }
+}
+
+test "Model choice state picks the typed ID only from a drawn startup filter, and refuses one that is not an ID" {
+    const Case = struct { accept_typed: bool, focus: app_input.ChoiceFocus, query: []const u8, drawn: bool, pick: State.Pick, failure: bool = false };
+    for ([_]Case{
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = true, .pick = .typed },
+        .{ .accept_typed = true, .focus = .{ .filter = null }, .query = "", .drawn = true, .pick = .refused, .failure = true },
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "two words", .drawn = true, .pick = .refused, .failure = true },
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "", .drawn = true, .pick = .{ .entry = 0 } },
+        .{ .accept_typed = true, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = false, .pick = .{ .entry = 0 } },
+        .{ .accept_typed = true, .focus = .{ .row = 1 }, .query = "my-model", .drawn = true, .pick = .{ .entry = 1 } },
+        .{ .accept_typed = false, .focus = .{ .filter = 0 }, .query = "my-model", .drawn = true, .pick = .{ .entry = 0 } },
+        .{ .accept_typed = false, .focus = .{ .filter = null }, .query = "", .drawn = true, .pick = .none },
+    }) |case| {
+        var state: State = .{ .active = true, .accept_typed = case.accept_typed, .focus = case.focus };
+        try std.testing.expectEqualDeep(case.pick, state.pick(case.query, case.drawn));
+        try std.testing.expectEqual(case.failure, state.failure != null);
+    }
+}
+
+test "Model choice state moves past an entry the filter hides, and a bind sets both match states" {
+    // "alpha-one" sits between the two rows the filter "old" shows.
+    const entries = [_]picker.Entry{ Fixture.old[0], Fixture.alpha[0], Fixture.old[1] };
+    var state: State = .{ .active = true, .focus = .{ .row = 0 } };
+    _ = state.update(.{ .move = .{ .entries = &entries, .query = "old", .hits = &.{ 0, 2 }, .down = true } });
+    try std.testing.expectEqual(@as(?usize, 2), state.focus.selected());
+    _ = state.update(.{ .move = .{ .entries = &entries, .query = "old", .hits = &.{ 0, 2 }, .down = false } });
+    try std.testing.expectEqual(@as(?usize, 0), state.focus.selected());
+
+    for ([_]Bound{ .{ .focus = null, .no_match = true }, .{ .focus = 1, .no_match = false } }) |bound| {
+        state.no_match = !bound.no_match;
+        _ = state.update(.{ .bind = bound });
+        try std.testing.expectEqual(bound.no_match, state.no_match);
+        try std.testing.expectEqual(bound.focus, state.focus.selected());
+    }
+
+    _ = state.update(.{ .noted = " · text couldn't be entered" });
+    try std.testing.expect(state.failure != null);
+    _ = state.update(.{ .noted = null });
+    try std.testing.expect(state.failure == null);
 }
