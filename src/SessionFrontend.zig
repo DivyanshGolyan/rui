@@ -4244,9 +4244,7 @@ fn showStaged(self: *Self) !?Attached {
                 target_count += 1;
             }
         }
-        var images: feed_window.Images = .{ .total = row.images.total };
-        for (row.images.slice()) |image| images.addPart(image.reference, image.media);
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = images };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident() };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;
@@ -4308,9 +4306,10 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
     const window = &self.screen.feed;
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
-    try self.stagedRow(&self.job.result.shownRows()[0], document);
+    const row = &self.job.result.shownRows()[0];
+    try self.stagedRow(row, document);
     while (true) {
-        if (window.showTool(key, open, feed_window.Text.fromDocument(document))) |shown| {
+        if (window.showTool(key, open, feed_window.Text.fromDocument(document), row.images.resident())) |shown| {
             const index = shown orelse return;
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;
@@ -5566,7 +5565,7 @@ test "Session deadlines advance only the live document surface and expire hidden
         var ctx = held.context();
         try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 1, .button = .left, .type = .press, .mods = .{} } });
         try view.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .type = .drag, .mods = .{} } });
-        const due = view.selection.?.scroll_at.?;
+        const due = view.selection.?.edge_scroll.scroll_at.?;
         self.app_content.reveal = .{ .mark = .{ .copied = .{ .key = .{ .position = 1 }, .until_ms = due } } };
         switch (case) {
             .document, .preview => {},
