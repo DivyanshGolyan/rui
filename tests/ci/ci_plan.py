@@ -21,7 +21,7 @@ class Plan:
 
 def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
          change_kind: ChangeKind, compile_only: bool = False, linux_targets=_UNSET, native_targets=_UNSET,
-         full_selection: bool = False) -> Plan:
+         full_selection: bool = False, carried=()) -> Plan:
     if promotion and compile_only:
         raise ValueError('A promotion runs its suites; a compile-only build runs none')
     p = dict(selection)
@@ -64,7 +64,8 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p['native_targets'] = sorted(normalize(set(p['native_targets']) | core))
         p['retry'] = False
     elif ready_pr:
-        p['targets'] = list(p['fast_targets'])
+        p['carried'] = sorted(set(carried) & set(p['fast_targets']))
+        p['targets'] = [target for target in p['fast_targets'] if target not in p['carried']]
         p['native_targets'] = []
         p['cache_execution_checks'] = False
         p['typecheck_macos'] = False
@@ -118,6 +119,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         change_kind=kind.value,
         draft_run=draft_run,
         targets=p['targets'],
+        carried=p.get('carried', []),
         linux_compile_targets=compile_targets,
         native_targets=p['native_targets'],
         linux_matrix=linux_matrix,

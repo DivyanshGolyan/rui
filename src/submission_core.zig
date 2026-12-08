@@ -23,9 +23,7 @@ pub fn Intent(comptime Loan: type) type {
 
         /// The send that creates a chat from its draft, under the defaults revision it saw.
         pub fn first(loan: Loan, draft: FirstCreation, defaults_revision: ?u64) @This() {
-            var creation = draft;
-            creation.defaults_revision = defaults_revision;
-            return .{ .first_message = .{ .ticket = loan, .creation = creation } };
+            return .{ .first_message = .{ .ticket = loan, .creation = draft.under(defaults_revision) } };
         }
 
         pub fn kind(self: @This()) original_state.Kind {

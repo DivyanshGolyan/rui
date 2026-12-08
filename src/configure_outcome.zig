@@ -24,7 +24,17 @@ pub const Remember = struct {
     }
 };
 
-pub const Confirmed = struct { revision: ?u64, accepted: Accepted, default_effort: EffortEdit = .keep };
+pub const Confirmed = struct {
+    revision: ?u64,
+    accepted: Accepted,
+    default_effort: EffortEdit = .keep,
+
+    /// The confirmed chat, remembered as the person's last one in its Store.
+    pub fn lastChat(self: Confirmed) @import("preference_document.zig").LastChat {
+        const choice = self.accepted.choice;
+        return .{ .store = self.accepted.store, .connection = choice.connection, .model = choice.model, .effort = choice.effort };
+    }
+};
 
 /// How a save of the chat's settings ended, as the info panel shows it.
 pub const Settled = enum { saved, failed, unconfirmed };

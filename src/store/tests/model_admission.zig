@@ -222,6 +222,40 @@ test "the dispatch work read fences a Store holding a continuation for a Turn wa
     }.run);
 }
 
+test "a survey fences the Store when a commit writes a Session whose open Turn's facts disagree" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            // A continuation recorded while calls wait, and tool proposals no longer proposed, by a database team's edit
+            // the Host cannot see: the ready set stays trusted, so only a read of the Session after a commit writes it
+            // finds the edit.
+            inline for (.{
+                "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref=?1",
+                "UPDATE model_output_item SET item_kind=1 WHERE session_ref=?1 AND item_kind=3",
+            }) |edit| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSessionAsk(&storage, "written-config");
+                try submitTestMessage(&storage, &tmp, "written", "written", session.slice(), "propose");
+                const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                try settleTwoActionsForTesting(&storage, &tmp, binding, "written-calls");
+                _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+                try store_testing.exec(&storage, edit, .{session.slice()});
+                storage.identities().hand_edits.left(storage.engine.totalChanges());
+                try submitTestMessage(&storage, &tmp, "written-more", "written-more", session.slice(), "more");
+                // MySQL's commit tail reads the Session its commit wrote, unless the connection dropped after the commit:
+                // then the next survey reads it from the record of commits. SQLite has no tail, and the touch oracle's
+                // own writes count as hand edits there, so its next survey rebuilds the set and the whole check fences.
+                if (case.engine == .sqlite or case.rerun)
+                    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
+                try std.testing.expect(storage.isFenced());
+            }
+        }
+    }.run);
+}
+
 test "production turn preserves skipped continuation preference through actual Store admissions" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -658,9 +692,113 @@ fn agreedReadiness(storage: *Store, sessions: []const change_ring.Id, out: []?re
                 std.debug.print("Session {s}: plain {any}, statement {any}\n", .{ &sessions[start + at], found.plain, found.statement });
                 return err;
             };
+            try std.testing.expect(found.consistent.plain and found.consistent.statement);
             answer.* = found.plain;
         }
     }
+}
+
+/// Whether each Session's open Turn agrees by the plain reads and `readiness_rule.consistent`, and by the scoped idle
+/// statements the dispatch survey ran for each Session a commit wrote.
+fn consistency(storage: *Store, sessions: []const change_ring.Id, out: []@FieldType(readiness_domain.Probe.Answers, "consistent")) !void {
+    var start: usize = 0;
+    while (start < sessions.len) : (start += readiness_domain.batch) {
+        const end = @min(start + readiness_domain.batch, sessions.len);
+        const entry = try store_core.enter(storage, .none);
+        defer entry.release();
+        var a: reads_domain.ReadAccess = .open(&entry);
+        defer a.deinit();
+        var probe: readiness_domain.Probe = .{};
+        probe.queue(&a, sessions[start..end]);
+        try a.run();
+        for (out[start..end], 0..) |*answer, at| answer.* = probe.answers(at, storage.servedSet()).consistent;
+    }
+}
+
+test "the plain reads and the consistency rule judge each open Turn as the scoped idle statements do, Session by Session" {
+    try store_testing.forEachEngine(struct {
+        fn running(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8) !struct { Session, AttemptBinding } {
+            const session = try configureTestSessionAsk(storage, key);
+            var buffer: [64]u8 = undefined;
+            const start = try std.fmt.bufPrint(&buffer, "{s}-start", .{key});
+            try submitTestMessage(storage, tmp, start, start, session.slice(), "start");
+            return .{ session, (try storage.admitModelAttempt(.message, .{})).?.permit.binding };
+        }
+
+        /// A Session whose open Turn's only call, to the tool `name` offers none of, was rejected, so its Turn
+        /// continues without input.
+        fn answered(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, name: []const u8) !Session {
+            const session, const binding = try running(storage, tmp, key);
+            var buffer: [64]u8 = undefined;
+            try settleCallsForTesting(storage, tmp, binding, try std.fmt.bufPrint(&buffer, "{s}-calls", .{key}), &.{.{ .item_id = "item", .name = name, .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+            return session;
+        }
+
+        /// A Session whose open Turn waits on two approvals.
+        fn asking(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8) !Session {
+            const session, const binding = try running(storage, tmp, key);
+            var buffer: [64]u8 = undefined;
+            try settleTwoActionsForTesting(storage, tmp, binding, try std.fmt.bufPrint(&buffer, "{s}-calls", .{key}));
+            return session;
+        }
+
+        fn idOf(session: Session) change_ring.Id {
+            return session.slice()[0..change_ring.id_bytes].*;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+
+            // Facts as commits write them: an Operation running, calls waiting on approvals, calls all answered with
+            // the continuation recorded, a Turn that failed, and (last, so no admission takes it) input with no Turn.
+            const busy, _ = try running(&storage, &tmp, "busy");
+            const waiting = try asking(&storage, &tmp, "waiting");
+            const continuing = try answered(&storage, &tmp, "continuing", "unknown");
+            const failed, const failed_model = try running(&storage, &tmp, "failed");
+            try storage.settleModelAttemptFailure(failed_model, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+
+            // Facts a database team's edit leaves disagreeing: a continuation not recorded, one recorded while calls
+            // wait, a waiting call's Action gone, its call gone too, and tool proposals no longer proposed.
+            const unrecorded = try answered(&storage, &tmp, "unrecorded", "unknown");
+            try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=NULL WHERE session_ref=?1", .{unrecorded.slice()});
+            const premature = try asking(&storage, &tmp, "premature");
+            try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref=?1", .{premature.slice()});
+            const unbound = try asking(&storage, &tmp, "unbound");
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=0", .{unbound.slice()});
+            const uncalled = try asking(&storage, &tmp, "uncalled");
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE session_ref=?1", .{uncalled.slice()});
+            try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3", .{uncalled.slice()});
+            const unproposed = try asking(&storage, &tmp, "unproposed");
+            try store_testing.exec(&storage, "UPDATE model_output_item SET item_kind=1," ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3", .{unproposed.slice()});
+
+            // A call field a database team made private: the scoped statements certified the waiting calls' fields;
+            // the facts leave that to the request that continues the Turn, which reads and certifies them (a private
+            // one answers SessionDamaged; see tests/historical.zig).
+            const private = try answered(&storage, &tmp, "private", "unknown-private");
+            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT name_content_id FROM model_output_item WHERE session_ref=?1 AND call_ordinal IS NOT NULL)", .{private.slice()});
+
+            const queued = try configureTestSession(&storage, "queued");
+            try submitTestMessage(&storage, &tmp, "queued-message", "queued-message", queued.slice(), "queued");
+
+            const sessions = [_]change_ring.Id{
+                idOf(queued),     idOf(busy),      idOf(waiting), idOf(continuing), idOf(failed),     @splat('z'),
+                idOf(unrecorded), idOf(premature), idOf(unbound), idOf(uncalled),   idOf(unproposed), idOf(private),
+            };
+            var found: [sessions.len]@FieldType(readiness_domain.Probe.Answers, "consistent") = undefined;
+            try consistency(&storage, &sessions, &found);
+            for (sessions[0 .. sessions.len - 1], found[0 .. sessions.len - 1]) |*session, answer| std.testing.expectEqual(answer.statement, answer.plain) catch |err| {
+                std.debug.print("Session {s}: plain {}, statements {}\n", .{ session, answer.plain, answer.statement });
+                return err;
+            };
+            for (found[0..6]) |answer| try std.testing.expect(answer.plain);
+            for (found[6..11]) |answer| try std.testing.expect(!answer.plain);
+            try std.testing.expect(found[11].plain and !found[11].statement);
+        }
+    }.run);
 }
 
 test "the plain reads and the readiness rule answer what the readiness statement derives, Session by Session, in every state the rule reads" {
