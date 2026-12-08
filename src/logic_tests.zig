@@ -21,6 +21,7 @@ const per_client = .{
     .{ "app_settings.zig", @import("app_settings.zig") },
     .{ "BackgroundTools.zig", @import("BackgroundTools.zig") },
     .{ "cancellation.zig", @import("cancellation.zig") },
+    .{ "connection_receipts.zig", @import("connection_receipts.zig") },
     .{ "chat_info.zig", @import("chat_info.zig") },
     .{ "chat_info_read.zig", @import("chat_info_read.zig") },
     .{ "ClientTask.zig", @import("ClientTask.zig") },
