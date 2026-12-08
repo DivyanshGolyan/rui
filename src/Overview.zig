@@ -395,7 +395,6 @@ search_editor: @import("DraftEditor.zig") = .init(&.{}),
 search_bytes: [@typeInfo(@FieldType(overview_search.Query, "bytes")).array.len]u8 = undefined,
 search_worker: ?SearchWorker = null,
 /// Whether the last defaults save wrote them; null before the first one finishes.
-defaults_written: ?bool = null,
 /// Settings' "restart now": running while the worker restarts the Host, then what it came to until the next ask.
 /// How the last finished Host restart went; a queued or running one shows as running instead.
 restarted: ?@import("host_activation.zig").Category = null,
@@ -1810,7 +1809,7 @@ fn queuedOrRunning(self: *const Self, kind: Commands.Kind) ?Job {
 /// Pending while a save is queued or running; otherwise how the last one went.
 fn defaultsSave(self: *const Self) AppSettings.SaveState {
     if (self.queuedOrRunning(.defaults) != null) return .pending;
-    const written = self.defaults_written orelse return .idle;
+    const written = self.state.defaultsWritten() orelse return .idle;
     return if (written) .saved else .failed;
 }
 
@@ -2316,7 +2315,8 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
             const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
-            self.defaults_written = if (outcome) |_| true else |_| false;
+            const ended = try self.event(.{ .defaults_written = if (outcome) |_| true else |_| false });
+            std.debug.assert(ended == null);
             outcome catch |err| if (self.state.hasLeft()) return err;
         },
     }
