@@ -46,17 +46,23 @@ pub const Step = struct {
         return std.mem.eql(u8, command_key, own.key(&buffer));
     }
 
-    /// What an item adds to its import's counts as it lands.
+    /// What one commit of an item adds to its import. An assistant item lands over several
+    /// commits at its step; only the one that finishes it moves `next_ordinal` on, so
+    /// `next_ordinal` stays the ordinal of the item to send next.
     pub const Counts = struct {
+        /// The Operation an assistant item opened: the item finishes on the commit after which
+        /// none of its Actions is unresolved. Null for an item that lands in one commit.
+        operation: ?u64,
         /// Reasoning parts the Host dropped from an assistant item (another model's reasoning).
         dropped_reasoning: u64 = 0,
         /// Calls whose source stopped before they returned.
         lost_calls: u64 = 0,
     };
 
-    /// Count this item as landed, with what it adds to the import's counts.
+    /// Add what this commit of the item counts, and count the item as landed if it finishes it.
+    /// Queue it after the commit's other writes: the advance reads the Actions they leave.
     pub fn queueAdvance(step: Step, a: anytype, session: rsql.SessionHead, counts: Counts) void {
-        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .next = step.ordinal + 1, .dropped_reasoning = counts.dropped_reasoning, .lost_calls = counts.lost_calls });
+        a.write(advance, .{ .import_id = step.import_id, .session = session, .landed = step.ordinal, .dropped_reasoning = counts.dropped_reasoning, .lost_calls = counts.lost_calls, .operation = counts.operation });
     }
 
     /// Mark `turn_id`, a Turn this import's item opened in `session`, as imported.
@@ -73,8 +79,9 @@ const next_item = rsql.Read(.{
 });
 
 const advance = rsql.Write(.{
-    .sql = "UPDATE session SET import_next_ordinal=?4,import_dropped_reasoning=import_dropped_reasoning+?5,import_lost_calls=import_lost_calls+?6 WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
-    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, next: u64, dropped_reasoning: u64, lost_calls: u64 },
+    .sql = "UPDATE session SET import_next_ordinal=?3+CASE WHEN ?6 IS NULL THEN 1 WHEN EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=@session(?2) AND o.parent_operation_id=?6 AND o.resolution_code IS NULL) THEN 0 ELSE 1 END," ++
+        "import_dropped_reasoning=import_dropped_reasoning+?4,import_lost_calls=import_lost_calls+?5 WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
+    .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, dropped_reasoning: u64, lost_calls: u64, operation: ?u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
