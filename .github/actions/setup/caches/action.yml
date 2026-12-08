@@ -33,8 +33,11 @@ outputs:
     description: Whether the build cache restored an exact key
     value: ${{ steps.build-cache.outputs.cache-hit }}
   build-match:
-    description: How the build cache restored - exact, restore-key or miss
-    value: ${{ steps.build-cache.outputs.cache-hit == 'true' && 'exact' || steps.build-cache.outputs.cache-matched-key != '' && 'restore-key' || 'miss' }}
+    description: How the build cache restored - exact, restore-key, r2 or miss
+    value: ${{ steps.build-cache.outputs.cache-hit == 'true' && 'exact' || steps.build-cache.outputs.cache-matched-key != '' && 'restore-key' || steps.r2-build.outputs.restored == 'true' && 'r2' || 'miss' }}
+  r2-name:
+    description: Name of this platform's baseline copy in R2
+    value: ${{ steps.build-keys.outputs.r2-name }}
   runner-match:
     description: Either an exact or a compatible runner cache was restored
     value: ${{ steps.runner-cache.outputs.cache-matched-key != '' && 'true' || 'false' }}
@@ -104,6 +107,7 @@ runs:
       run: |
         set -euo pipefail
         seed="${PREFIX}baseline.$DEPS-"
+        echo "r2-name=${PREFIX}baseline.$DEPS" >> "$GITHUB_OUTPUT"
         if [ "$CHECK_PART" = baseline ]; then seed=; fi
         if [ "$CHECK_PART" = compiled ]; then
           case "$PREFIX" in
@@ -158,6 +162,13 @@ runs:
           ${{ steps.build-keys.outputs.prefix-deps }}
           ${{ steps.build-keys.outputs.prefix-part }}
           ${{ steps.build-keys.outputs.prefix-seed }}
+    # GitHub evicts caches past the repository limit; R2 keeps the baseline.
+    - name: Restore the baseline from R2 when GitHub has no snapshot
+      id: r2-build
+      if: ${{ inputs.save-only != 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && steps.build-cache.outputs.cache-matched-key == '' }}
+      continue-on-error: true
+      shell: bash
+      run: bash .github/scripts/r2-cache.sh get '${{ steps.build-keys.outputs.r2-name }}'
     - name: Check whether the main build snapshot already supplied these pins
       id: build-packages
       # Writers also restore the standalone key so they can republish it if
