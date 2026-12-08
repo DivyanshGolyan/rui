@@ -139,7 +139,8 @@ pub const Settings = struct {
     pub const Props = struct {
         selected: bool = false,
         memory: ?overview_view.Memory = null,
-        upgrade: @import("upgrade_status.zig").Target = .{ .available = null, .run = null },
+        available: ?@import("upgrade_status.zig").Version = null,
+        run: ?@import("upgrade_status.zig").Run = null,
         caps: Caps = .{},
         /// Set while Settings is the sidebar card's bottom edge: one row, the card's line instead of a rule above it.
         edge: ?Edge = null,
@@ -189,7 +190,7 @@ pub const Settings = struct {
         self.size = .{ .width = size.width, .height = height };
         self.settings_target = null;
         self.update_target = null;
-        self.update_identity = self.props.upgrade;
+        self.update_identity = .{ .available = self.props.available, .run = self.props.run };
         const target: Hover.Rect = .{ .row = word_row, .col = @min(5, size.width), .width = @min(13, size.width -| 2) -| @min(5, size.width) };
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), self.size);
         @memset(surface.buffer, .{ .style = widget_style.of(self.props.caps, .{ .colour = .quiet }) });
@@ -217,8 +218,8 @@ pub const Settings = struct {
         self.hover.targets = try ctx.arena.dupe(Hover.Rect, &.{target});
         const status = @import("upgrade_status.zig");
         var buffer: [status.max_line_bytes]u8 = undefined;
-        const update = status.control(@import("build_identity.zig").version(), self.props.upgrade.available, self.props.upgrade.run, &buffer, if (self.props.caps.unicode) .unicode else .ascii);
-        const busy = if (self.props.upgrade.run) |run| run.going() else false;
+        const update = status.control(@import("build_identity.zig").version(), self.props.available, self.props.run, &buffer, if (self.props.caps.unicode) .unicode else .ascii);
+        const busy = if (self.props.run) |run| run.going() else false;
         const show_update = update.tone != .quiet or busy;
         const text = if (show_update)
             if (update.tone == .warning) "Update failed" else update.text
@@ -319,7 +320,7 @@ pub fn sui4BottomControls() !void {
     for (runs) |run| for ([_]?status.Version{ null, .{ .schema = 76, .patch = 0 } }) |available| for ([_]Caps{ .{}, .{ .unicode = false }, .{ .depth = .none }, .{ .background = .{ 255, 255, 255 } }, .{ .unicode = false, .background = .{ 255, 255, 255 } } }) |caps| for ([_]bool{ false, true }) |selected| for ([_]u16{ 0, 1, 8, 9, 10, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 34, 35, 36, 37, 44, 45, 46, 140 }) |width| for ([_]u16{ 0, 1, 2, 3, 4 }) |height| {
         defer _ = arena.reset(.retain_capacity);
         var clicks: Clicks = .{};
-        var settings: Settings = .{ .props = .{ .selected = selected, .caps = caps, .upgrade = .{ .run = run, .available = available }, .memory = .{ .rui = 38 * overview_view.mib, .tools = 120 * overview_view.mib } }, .userdata = &clicks, .on_click = Clicks.take };
+        var settings: Settings = .{ .props = .{ .selected = selected, .caps = caps, .run = run, .available = available, .memory = .{ .rui = 38 * overview_view.mib, .tools = 120 * overview_view.mib } }, .userdata = &clicks, .on_click = Clicks.take };
         const frame = try settings.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
         try std.testing.expectEqual(@min(height, 2), frame.size.height);
         if (width > 0 and height > 0) for (0..width) |column| {
@@ -342,7 +343,7 @@ pub fn sui4BottomControls() !void {
         const expected_target: ?Hover.Rect = if (height >= 2 and width >= label_width + 15 and (failed or (!busy and !done and available != null))) .{ .row = 1, .col = @intCast(width - label_width - 1), .width = @intCast(label_width) } else null;
         try std.testing.expectEqual(expected_target, settings.update_target);
         const identity: status.Target = .{ .available = available, .run = run };
-        settings.present(.{ .selected = selected, .caps = caps, .upgrade = .{ .available = .{ .schema = 77, .patch = 0 }, .run = .checking }, .memory = settings.props.memory });
+        settings.present(.{ .selected = selected, .caps = caps, .available = .{ .schema = 77, .patch = 0 }, .run = .checking, .memory = settings.props.memory });
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         for (0..height + 1) |row| for (0..width + 1) |column| {
             clicks.got = null;
@@ -369,7 +370,7 @@ test "SUI-195 the settings line uses the inputs it was last given, all of them a
     frame = try settings.widget().draw(draw_ctx);
     try std.testing.expect(std.mem.indexOf(u8, try cells(arena.allocator(), frame, 1), "MB") == null);
     try std.testing.expect(!std.meta.eql(selected_style, frame.readCell(5, 1).style));
-    settings.present(.{ .caps = caps, .upgrade = .{ .available = .{ .schema = 77, .patch = 0 }, .run = null } });
+    settings.present(.{ .caps = caps, .available = .{ .schema = 77, .patch = 0 } });
     frame = try settings.widget().draw(draw_ctx);
     try std.testing.expect(settings.update_target != null);
     settings.present(.{ .caps = caps });

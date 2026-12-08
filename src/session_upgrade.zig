@@ -62,32 +62,6 @@ pub const Upgrade = struct {
     run: ?upgrade_status.Run = null,
     after: After = .open,
 
-    /// What the settings line shows: the release on offer and the run's standing.
-    pub fn target(self: Upgrade) upgrade_status.Target {
-        return .{ .available = self.available, .run = self.run };
-    }
-
-    /// Whether `available` differs from the release already on offer.
-    pub fn offerChanges(self: Upgrade, available: ?upgrade_status.Version) bool {
-        return !std.meta.eql(available, self.available);
-    }
-
-    /// Whether a running upgrade's job now stands somewhere other than the overview last heard.
-    pub fn runChanges(self: Upgrade, run: upgrade_status.Run) bool {
-        return !std.meta.eql(@as(?upgrade_status.Run, run), self.run);
-    }
-
-    /// How the last run ended; unchanged while none has ended.
-    pub fn outcome(self: Upgrade) Outcome {
-        const run = self.run orelse return .unchanged;
-        return if (run == .ended) run.ended.outcome else .unchanged;
-    }
-
-    /// Whether the overview must not service chats: the upgrade blocked them.
-    pub fn blocked(self: Upgrade) bool {
-        return self.after == .blocked;
-    }
-
     pub fn going(self: Upgrade) bool {
         return if (self.run) |run| run.going() else false;
     }
@@ -264,19 +238,4 @@ test "after an update an addressed chat reads itself once, settling a finished r
         try std.testing.expectEqual(upgrade.phase(false), chat.phase(upgrade));
         if (reader == .idle) try std.testing.expectEqual(Chat.Reread.none, chat.reread(upgrade, reader));
     };
-}
-
-test "the overview hears an Upgrade's offer, standing, outcome and block from it" {
-    var upgrade: Upgrade = .{};
-    try std.testing.expectEqual(Outcome.unchanged, upgrade.outcome());
-    try std.testing.expect(upgrade.offerChanges(.{ .schema = 77, .patch = 0 }) and !upgrade.offerChanges(null));
-    upgrade.available = .{ .schema = 77, .patch = 0 };
-    try std.testing.expect(!upgrade.offerChanges(.{ .schema = 77, .patch = 0 }) and upgrade.offerChanges(null));
-    _ = upgrade.start();
-    try std.testing.expect(!upgrade.runChanges(.checking) and upgrade.runChanges(ended_incompatible));
-    try std.testing.expectEqual(Outcome.unchanged, upgrade.outcome());
-    try std.testing.expect(std.meta.eql(upgrade.target(), .{ .available = upgrade.available, .run = .checking }));
-    upgrade.stand(ended_incompatible);
-    try std.testing.expectEqual(ended_incompatible.ended.outcome, upgrade.outcome());
-    try std.testing.expect(upgrade.blocked());
 }
