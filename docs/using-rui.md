@@ -94,6 +94,7 @@ Rui loads rows needed for the visible feed and your scroll before fetching an op
 While you are scrolled up, `↓ N new` counts arriving rows; click it to return to the end.
 At the latest messages with text in the prompt, Esc shows "esc again to clear"; a second Esc in a row clears the prompt, and any other key cancels that.
 Otherwise Esc returns to the latest messages, and from an empty prompt there to the overview.
+← with the caret at the very start of the prompt also returns to the overview, and keeps what you typed as the chat's draft.
 Ctrl-End, or End on an empty draft, returns to the latest messages and stays in the conversation.
 
 Normal exit, Ctrl-C and SIGTERM restore the previous screen.
