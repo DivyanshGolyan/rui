@@ -16,6 +16,8 @@ case "$mode" in
   get)
     archive="$RUNNER_TEMP/r2-get.tar.zst"
     if ! r2 --output "$archive" "$url"; then echo "No R2 copy of $name"; exit 0; fi
+    # Check the whole archive first so a bad download never leaves a half-written cache.
+    zstd -tq "$archive"
     zstd -dc "$archive" | tar -xPf -
     rm -f "$archive"
     echo "restored=true" >> "${GITHUB_OUTPUT:-/dev/null}"
