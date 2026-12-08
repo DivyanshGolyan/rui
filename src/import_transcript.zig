@@ -25,10 +25,11 @@
 const std = @import("std");
 const input_media = @import("input_media.zig");
 const codec_abi = @import("codec_abi.zig");
+const limits = @import("history_import_limits.zig");
 
 pub const version: u32 = 1;
 
-pub const max_line_bytes = 8 << 20;
+pub const max_line_bytes = limits.max_item_bytes;
 pub const max_dialect_bytes = 64;
 pub const max_model_bytes = codec_abi.max_model_bytes;
 pub const max_call_id_bytes = 256;

@@ -21,9 +21,9 @@ pub const Recall = struct {
         edited,
         /// A paste began: owed steps drop and a running read goes stale, but the draft keeps what it shows.
         paste_started,
-        /// Up (older) or Down was pressed. `typing` says the draft owns the key: a paste is running.
-        /// `draft_empty` says the draft holds nothing of the person's own.
-        pressed: struct { older: bool, typing: bool, draft_empty: bool },
+        /// Up (older: true) or Down was pressed on a draft that browses sent messages; whether
+        /// it does is session_keys.editorAction's call, not this core's.
+        pressed: bool,
         /// The shell may start one read now.
         poll,
         /// The read ended without an answer.
@@ -37,8 +37,6 @@ pub const Recall = struct {
 
     pub const Effect = union(enum) {
         none,
-        /// The key belongs to the draft, not to recall.
-        typed,
         /// The key waits for its turn to read.
         queued,
         /// Read the next sent message from `from` (the newest when null) in this direction.
@@ -53,6 +51,11 @@ pub const Recall = struct {
         emptied,
     };
 
+    /// Whether the keys browse: a sent message is shown, a step is owed, or a read is in flight.
+    pub fn browsing(self: *const Recall) bool {
+        return self.shown != null or self.pending != 0 or self.reader == .current;
+    }
+
     pub fn update(self: *Recall, event: Event) Effect {
         switch (event) {
             .edited, .paste_started => {
@@ -60,9 +63,8 @@ pub const Recall = struct {
                 self.pending = 0;
                 if (self.reader == .current) self.reader = .stale;
             },
-            .pressed => |key| {
-                if (key.typing or (self.shown == null and !key.draft_empty)) return .typed;
-                self.pending += if (key.older) -1 else 1;
+            .pressed => |older| {
+                self.pending += if (older) -1 else 1;
                 return .queued;
             },
             .poll => {
@@ -95,16 +97,12 @@ pub const Recall = struct {
     }
 };
 
-test "a key steps through sent messages only while the draft is empty or shows one, and never while pasting" {
-    const at: Recalled = .{ .position = 3, .end = 9 };
-    for ([_]?Recalled{ null, at }) |shown| for ([_]bool{ false, true }) |older| for ([_]bool{ false, true }) |typing| for ([_]bool{ false, true }) |draft_empty| {
-        errdefer std.debug.print("shown={} older={} typing={} draft_empty={}\n", .{ shown != null, older, typing, draft_empty });
-        var recall: Recall = .{ .shown = shown };
-        const typed = typing or (shown == null and !draft_empty);
-        const want: Recall.Effect = if (typed) .typed else .queued;
-        try std.testing.expectEqual(want, recall.update(.{ .pressed = .{ .older = older, .typing = typing, .draft_empty = draft_empty } }));
-        try std.testing.expectEqual(@as(i32, if (typed) 0 else if (older) -1 else 1), recall.pending);
-    };
+test "a key owes one step in its direction" {
+    for ([_]bool{ false, true }) |older| {
+        var recall: Recall = .{};
+        try std.testing.expectEqual(Recall.Effect.queued, recall.update(.{ .pressed = older }));
+        try std.testing.expectEqual(@as(i32, if (older) -1 else 1), recall.pending);
+    }
 }
 
 test "a poll reads one owed step at a time, and a newer step with nothing shown is dropped" {
@@ -156,4 +154,14 @@ test "an edit forgets the shown message, a paste keeps it, and both drop owed st
     var recall: Recall = .{};
     try std.testing.expectEqual(Recall.Effect.none, recall.update(.{ .shows = at }));
     try std.testing.expectEqual(@as(?Recalled, at), recall.shown);
+}
+
+test "browsing is a shown message, an owed step, or a read in flight, and nothing else" {
+    const at: Recalled = .{ .position = 3, .end = 9 };
+    const Reader = @FieldType(Recall, "reader");
+    for ([_]?Recalled{ null, at }) |shown| for ([_]i32{ -1, 0, 1 }) |pending| for (std.enums.values(Reader)) |reader| {
+        errdefer std.debug.print("shown={} pending={} reader={s}\n", .{ shown != null, pending, @tagName(reader) });
+        const recall: Recall = .{ .shown = shown, .pending = pending, .reader = reader };
+        try std.testing.expectEqual(shown != null or pending != 0 or reader == .current, recall.browsing());
+    };
 }

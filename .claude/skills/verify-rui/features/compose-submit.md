@@ -11,13 +11,15 @@ The frame states and the journey below own each sub-feature.
 
 ## Driving it with verify-rui
 
-Frame states: `chat-draft-kept`, `chat-draft-multiline`, `chat-draft-row-up`, `chat-draft-row-erase`, `chat-draft-images`, `chat-image-viewer`, `chat-image-tiles-keys`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
+Frame states: `chat-draft-kept`, `chat-draft-recall`, `chat-draft-esc-clear`, `chat-draft-multiline`, `chat-draft-row-up`, `chat-draft-row-erase`, `chat-draft-images`, `chat-image-viewer`, `chat-image-tiles-keys`, `chat-history-images`, `chat-tool-image`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
 
-Run `$V frames FULLSHA --only chat-draft-kept,chat-draft-multiline` to check a draft and caret after leaving and reopening, and a wrapped multiline draft.
+Run `$V frames FULLSHA --only chat-draft-kept,chat-draft-multiline` to check a draft and caret after leaving and reopening, and a wrapped multiline draft. `chat-draft-recall` presses Up in the empty box and shows the last sent message brought back into it. `chat-draft-esc-clear` presses Esc once with text in the box and shows the "esc again to clear" notice.
 
 `chat-draft-row-up` and `chat-draft-row-erase` run at 46x30 only, so the draft wraps from the first step: Up moves one row on screen, and Ctrl-U (Cmd-Delete in Ghostty) erases to the start of the row, not the line.
 
 Run `$V frames FULLSHA --only chat-draft-images --sizes 140x40,46x30` for pasted images. The state's `clipboard_image` puts a fake `wl-paste` holding the one-pixel fixture PNG on PATH, so Ctrl-V attaches an image without a desktop; it proves the composer's tiles past the old five-image limit, not a real clipboard. `chat-image-viewer` (140x40 only, since it clicks the first tile by position) opens a tile big and steps to the next image with the right arrow. `chat-image-tiles-keys` pastes three images, presses Up on the first line, and waits for the foot's key hint, which shows the tile is selected.
+
+Run `$V frames FULLSHA --only chat-history-images` to check a sent message with two pasted images: the state pastes twice with a pause between, types a line, sends it, and waits for the line in history, where the images draw as tiles above the text. It runs at the default sizes, and a terminal without kitty graphics keeps the `[Image N]` labels.
 
 Run `$V frames FULLSHA --only send-optimistic-night,send-failed-night,send-optimistic-day,send-failed-day --sizes 140x40,46x30` for optimistic sending and attached failure. The frames runner suspends only the identity-checked owned Host and resumes it in `finally`, even on error. A provider hold cannot substitute for the admission hold. PNG rendering runs after cell captures.
 
@@ -55,3 +57,5 @@ A case that passes on one surface and fails on the other is a parity bug: the se
 - In tmux, Rui first receives DECRPM replies. Exclude `ESC[?…$y` from "typed input" counts.
 - A second provider request or a second new key after one Enter is the duplicate-submission symptom. Keep both keys and their `request inspect` output.
 - A draft prefix you did not type (for example `.` or ` is`) is a stray-input symptom. Find its first byte in `input.jsonl` before blaming the editor.
+
+Run `$V frames FULLSHA --only chat-tool-image` to check an opened tool step whose result is an image. The state seeds `design/checkout.png` in the workspace (the cast's `image` key copies the one-pixel fixture PNG), sends the image consent check line in bypass mode so `read_image` runs without approval, then clicks the `Read an image` row. The step's output should show its tile, or the `[Image 1]` label in a terminal without kitty graphics, and no `[image N]` text. This state is not yet run live: its row label and the bypass auto-approval come from source reading, not a captured run.
