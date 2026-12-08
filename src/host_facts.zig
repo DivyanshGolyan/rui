@@ -184,6 +184,11 @@ pub const HostFacts = struct {
         return self.observation.held();
     }
 
+    /// Whether the failed start shown changed since `before`, which the Host line draws.
+    pub fn startChanged(self: HostFacts, before: HostFacts) bool {
+        return !std.meta.eql(self.launch, before.launch);
+    }
+
     /// The failed start still worth showing, if any.
     pub fn failedStart(self: *const HostFacts) ?*const Launch {
         return if (self.launch) |*launch| launch else null;
@@ -296,6 +301,11 @@ test "the Host line shows paused through an upgrade, then starting, then what th
         try std.testing.expectEqual(HostFacts.Shown.starting, facts.shown(false, true));
         try std.testing.expectEqual(HostFacts.Shown.paused, facts.shown(true, true));
         try std.testing.expectEqual(case.observation.held(), facts.held());
+        var read = facts;
+        read.apply(.{ .read = case.observation });
+        try std.testing.expect(!read.startChanged(facts));
+        read.apply(.{ .worker_failed = error.SystemResources });
+        try std.testing.expect(read.startChanged(facts) and read.failedStart() != null);
         try std.testing.expectEqual(if (case.observation == .ready) case.observation.ready.facts.instance else null, case.observation.instance());
     }
 }

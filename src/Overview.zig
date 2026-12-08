@@ -673,7 +673,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 _ = try self.event(.presentation_presented);
                 ctx.redraw = true;
             }
-            if (self.state.revision() != revision or self.hostState() != host_state or !std.meta.eql(self.host, host_before) or self.wantsFrame()) ctx.redraw = true;
+            if (self.state.revision() != revision or self.hostState() != host_state or self.host.startChanged(host_before) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
         },
