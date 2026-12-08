@@ -58,7 +58,8 @@ export interface PiSkipped {
 	contextEdits: number;
 	/** Host: a `pi.reset` or `pi.compaction` context head (`head_unsupported`). */
 	head: number;
-	/** Host: an image part of a user item or of a call's result (`image_part_unsupported`). */
+	/** Host: an image part of a user item, which it refuses (`image_part_unsupported`), or of a
+	 * call's result, which it lands and this reader does not send yet. */
 	imagePart: number;
 }
 

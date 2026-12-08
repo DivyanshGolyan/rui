@@ -14,6 +14,7 @@ const host_settings = @import("host_settings.zig");
 const named_scratch = @import("named_scratch.zig");
 const output_retention = @import("output_retention.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
+const InputCapture = @import("InputCapture.zig");
 const server_import = @import("server_import.zig");
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const ModelLists = @import("ModelLists.zig");
@@ -174,9 +175,9 @@ pub const Replies = struct {
             .action_publish => |*command| try Replies.replyActionPublish(self, reply, command),
             .app_call_claim => |*command| try Replies.replyAppCallClaim(self, reply, command),
             .app_call_result => |*command| try Replies.replyAppCallResult(self, reply, command),
-            .history_import_begin => |*command| try Replies.replyHistoryImportBegin(self, reply, command, prepared.retained_scratch),
-            .history_import_item => |*command| try Replies.replyHistoryImportItem(self, reply, command, prepared.retained_scratch),
-            .history_import_seal => |*command| try Replies.replyHistoryImportSeal(self, reply, command, prepared.retained_scratch),
+            .history_import_begin => |*command| try Replies.replyHistoryImportBegin(self, reply, command, prepared.retained_scratch, number),
+            .history_import_item => |*command| try Replies.replyHistoryImportItem(self, reply, command, prepared.retained_scratch, number),
+            .history_import_seal => |*command| try Replies.replyHistoryImportSeal(self, reply, command, prepared.retained_scratch, number),
             .observe_command => |*command| try Replies.replyObserveCommand(self, reply, command),
             .read_result => |*command| try Replies.replyReadResult(self, reply, command),
             .read_action => |*command| try Replies.replyReadAction(self, reply, command),
@@ -462,7 +463,7 @@ pub const Replies = struct {
 
     /// The three history-import doors (#2081). `server_import.zig` owns the lowering onto the
     /// Store's import calls; each refusal answers 409 under the name of the rule that refused it.
-    fn importer(self: *Replies, retained: *?named_scratch.Owner) server_import.Importer {
+    fn importer(self: *Replies, retained: *?named_scratch.Owner, request_number: u64) server_import.Importer {
         return .{
             .io = self.io,
             .allocator = self.allocator,
@@ -471,12 +472,13 @@ pub const Replies = struct {
             .budget = self.retention.sharedBudget(),
             .retained_scratch = retained,
             .served = &self.served,
+            .request_number = request_number,
             .faults = self.probes.storeFaults(.command),
         };
     }
 
-    noinline fn replyHistoryImportBegin(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_begin"), retained: *?named_scratch.Owner) !void {
-        var doors = Replies.importer(self, retained);
+    noinline fn replyHistoryImportBegin(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_begin"), retained: *?named_scratch.Owner, request_number: u64) !void {
+        var doors = Replies.importer(self, retained, request_number);
         const answer = doors.begin(command) catch |err| return Replies.refuseRead(self, fd, "history import begin", err);
         switch (answer) {
             .refused => |code| return refuse(fd, 409, .invocation_error, code),
@@ -484,9 +486,15 @@ pub const Replies = struct {
         }
     }
 
-    noinline fn replyHistoryImportItem(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_item"), retained: *?named_scratch.Owner) !void {
-        var doors = Replies.importer(self, retained);
-        const answer = doors.landItem(command) catch |err| return Replies.refuseRead(self, fd, "history import item", err);
+    noinline fn replyHistoryImportItem(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_item"), retained: *?named_scratch.Owner, request_number: u64) !void {
+        var doors = Replies.importer(self, retained, request_number);
+        // An item's parts are the caller's own input, so a fault of their capture refuses this
+        // request where a live Message's parts are refused, under the name the capture gives it,
+        // and not as an observation this Host failed to make.
+        const answer = doors.landItem(command) catch |err| {
+            if (InputCapture.inputRefusal(err)) |refused| return refused;
+            return Replies.refuseRead(self, fd, "history import item", err);
+        };
         switch (answer) {
             .refused => |code| return refuse(fd, 409, .invocation_error, code),
             .answered => |landed| {
@@ -496,8 +504,8 @@ pub const Replies = struct {
         }
     }
 
-    noinline fn replyHistoryImportSeal(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_seal"), retained: *?named_scratch.Owner) !void {
-        var doors = Replies.importer(self, retained);
+    noinline fn replyHistoryImportSeal(self: *Replies, fd: *Reply, command: *const @FieldType(wire_request.Request, "history_import_seal"), retained: *?named_scratch.Owner, request_number: u64) !void {
+        var doors = Replies.importer(self, retained, request_number);
         const answer = doors.seal(command) catch |err| return Replies.refuseRead(self, fd, "history import seal", err);
         switch (answer) {
             .refused => |code| return refuse(fd, 409, .invocation_error, code),
@@ -2126,4 +2134,121 @@ test "an app claims a call only on its open line, a retried claim answers the sa
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"settled\":{s}}}", .{settled}), server_reply.bodyOf(wire));
     }
     try std.testing.expect((try storage.heldAppCall(&handle)) == null);
+}
+
+test "IMP-4 an import item whose parts pass the capture's limits refuses the request, as a live Message's parts do" {
+    const io = std.testing.io;
+    const png = @import("input_media.zig").png_fixture;
+    var data: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&data, png);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
+    var storage: store_module.Store = undefined;
+    try store_module.opening.open(&storage, io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    defer storage.close() catch unreachable;
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    try lease.paths.store_identity.set(root);
+    try lease.paths.scratch.set(root);
+    var host: Fixture = .{ .io = io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, &lease);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var generous = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 8 << 20 }, &.{});
+    // Enough shared budget to frame and settle one item, and not enough to spool its result's parts.
+    var starved = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 16 << 10 }, &.{});
+    var exhausted = output_retention.Queue.initialize(io, root, .{ .used = &host.scratch_used, .limit = 1 }, &.{});
+
+    const Door = struct {
+        const Item = struct { file: std.Io.File, length: u64 };
+        const Opened = struct { session: protocol.Bounded(protocol.max_session_bytes), import_id: u64 };
+
+        /// Lands `item` at `ordinal` through the Host's own import door, answering the wire it sent.
+        fn landed(owner: *Fixture, state: *execution_owner.Execution, retention: *output_retention.Queue, session: []const u8, import_id: u64, ordinal: u64, item: Item) ![]u8 {
+            owner.retention = retention;
+            var replies = Replies.init(testing_parts.sharedOf(owner), testing_parts.factsOf(owner), state);
+            var request: wire_request.Request = .{ .history_import_item = .{ .import_id = import_id, .ordinal = ordinal, .item = .{ .state = .value, .file = item.file, .length = item.length } } };
+            try request.history_import_item.store.set(owner.lease.paths.store_identity.slice());
+            try request.history_import_item.session.set(session);
+            var retained: ?named_scratch.Owner = null;
+            var reply: Reply = undefined;
+            reply.init(owner.io, std.testing.allocator, null);
+            defer reply.deinit();
+            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 991, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null, .retained_scratch = &retained });
+            return server_reply.sentWire(owner.io, std.testing.allocator, &reply);
+        }
+
+        /// A fresh Session bound to source `id`, holding `first` as the Message its import opens with:
+        /// only an item that follows a Message can open the Operation an assistant item settles.
+        fn opened(owner: *Fixture, state: *execution_owner.Execution, retention: *output_retention.Queue, key: []const u8, id: []const u8, first: Item) !Opened {
+            const session = try store_module.testing.configureTestSession(owner.store, key);
+            const begun = try owner.store.beginHistoryImport(session.slice(), .{ .system = "pi-durable", .version = "1.6.0", .id = id }, 1, .{});
+            const answer: Opened = .{ .session = session, .import_id = begun.begun.import_id };
+            const wire = try landed(owner, state, retention, session.slice(), answer.import_id, 0, first);
+            defer std.testing.allocator.free(wire);
+            try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));
+            return answer;
+        }
+
+        /// One item's line, in a file of `dir` as the door reads it.
+        fn written(dir: *std.testing.TmpDir, name: []const u8, line: []const u8) !Item {
+            const file = try dir.dir.createFile(std.testing.io, name, .{ .read = true });
+            try file.writeStreamingAll(std.testing.io, line);
+            return .{ .file = file, .length = line.len };
+        }
+
+        /// One assistant item whose single call's recorded result holds `result_parts`.
+        fn assistant(allocator: std.mem.Allocator, result_parts: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(allocator, "{{\"kind\":\"assistant\",\"dialect\":\"openai_responses\",\"model\":\"model-a\",\"replies\":[{{\"kind\":\"text\",\"text\":\"here\"}},{{\"kind\":\"call\",\"call_id\":\"call-1\",\"name\":\"read_file\",\"arguments\":\"{{}}\",\"result\":{{\"outcome\":\"succeeded\",\"parts\":[{s}]}}}}]}}", .{result_parts});
+        }
+    };
+
+    const image = try std.fmt.allocPrint(arena, "{{\"kind\":\"image\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}", .{&data});
+    const user = try Door.written(&tmp, "import-user", "{\"kind\":\"user\",\"parts\":[{\"kind\":\"text\",\"text\":\"show me\"}]}");
+    const pictured = try Door.written(&tmp, "import-pictured", try Door.assistant(arena, try std.fmt.allocPrint(arena, "{{\"kind\":\"text\",\"text\":\"look\"}},{s}", .{image})));
+    // One image and 1500 text parts: one part past the count a part list holds.
+    var many: std.Io.Writer.Allocating = .init(arena);
+    try many.writer.writeAll(image);
+    for (0..@import("input_parts.zig").max_parts) |_| try many.writer.writeAll(",{\"kind\":\"text\",\"text\":\"x\"}");
+    const past = try Door.written(&tmp, "import-past", try Door.assistant(arena, many.written()));
+    // One image and more text than the starved budget can spool.
+    const bulk: []const u8 = &@as([64 << 10]u8, @splat('x'));
+    const bulky = try Door.written(&tmp, "import-bulky", try Door.assistant(arena, try std.fmt.allocPrint(arena, "{{\"kind\":\"text\",\"text\":\"{s}\"}},{s}", .{ bulk, image })));
+
+    // An item within the capture's limits lands, so what follows refuses the limits and nothing else.
+    const within = try Door.opened(&host, &execution_state, &generous, "import-capture", "maps/conversation-1", user);
+    {
+        const wire = try Door.landed(&host, &execution_state, &generous, within.session.slice(), within.import_id, 1, pictured);
+        defer std.testing.allocator.free(wire);
+        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));
+    }
+
+    // A result past the part count is the caller's own input, refused by `input_parts`' count rule,
+    // which refuses a live Message's parts under the same name.
+    const counted = try Door.opened(&host, &execution_state, &generous, "import-count", "maps/conversation-2", user);
+    try std.testing.expectError(error.TooManyInputParts, Door.landed(&host, &execution_state, &generous, counted.session.slice(), counted.import_id, 1, past));
+
+    // The capture's other rule over its input, the total image bytes, is unreachable from this door:
+    // one item holds at most `history_import_limits.max_item_bytes`, far under `input_media`'s byte
+    // budget, and the hub refuses each image on its own first. `InputCapture`'s own domain test
+    // holds what a door answers for that rule.
+
+    // A full shared budget is the Host's own storage, refused under the name live parts take.
+    const spooled = try Door.opened(&host, &execution_state, &starved, "import-budget", "maps/conversation-3", user);
+    try std.testing.expectError(error.ScratchCapacityExhausted, Door.landed(&host, &execution_state, &starved, spooled.session.slice(), spooled.import_id, 1, bulky));
+
+    // The same refusal when the budget cannot hold even the framed item the settlement spools.
+    const framing = try Door.opened(&host, &execution_state, &generous, "import-framing", "maps/conversation-4", user);
+    try std.testing.expectError(error.ScratchCapacityExhausted, Door.landed(&host, &execution_state, &exhausted, framing.session.slice(), framing.import_id, 1, pictured));
+
+    // The caller's own input never fences the Store, and every charge the door took is released.
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
 }
