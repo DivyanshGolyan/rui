@@ -31,7 +31,7 @@ pub const Kind = original_state.Kind;
 pub const State = original_state.State;
 pub const Publication = original_state.Publication;
 pub const Accepted = original_state.Accepted;
-pub const View = struct { kind: Kind, state: State, key: [36]u8, last_error: ?anyerror };
+pub const View = submission_core.View;
 pub const Recovery = original_state.Recovery;
 pub const End = union(enum) {
     absent,
@@ -63,16 +63,15 @@ reply_buffer: client.ReplyBuffer = .{},
 reply: ?protocol_reply.MutationReply = null,
 
 pub fn sessionReference(self: *const Self) []const u8 {
-    return switch (self.core.destination) {
-        .existing => |session| session,
-        .prospective => "",
-        .created => |*session| session,
-    };
+    return self.core.reference();
 }
 
 pub fn view(self: *const Self) ?View {
-    const intent = self.core.intent orelse return null;
-    return .{ .kind = intent.kind(), .state = self.core.progress.state, .key = self.core.key, .last_error = self.core.last_error };
+    return self.facts().view;
+}
+
+fn facts(self: *const Self) Core.Facts {
+    return self.core.facts(self.task.thread != null);
 }
 
 /// Whether the send worker is out: a submission or resend still runs.
@@ -86,8 +85,7 @@ pub fn published(self: *const Self) bool {
 
 pub fn recovery(self: *const Self) Recovery {
     std.debug.assert(self.task.thread == null);
-    const original: ?original_state.Original = if (self.core.intent) |intent| .{ .kind = intent.kind(), .state = self.core.progress.state, .publication = self.core.progress.publication, .key = self.core.key } else null;
-    return original_state.recovery(original, self.core.accepted);
+    return self.core.recovery();
 }
 
 pub fn begin(self: *Self, intent: Intent, before: ?queue_lifecycle.Queue) !void {
@@ -134,12 +132,11 @@ fn canRetry(self: *const Self, requested: [36]u8) bool {
 }
 
 fn retryable(self: *const Self) ?*const [36]u8 {
-    return if (self.core.intent != null and original_state.retries(self.core.progress.state)) &self.core.key else null;
+    return if (self.facts().retryable) &self.core.key else null;
 }
 
 pub fn unconfirmedMessage(self: *const Self) ?*const [36]u8 {
-    const key = self.retryable() orelse return null;
-    return if (original_state.retriesAsMessage(self.core.progress.state, self.core.intent.? == .message, self.task.thread != null)) key else null;
+    return if (self.facts().unconfirmed) &self.core.key else null;
 }
 
 fn launchRetry(self: *Self) !void {
@@ -371,8 +368,7 @@ fn apply(self: *Self, result: anyerror!void) !End {
 }
 
 fn heldTicket(self: *const Self) ?Input.Ticket {
-    const ticket = if (self.core.intent) |intent| intent.ticket() else null;
-    return ticket orelse if (self.core.settled_message) |settled| settled.ticket else null;
+    return self.facts().held;
 }
 
 pub fn messageText(self: *const Self) ?[]const u8 {
@@ -399,11 +395,10 @@ pub const Verdict = enum {
     elsewhere,
 };
 
-pub const Probe = struct { store: protocol.Bounded(protocol.max_store_bytes), key: [36]u8 };
+pub const Probe = submission_core.Probe;
 
 pub fn acceptedProbe(self: *const Self) ?Probe {
-    const held = self.core.settled_message orelse return null;
-    return if (held.store.len == 0) null else .{ .store = held.store, .key = held.key };
+    return self.facts().probe;
 }
 
 pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
@@ -441,26 +436,23 @@ pub fn observe(self: *Self, event: queue_lifecycle.Event) struct { await_adoptio
 }
 
 pub fn messageKey(self: *const Self) ?[36]u8 {
-    if (self.core.intent) |intent| if (intent.ticket() != null) return self.core.key;
-    return if (self.core.settled_message) |settled| settled.key else null;
+    return self.facts().message_key;
 }
 
 pub fn queueView(self: *const Self, queue: ?queue_lifecycle.Queue, at_latest: bool) queue_lifecycle.Presentation {
-    return queue_lifecycle.view(self.core.queue, queue, self.heldTicket() != null, at_latest);
+    return self.core.queueView(queue, at_latest);
 }
 
 pub fn lastMessageKey(self: *const Self) ?[36]u8 {
-    return queue_lifecycle.lastKey(self.core.queue);
+    return self.facts().last_key;
 }
 
 pub fn messageAdmission(self: *const Self) ?u64 {
-    const key = self.messageKey() orelse return null;
-    const message = self.core.queue.message orelse return null;
-    return if (std.mem.eql(u8, &key, &message.key)) message.admission else null;
+    return self.facts().admission;
 }
 
 pub fn messageHeld(self: *const Self) bool {
-    return self.core.settled_message != null;
+    return self.facts().message_settled;
 }
 
 pub fn disposeMessage(self: *Self) void {
