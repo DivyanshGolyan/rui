@@ -1283,6 +1283,10 @@ pub const Default = struct {
         return binding;
     }
 
+    pub fn needsModel(self: Default) bool {
+        return self.model.len == 0;
+    }
+
     /// What a new chat opens on: `binding` when given, else the first served connection with no
     /// model chosen yet; null when the Host serves none.
     pub fn orFirstServed(binding: ?Default, served: *const connection_names.NameSet) ?Default {
@@ -1294,10 +1298,6 @@ pub const Default = struct {
     /// A new chat's draft on this connection and model, under the saved preferences.
     pub fn firstCreation(self: Default, saved: *const @import("preference_document.zig").Values, store: ?[]const u8, workspace: []const u8) error{ ValueTooLong, InvalidUtf8 }!@import("chat_creation.zig").FirstCreation {
         return .first(self.provider, self.model, saved, store, workspace);
-    }
-
-    pub fn needsModel(self: Default) bool {
-        return self.model.len == 0;
     }
 
     pub fn eql(self: *const Default, other: *const Default) bool {
