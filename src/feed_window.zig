@@ -52,6 +52,11 @@ pub const Images = struct {
     digests: [max_row_images][32]u8 = undefined,
     count: u8 = 0,
 
+    /// Adds a row image by the content it names.
+    pub fn addReference(self: *Images, reference: @import("input_parts.zig").ContentReference) void {
+        self.add(reference.digest);
+    }
+
     pub fn add(self: *Images, digest: [32]u8) void {
         std.debug.assert(self.count < max_row_images);
         self.digests[self.count] = digest;

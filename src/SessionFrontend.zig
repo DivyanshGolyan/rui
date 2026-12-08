@@ -4080,7 +4080,7 @@ fn showStaged(self: *Self) !?Attached {
             }
         }
         var images: feed_window.Images = .{};
-        for (row.images.slice()) |image| images.add(image.reference.digest);
+        for (row.images.slice()) |image| images.addReference(image.reference);
         const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = images };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
