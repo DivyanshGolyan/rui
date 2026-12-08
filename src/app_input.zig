@@ -1139,3 +1139,42 @@ test "keys reach the draft only on the main screen's main area with the draft fi
         try std.testing.expectEqual(layer.settingsOpen(), state.settingsOpen());
     };
 }
+
+test "app_input root layout follows a dialog's pane for focus and keeps the panes behind it when drawn" {
+    const Case = struct { layer: Layer, area: @FieldType(State, "area"), session: bool, wide: bool, focus: Layout, drawn: Layout };
+    const cases = [_]Case{
+        .{ .layer = .main, .area = .main, .session = true, .wide = true, .focus = .{ .split = true, .pane = .session }, .drawn = .{ .split = true, .pane = .session } },
+        .{ .layer = .main, .area = .list, .session = true, .wide = false, .focus = .{ .split = false, .pane = .overview }, .drawn = .{ .split = false, .pane = .overview } },
+        .{ .layer = .main, .area = .main, .session = true, .wide = false, .focus = .{ .split = false, .pane = .session }, .drawn = .{ .split = false, .pane = .session } },
+        .{ .layer = .main, .area = .main, .session = false, .wide = true, .focus = .{ .split = false, .pane = .overview }, .drawn = .{ .split = false, .pane = .overview } },
+        .{ .layer = .settings, .area = .main, .session = true, .wide = true, .focus = .{ .split = true, .pane = .settings }, .drawn = .{ .split = true, .pane = .session } },
+        .{ .layer = .settings, .area = .list, .session = true, .wide = false, .focus = .{ .split = false, .pane = .settings }, .drawn = .{ .split = false, .pane = .overview } },
+        .{ .layer = .{ .sign_in = .{ .over = .main } }, .area = .main, .session = false, .wide = true, .focus = .{ .split = true, .pane = .sign_in }, .drawn = .{ .split = false, .pane = .overview } },
+    };
+    for (cases) |case| {
+        const state: State = .{ .layer = case.layer, .area = case.area };
+        try std.testing.expectEqualDeep(case.focus, layout(state, case.session, case.wide));
+        try std.testing.expectEqualDeep(case.drawn, drawnLayout(state, case.session, case.wide));
+        try std.testing.expectEqual(case.layer == .main, state.onMain());
+    }
+}
+
+test "app_input keys go to the chat side from its input or buttons, and the list shows its own caret" {
+    const Area = @FieldType(State, "area");
+    const Case = struct { area: Area, chat: bool, caret: bool };
+    for ([_]Case{
+        .{ .area = .main, .chat = true, .caret = false },
+        .{ .area = .{ .button = .model }, .chat = true, .caret = false },
+        .{ .area = .list, .chat = false, .caret = true },
+        .{ .area = .settings_row, .chat = false, .caret = false },
+    }) |case| {
+        const state: State = .{ .area = case.area };
+        try std.testing.expectEqual(case.chat, state.chatKeys());
+        try std.testing.expectEqual(case.caret, state.listCaret());
+    }
+    var frame: Frame = .{};
+    frame.append(.list);
+    frame.markModal(true);
+    try std.testing.expectEqual(@as(usize, 1), frame.count());
+    try std.testing.expect(frame.isModal());
+}
