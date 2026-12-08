@@ -74,14 +74,23 @@ pub fn step(state: *State, event: Event) Effect {
             } else if (settled.read_failed) " · couldn't read chat" else null;
             return effect;
         },
-        .resolved => |original| for (&state.unconfirmed, &state.notes) |*key, *note| {
+        .resolved => |original| for (&state.unconfirmed, &state.notes) |*key, *text| {
             if (key.*) |value| if (std.mem.eql(u8, &value.key, &original.key) and value.store.eql(original.store.slice())) {
                 key.* = null;
-                note.* = null;
+                text.* = null;
             };
         },
     }
     return .none;
+}
+
+pub fn note(state: State, row: usize) ?[]const u8 {
+    return state.notes[row];
+}
+
+/// The text after a row's value: its note, or " · saving" while it saves.
+pub fn tail(state: State, row: usize) ?[]const u8 {
+    return state.notes[row] orelse if (state.saving == row) " · saving" else null;
 }
 
 /// The setting opened on its own waits on a save, so its choice stays hidden.
@@ -102,9 +111,9 @@ fn settle(state: *State, row: usize, unconfirmed: bool) void {
 
 fn close(state: *State) void {
     state.standalone = null;
-    for (&state.unconfirmed, &state.notes) |*key, *note| if (key.* != null) {
+    for (&state.unconfirmed, &state.notes) |*key, *text| if (key.* != null) {
         key.* = null;
-        note.* = null;
+        text.* = null;
     };
 }
 

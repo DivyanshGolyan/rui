@@ -249,16 +249,13 @@ fn bind(self: *Self) void {
     const draft = self.draftChoice();
     if (draft) |choice| self.draft_connection = choice.connection;
     self.fields = .{
-        .{ .label = "Effort", .value = if (draft) |choice| setting_words.effort(choice.effort) else if (!self.ready) "unavailable" else setting_words.effort(if (self.session.effort_override) self.session.effort else null), .tail = self.rows.notes[0] },
-        .{ .label = "Permissions", .value = if (!self.ready) "unavailable" else setting_words.permission(self.session.permission), .tail = self.rows.notes[1] },
-        .{ .label = "Allowed tools", .value = "", .tail = self.rows.notes[2] },
+        .{ .label = "Effort", .value = if (draft) |choice| setting_words.effort(choice.effort) else if (!self.ready) "unavailable" else setting_words.effort(if (self.session.effort_override) self.session.effort else null), .tail = info_rows.tail(self.rows, 0) },
+        .{ .label = "Permissions", .value = if (!self.ready) "unavailable" else setting_words.permission(self.session.permission), .tail = info_rows.tail(self.rows, 1) },
+        .{ .label = "Allowed tools", .value = "", .tail = info_rows.tail(self.rows, 2) },
         .{ .label = "Folder", .value = if (self.ready) self.session.workspace.slice() else "unavailable", .selectable = false },
-        .{ .label = "Model", .value = if (draft) |choice| choice.model else if (self.ready) self.session.model.slice() else "unavailable", .tail = self.rows.notes[model_row] },
-        .{ .label = "Connection", .value = if (draft != null) self.draft_connection.slice() else "", .tail = self.rows.notes[account_row], .visible = draft != null },
+        .{ .label = "Model", .value = if (draft) |choice| choice.model else if (self.ready) self.session.model.slice() else "unavailable", .tail = info_rows.tail(self.rows, model_row) },
+        .{ .label = "Connection", .value = if (draft != null) self.draft_connection.slice() else "", .tail = info_rows.tail(self.rows, account_row), .visible = draft != null },
         .{ .label = "Context", .value = "", .selectable = false, .visible = self.ready and self.contextReading() != null },
-    };
-    if (self.rows.saving) |row| if (row < self.fields.len) {
-        self.fields[row].tail = " · saving";
     };
     self.actions = .{ "Rename", "Archive", if (self.props.copied) "Copied          " else "Copy last answer" };
     const caps = self.props.caps;
@@ -475,7 +472,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     if (self.renaming) {
-        var refused = self.rows.notes[rename_row];
+        var refused = info_rows.note(self.rows, rename_row);
         const outcome = panel_editor.event(&self.rename_editor, input, self.pasting, &refused);
         self.note(rename_row, refused);
         switch (outcome) {
@@ -485,7 +482,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                     self.note(rename_row, " · name must be one line");
                 } else {
                     try self.save(ctx, rename_row, .{ .label = text });
-                    if (self.rows.saving != null or self.rows.notes[rename_row] == null) self.renaming = false;
+                    if (self.rows.saving != null or info_rows.note(self.rows, rename_row) == null) self.renaming = false;
                 }
             },
             else => {},
@@ -627,7 +624,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     const name = try safe(ctx.arena, self.title());
     var panel_props = self.panel.props;
     panel_props.title = if (show_title) name else "";
-    panel_props.show_title = show_title or self.renaming or self.rows.notes[rename_row] != null or self.rows.saving == rename_row;
+    panel_props.show_title = show_title or self.renaming or info_rows.tail(self.rows, rename_row) != null;
     var tool_text: std.Io.Writer.Allocating = .init(ctx.arena);
     if (self.ready) {
         var selected = self.session.tools.iterator();
@@ -654,7 +651,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     const actions = try ctx.arena.alloc([]const u8, 3);
     var action_width: usize = 3 + 2 * 5;
     for (self.panel.props.actions, rename_row..) |label, row| {
-        const message = if (row == rename_row) "" else self.rows.notes[row] orelse if (self.rows.saving == row) " · saving" else "";
+        const message = if (row == rename_row) "" else info_rows.tail(self.rows, row) orelse "";
         actions[row - rename_row] = if (message.len > 0)
             try std.fmt.allocPrint(ctx.arena, "{s}: {s}", .{ if (row == copy_row) "Copy" else label, message[" · ".len..] })
         else
@@ -703,7 +700,7 @@ fn drawTitle(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.panel.style().ground });
     if (size.width == 0 or size.height == 0) return surface;
-    const failure = try Panel.displayText(ctx.arena, self.rows.notes[rename_row] orelse if (self.rows.saving == rename_row) " · saving" else "", self.panel.props.unicode);
+    const failure = try Panel.displayText(ctx.arena, info_rows.tail(self.rows, rename_row) orelse "", self.panel.props.unicode);
     const tail_width: u16 = @intCast(@min(ctx.stringWidth(failure), size.width));
     const edit_width = size.width - tail_width;
     const original = if (self.renaming) self.rename_editor.text() else self.panel.props.title;
