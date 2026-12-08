@@ -148,7 +148,7 @@ pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
 }
 
 pub fn hasChoice(self: *const Self) bool {
-    return self.panel.choice != null or self.model_choice.active;
+    return self.panel.choosing() or self.model_choice.active;
 }
 
 pub fn cancelChoice(self: *Self) void {
@@ -1088,7 +1088,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     for (page.effort_choices[1..page.effort_count]) |text| try std.testing.expect(capability.supportsReasoningEffort(catalog.shipped, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
     try std.testing.expect(page.effort_count > 1);
     const chosen_effort = std.meta.stringToEnum(catalog.ReasoningEffort, page.effort_choices[1]).?;
-    page.panel.choice.?.selected = 1;
+    page.panel.cursor.point(1);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(chosen_effort, fixture.last_edit.?.reasoning_effort.set);
     try std.testing.expectEqual(@as(?catalog.ReasoningEffort, null), page.values.reasoning_effort);
@@ -1097,7 +1097,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expectEqual(chosen_effort, page.values.reasoning_effort.?);
     try press(&page, &ctx, vaxis.Key.enter);
-    page.panel.choice.?.selected = 0;
+    page.panel.cursor.point(0);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(.clear, fixture.last_edit.?.reasoning_effort);
     try std.testing.expectEqual(.keep, fixture.last_edit.?.provider);
@@ -1355,7 +1355,7 @@ test "App settings sign-in and effort choices reflect saved values without assum
     fixture.values.reasoning_effort = .max;
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqual(@as(?usize, null), page.panel.choice.?.current.one);
+    try std.testing.expectEqual(@as(?usize, null), page.panel.cursor.choice.?.list.current.one);
     page.cancelChoice();
 }
 
@@ -1401,10 +1401,10 @@ test "App settings Permissions choices save both modes and display the saved wor
     for ([_]protocol.PermissionMode{ .ask, .bypass }) |mode| {
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.hasChoice());
-        try std.testing.expectEqual(@as(?usize, if (page.permissionMode() == .bypass) 0 else 1), page.panel.choice.?.current.one);
-        try std.testing.expectEqualStrings("run without asking", page.panel.choice.?.labels[0]);
-        try std.testing.expectEqualStrings("ask first", page.panel.choice.?.labels[1]);
-        page.panel.choice.?.selected = if (mode == .bypass) 0 else 1;
+        try std.testing.expectEqual(@as(?usize, if (page.permissionMode() == .bypass) 0 else 1), page.panel.cursor.choice.?.list.current.one);
+        try std.testing.expectEqualStrings("run without asking", page.panel.cursor.choice.?.list.labels[0]);
+        try std.testing.expectEqualStrings("ask first", page.panel.cursor.choice.?.list.labels[1]);
+        page.panel.cursor.point(if (mode == .bypass) 0 else 1);
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(!page.hasChoice());
         try std.testing.expectEqual(mode, fixture.last_edit.?.permission_mode.set);
@@ -1554,7 +1554,7 @@ test "App settings mouse hover and click use the same field choices as Enter" {
         var surface = try page.widget().draw(draw_ctx);
         try std.testing.expectEqual(page.panel.style().hover.bg, surface.children[0].surface.readCell(1, permissions_row).style.bg);
         try std.testing.expectEqual(page.panel.style().selection.bg, surface.children[0].surface.readCell(1, 1).style.bg);
-        try std.testing.expectEqual(@as(usize, 0), page.panel.selected);
+        try std.testing.expectEqual(@as(usize, 0), page.panel.cursor.selected);
         try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
         try page.widget().handleEvent(&events, .mouse_leave);
         surface = try page.widget().draw(draw_ctx);
@@ -1562,8 +1562,8 @@ test "App settings mouse hover and click use the same field choices as Enter" {
         mouse.button = .left;
         mouse.type = .press;
         try page.widget().handleEvent(&events, .{ .mouse = mouse });
-        try std.testing.expectEqual(@as(usize, @backingInt(Row.permissions)), page.panel.choice.?.field);
-        const selected = page.panel.choice.?.selected;
+        try std.testing.expectEqual(@as(usize, @backingInt(Row.permissions)), page.panel.cursor.choice.?.field);
+        const selected = page.panel.cursor.choice.?.selected;
         const next: protocol.PermissionMode = if (initial == .ask) .bypass else .ask;
         const choice_row: u16 = permissions_row + 1 + @as(u16, if (next == .bypass) 0 else 1);
         _ = try page.widget().draw(draw_ctx);
@@ -1574,7 +1574,7 @@ test "App settings mouse hover and click use the same field choices as Enter" {
         try page.widget().handleEvent(&events, .{ .mouse = mouse });
         surface = try page.widget().draw(draw_ctx);
         try std.testing.expectEqual(page.panel.style().hover.bg, surface.children[0].surface.readCell(1, choice_row).style.bg);
-        try std.testing.expectEqual(selected, page.panel.choice.?.selected);
+        try std.testing.expectEqual(selected, page.panel.cursor.choice.?.selected);
         mouse.button = .left;
         mouse.type = .press;
         try page.widget().handleEvent(&events, .{ .mouse = mouse });
@@ -1684,9 +1684,9 @@ test "App settings live Memory is optional read-only and independent of saved pr
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
             page.select(.version);
             try press(&page, &ctx, vaxis.Key.down);
-            try std.testing.expectEqual(@as(usize, @backingInt(Row.keys)), page.panel.selected);
+            try std.testing.expectEqual(@as(usize, @backingInt(Row.keys)), page.panel.cursor.selected);
             try press(&page, &ctx, vaxis.Key.up);
-            try std.testing.expectEqual(@as(usize, @backingInt(Row.version)), page.panel.selected);
+            try std.testing.expectEqual(@as(usize, @backingInt(Row.version)), page.panel.cursor.selected);
             try std.testing.expectEqual(reads, fixture.read_calls);
             try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
             _ = arena.reset(.retain_capacity);
@@ -1708,22 +1708,22 @@ test "Tab wraps only drawn selectable targets and inline choices" {
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 10 }, .cell_size = .{} };
     _ = try panel.widget().draw(draw_ctx);
     try panel.traverse(&ctx, false, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 3), panel.selected);
+    try std.testing.expectEqual(@as(usize, 3), panel.cursor.selected);
     try panel.traverse(&ctx, false, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 4), panel.selected);
+    try std.testing.expectEqual(@as(usize, 4), panel.cursor.selected);
     try panel.traverse(&ctx, false, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     try panel.traverse(&ctx, true, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 4), panel.selected);
-    panel.selected = 0;
+    try std.testing.expectEqual(@as(usize, 4), panel.cursor.selected);
+    panel.cursor.selected = 0;
     panel.openChoice(&.{ "yes", "no" }, 0);
     _ = try panel.widget().draw(draw_ctx);
     try panel.traverse(&ctx, true, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 1), panel.choice.?.selected);
-    try std.testing.expectEqual(@as(usize, 0), panel.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 0), panel.cursor.selected);
     _ = try panel.widget().draw(draw_ctx.withConstraints(.{}, .{ .width = 0, .height = 0 }));
     try panel.traverse(&ctx, false, @import("app_input.zig").tabNextValue);
-    try std.testing.expectEqual(@as(usize, 1), panel.choice.?.selected);
+    try std.testing.expectEqual(@as(usize, 1), panel.cursor.choice.?.selected);
 }
 
 test "Keys scrolls every shortcut within the retained draft viewport" {

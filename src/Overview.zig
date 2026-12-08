@@ -7520,7 +7520,7 @@ test "App settings typed saves own their strings and settle through the Overview
     for ([_]protocol.PermissionMode{ .bypass, .ask }) |mode| {
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(page.hasChoice());
-        page.panel.choice.?.selected = if (mode == .bypass) 0 else 1;
+        page.panel.cursor.point(if (mode == .bypass) 0 else 1);
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expectEqual(AppSettings.SaveState.pending, backend.save_state(backend.context));
         try std.testing.expectEqual(@as(?AppSettings.Row, .permissions), page.saving_row);
@@ -9496,7 +9496,7 @@ const EmptySessionOwner = struct {
     fn chooseEffort(self: *EmptySessionOwner) !void {
         try std.testing.expect(try self.rig.press("\t\t\r") == null);
         try std.testing.expect(self.frontend().app_info.standaloneField() == .effort);
-        try std.testing.expect(self.frontend().app_info.panel.choice != null);
+        try std.testing.expect(self.frontend().app_info.panel.cursor.choice != null);
         try std.testing.expect(try self.rig.press("\x1b[A\r") == null);
         try std.testing.expectEqual(@import("chat_info.zig").Edit{ .effort = .medium }, self.frontend().pending.edit().?);
         self.frontend().pace.update(.hold);
@@ -10212,12 +10212,12 @@ fn sui4Tab() !void {
         try std.testing.expect(try rig.press("\t\r") == null);
         try std.testing.expect(rig.overview.root.input.layer.settingsOpen());
         _ = try rig.overview.root.widget().draw(.{ .arena = shown.arena.allocator(), .cell_arena = shown.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} });
-        const selected = rig.overview.root.settings_page.panel.selected;
+        const selected = rig.overview.root.settings_page.panel.cursor.selected;
         try std.testing.expect(try rig.press("\t") == null);
         var events = rig.context();
         defer events.cmds.deinit(std.testing.allocator);
         try rig.overview.root.settings_page.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.tab } });
-        try std.testing.expect(selected != rig.overview.root.settings_page.panel.selected);
+        try std.testing.expect(selected != rig.overview.root.settings_page.panel.cursor.selected);
     }
 }
 
