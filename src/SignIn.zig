@@ -196,9 +196,9 @@ paste: Paste = .none,
 layout: Layout = .{},
 task: ClientTask = .{},
 exchange: std.Io.Mutex = .init,
-gate: std.atomic.Value(enum(u8) { cancellable, cancelled, publishing }) = .init(.cancellable),
+/// What the worker thread and the screen share while an attempt runs.
+handoff: @import("sign_in_handoff.zig") = .{},
 code: core.Code = .{},
-shown_pending: bool = false,
 browser: ?pages.Mapped(Browser) = null,
 attempt: core.Attempt = .existing,
 frozen: ?Frozen = null,
@@ -222,7 +222,7 @@ pub fn reset(self: *Self) !void {
     std.debug.assert(self.task.thread == null and self.browser == null);
     self.closeForm();
     self.code = .{};
-    self.shown_pending = false;
+    self.handoff.arm();
     self.state = .{};
     self.saved = null;
     self.frozen = null;
@@ -255,7 +255,7 @@ fn closeForm(self: *Self) void {
 }
 
 pub fn cancel(self: *Self) void {
-    _ = self.gate.cmpxchgStrong(.cancellable, .cancelled, .acq_rel, .acquire);
+    self.handoff.cancel();
 }
 pub fn stop(self: *Self) !void {
     self.cancel();
@@ -299,10 +299,10 @@ noinline fn finishReceipts(self: *Self, presentation: Presentation) !void {
 }
 
 fn cancelled() bool {
-    return current.gate.load(.acquire) == .cancelled;
+    return current.handoff.cancelled();
 }
 fn publish() bool {
-    return current.gate.cmpxchgStrong(.cancellable, .publishing, .acq_rel, .acquire) == null;
+    return current.handoff.publish();
 }
 const Shown = union(enum) {
     code: []const u8,
@@ -323,7 +323,7 @@ fn publishShown(shown: Shown) !void {
         },
         .failed => |failure| self.browser.?.value.failure = browserFailure(failure),
     }
-    self.shown_pending = true;
+    self.handoff.shown();
 }
 fn display(code: []const u8) !void {
     return publishShown(.{ .code = code });
@@ -429,10 +429,9 @@ const SetupFault = enum { browser_map, worker_start };
 fn beginWithFault(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt, fault: ?SetupFault) !void {
     self.attempt = attempt;
     self.code = .{};
-    self.shown_pending = false;
     std.debug.assert(self.outcome == null);
     if (attempt == .key or self.frozen == null or self.frozen.?.provider != .openai) self.saved = null;
-    self.gate.store(.cancellable, .release);
+    self.handoff.arm();
     if (self.init == null) return;
     if (attempt == .browser) {
         if (fault == .browser_map) return self.setupFailed(ctx, error.InjectedBrowserMapFailure);
@@ -460,8 +459,7 @@ fn setupFailed(self: *Self, ctx: *vxfw.EventContext, cause: anyerror) !void {
 fn advance(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.task.thread == null) return;
     self.exchange.lockUncancelable(self.init.?.io);
-    const pending = self.shown_pending;
-    self.shown_pending = false;
+    const pending = self.handoff.takeShown();
     self.exchange.unlock(self.init.?.io);
     ctx.redraw = ctx.redraw or pending;
     if (self.task.completed()) try self.settle(.{ .screen = ctx });
@@ -685,7 +683,7 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
     if (self.layout.drawn.attempt != self.state.attemptNumber() or self.layout.drawn.page != std.meta.activeTag(self.state.current())) return;
     var next = self.state;
     const effect = next.step(.{ .activate = .{ .attempt = self.layout.drawn.attempt, .page = self.layout.drawn.page, .action = action } });
-    if (effect == .cancel and self.task.thread != null and self.gate.load(.acquire) == .publishing) {
+    if (effect == .cancel and self.task.thread != null and self.handoff.publishing()) {
         self.issue = "Finishing publication. Its saved result cannot be cancelled.";
         ctx.redraw = true;
         return;
@@ -2200,9 +2198,9 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
         const form = try page.ensureForm();
         @memset(&form.key_bank, 's');
         try page.task.start(init_.io, &page, Worker.finish);
-        page.gate.store(.publishing, .release);
+        page.handoff.gate.store(.publishing, .release);
         page.cancel();
-        try std.testing.expectEqual(.publishing, page.gate.load(.acquire));
+        try std.testing.expectEqual(.publishing, page.handoff.gate.load(.acquire));
         var ctx: vxfw.EventContext = .{ .io = init_.io, .alloc = arena.allocator(), .cmds = .empty };
         page.state.focus = .back;
         _ = try testingDraw(&page, ctx.alloc, 46, 30);
@@ -2214,7 +2212,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
         };
         try std.testing.expect(back_clicked and page.state.page == .saving and page.task.thread != null);
         try testingSend(&page, &ctx, "\r", 46, 30);
-        try std.testing.expect(page.state.page == .saving and page.gate.load(.acquire) == .publishing and page.task.thread != null);
+        try std.testing.expect(page.state.page == .saving and page.handoff.gate.load(.acquire) == .publishing and page.task.thread != null);
         try std.testing.expect(std.mem.indexOf(u8, page.issue.?, "cannot be cancelled") != null);
         if (screen_first) {
             try page.settle(.{ .screen = &ctx });

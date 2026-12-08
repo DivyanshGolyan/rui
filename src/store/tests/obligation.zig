@@ -6,6 +6,8 @@ const change_ring = @import("../../change_ring.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const reads_domain = @import("../domain/reads.zig");
+const obligation_domain = @import("../domain/session_obligation.zig");
+const obligation_rule = @import("../../obligation_rule.zig");
 const report_domain = @import("../domain/report.zig");
 const store_testing = @import("../testing.zig");
 const history = @import("../history.zig");
@@ -60,8 +62,86 @@ test "obligation projection recomputes a dirty forest together in either head or
                 try std.testing.expectEqual(@as(u64, 300), try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{left.slice()}));
                 try std.testing.expectEqual(@as(u64, 200), try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{right.slice()}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND obligation_since IS NOT NULL", .{separate.slice()}));
+                try expectOracleAgrees(&storage, &.{ root.slice(), left.slice(), right.slice(), separate.slice() }, "after the forest's heads were reconciled");
                 try std.testing.expect(!storage.isFenced());
             }
+        }
+    }.run);
+}
+
+/// The recursive statement the plain reads replaced derives, for each named Session, the time its tree owes work
+/// from. Every Session's row must state exactly that, whatever the walk read to decide it.
+fn expectOracleAgrees(storage: *Store, sessions: []const []const u8, when: []const u8) !void {
+    var refs: [obligation_rule.max_chains]obligation_rule.Ref = undefined;
+    for (sessions, refs[0..sessions.len]) |text, *ref| {
+        const bytes = @typeInfo(obligation_rule.Ref).array.len;
+        try std.testing.expectEqual(bytes, text.len);
+        ref.* = text[0..bytes].*;
+    }
+    const entry = try store_core.enter(storage, .none);
+    defer entry.release();
+    var a: reads_domain.ReadAccess = .open(&entry);
+    defer a.deinit();
+    var oracle: obligation_domain.Oracle = .{};
+    oracle.queue(&a, refs[0..sessions.len]);
+    try entry.finish(store_core.Ordinary.none, a.run());
+    for (sessions, 0..) |text, at| {
+        const answers = oracle.answers(at);
+        if (answers.saved == answers.derived) continue;
+        std.debug.print("{s}, Session {s}: row states {?d}, the recursive statement derives {?d}\n", .{ when, text, answers.saved, answers.derived });
+        return error.ObligationDisagreement;
+    }
+}
+
+test "every Session's saved obligation is what the recursive statement derives, through a tree's whole life" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const root = try configureTestSession(&storage, "oracle-root");
+            const middle = try configureTestSessionAsk(&storage, "oracle-middle");
+            const leaf = try configureTestSessionAsk(&storage, "oracle-leaf");
+            const apart = try configureTestSession(&storage, "oracle-apart");
+            const tree = [_][]const u8{ root.slice(), middle.slice(), leaf.slice(), apart.slice() };
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), middle.slice() });
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ middle.slice(), leaf.slice() });
+            try expectOracleAgrees(&storage, &tree, "with a tree that owes nothing");
+
+            // A queued input at the deepest Session, which every Session above it owes work from.
+            try submitTestMessage(&storage, &tmp, "oracle-first-file", "oracle-first", leaf.slice(), "deep work");
+            try expectOracleAgrees(&storage, &tree, "with one queued input at the deepest Session");
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
+
+            // A second, older input: the tree owes work from the earliest one that no stop covers.
+            try submitTestMessage(&storage, &tmp, "oracle-older-file", "oracle-older", leaf.slice(), "older work");
+            try store_testing.exec(&storage, "UPDATE admission SET admitted_at=?1 WHERE command_key=?2", .{ @as(u64, 11), "oracle-older" });
+            try refreshFrontierForTesting(&storage, leaf.slice());
+            try expectOracleAgrees(&storage, &tree, "with an older second input");
+
+            // An open Turn, then its Actions: the tree owes work from the Turn's first input.
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try expectOracleAgrees(&storage, &tree, "with an open Turn");
+            try settleTwoActionsForTesting(&storage, &tmp, model, "oracle-actions");
+            try expectOracleAgrees(&storage, &tree, "with the open Turn's Actions settled");
+
+            // A stop of the deepest Session, which ends what the tree owed through it.
+            var stop = try completeSessionStop("oracle-stop", leaf.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try expectOracleAgrees(&storage, &tree, "with the deepest Session stopped");
+
+            // Work of the Session in the middle, reconciled with its own ancestor and its own child together.
+            try submitTestMessage(&storage, &tmp, "oracle-middle-file", "oracle-middle-work", middle.slice(), "middle work");
+            try refreshFrontiersForTesting(&storage, &.{ leaf.slice(), middle.slice(), root.slice(), apart.slice() });
+            try expectOracleAgrees(&storage, &tree, "with work at the Session in the middle");
+
+            // The Session in the middle leaves the tree, so the Session above it owes nothing through it.
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=NULL WHERE session_ref=?1", .{middle.slice()});
+            try refreshFrontiersForTesting(&storage, &.{ leaf.slice(), middle.slice(), root.slice() });
+            try expectOracleAgrees(&storage, &tree, "after the Session in the middle left the tree");
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
