@@ -37,14 +37,16 @@ wheel and split-X10 reports must leave submitted text unchanged.
 The bare ESC expiry row first sends a real `TD4 saved conversation` Message
 through the same resumed chat and waits for its answer. This makes its only
 Session a populated conversation: a Configure-only empty Session intentionally
-disappears from the overview on departure. The row then waits 150 ms after Esc,
-observes that known conversation name, the pinned New Session and Settings
-rows and the overview footer with no editor, then selects the sole conversation
-with Home, Down, Enter (the pinned New Session action may remain selected).
-It requires the exact restored `ab` draft and caret before typing `Z`
-and submitting `abZ`; a replacement empty Session cannot satisfy that check.
-Provider requests must be exactly the seed Message followed by `abZ`. Esc-with-text leaves the chat;
-it does not discard the draft or stay in the chat with a notice.
+disappears from the overview on departure. The row waits 150 ms after Esc and
+requires the chat box's "esc again to clear" notice before sending anything else: only an Esc
+that expired alone shows it, since an Esc joined to a later key reads as Alt+that key.
+It then sends three Lefts: two move the caret to the draft's start and the third leaves
+with the draft kept. The row then observes that known conversation
+name, the pinned New Session and Settings rows and the overview footer with no editor,
+then selects the sole conversation with Home, Down, Enter (the pinned New Session action
+may remain selected). It requires the exact restored `ab` draft with its caret at the start
+before typing `Z` and submitting `Zab`; a replacement empty Session cannot satisfy that check.
+Provider requests must be exactly the seed Message followed by `Zab`.
 Navigation moves the continuous-feed anchor without switching documents; its
 reserved chip row never changes feed height. Checks cover exact seeded-history
 ranges after entry, intermediate Down/PgDn steps and End/Esc return,
@@ -77,7 +79,8 @@ terminal behavior.
 `delay_before` in seconds. A resize chunk contains `resize: [columns, rows]`.
 An `editor` row supplies `expected`, the exact submitted Unicode text.
 With `reopen_draft`, it first checks that `chunks` returned to the overview,
-reopens the sole populated Session and checks that restored draft, then runs `submit_chunks`.
+reopens the sole populated Session and checks that restored draft (caret at `reopen_caret`, default its end), then runs `submit_chunks`.
+With `esc_notice`, it waits for that text after `chunks` and then sends `leave_chunks`.
 Such rows first admit the seed Message described above; unsent empty chats are
 not expected to remain in the overview.
 
