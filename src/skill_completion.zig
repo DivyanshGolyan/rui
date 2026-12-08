@@ -80,7 +80,16 @@ pub const Prefix = struct {
 };
 
 /// One skill read to start: its number and the prefix it asks about, owned by the value.
-pub const Ask = struct { read: u64, prefix: Prefix };
+/// A read to start: the name typed so far, and which read it is.
+pub const Ask = struct {
+    read: u64,
+    prefix: Prefix,
+
+    /// The typed name the read asks the Host about.
+    pub fn name(self: *const Ask) []const u8 {
+        return self.prefix.slice();
+    }
+};
 
 pub const Reads = struct {
     last: u64 = 0,
@@ -140,8 +149,9 @@ pub const Reads = struct {
         host_lost,
     };
 
-    /// How read `read` ended, with the caret's word as it is now.
-    pub fn end(self: *Reads, read: u64, ended: Ended, typed: ?[]const u8) Settled {
+    /// How the read `asked` started ended, with the caret's word as it is now.
+    pub fn end(self: *Reads, asked: Ask, ended: Ended, typed: ?[]const u8) Settled {
+        const read = asked.read;
         switch (ended) {
             .answered => |page| return if (self.answer(read, page, typed)) |unheld| .{ .free = unheld } else .none,
             .failed => |failed| {
@@ -954,7 +964,7 @@ test "a skill read that ends retries only when the Host's line dropped under it,
         var reads: Reads = .{};
         const first = reads.next("re", false).?;
         const lost = !cancelled and transport and host_linked;
-        const settled = reads.end(first.read, .{ .failed = .{ .cancelled = cancelled, .transport = transport, .host_linked = host_linked } }, "re");
+        const settled = reads.end(first, .{ .failed = .{ .cancelled = cancelled, .transport = transport, .host_linked = host_linked } }, "re");
         try std.testing.expectEqual(lost, settled == .host_lost);
         try std.testing.expectEqual(!lost, settled == .none);
         try std.testing.expectEqual(lost, reads.next("re", false) != null);
@@ -964,7 +974,7 @@ test "a skill read that ends retries only when the Host's line dropped under it,
     try std.testing.expectEqual(@as(?Ask, null), reads.next("re", true));
     try std.testing.expectEqual(@as(?Ask, null), reads.next(null, false));
     const asked = reads.next("re", false).?;
-    try std.testing.expect(reads.end(asked.read, .{ .answered = .{} }, "re") == .none);
+    try std.testing.expect(reads.end(asked, .{ .answered = .{} }, "re") == .none);
     const broader = reads.next("r", false).?;
-    try std.testing.expect(reads.end(broader.read, .{ .answered = .{} }, "r") == .free);
+    try std.testing.expect(reads.end(broader, .{ .answered = .{} }, "r") == .free);
 }
