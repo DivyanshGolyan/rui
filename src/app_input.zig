@@ -138,8 +138,22 @@ pub const State = struct {
     clipboard_generation: u64 = 0,
 
     pub fn clipboardDestination(self: State) ?u64 {
-        if (self.layer != .main or !self.mainFocused() or self.field != .input or self.pasting) return null;
+        if (!self.draftFocused() or self.pasting) return null;
         return self.clipboard_generation;
+    }
+
+    /// Whether keys go to the chat's draft: the main screen, its main area, and the draft field.
+    pub fn draftFocused(self: State) bool {
+        return self.layer == .main and self.mainFocused() and self.field == .input;
+    }
+
+    /// The footer field that holds focus, while the main area has it.
+    pub fn mainField(self: State) ?Field {
+        return if (self.mainFocused()) self.field else null;
+    }
+
+    pub fn settingsOpen(self: State) bool {
+        return self.layer.settingsOpen();
     }
 
     pub fn invalidateClipboardDestination(self: *State) void {
@@ -1050,4 +1064,18 @@ test "drawn slash Tab exemption does not trap sidebar or footer focus" {
     const into_effort = step(&footer, .{ .session_open = true, .frame = frame, .accepts_tab = true }, .{ .key = .{ .named = .tab } });
     try std.testing.expect(into_effort.route == .swallow);
     try std.testing.expectEqual(@as(?Field, .effort), into_effort.field);
+}
+
+test "keys reach the draft only on the main screen's main area with the draft field focused, and the footer field shows only there" {
+    const layers = [_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } }, .{ .sign_in = .{ .over = .settings } } };
+    const areas = [_]Area{ .main, .list, .settings_row, .{ .button = .back } };
+    for (layers) |layer| for (areas) |area| for (std.enums.values(Field)) |field| for ([_]bool{ false, true }) |pasting| {
+        errdefer std.debug.print("layer={s} area={s} field={s} pasting={}\n", .{ @tagName(layer), @tagName(area), @tagName(field), pasting });
+        const state: State = .{ .layer = layer, .area = area, .field = field, .pasting = pasting, .clipboard_generation = 7 };
+        const draft = layer == .main and area == .main and field == .input;
+        try std.testing.expectEqual(draft, state.draftFocused());
+        try std.testing.expectEqual(if (draft and !pasting) @as(?u64, 7) else null, state.clipboardDestination());
+        try std.testing.expectEqual(if (area == .main) @as(?Field, field) else null, state.mainField());
+        try std.testing.expectEqual(layer.settingsOpen(), state.settingsOpen());
+    };
 }

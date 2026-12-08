@@ -152,7 +152,7 @@ rui session unarchive --session SESSION_REF
 
 Copy an image and use your terminal's usual paste shortcut, such as Cmd+V on macOS. Rui detects support for terminal clipboard paste events automatically. If no image appears, press Ctrl+V in the composer, or Alt+V where the terminal keeps Ctrl+V for its own paste, as Windows Terminal does. The fallback uses the macOS clipboard, `wl-paste` or `xclip` on a local Linux desktop, or the Windows clipboard through `powershell.exe` under WSL, where a copied image file also works.
 
-Each pasted image shows above the draft, as a thumbnail where the terminal can draw images and as `[Image N]` where it cannot. Press Enter to send them with any text you typed. To remove an image, click the ✕ beside it, or move the caret to the start of the draft and press Backspace. Rui accepts PNG and JPEG images, up to five and 384 MB in one message. While you write, Rui keeps pasted images in a private folder in your home directory and deletes them once no draft holds them.
+Each pasted image shows above the draft, as a thumbnail where the terminal can draw images and as `[Image N]` where it cannot. Press Enter to send them with any text you typed. To remove an image, click the ✕ beside it, or move the caret to the start of the draft and press Backspace. With the caret on the draft's first line, press Up to select the last image: Left and Right choose another, Enter opens it, Backspace or Delete removes it, and Down or Esc returns to the draft. Rui accepts PNG and JPEG images, up to 1,499 images and 384 MB in one message. While you write, Rui keeps pasted images in a private folder in your home directory and deletes them once no draft holds them.
 
 ## Models
 

@@ -89,9 +89,9 @@ Development test Stores and configure captures are recreated for changed formats
 
 #### Schema-change rules
 
-Four rules govern each Store format step, so a database team applies few statements and no table copies (issue #2367; owner: Divyansh, 2026-11-26).
+Four rules govern each Store format step, so a database team applies few statements and no table copies (issue #2367; owner: Divyansh, 2026-11-26, rule 1 revised 2026-12-07).
 
-1. A new fact goes in a new side table.
+1. A new fact is a nullable column on the row that owns it; only a one-to-many fact or a row with its own identity gets a new table (Divyansh, 2026-12-07: database teams prefer few tables; v1 targets 21, #2369).
 2. Once the Host owns closed sets ([column rules](#store-format-and-upgrades)), a new enum value or command kind is a code change, not a format step.
 3. A drop or rename ships at least one release after the step that added its replacement (expand, then contract): 9 of the 46 steps before schema 97 reversed an earlier design in one breath.
    No check can judge this; a reader of the step history does.

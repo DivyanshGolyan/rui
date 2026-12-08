@@ -30,6 +30,11 @@ pub const Value = struct {
 /// Content a row names, which a database team may have deleted (#2371).
 /// A statement selects `columns` (or `textColumns`) and adds `join`; `of` or `maybe` decodes the row's
 /// `<alias>_ref`, `_length`, `_digest`, `_private` and `_form` fields.
+/// The ids of public content with these SQL expressions' digest and byte length, for an `IN`.
+pub fn publicIdsOf(comptime digest: []const u8, comptime byte_length: []const u8) []const u8 {
+    return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=" ++ byte_length ++ " AND private=0)";
+}
+
 pub const Field = union(enum) {
     present: Present,
     unavailable,
@@ -48,9 +53,24 @@ pub const Field = union(enum) {
         return "LEFT JOIN content " ++ alias ++ " ON " ++ alias ++ ".content_id=" ++ reference ++ " ";
     }
 
+    /// An inner JOIN, for sums and counts where content a database team deleted weighs nothing: its row drops out.
+    pub fn joinStored(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
+        return "JOIN content " ++ alias ++ " ON " ++ alias ++ ".content_id=" ++ reference ++ " ";
+    }
+
     /// True unless `reference` names private content; a deleted row counts as not private.
     pub fn notPrivate(comptime reference: []const u8) []const u8 {
         return "NOT EXISTS(SELECT 1 FROM content private_check WHERE private_check.content_id=" ++ reference ++ " AND private_check.private=1)";
+    }
+
+    /// True when `reference` names content that is still stored; false once a database team deleted it.
+    pub fn stored(comptime reference: []const u8) []const u8 {
+        return "EXISTS(SELECT 1 FROM content present_check WHERE present_check.content_id=" ++ reference ++ ")";
+    }
+
+    /// True when `reference` names stored parts; deleted content reads as not parts, like its stand-in text.
+    pub fn isParts(comptime reference: []const u8) []const u8 {
+        return "EXISTS(SELECT 1 FROM content parts_check WHERE parts_check.content_id=" ++ reference ++ " AND parts_check.form<>0)";
     }
 
     pub fn columns(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
@@ -61,6 +81,11 @@ pub const Field = union(enum) {
     /// The bytes of the content `join` brought in as `alias`: NULL when a database team deleted it (#2371).
     pub fn bytes(comptime alias: []const u8) []const u8 {
         return "@payload(" ++ alias ++ ")";
+    }
+
+    /// The bytes `reference` names, as a scalar subquery: NULL once a database team deleted them.
+    pub fn bytesOf(comptime reference: []const u8) []const u8 {
+        return "(SELECT @payload(content) FROM content WHERE content_id=" ++ reference ++ ")";
     }
 
     /// The first `count` bytes of `alias`'s content: NULL when it was deleted.
@@ -289,6 +314,12 @@ pub const lookup_content = rsql.Read(.{
     .Row = struct { content_id: rsql.Positive },
     .cardinality = .optional,
 });
+
+/// Every content row whose digest is in `digests`, an SQL list of parameters, for an import that checks many
+/// digests in one read. A row a database team deleted is not found, so its bytes are written again.
+pub fn byDigestsSql(comptime digests: []const u8) []const u8 {
+    return "SELECT content_id,digest,byte_length,private FROM content WHERE digest IN (" ++ digests ++ ")";
+}
 
 const insert_content = rsql.Write(.{
     .sql = "INSERT INTO content(content_id,digest,byte_length,payload,private,form) VALUES(?1,?2,?3,zeroblob(?3),?4,?5)",

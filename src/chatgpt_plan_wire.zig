@@ -3,7 +3,7 @@ const policy = @import("codex_credential_policy.zig");
 const codex = @import("codex_token_wire.zig");
 const json_scalar = @import("json_scalar.zig");
 const model_list = @import("model_list.zig");
-const url_value = @import("url");
+const authorize_core = @import("oauth/authorize.zig");
 const hex_value = @import("hex_value.zig");
 
 pub const Request = codex.Request;
@@ -19,18 +19,16 @@ pub const max_refusal_bytes = 128;
 pub const authorize_url = issuer ++ "/api/accounts/authorize";
 pub const token_url = issuer ++ "/api/accounts/oauth/token";
 const revoke_url = issuer ++ "/api/accounts/oauth/revoke";
-const loopback_origin = "http://127.0.0.1:";
-const callback_path = "/auth/callback";
 const ClientId = policy.Bounded(policy.max_client_id_bytes);
 
-const secret_bytes = 32;
-const secret_text_len = std.base64.url_safe_no_pad.Encoder.calcSize(secret_bytes);
+const secret_bytes = authorize_core.secret_bytes;
+const secret_text_len = authorize_core.secret_text_len;
 pub const random_bytes = 3 * secret_bytes;
 
 pub const Attempt = struct {
-    state: [secret_text_len]u8,
-    nonce: [secret_text_len]u8,
-    verifier: [secret_text_len]u8,
+    state: authorize_core.Secret,
+    nonce: authorize_core.Secret,
+    verifier: authorize_core.Secret,
     port: u16,
     saved_client_id: ?ClientId,
 };
@@ -38,20 +36,19 @@ pub const Attempt = struct {
 pub fn authorize(random: *const [random_bytes]u8, port: u16, host_id: []const u8, saved: ?*const policy.Record, attempt: *Attempt, buffer: []u8) ![]const u8 {
     std.debug.assert(port != 0);
     try validateHostId(host_id);
-    attempt.* = .{ .state = undefined, .nonce = undefined, .verifier = undefined, .port = port, .saved_client_id = null };
+    attempt.* = .{
+        .state = authorize_core.secret(random[0..secret_bytes]),
+        .nonce = authorize_core.secret(random[secret_bytes..][0..secret_bytes]),
+        .verifier = authorize_core.secret(random[2 * secret_bytes ..][0..secret_bytes]),
+        .port = port,
+        .saved_client_id = null,
+    };
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(attempt));
-    const encoder = std.base64.url_safe_no_pad.Encoder;
-    _ = encoder.encode(&attempt.state, random[0..secret_bytes]);
-    _ = encoder.encode(&attempt.nonce, random[secret_bytes..][0..secret_bytes]);
-    _ = encoder.encode(&attempt.verifier, random[2 * secret_bytes ..][0..secret_bytes]);
     if (saved) |record| {
         if (record.client_id.len == 0) return error.MissingClientId;
         attempt.saved_client_id = record.client_id;
     }
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(&attempt.verifier, &digest, .{});
-    var challenge: [encoder.calcSize(digest.len)]u8 = undefined;
-    _ = encoder.encode(&challenge, &digest);
+    const challenge = authorize_core.s256(&attempt.verifier);
 
     var writer = std.Io.Writer.fixed(buffer);
     writeAuthorize(&writer, attempt, host_id, saved, &challenge) catch return error.RequestTooLong;
@@ -77,15 +74,14 @@ fn writeAuthorize(writer: *std.Io.Writer, attempt: *const Attempt, host_id: []co
     try param(writer, "&code_challenge=", challenge);
 }
 
-fn param(writer: *std.Io.Writer, name: []const u8, value: []const u8) !void {
-    try writer.writeAll(name);
-    try codex.percentEncode(writer, value);
-}
+const param = authorize_core.param;
 
-fn redirectParam(writer: *std.Io.Writer, name: []const u8, port: u16) !void {
-    var address: [loopback_origin.len + 5 + callback_path.len]u8 = undefined;
-    try param(writer, name, std.fmt.bufPrint(&address, loopback_origin ++ "{d}" ++ callback_path, .{port}) catch unreachable);
+fn decode(value: []const u8, out: []u8, comptime refusal: anyerror) ![]u8 {
+    const decoded = try authorize_core.decode(value, out, refusal);
+    if (!policy.safeAscii(decoded)) return refusal;
+    return decoded;
 }
+const redirectParam = authorize_core.redirectParam;
 
 pub const Grant = struct {
     code: policy.Required(max_code_bytes) = .{},
@@ -100,35 +96,7 @@ pub const Callback = union(enum) {
 pub fn parseCallback(attempt: *const Attempt, received: []const u8, destination: *Callback) !void {
     destination.* = .{ .granted = .{} };
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(destination));
-    var target = std.mem.trim(u8, received, " \t\r\n`");
-    if (!std.mem.startsWith(u8, target, "/")) {
-        var origin: [loopback_origin.len + 5]u8 = undefined;
-        const expected = std.fmt.bufPrint(&origin, loopback_origin ++ "{d}", .{attempt.port}) catch unreachable;
-        if (!std.mem.startsWith(u8, target, expected)) return error.NotCallbackAddress;
-        target = target[expected.len..];
-    }
-    target = target[0 .. std.mem.indexOfScalar(u8, target, '#') orelse target.len];
-    const question = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
-    if (!std.mem.eql(u8, target[0..question], callback_path)) return error.NotCallbackAddress;
-
-    var query: Query = .{};
-    var params = std.mem.splitScalar(u8, target[@min(question + 1, target.len)..], '&');
-    while (params.next()) |raw| {
-        const pair = if (std.mem.startsWith(u8, raw, "amp;")) raw["amp;".len..] else raw;
-        if (pair.len == 0) continue;
-        const equals = std.mem.indexOfScalar(u8, pair, '=') orelse pair.len;
-        const value = pair[@min(equals + 1, pair.len)..];
-        inline for (@typeInfo(Query).@"struct".field_names) |name| {
-            if (std.mem.eql(u8, pair[0..equals], name)) {
-                if (@field(query, name) != null) return error.InvalidCallback;
-                @field(query, name) = value;
-            }
-        }
-    }
-
-    var state: [secret_text_len]u8 = undefined;
-    const sent_state = try decode(query.state orelse return error.StateMismatch, &state, error.StateMismatch);
-    if (!std.mem.eql(u8, sent_state, &attempt.state)) return error.StateMismatch;
+    const query = try authorize_core.callbackQuery(attempt.port, &attempt.state, received);
     if (query.@"error") |code| {
         destination.* = .{ .refused = .{} };
         destination.refused.len = (try decode(code, &destination.refused.bytes, error.InvalidCallback)).len;
@@ -148,43 +116,6 @@ pub fn parseCallback(attempt: *const Attempt, received: []const u8, destination:
         const saved = attempt.saved_client_id orelse return error.MissingClientId;
         try grant.client_id.set(saved.slice());
     }
-}
-
-pub fn requestTarget(received: []const u8) !?[]const u8 {
-    const end = std.mem.indexOf(u8, received, "\r\n") orelse {
-        if (received.len >= max_request_line_bytes) return error.NotCallbackAddress;
-        return null;
-    };
-    var words = std.mem.splitScalar(u8, received[0..end], ' ');
-    const method = words.next().?;
-    const target = words.next() orelse return error.NotCallbackAddress;
-    const version = words.next() orelse return error.NotCallbackAddress;
-    if (!std.mem.eql(u8, method, "GET") or words.next() != null or !std.mem.startsWith(u8, version, "HTTP/1.") or target.len == 0)
-        return error.NotCallbackAddress;
-    return target;
-}
-
-pub const max_request_line_bytes = 8 * 1024;
-
-pub const page_signed_in = page("200 OK", "Signed in. You can close this tab.\n");
-pub const page_failed = page("400 Bad Request", "Sign-in did not finish. Go back to Rui.\n");
-pub const page_not_found = page("404 Not Found", "Not found.\n");
-
-fn page(comptime status: []const u8, comptime body: []const u8) []const u8 {
-    return std.fmt.comptimePrint("HTTP/1.1 {s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body });
-}
-
-const Query = struct {
-    code: ?[]const u8 = null,
-    state: ?[]const u8 = null,
-    client_id: ?[]const u8 = null,
-    @"error": ?[]const u8 = null,
-};
-
-fn decode(value: []const u8, out: []u8, comptime refusal: anyerror) ![]u8 {
-    const decoded = url_value.percentDecode(value, out, .space) orelse return refusal;
-    if (!policy.safeAscii(decoded)) return refusal;
-    return decoded;
 }
 
 pub fn exchangeRequest(attempt: *const Attempt, grant: *const Grant, buffer: []u8) !Request {
@@ -721,41 +652,11 @@ test "sign-in and refresh accept a granted scope only with the plan scope" {
     }
 }
 
-test "the listener reads a GET's target once its request line ends" {
-    try std.testing.expectEqualStrings("/auth/callback?code=c", (try requestTarget("GET /auth/callback?code=c HTTP/1.1\r\nHost: 127.0.0.1\r\n")).?);
-    try std.testing.expectEqualStrings("/favicon.ico", (try requestTarget("GET /favicon.ico HTTP/1.0\r\n")).?);
-    for ([_][]const u8{ "", "GET /auth/callback?code=c HTTP/1.1", "GET /auth/callback?code=c HTTP/1.1\r" }) |partial|
-        try std.testing.expectEqual(@as(?[]const u8, null), try requestTarget(partial));
-    for ([_][]const u8{
-        "POST /auth/callback HTTP/1.1\r\n",
-        "GET /auth/callback\r\n",
-        "GET  HTTP/1.1\r\n",
-        "GET /a b HTTP/1.1\r\n",
-        "GET /auth/callback HTTP/2\r\n",
-        "\r\n",
-    }) |refused| try std.testing.expectError(error.NotCallbackAddress, requestTarget(refused));
-    const endless: [max_request_line_bytes]u8 = @splat('a');
-    try std.testing.expectEqual(@as(?[]const u8, null), try requestTarget(endless[0 .. endless.len - 1]));
-    try std.testing.expectError(error.NotCallbackAddress, requestTarget(&endless));
-}
-
 test "a revocation is confirmed only by a 200, and retried only after a server failure" {
     var status: u16 = 100;
     while (status < 600) : (status += 1) {
         const expected: Revocation = if (status == 200) .revoked else if (status == 429 or status >= 500) .retry else .refused;
         try std.testing.expectEqual(expected, revocation(status));
-    }
-}
-
-test "the listener's pages are one plain line each" {
-    for ([_][]const u8{ page_signed_in, page_failed, page_not_found }) |answer| {
-        const head_end = std.mem.indexOf(u8, answer, "\r\n\r\n").? + 4;
-        const body = answer[head_end..];
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\n"));
-        try std.testing.expect(std.mem.endsWith(u8, body, "\n"));
-        var length: [32]u8 = undefined;
-        try std.testing.expect(std.mem.indexOf(u8, answer[0..head_end], try std.fmt.bufPrint(&length, "Content-Length: {d}\r\n", .{body.len})) != null);
-        try std.testing.expect(std.mem.indexOf(u8, body, "terminal") == null);
     }
 }
 

@@ -6,6 +6,8 @@ const protocol_reply = @import("protocol_reply.zig");
 const protocol = @import("protocol.zig");
 const activity_facts = @import("activity_facts.zig");
 const content_value = @import("content_value.zig");
+const input_media = @import("input_media.zig");
+const draft_image_store = @import("draft_image_store.zig");
 const value_reads = @import("value_reads.zig");
 const activity_reply = @import("activity_reply.zig");
 const Input = @import("SessionInput.zig");
@@ -48,6 +50,32 @@ pub const RenderedRow = struct {
     queue_terminal: bool = false,
     at: u64 = 0,
     joins_group: bool = false,
+    images: RowImages = .{},
+};
+
+pub const max_row_images = feed_window.max_row_images;
+
+/// One image part of a sent message: where its bytes are read from and what they are. Holds no borrowed bytes.
+pub const RowImage = struct {
+    owner: content_value.Owner,
+    ordinal: u32,
+    reference: content_value.Reference,
+    media: input_media.Metadata,
+
+    pub fn part(self: RowImage) content_value.Part {
+        return .{ .ordinal = self.ordinal, .kind = .{ .image = .{ .media = self.media } }, .reference = self.reference };
+    }
+};
+
+/// A sent message's first `max_row_images` image parts in part order, and how many image parts it has in all.
+pub const RowImages = struct {
+    shown: [max_row_images]RowImage = undefined,
+    count: u8 = 0,
+    total: u32 = 0,
+
+    pub fn slice(self: *const RowImages) []const RowImage {
+        return self.shown[0..self.count];
+    }
 };
 
 pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
@@ -188,6 +216,8 @@ pub const Env = struct {
     status_shown: ?*const status_page.Session = null,
     status_taken: ?*status_page.Session = null,
     status_actions: std.Io.File = undefined,
+    /// Where shown images' bytes are put when `Request.tiles` is on; null leaves the bytes unread.
+    images: ?draft_image_store.Store = null,
 };
 
 /// What a read is asked to do, as plain values frozen when it starts.
@@ -214,7 +244,7 @@ pub const Request = struct {
     local_message_key: ?[36]u8 = null,
     accepted: ?Submission.Probe = null,
     inspection_kind: Inspection = .requests,
-    command_text: [@typeInfo(@FieldType(Input, "command_buffer")).array.len]u8 = undefined,
+    command_text: [@import("pending_command.zig").command_capacity]u8 = undefined,
     command_text_length: usize = 0,
     inspection_submission: ?Submission.View = null,
     open_status: bool = false,
@@ -224,6 +254,8 @@ pub const Request = struct {
     line_read: ?Moment = null,
     hint_first: ?Line.First = null,
     provider: ?@import("connection.zig").Name = null,
+    /// Whether the read carries sent messages' images and puts the shown ones' bytes in the draft store.
+    tiles: bool = false,
 
     const Info = union(enum) {
         value: ChatInfo.Edit,
@@ -673,6 +705,10 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             else => {},
         };
         if (row.length == 0 and !row.provisional) continue;
+        if (job.request.tiles) switch (item.value) {
+            .admission, .received, .user => |message| collectImages(job, task, reads, message.content, &row),
+            else => {},
+        };
         job.result.rows[job.result.row_count] = row;
         job.result.row_count += 1;
         offset += row.length;
@@ -686,6 +722,65 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         job.result.cursor = if (plan.direction == .backward) .{ .position = page.facts.end } else page.continuation() orelse .{ .position = page.facts.end };
     }
 }
+
+/// Fills `row.images` from a sent message's image parts, and puts the shown images' bytes in the draft store when the
+/// store lacks them. Image reads are best effort: a failure logs and leaves the row's images, or that image, absent.
+fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, content: content_value.Available, row: *RenderedRow) void {
+    const parts = switch (content) {
+        .value => |value| switch (value) {
+            .parts => |parts| parts,
+            .text => return,
+        },
+        .unavailable => return,
+    };
+    var images: RowImages = .{};
+    listImages(reads, parts, job.env.files.parts, &images) catch |err| {
+        std.log.warn("listing a sent message's images: {}", .{err});
+        return;
+    };
+    row.images = images;
+    const store = job.env.images orelse return;
+    for (images.slice()) |image| {
+        if (store.has(task.io, image.reference.digest)) continue;
+        storeImage(task.io, job.env.init.gpa, store, reads, image) catch |err| std.log.warn("storing a sent message's image: {}", .{err});
+    }
+}
+
+fn listImages(reads: client.SessionReads, parts: content_value.Value.Parts, scratch: std.Io.File, images: *RowImages) !void {
+    const list = switch (try value_reads.readList(reads, parts, scratch)) {
+        .list => |list| list,
+        .failure => return error.PartListUnavailable,
+    };
+    var iterator: protocol_reply.PartIterator = undefined;
+    try list.iterator(&iterator);
+    while (try iterator.next()) |part| {
+        switch (part.kind) {
+            .text => {},
+            .image => |image| {
+                images.total += 1;
+                if (images.count == max_row_images) continue;
+                images.shown[images.count] = .{ .owner = parts.owner, .ordinal = part.ordinal, .reference = part.reference, .media = image.media };
+                images.count += 1;
+            },
+        }
+    }
+}
+
+fn storeImage(io: std.Io, gpa: std.mem.Allocator, store: draft_image_store.Store, reads: client.SessionReads, image: RowImage) !void {
+    var sink: ImageSink = .{ .gpa = gpa };
+    defer sink.bytes.deinit(gpa);
+    if ((try reads.readPublicPartContent(image.owner, image.part(), &sink)) != null) return error.ImageReadFailed;
+    try store.put(io, image.reference.digest, sink.bytes.items);
+}
+
+const ImageSink = struct {
+    gpa: std.mem.Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+
+    pub fn feed(self: *ImageSink, bytes: []const u8) !void {
+        try self.bytes.appendSlice(self.gpa, bytes);
+    }
+};
 
 pub fn tool(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
@@ -1939,6 +2034,133 @@ test "SUI-60 the queued strip reads a parts Message's first line through its own
     try std.testing.expectEqualStrings("Describe this screenshot.", job.result.queued_line.?.line.slice());
     try std.testing.expectEqual(@as(usize, 0), host.contents);
     try std.testing.expectEqual(@as(usize, 1), parts_host.lists);
+}
+
+/// An image part whose digest is the real digest of `bytes`, so the content read verifies what it serves.
+fn imagePartOf(ordinal: u32, bytes: []const u8) content_value.Part {
+    var hash = protocol.contentHasher();
+    hash.update(bytes);
+    return .{ .ordinal = ordinal, .kind = .{ .image = .{ .media = .{ .format = .png, .width = 2, .height = 2 }, .name = null } }, .reference = .{ .length = bytes.len, .digest = hash.finalResult() } };
+}
+
+/// The process Init the image path reads: only `gpa` and `io` are used by these tests.
+fn imageInit(io: std.Io) std.process.Init {
+    return .{ .minimal = undefined, .arena = undefined, .gpa = std.testing.allocator, .io = io, .environ_map = undefined, .preopens = undefined };
+}
+
+fn imageDigestOf(bytes: []const u8) [32]u8 {
+    var hash = protocol.contentHasher();
+    hash.update(bytes);
+    return hash.finalResult();
+}
+
+/// One sent Message with a caption and two images, read as the opening row of a Session whose history is empty.
+const ImageMessage = struct {
+    const caption = "Describe these screenshots.";
+    const first = "first png";
+    const second = "second png";
+    const texts = [_][]const u8{ caption, first, second };
+    fn parts() [3]content_value.Part {
+        return .{ value_reads.PartsHost.textPart(0, caption), imagePartOf(1, first), imagePartOf(2, second) };
+    }
+
+    fn tail() [1]FakeHost.Tail {
+        // A received message is not provisional, so its row has a body to render; a queued admission has none.
+        var peer: protocol.NamedPeer = .{ .session = .{} };
+        peer.session.set("9f8e7d") catch unreachable;
+        var received = FakeHost.received(1, peer);
+        received.content = .{ .value = value_reads.PartsHost.value };
+        received.content.value.parts.owner = .{ .message = received.admission };
+        return .{.{ .value = .{ .received = received } }};
+    }
+};
+
+test "session_reads with tiles on fills a sent message's image rows and stores each shown image by digest" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home_length = try tmp.dir.realPath(io, &home_buffer);
+    const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+    defer store.remove(io) catch {};
+    const parts = ImageMessage.parts();
+    var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &ImageMessage.texts, .served_owner = .{ .message = 1 } };
+    const tail = ImageMessage.tail();
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
+    var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .tiles = true, .line_read = .{ .revision = 1, .end = 1 } } };
+    try host.read(&job);
+
+    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+    const images = job.result.rows[0].images;
+    try std.testing.expectEqual(@as(u32, 2), images.total);
+    try std.testing.expectEqual(@as(u8, 2), images.count);
+    const shown = images.slice();
+    try std.testing.expectEqualDeep(content_value.Owner{ .message = 1 }, shown[0].owner);
+    try std.testing.expectEqual(@as(u32, 1), shown[0].ordinal);
+    try std.testing.expectEqual(@as(u32, 2), shown[1].ordinal);
+    try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.first), shown[0].reference.digest);
+    try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.second), shown[1].reference.digest);
+    // One read per shown image; rendering this received row reads no part content.
+    try std.testing.expectEqual(@as(usize, 2), parts_host.part_reads);
+
+    const first = try store.read(gpa, io, imageDigestOf(ImageMessage.first));
+    defer gpa.free(first);
+    try std.testing.expectEqualStrings(ImageMessage.first, first);
+    const second = try store.read(gpa, io, imageDigestOf(ImageMessage.second));
+    defer gpa.free(second);
+    try std.testing.expectEqualStrings(ImageMessage.second, second);
+}
+
+test "session_reads with tiles off reads no image bytes and keeps no row images" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home_length = try tmp.dir.realPath(io, &home_buffer);
+    const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+    defer store.remove(io) catch {};
+    const parts = ImageMessage.parts();
+    var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &ImageMessage.texts, .served_owner = .{ .message = 1 } };
+    const tail = ImageMessage.tail();
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
+    var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
+    try host.read(&job);
+
+    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+    try std.testing.expectEqual(@as(u32, 0), job.result.rows[0].images.total);
+    try std.testing.expectEqual(@as(usize, 0), job.result.rows[0].images.slice().len);
+    // Rendering reads no part content, and no image content is read.
+    try std.testing.expectEqual(@as(usize, 0), parts_host.part_reads);
+    try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
+    try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
+}
+
+test "session_reads a failed image content read leaves that image absent and the row renders" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home_length = try tmp.dir.realPath(io, &home_buffer);
+    const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+    defer store.remove(io) catch {};
+    // The second image's content is served with other bytes, so its digest check fails.
+    const parts = ImageMessage.parts();
+    var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &ImageMessage.texts, .served_owner = .{ .message = 1 }, .served = .{ .ordinal = 2, .bytes = "wrong" } };
+    const tail = ImageMessage.tail();
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
+    var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .tiles = true, .line_read = .{ .revision = 1, .end = 1 } } };
+    try host.read(&job);
+
+    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+    const row = job.result.rows[0];
+    try std.testing.expectEqual(@as(u8, 2), row.images.count);
+    try std.testing.expect(row.length != 0);
+    // The row is not provisional, so it renders a body. The caption is not checked: this harness writes
+    // every output file to one inspection file, and the parts reply overwrites the body's bytes.
+    try std.testing.expect(!row.provisional);
+    try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.first)));
+    try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
 }
 
 test "SUI-50 queued reads preserve invisible replay identities in every work state" {

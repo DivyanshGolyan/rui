@@ -812,7 +812,7 @@ pub const Document = struct {
             inline for (T.openapi_shapes, 0..) |shape, index| values[index] = try d.shapeSchema(shape);
             return d.anyOf(&values);
         }
-        if (T == protocol.HostedActionJson) return d.shapeSchema(T.head ++ .{BoundedListOf(protocol.ContentTextJson, T.max_served, false)} ++ T.tail);
+        if (T == protocol.HostedActionJson) return d.shapeSchema(T.head ++ .{BoundedListOf(protocol.AvailableTextJson, T.max_served, false)} ++ T.tail);
         if (T == protocol.WorkStateJson) return d.anyOf(&.{
             try d.shapeSchema(T.plain_shape),
             try d.shapeSchema(T.compacting_shape),
@@ -2264,6 +2264,14 @@ test "Message observation schema requires Host state and bounds recovery" {
         const value = try std.json.parseFromSliceLeaky(Value, allocator, text, .{});
         try std.testing.expect(conforms(schemas, schema, value));
     }
+    // A deleted input and answer (#2371) conform; a completed answer is text, never parts.
+    const deleted = head ++ "\"state\":\"completed\",\"input\":{\"type\":\"unavailable\"},\"queue\":{\"admission\":\"1\",\"admitted_at\":\"2\"}" ++ binding ++ ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"unavailable\"}}}}";
+    try std.testing.expect(conforms(schemas, schema, try std.json.parseFromSliceLeaky(Value, allocator, deleted, .{})));
+    var parts_answer = try std.json.parseFromSliceLeaky(Value, allocator, cases[4], .{});
+    const answer = &parts_answer.object.getPtr("observation").?.object.getPtr("result").?.object.getPtr("text").?.object;
+    try answer.put(allocator, "type", .{ .string = "parts" });
+    try answer.put(allocator, "owner", try std.json.parseFromSliceLeaky(Value, allocator, "{\"message\":\"1\"}", .{}));
+    try std.testing.expect(!conforms(schemas, schema, parts_answer));
     var queued = try std.json.parseFromSliceLeaky(Value, allocator, cases[1], .{});
     const queued_facts = &queued.object.getPtr("observation").?.object;
     const queued_input = &queued_facts.getPtr("input").?.object;

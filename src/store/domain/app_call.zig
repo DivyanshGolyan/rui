@@ -16,12 +16,12 @@ pub const handle_bytes = 32;
 pub const Range = struct { low: [handle_bytes]u8, high: [handle_bytes]u8 };
 
 /// A Host instance's claimant number: the first four bytes of its instance id.
-pub fn instanceNumber(instance: [16]u8) u32 {
+fn instanceNumber(instance: [16]u8) u32 {
     return std.mem.readInt(u32, instance[0..4], .big);
 }
 
 /// The claimant line a handle names, from its second 8 hex digits.
-pub fn lineOf(handle: []const u8) ?u32 {
+fn lineOf(handle: []const u8) ?u32 {
     if (handle.len != handle_bytes) return null;
     return std.fmt.parseInt(u32, handle[8..16], 16) catch null;
 }
@@ -30,25 +30,32 @@ pub fn lineOf(handle: []const u8) ?u32 {
 pub const OpenLine = struct {
     context: *const anyopaque,
     contains: *const fn (context: *const anyopaque, line: u64) bool,
+
+    /// Whether the claim behind `handle` is still held: its line is open, or the handle names no line.
+    pub fn holds(self: OpenLine, handle: []const u8) bool {
+        const line = lineOf(handle) orelse return true;
+        return self.contains(self.context, line);
+    }
 };
 
 /// Who holds a claimed call. Its handle is the attempt's `sender_handle`: 8 hex digits of the Host
 /// instance, 8 of the claimant line, then 16 of the claim. So the settle guard checks a claimant like
 /// any attempt's sender, and a line's or an instance's claims are one prefix range of the handle index.
 pub const Claimant = struct {
-    instance: u32,
+    /// The Host instance id; its first four bytes name it in handles.
+    instance: [16]u8,
     line: u32,
 
     pub fn handle(self: Claimant, claim: u64) [handle_bytes]u8 {
         var out: [handle_bytes]u8 = undefined;
-        _ = std.fmt.bufPrint(&out, "{x:0>8}{x:0>8}{x:0>16}", .{ self.instance, self.line, claim }) catch unreachable;
+        _ = std.fmt.bufPrint(&out, "{x:0>8}{x:0>8}{x:0>16}", .{ instanceNumber(self.instance), self.line, claim }) catch unreachable;
         return out;
     }
 
-    /// Every claim any line of this Host instance made.
-    pub fn instanceRange(instance: u32) Range {
+    /// Every claim any line of the Host instance with this id made.
+    pub fn instanceRange(instance: [16]u8) Range {
         var prefix: [8]u8 = undefined;
-        _ = std.fmt.bufPrint(&prefix, "{x:0>8}", .{instance}) catch unreachable;
+        _ = std.fmt.bufPrint(&prefix, "{x:0>8}", .{instanceNumber(instance)}) catch unreachable;
         return prefixRange(&prefix);
     }
 
@@ -63,7 +70,14 @@ pub const Claimant = struct {
 };
 
 test "a claimant's handles name its line and fall in its instance's range, and no other instance's" {
-    const claimant: Claimant = .{ .instance = 0xa1b2c3d4, .line = 7 };
+    const id = struct {
+        fn of(number: u32) [16]u8 {
+            var out: [16]u8 = @splat(0x5a);
+            std.mem.writeInt(u32, out[0..4], number, .big);
+            return out;
+        }
+    }.of;
+    const claimant: Claimant = .{ .instance = id(0xa1b2c3d4), .line = 7 };
     const handle = claimant.handle(0xffff_ffff_ffff_ffff);
     try std.testing.expectEqualStrings("a1b2c3d400000007ffffffffffffffff", &handle);
     const inside = struct {
@@ -72,19 +86,51 @@ test "a claimant's handles name its line and fall in its instance's range, and n
         }
     }.check;
     try std.testing.expectEqual(@as(?u32, 7), lineOf(&handle));
-    try std.testing.expectEqual(@as(?u32, 0xffff_ffff), lineOf(&(Claimant{ .instance = 0, .line = 0xffff_ffff }).handle(0)));
+    try std.testing.expectEqual(@as(?u32, 0xffff_ffff), lineOf(&(Claimant{ .instance = id(0), .line = 0xffff_ffff }).handle(0)));
     try std.testing.expectEqual(@as(?u32, null), lineOf("a1b2c3d4"));
-    try std.testing.expect(inside(Claimant.instanceRange(0xa1b2c3d4), &handle));
-    try std.testing.expect(inside(Claimant.instanceRange(0xa1b2c3d4), &claimant.handle(0)));
-    try std.testing.expect(!inside(Claimant.instanceRange(0xa1b2c3d5), &handle));
-    try std.testing.expect(!inside(Claimant.instanceRange(0xa1b2c3d3), &handle));
+    try std.testing.expect(inside(Claimant.instanceRange(id(0xa1b2c3d4)), &handle));
+    try std.testing.expect(inside(Claimant.instanceRange(id(0xa1b2c3d4)), &claimant.handle(0)));
+    try std.testing.expect(!inside(Claimant.instanceRange(id(0xa1b2c3d5)), &handle));
+    try std.testing.expect(!inside(Claimant.instanceRange(id(0xa1b2c3d3)), &handle));
 }
 
 /// What the model reads when the line that claimed a call closed before the app answered.
 pub const cut_off_text = "The app's connection closed while it held this call. The app may have run it; it was not automatically repeated.";
 
+/// What the model reads when a replay-safe call lost its claimant once more after its last restart.
+pub const restart_limit_text = "The app lost this call after every restart its tool allows, so it was not run again.";
+
+/// What a claimed call becomes once its claimant is gone (its line closed, or its Host restarted).
+/// An unsafe call ends `indeterminate`, since the app may have run it. A replay-safe one is offered
+/// again under the same call id while it has restarts left, and then fails with `restart_limit_text`.
+pub const CutOff = enum { indeterminate, offer_again, restart_limit };
+
+/// Decides what a claimed call whose claimant is gone becomes, from its row's `restarts_left` (null
+/// for an unsafe call). A call offered again spends one restart here, and its wait starts over.
+pub fn cutOff(a: anytype, action_id: u64, restarts_left: ?u64) CutOff {
+    const cut = decide(restarts_left);
+    if (cut == .offer_again) {
+        a.write(restart, .{ .action_id = action_id });
+        noteWaits(a);
+    }
+    return cut;
+}
+
+fn decide(restarts_left: ?u64) CutOff {
+    const left = restarts_left orelse return .indeterminate;
+    return if (left > 0) .offer_again else .restart_limit;
+}
+
+test "a cut-off call is offered again only while it is safe and has restarts left" {
+    try std.testing.expectEqual(CutOff.indeterminate, decide(null));
+    try std.testing.expectEqual(CutOff.offer_again, decide(1));
+    try std.testing.expectEqual(CutOff.offer_again, decide(16));
+    try std.testing.expectEqual(CutOff.restart_limit, decide(0));
+}
+
 const insert = rsql.Write(.{
-    .sql = "INSERT INTO app_call(action_id,wait_ms,wait_until) SELECT ?1,tool.wait_ms,CASE WHEN ?4 THEN @now*1000+tool.wait_ms END " ++
+    .sql = "INSERT INTO app_call(action_id,wait_ms,wait_until,restarts_left) SELECT ?1,tool.wait_ms,CASE WHEN ?4 THEN @now*1000+tool.wait_ms END," ++
+        "CASE WHEN tool.replay='safe' THEN tool.restart_limit END " ++
         "FROM model_operation operation JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE operation.operation_id=?2 AND tool.name=?3 AND tool.owner='app'",
     .Args = struct { action_id: u64, operation_id: u64, name: []const u8, ready: bool },
@@ -128,3 +174,9 @@ pub fn endWait(a: anytype, action_id: u64) void {
     a.write(end_wait, .{ .action_id = action_id });
     noteWaits(a);
 }
+
+const restart = rsql.Write(.{
+    .sql = "UPDATE app_call SET restarts_left=restarts_left-1,wait_until=@now*1000+wait_ms WHERE action_id=?1 AND restarts_left>0",
+    .Args = struct { action_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
+});

@@ -11,11 +11,11 @@ The frame states and the journey below own each sub-feature.
 
 ## Driving it with verify-rui
 
-Frame states: `chat-draft-kept`, `chat-draft-multiline`, `chat-draft-images`, `chat-image-viewer`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
+Frame states: `chat-draft-kept`, `chat-draft-multiline`, `chat-draft-images`, `chat-image-viewer`, `chat-image-tiles-keys`, `send-optimistic-night`, `send-failed-night`, `send-optimistic-day`, `send-failed-day`
 
 Run `$V frames FULLSHA --only chat-draft-kept,chat-draft-multiline` to check a draft and caret after leaving and reopening, and a wrapped multiline draft.
 
-Run `$V frames FULLSHA --only chat-draft-images --sizes 140x40,46x30` for pasted images. The state's `clipboard_image` puts a fake `wl-paste` holding the one-pixel fixture PNG on PATH, so Ctrl-V attaches an image without a desktop; it proves the composer's tiles and the limit notice, not a real clipboard. `chat-image-viewer` (140x40 only, since it clicks the first tile by position) opens a tile big and steps to the next image with the right arrow.
+Run `$V frames FULLSHA --only chat-draft-images --sizes 140x40,46x30` for pasted images. The state's `clipboard_image` puts a fake `wl-paste` holding the one-pixel fixture PNG on PATH, so Ctrl-V attaches an image without a desktop; it proves the composer's tiles past the old five-image limit, not a real clipboard. `chat-image-viewer` (140x40 only, since it clicks the first tile by position) opens a tile big and steps to the next image with the right arrow. `chat-image-tiles-keys` pastes three images, presses Up on the first line, and waits for the foot's key hint, which shows the tile is selected.
 
 Run `$V frames FULLSHA --only send-optimistic-night,send-failed-night,send-optimistic-day,send-failed-day --sizes 140x40,46x30` for optimistic sending and attached failure. The frames runner suspends only the identity-checked owned Host and resumes it in `finally`, even on error. A provider hold cannot substitute for the admission hold. PNG rendering runs after cell captures.
 

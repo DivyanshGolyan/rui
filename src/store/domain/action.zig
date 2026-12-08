@@ -11,6 +11,7 @@ const tool_name = @import("../../tool_name.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const change_ring = @import("../../change_ring.zig");
+const ready_set = @import("../../ready_set.zig");
 const session_id = @import("../../session_id.zig");
 const app_call = @import("app_call.zig");
 const tool_defs = @import("../../tool_record.zig");
@@ -60,7 +61,7 @@ pub fn liveByHandle(a: anytype, handle: []const u8, result: anytype) void {
 const action_attempted_sql = std.fmt.comptimePrint("attempt_ordinal={d}", .{attempt.action_attempt_ordinal});
 
 fn callNameSql(comptime test_sql: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM model_tool_call tool_call JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++
+    return "EXISTS(SELECT 1 FROM model_tool_call tool_call " ++ content_domain.Field.joinStored("call_name", "tool_call.name_content_id") ++
         "WHERE tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal AND call_name.digest" ++ test_sql ++ ")";
 }
 
@@ -137,21 +138,31 @@ pub fn mcpServerForNameSql(comptime operation_alias: []const u8, comptime name_c
     return "(" ++ mcpToolSelectSql(operation_alias, name_content, "tool.server") ++ ")";
 }
 
-fn mcpOfferJoinsSql(comptime operation_alias: []const u8) []const u8 {
-    return "JOIN tool_set_member member ON member.tool_set_id=" ++ operation_alias ++ ".tool_set_id " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id ";
+const offered_tool_join = "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id ";
+
+fn offerMemberSql(comptime operation_alias: []const u8) []const u8 {
+    return "member.tool_set_id=" ++ operation_alias ++ ".tool_set_id ";
 }
 
-const mcp_name_sql = "AND @bytes(tool.name)=@payload(name) AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp);
+fn mcpOfferJoinsSql(comptime operation_alias: []const u8) []const u8 {
+    return "JOIN tool_set_member member ON " ++ offerMemberSql(operation_alias) ++ offered_tool_join;
+}
+
+/// An offered MCP tool named by `name_bytes`, an SQL expression for a name's bytes.
+fn mcpNameSql(comptime name_bytes: []const u8) []const u8 {
+    return "AND @bytes(tool.name)=" ++ name_bytes ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp);
+}
+
+const mcp_name_sql = mcpNameSql(content_domain.Field.bytes("name"));
 
 fn mcpToolSelectSql(comptime operation_alias: []const u8, comptime name_content: []const u8, comptime selected: []const u8) []const u8 {
-    return "SELECT " ++ selected ++ " FROM content name " ++ mcpOfferJoinsSql(operation_alias) ++
-        "WHERE name.content_id=" ++ name_content ++ " " ++ mcp_name_sql;
+    return "SELECT " ++ selected ++ " FROM tool_set_member member " ++ offered_tool_join ++
+        "WHERE " ++ offerMemberSql(operation_alias) ++ mcpNameSql(content_domain.Field.bytesOf(name_content));
 }
 
 fn mcpCallSelectSql(comptime action_alias: []const u8, comptime operation_alias: []const u8, comptime selected: []const u8) []const u8 {
     return "SELECT " ++ selected ++ " FROM model_tool_call tool_call " ++
-        "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation_alias) ++
+        content_domain.Field.joinStored("name", "tool_call.name_content_id") ++ mcpOfferJoinsSql(operation_alias) ++
         "WHERE tool_call.operation_id=" ++ action_alias ++ ".parent_operation_id AND tool_call.call_ordinal=" ++ action_alias ++ ".call_ordinal " ++ mcp_name_sql;
 }
 
@@ -159,10 +170,10 @@ fn builtinCallSql(comptime runner: tool_defs.Runner) []const u8 {
     return "EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", runner) ++ ")";
 }
 
-pub const offered_name_sql = "@bytes(tool.name)=@payload(name)";
+pub const offered_name_sql = "@bytes(tool.name)=" ++ content_domain.Field.bytes("name");
 
 pub fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
-    return "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation);
+    return content_domain.Field.joinStored("name", "tool_call.name_content_id") ++ mcpOfferJoinsSql(operation);
 }
 
 pub fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []const u8, comptime selected: []const u8) []const u8 {
@@ -264,12 +275,36 @@ fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
 }
 
-/// Each call's runner must be ready for it: provider and app calls are not the Host's to start, an MCP call
+/// Each call's runner must be ready for it: provider, app and imported calls are not the Host's to start, an MCP call
 /// waits for an open MCP lane, a Bash call for the Bash preparation lane, and a built-in stop_action for its targets.
-const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ ") " ++
+const runner_ready_sql = "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ " OR " ++ runnerIs(.imported) ++ ") " ++
     "AND (?2=1 OR NOT " ++ runnerIs(.mcp) ++ ") AND (?3=1 OR NOT " ++ runnerIs(.bash) ++ ") " ++
-    "AND (NOT " ++ runnerIs(.core) ++ " OR NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
-    "WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL))";
+    "AND (NOT " ++ runnerIs(.core) ++ " OR " ++ stop_targets_settled_sql ++ ")";
+
+const stop_targets_settled_sql = "NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
+    "WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL)";
+
+/// Which ready-set lane a call's runner starts it in; a lane that is not open now holds its calls back.
+fn laneSql(comptime lane: ready_set.Lane) []const u8 {
+    return switch (lane) {
+        .core => runnerIs(.core) ++ " AND " ++ stop_targets_settled_sql,
+        .mcp => runnerIs(.mcp),
+        .bash => runnerIs(.bash),
+        .local => "NOT (" ++ runnerIs(.provider) ++ " OR " ++ runnerIs(.app) ++ " OR " ++ runnerIs(.core) ++ " OR " ++ runnerIs(.mcp) ++ " OR " ++ runnerIs(.bash) ++ ")",
+    };
+}
+
+/// The Session's oldest call ready in `lane`, packed as its action_id times two plus one when a database team deleted
+/// its arguments (#2371); `ready_set_row.unpackCall` reads it back.
+pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane) []const u8 {
+    return "(SELECT min(action.action_id*2+(CASE WHEN arguments.content_id IS NULL THEN 1 ELSE 0 END)) " ++ ready_call_from_sql ++
+        "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
+}
+
+const ready_call_from_sql = "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+    "JOIN turn active ON active.turn_id=operation.turn_id " ++
+    "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
+    content_domain.Field.join("arguments", "tool_call.arguments_content_id");
 
 /// Every call takes a free execution slot to start, whatever its runner (Divyansh 12-05: no exemption for stop_action).
 const slot_sql = "?1=1";
@@ -308,13 +343,21 @@ fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Resul
 }
 
 /// A Message that arrived after an approval was asked declines it; the Host records that decline, which is not a tool call.
+/// The Session's oldest approval that a later Message declines.
+pub fn readyDeclineSql(comptime session: []const u8) []const u8 {
+    return "(SELECT min(action.action_id) FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+        "JOIN turn active ON active.turn_id=operation.turn_id WHERE action.session_ref=" ++ session ++ " AND " ++ declined_sql ++ ")";
+}
+
+const declined_sql = "action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL " ++
+    "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
+    "AND " ++ rules.render(messageDeclinesApproval("action", null));
+
 const message_declined_action = rsql.Read(.{
     .sql = "SELECT action.action_id,s.session_ref AS session " ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL " ++
-        "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
-        "AND " ++ rules.render(messageDeclinesApproval("action", null)) ++ " ORDER BY action.action_id LIMIT 1",
+        "WHERE " ++ declined_sql ++ " ORDER BY action.action_id LIMIT 1",
     .Args = struct {},
     .Row = struct { action_id: rsql.Positive, session: Bounded(session_id.max_reference_bytes) },
     .cardinality = .optional,
@@ -367,7 +410,7 @@ pub const ending_stop_sql = "EXISTS(SELECT 1 FROM session_stop st WHERE st.selec
 const owed_ending = rsql.Read(.{
     .sql = "SELECT e.source_id AS turn_id,t.session_ref,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.byte_length,c.digest," ++ ending_stop_sql ++ " " ++
         "FROM session_forward e @index(session_forward_message) JOIN turn t ON t.turn_id=e.source_id JOIN session child ON child.session_ref=t.session_ref " ++
-        "LEFT JOIN content c ON c.content_id=t.outcome_content_id " ++
+        content_domain.Field.join("c", "t.outcome_content_id") ++
         "WHERE e.message_delivered=0 AND " ++ session_link.forwardPresent("e") ++ " ORDER BY e.source_id LIMIT 1",
     .Args = struct {},
     .Row = struct {
@@ -395,52 +438,34 @@ pub fn owedStopKey(buffer: []u8, child: []const u8, cause: []const u8, position:
     return std.fmt.bufPrint(buffer, "rui.core/stop/{s}/{s}/{d}", .{ child, cause, position });
 }
 
-const CoreSelection = struct {
-    stop: owed_stop.Result = undefined,
-    ending: owed_ending.Result = undefined,
-    forward: forward_domain.next.Result = undefined,
+/// The core lane's work, oldest first: owed stops, endings and forwards, a Message's decline, then the oldest ready call.
+pub const CoreSelection = struct {
+    links: WorkProbe = .{},
     declined: message_declined_action.Result = undefined,
     ready: next_ready_action.Result = undefined,
 
-    fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity) void {
-        a.read(owed_stop, .{}, &selection.stop);
-        a.read(owed_ending, .{}, &selection.ending);
-        a.read(forward_domain.next, .{}, &selection.forward);
+    pub fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity) void {
+        selection.links.queue(a);
         a.read(message_declined_action, .{}, &selection.declined);
         queueNextReady(a, capacity, &selection.ready);
     }
-
-    /// The runner of the oldest ready call, or null when there is none or its arguments are gone, which the
-    /// core lane refuses for every runner.
-    fn readyRunner(selection: *const CoreSelection) ?tool_defs.Runner {
-        const ready = selection.ready orelse return null;
-        return if (ready.arguments_gone) null else ready.runner;
-    }
-
-    fn argumentsGone(selection: *const CoreSelection) bool {
-        return if (selection.ready) |ready| ready.arguments_gone else false;
-    }
 };
 
+/// Work whose writers touch other Sessions than the one it waits in (an owed stop, a child's ending, a forward),
+/// which the ready set does not hold, so the survey reads it.
 pub const WorkProbe = struct {
-    selection: CoreSelection = .{},
+    stop: owed_stop.Result = undefined,
+    ending: owed_ending.Result = undefined,
+    forward: forward_domain.next.Result = undefined,
 
-    pub fn queue(probe: *WorkProbe, a: anytype, capacity: Capacity) void {
-        probe.selection.queue(a, capacity);
+    pub fn queue(probe: *WorkProbe, a: anytype) void {
+        a.read(owed_stop, .{}, &probe.stop);
+        a.read(owed_ending, .{}, &probe.ending);
+        a.read(forward_domain.next, .{}, &probe.forward);
     }
 
-    pub fn core(probe: *const WorkProbe) bool {
-        const found = &probe.selection;
-        return found.stop != null or found.ending != null or found.forward != null or found.declined != null or found.readyRunner() == .core or found.argumentsGone();
-    }
-
-    pub fn mcp(probe: *const WorkProbe) bool {
-        const runner = probe.selection.readyRunner() orelse return false;
-        return runner != .core and runner != .bash;
-    }
-
-    pub fn bash(probe: *const WorkProbe) bool {
-        return probe.selection.readyRunner() == .bash;
+    pub fn linked(probe: *const WorkProbe) bool {
+        return probe.stop != null or probe.ending != null or probe.forward != null;
     }
 };
 
@@ -455,24 +480,27 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
     var selection: CoreSelection = .{};
     selection.queue(a, capacity);
     try a.run();
-    if (selection.stop) |owed| {
+    if (selection.links.stop) |owed| {
         var work: OwedStop = .{ .session = owed.child_ref, .key = .{} };
         var buffer: [idempotency_key.max_bytes]u8 = undefined;
         try work.key.set(try owedStopKey(&buffer, owed.child_ref.slice(), owed.cause_ref.slice(), owed.cause_position));
         return .{ .stop = work };
     }
-    if (selection.ending) |owed| {
+    if (selection.links.ending) |owed| {
         const outcome = try turn_domain.TurnOutcome.decode(owed.outcome_code.slice(), if (owed.outcome_content_id) |id| @intCast(id.get()) else null);
         return .{ .ending = .{
             .turn_id = owed.turn_id.get(),
             .child = owed.session_ref,
             .parent = owed.parent,
             .ending = outcome.ending(owed.stopped),
-            .answer = if (outcome == .completed) .{ .length = owed.byte_length orelse return error.CorruptStore, .digest = owed.digest orelse return error.CorruptStore } else null,
+            .answer = switch (try outcome.answer(owed.byte_length, owed.digest)) {
+                .present => |found| .{ .length = found.length, .digest = found.digest },
+                .none, .unavailable => null,
+            },
             .quiet = owed.quiet,
         } };
     }
-    if (selection.forward) |owed| return .{ .forward = owed.forward_id.get() };
+    if (selection.links.forward) |owed| return .{ .forward = owed.forward_id.get() };
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
     if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };
@@ -552,7 +580,9 @@ pub const ActionExecutionInput = struct {
             name: Bounded(tool_name.max_bytes),
             remote_name: Bounded(tool_name.max_bytes),
             server: Bounded(tool_defs.max_server_bytes),
-            input_schema: ContentReference,
+            /// The tool's input schema; null when a database team deleted it (#2371), and the call carries
+            /// `tool_record.unavailable(.mcp, .input_schema)`, the stand-in the offer showed.
+            input_schema: ?ContentReference,
             /// The Session's app metadata at the calling Operation's settings revision (#1654); null when none is set
             /// or a database team deleted its content.
             metadata: ?ContentReference,
@@ -956,12 +986,13 @@ pub const SettleAttempt = struct {
 };
 
 /// Every attempted call no runner holds, after a Host start. App calls this Host instance's lines
-/// claimed (handles in `live`) are still held by their apps.
+/// claimed (handles in `live`) are still held by their apps. Opening the Store clears every handle, so an
+/// earlier instance's claim has none: `IS NOT NULL` keeps the exclusion from going unknown, which would skip it.
 const uncertain_actions = rsql.Read(.{
     .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
-        " AND NOT (action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
+        " AND NOT (action.sender_handle IS NOT NULL AND action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
         " AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id) ORDER BY action.action_id",
     .Args = struct { live_low: []const u8, live_high: []const u8 },
     .Row = HeldRow,
@@ -983,12 +1014,14 @@ const line_claims = rsql.Read(.{
     .cardinality = .each,
 });
 
+/// `restarts_left` is an app call's (`app_call.cutOff`); null for any other runner.
 pub const held_facts = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop FROM action_operation action " ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,waiting.restarts_left FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
+        "LEFT JOIN app_call waiting ON waiting.action_id=action.action_id " ++
         "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64 },
-    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool },
+    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, restarts_left: ?u64 },
     .cardinality = .optional,
 });
 
@@ -996,6 +1029,13 @@ const resolve_uncertain = rsql.Write(.{
     .sql = "UPDATE action_operation SET resolution_code=?5,resolution_content_id=?2,acceptance_position=?3,resolved_at=@now " ++
         "WHERE action_id=?1 AND session_ref=@session(?4) AND resolution_code IS NULL AND " ++ action_attempted_sql,
     .Args = struct { action_id: u64, content_id: u64, position: u64, session: rsql.SessionHead, code: ActionResolutionCode },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
+});
+
+const offer_again = rsql.Write(.{
+    .sql = "UPDATE action_operation SET attempt_ordinal=0,attempt_at=NULL,attempt_timeout_ms=NULL,sender_handle=NULL " ++
+        "WHERE action_id=?1 AND session_ref=@session(?2) AND resolution_code IS NULL AND " ++ action_attempted_sql,
+    .Args = struct { action_id: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
 
@@ -1032,12 +1072,12 @@ fn attemptRunnerSql() []const u8 {
 pub const stopped_text = "Action was stopped.";
 
 /// Resolves an attempted call that no runner will settle: its Host restarted, its claimant line
-/// closed, or its claimed wait passed. A stopped call resolves `cancelled`, any other `indeterminate`.
+/// closed, or its claimed wait passed. A stopped call resolves `cancelled`, any other `otherwise`.
 /// `found` comes from `held_facts`, and `completion` from `turn_domain.stopped_turn`, in earlier rounds.
-pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64) !void {
+pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, otherwise: ActionResolutionCode) !void {
     const turn_id = found.turn_id.get();
     const positions = try r.positions(found.session);
-    r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = try positions.take(1), .session = found.session, .code = if (found.direct_stop) .cancelled else .indeterminate });
+    r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = try positions.take(1), .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
     try final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
     try turn_domain.queueStopCompletion(r, completion, turn_id);
     turn_domain.queueContinuation(r, turn_id, found.session);
@@ -1053,8 +1093,7 @@ const UncertainChoice = struct {
         if (choice.active.contains(row.action_id.get())) return true;
         if (choice.open) |open| {
             const handle = row.sender_handle orelse return true;
-            const line = app_call.lineOf(handle.slice()) orelse return true;
-            if (open.contains(open.context, line)) return true;
+            if (open.holds(handle.slice())) return true;
         }
         choice.chosen = row.action_id.get();
         return false;
@@ -1062,13 +1101,13 @@ const UncertainChoice = struct {
 };
 
 pub const RecoverUncertain = struct {
-    pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.always} });
-    pub const round_budget = 4;
+    pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
+    pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
     /// Which held calls have lost their runner: after a start, every attempted call except the app
     /// claims this Host instance's lines hold; after its lines close, the claims of every one of its
-    /// lines no longer open.
+    /// lines no longer open. An app call among them ends as `app_call.cutOff` says.
     pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
     pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
     pub const Input = struct { active: ActiveOperationFilter, scope: Scope };
@@ -1081,6 +1120,7 @@ pub const RecoverUncertain = struct {
     final_input: sourced_input.Final = .{},
     choice: UncertainChoice = undefined,
     facts: held_facts.Result = undefined,
+    cut: app_call.CutOff = .indeterminate,
     content: content_domain.Import = undefined,
     completion: turn_domain.stopped_turn.Result = undefined,
 
@@ -1105,7 +1145,16 @@ pub const RecoverUncertain = struct {
             },
             .facts => {
                 const found = t.facts orelse return error.ActionSelectionChanged;
-                t.content = if (found.direct_stop) .ofBytes(stopped_text, false) else switch (t.input.scope) {
+                // A stopped call is never offered again, so a stop still wins.
+                t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(r, action_id, found.restarts_left);
+                if (t.cut == .offer_again) {
+                    r.write(offer_again, .{ .action_id = action_id, .session = found.session });
+                    return .commit;
+                }
+                t.content = if (found.direct_stop) .ofBytes(stopped_text, false) else if (t.cut == .restart_limit) comptime blk: {
+                    @setEvalBranchQuota(1_000_000);
+                    break :blk .ofBytes(app_call.restart_limit_text, false);
+                } else switch (t.input.scope) {
                     .host => try recoveryContent(found.runner),
                     .closed => comptime blk: {
                         @setEvalBranchQuota(1_000_000);
@@ -1118,12 +1167,12 @@ pub const RecoverUncertain = struct {
             },
             .completion => {
                 const found = &t.facts.?;
-                const text = if (found.direct_stop) stopped_text else switch (t.input.scope) {
+                const text = if (found.direct_stop) stopped_text else if (t.cut == .restart_limit) app_call.restart_limit_text else switch (t.input.scope) {
                     .host => indeterminateText(found.runner),
                     .closed => app_call.cut_off_text,
                 };
                 const content_id = try content_domain.importBytes(r, &t.content, text);
-                try endHeld(r, &t.final_input, action_id, found, t.completion, content_id);
+                try endHeld(r, &t.final_input, action_id, found, t.completion, content_id, if (t.cut == .restart_limit) .failed else .indeterminate);
                 return .commit;
             },
         }
@@ -1249,21 +1298,21 @@ pub const AdmitSelected = struct {
     }
 };
 const mcp_input = rsql.Read(.{
-    .sql = "SELECT item.session_position AS position,action.session_ref AS session,action.sender_handle,@payload(name) AS name,tool.remote_name,tool.server,schema_content.digest,schema_content.byte_length AS length,action.attempt_timeout_ms AS timeout_ms," ++
+    .sql = "SELECT item.session_position AS position,action.session_ref AS session,action.sender_handle," ++ content_domain.Field.bytes("name") ++ " AS name,tool.remote_name,tool.server," ++ content_domain.Field.textColumns("input_schema", "tool.input_schema_content_id") ++ ",action.attempt_timeout_ms AS timeout_ms," ++
         "EXISTS(SELECT 1 FROM tool_set_member bash_member JOIN tool_record bash_tool ON bash_tool.tool_record_id=bash_member.tool_record_id " ++
         "WHERE bash_member.tool_set_id=operation.tool_set_id AND bash_tool.name='bash') AS bash_offered," ++
         "(SELECT m.content_id FROM session_metadata m WHERE m.session_ref=action.session_ref AND m.revision<=operation.settings_revision ORDER BY m.revision DESC LIMIT 1) AS metadata_id FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
-        "JOIN content name ON name.content_id=tool_call.name_content_id " ++
+        content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
         "JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id AND @bytes(tool.name)=@payload(name) AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", .mcp) ++ " " ++
-        "JOIN content schema_content ON schema_content.content_id=tool.input_schema_content_id " ++
+        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++ mcp_name_sql ++ " " ++
+        content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
         "LEFT JOIN model_output_item item ON item.operation_id=tool_call.operation_id AND item.item_ordinal=tool_call.item_ordinal " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
         " AND action.resolution_code IS NULL AND " ++ mcpCallSql("action", "operation"),
     .Args = struct { action_id: u64, parent_operation_id: u64, turn_id: u64 },
-    .Row = struct { position: ?rsql.Positive, session: *Bounded(session_id.max_reference_bytes), sender_handle: *Bounded(32), name: *Bounded(tool_name.max_bytes), remote_name: *Bounded(tool_name.max_bytes), server: *Bounded(tool_defs.max_server_bytes), digest: [32]u8, length: u64, timeout_ms: rsql.Positive, bash_offered: bool, metadata_id: ?rsql.Positive },
+    .Row = struct { position: ?rsql.Positive, session: *Bounded(session_id.max_reference_bytes), sender_handle: *Bounded(32), name: *Bounded(tool_name.max_bytes), remote_name: *Bounded(tool_name.max_bytes), server: *Bounded(tool_defs.max_server_bytes), input_schema_ref: rsql.Positive, input_schema_length: ?u64, input_schema_digest: ?[32]u8, input_schema_private: ?bool, timeout_ms: rsql.Positive, bash_offered: bool, metadata_id: ?rsql.Positive },
     .cardinality = .optional,
 });
 test "MCP execution input uses each engine's tool-name content layout" {
@@ -1284,14 +1333,17 @@ const session_parent = rsql.Read(.{
 });
 pub fn readMcpExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
     out.binding = binding;
-    out.runner = .{ .mcp = .{ .bash_offered = false, .parent = null, .root = .{ .len = 0 }, .name = .{ .len = 0 }, .remote_name = .{ .len = 0 }, .server = .{ .len = 0 }, .input_schema = .{ .length = 0, .digest = @splat(0) }, .metadata = null } };
+    out.runner = .{ .mcp = .{ .bash_offered = false, .parent = null, .root = .{ .len = 0 }, .name = .{ .len = 0 }, .remote_name = .{ .len = 0 }, .server = .{ .len = 0 }, .input_schema = null, .metadata = null } };
     const specific = &out.runner.mcp;
-    var row: mcp_input.Row = .{ .position = null, .session = &out.session, .sender_handle = &out.sender_handle, .name = &specific.name, .remote_name = &specific.remote_name, .server = &specific.server, .digest = undefined, .length = undefined, .timeout_ms = undefined, .bash_offered = undefined, .metadata_id = null };
+    var row: mcp_input.Row = .{ .position = null, .session = &out.session, .sender_handle = &out.sender_handle, .name = &specific.name, .remote_name = &specific.remote_name, .server = &specific.server, .input_schema_ref = undefined, .input_schema_length = null, .input_schema_digest = null, .input_schema_private = null, .timeout_ms = undefined, .bash_offered = undefined, .metadata_id = null };
     var found: store_access.Found = undefined;
     a.readInto(mcp_input, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }, &row, &found);
     try a.run();
     if (!found.get()) return error.StaleActionAttemptBinding;
-    specific.input_schema = .{ .length = row.length, .digest = row.digest };
+    specific.input_schema = switch (try content_domain.Field.of(&row, "input_schema")) {
+        .present => |schema| if (schema.metadata.private) return error.CorruptStore else .{ .length = schema.metadata.byte_length, .digest = schema.metadata.digest },
+        .unavailable => null,
+    };
     specific.bash_offered = row.bash_offered;
     if (row.metadata_id) |id| {
         var metadata: content_domain.content_field.Result = null;

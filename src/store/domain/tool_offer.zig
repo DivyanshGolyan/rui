@@ -3,25 +3,26 @@ const tools = @import("../../tool_record.zig");
 const tool_name = @import("../../tool_name.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const rsql = @import("../rsql.zig");
+const content = @import("content.zig");
 const tool_set = @import("tool_set.zig");
 const tool_offer = @This();
 
 const projected = rsql.Read(.{
     .compound = true,
-    .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.digest AS description,input_schema.digest AS input_schema," ++
-        "description.content_id,description.byte_length,CASE WHEN intended.owner='mcp' THEN host.tool_set_id ELSE member.tool_set_id END AS source," ++
+    .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,input_schema.digest AS input_schema," ++
+        content.Field.textColumns("description", "tool.description_content_id") ++ ",CASE WHEN intended.owner='mcp' THEN host.tool_set_id ELSE member.tool_set_id END AS source," ++
         "EXISTS(SELECT 1 FROM tool_set_member lm JOIN tool_record lt ON lt.tool_record_id=lm.tool_record_id WHERE lm.tool_set_id=?2 AND lt.name=tool.name) AS loaded " ++
         "FROM tool_set_member member JOIN tool_record intended ON intended.tool_record_id=member.tool_record_id " ++
         "JOIN host_tool_set host ON host.slot=1 " ++
         "JOIN tool_record tool ON tool.tool_record_id=CASE WHEN intended.owner='mcp' THEN " ++
         "(SELECT hm.tool_record_id FROM tool_set_member hm JOIN tool_record ht ON ht.tool_record_id=hm.tool_record_id WHERE hm.tool_set_id=host.tool_set_id AND ht.name=intended.name) " ++
         "ELSE intended.tool_record_id END " ++
-        "JOIN content description ON description.content_id=tool.description_content_id JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id " ++
+        content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
         "WHERE member.tool_set_id=?1 AND intended.owner<>'app' AND " ++ tools.sql.offered("intended.owner") ++ " AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
-        "UNION ALL SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.digest AS description,input_schema.digest AS input_schema," ++
-        "description.content_id,description.byte_length,member.tool_set_id AS source,1 AS loaded " ++
+        "UNION ALL SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,input_schema.digest AS input_schema," ++
+        content.Field.textColumns("description", "tool.description_content_id") ++ ",member.tool_set_id AS source,1 AS loaded " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "JOIN content description ON description.content_id=tool.description_content_id JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id " ++
+        content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
         "WHERE member.tool_set_id=?3 AND tool.owner='app' AND (NOT EXISTS(" ++ appNamesSql("?1") ++ ") OR tool.name IN (" ++ appNamesSql("?1") ++ ")) AND NOT " ++ tool_set.hostShadowsSql("tool") ++ " ORDER BY name",
     .Args = struct { allowed: u64, loaded: u64, app: u64 },
     .Row = struct {
@@ -32,10 +33,11 @@ const projected = rsql.Read(.{
         replay: Bounded(6),
         restart_limit: u64,
         wait_ms: u64,
-        description: [32]u8,
-        input_schema: [32]u8,
-        content_id: rsql.Positive,
-        byte_length: u64,
+        input_schema: ?[32]u8,
+        description_ref: rsql.Positive,
+        description_length: ?u64,
+        description_digest: ?[32]u8,
+        description_private: ?bool,
         source: rsql.Positive,
         loaded: bool,
     },
@@ -67,8 +69,8 @@ const Projection = struct {
             .remote_name = row.remote_name.slice(),
             .owner = row.owner,
             .server = row.server.slice(),
-            .description = row.description,
-            .input_schema = row.input_schema,
+            .description = tools.storedDigest(row.owner, .description, row.description_digest),
+            .input_schema = tools.storedDigest(row.owner, .input_schema, row.input_schema),
             .app = app,
         };
         self.members[self.count] = .{ .name = row.name, .source = row.source.get(), .digest = identity.digest() };

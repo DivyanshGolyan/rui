@@ -68,7 +68,12 @@ pub fn readRequest(fd: std.posix.fd_t, buffer: *[8192]u8) !?Request {
     const marker = "Content-Length: ";
     const length_at = std.mem.indexOf(u8, buffer[0..body_start], marker).? + marker.len;
     const length = try std.fmt.parseInt(usize, buffer[length_at..std.mem.indexOfScalarPos(u8, buffer[0..body_start], length_at, '\r').?], 10);
-    while (used < body_start + length) used += try std.posix.read(fd, buffer[used..]);
+    while (used < body_start + length) {
+        const count = try std.posix.read(fd, buffer[used..]);
+        // A client that stops mid-request closes between its head and its body.
+        if (count == 0) return null;
+        used += count;
+    }
     return .{ .head = buffer[0..body_start], .body = buffer[body_start .. body_start + length] };
 }
 
@@ -95,4 +100,17 @@ pub fn refuse(fd: std.posix.fd_t, kind: protocol.ErrorType, code: []const u8) vo
     var writer = std.Io.Writer.fixed(&out);
     protocol.writeShape(&writer, protocol.error_reply, .{ kind, code }) catch unreachable;
     respond(fd, "409 Conflict", "application/json", "", writer.buffered());
+}
+
+test "a client that closes between its head and its body ends the request instead of holding the Host" {
+    const head = "POST /v1/inspect-session HTTP/1.1\r\nContent-Length: 10\r\n\r\n";
+    for ([_][]const u8{ "", head, head ++ "{\"a\"" }) |sent| {
+        var pair: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+        defer _ = std.c.close(pair[0]);
+        try std.testing.expectEqual(@as(isize, @intCast(sent.len)), std.c.write(pair[1], sent.ptr, sent.len));
+        _ = std.c.close(pair[1]);
+        var buffer: [8192]u8 = undefined;
+        try std.testing.expectEqual(@as(?Request, null), try readRequest(pair[0], &buffer));
+    }
 }
