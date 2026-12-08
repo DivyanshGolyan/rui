@@ -11,32 +11,8 @@ const host = @import("host_start.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const endpoint_bytes = @import("endpoint_value.zig").max_endpoint_bytes;
 const Failure = @import("start_report.zig").Failure;
+const form_core = @import("connection_form.zig");
 const Self = @This();
-
-pub const Target = struct {
-    name: connection.Name,
-    label: Bounded(connection.max_label_bytes),
-    revision: host.SavedRevision,
-};
-
-pub const Screen = union(enum) {
-    add,
-    edit: struct {
-        target: Target,
-        base_url: Bounded(endpoint_bytes),
-        responses_path: ?Bounded(endpoint_bytes) = null,
-        keyless: bool = false,
-    },
-    remove: Target,
-
-    fn target(self: *const Screen) ?*const Target {
-        return switch (self.*) {
-            .add => null,
-            .edit => &self.edit.target,
-            .remove => &self.remove,
-        };
-    }
-};
 
 pub const Backend = struct {
     context: *anyopaque,
@@ -52,33 +28,11 @@ pub const Backend = struct {
 
 pub const Look = struct { style: Panel.Style = .{}, unicode: bool = true };
 
-const Field = enum { id, label, url, authentication, source };
-const Authentication = enum {
-    keep,
-    keyless,
-    pasted_key,
-    file,
-    environment,
-    command,
+const Field = form_core.Field;
+const Authentication = form_core.Authentication;
 
-    const labels = [_][]const u8{ "Keep current source", "No credentials", "API key", "Key file", "Environment variable", "Command" };
-
-    fn sourceLabel(self: Authentication) ?[]const u8 {
-        return switch (self) {
-            .keep, .keyless => null,
-            .pasted_key => "API key",
-            .file => "Absolute path",
-            .environment => "Variable name",
-            .command => "Key command",
-        };
-    }
-
-    fn masked(self: Authentication) bool {
-        return self == .pasted_key or self == .command;
-    }
-};
-
-screen: Screen,
+/// What the person chose in this form.
+form: form_core.State,
 backend: Backend,
 look: Look,
 panel: Panel = .{},
@@ -93,23 +47,19 @@ id: Editor = undefined,
 label: Editor = undefined,
 url: Editor = undefined,
 source: Editor = undefined,
-authentication: Authentication,
 label_kept_outside_editor: bool = false,
-paste: union(enum) { idle, discard, field: Field } = .idle,
-submitted: bool = false,
-check: union(enum) { idle, pending, finished: []const u8 } = .idle,
 issue: ?[]const u8 = null,
 failure: ?Failure = null,
 
-pub fn create(gpa: std.mem.Allocator, screen: Screen, backend: Backend, look: Look) !*Self {
+pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend, look: Look) !*Self {
     const self = try gpa.create(Self);
     errdefer self.destroy(gpa);
-    self.* = .{ .screen = screen, .backend = backend, .look = look, .authentication = if (screen == .add) .keyless else .keep };
+    self.* = .{ .form = .opened(screen), .backend = backend, .look = look };
     self.id = .initLocked(&self.id_bank, .pastes_only);
     self.label = .initLocked(&self.label_bank, .pastes_only);
     self.url = .initLocked(&self.url_bank, .pastes_only);
     self.wipeSource();
-    if (self.screen.target()) |target| {
+    if (self.form.screen.target()) |target| {
         self.panel.place(if (screen == .remove) self.fields.len else @backingInt(Field.label));
         if (screen == .edit) {
             const label = target.label.slice();
@@ -117,7 +67,7 @@ pub fn create(gpa: std.mem.Allocator, screen: Screen, backend: Backend, look: Lo
         }
     }
     if (screen == .edit) {
-        const url = self.screen.edit.base_url.slice();
+        const url = self.form.screen.edit.base_url.slice();
         if (self.url.set(url, url.len) != null) return error.InvalidConnectionUrl;
     }
     return self;
@@ -133,25 +83,15 @@ pub fn destroy(self: *Self, gpa: std.mem.Allocator) void {
 pub fn reject(self: *Self, failure: Failure) void {
     self.issue = null;
     self.failure = failure;
-    self.submitted = false;
+    self.form.submitted = false;
 }
 
 pub fn checked(self: *Self, words: ?[]const u8) void {
     self.updateCheck(.{ .answered = words });
 }
 
-const CheckEvent = union(enum) { invalidate, submitted, failed_to_submit, answered: ?[]const u8 };
-
-fn updateCheck(self: *Self, change: CheckEvent) void {
-    self.check = switch (change) {
-        .invalidate => clear: {
-            if (self.check == .pending) self.backend.check.?.cancel(self.backend.context);
-            break :clear .idle;
-        },
-        .submitted => .pending,
-        .failed_to_submit => .{ .finished = "Could not start the connection test. Try again." },
-        .answered => |words| if (self.check == .pending) if (words) |message| .{ .finished = message } else .idle else self.check,
-    };
+fn updateCheck(self: *Self, change: form_core.CheckEvent) void {
+    if (self.form.updateCheck(change)) self.backend.check.?.cancel(self.backend.context);
 }
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -165,13 +105,13 @@ fn wipeSource(self: *Self) void {
 }
 
 fn editor(self: *Self, field: Field) ?*Editor {
-    if (self.submitted or self.screen == .remove) return null;
+    if (self.form.submitted or self.form.screen == .remove) return null;
     return switch (field) {
-        .id => if (self.screen == .add) &self.id else null,
+        .id => if (self.form.screen == .add) &self.id else null,
         .label => &self.label,
         .url => &self.url,
         .authentication => null,
-        .source => if (self.authentication.sourceLabel() != null) &self.source else null,
+        .source => if (self.form.authentication.sourceLabel() != null) &self.source else null,
     };
 }
 
@@ -205,24 +145,24 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     switch (input) {
         .tick => return,
         .paste_start => {
-            if (self.paste == .idle) {
-                self.paste = if (self.activeEditor()) |field| .{ .field = field } else .discard;
-                if (self.paste == .field) _ = self.edit(self.paste.field, input, true);
+            if (self.form.paste == .idle) {
+                self.form.paste = if (self.activeEditor()) |field| .{ .field = field } else .discard;
+                if (self.form.paste == .field) _ = self.edit(self.form.paste.field, input, true);
             }
             return ctx.consumeEvent();
         },
         .paste_end, .focus_out => {
-            if (self.paste == .field) _ = self.edit(self.paste.field, input, false);
-            if (input == .paste_end) self.paste = .idle else if (self.paste != .idle) self.paste = .discard;
+            if (self.form.paste == .field) _ = self.edit(self.form.paste.field, input, false);
+            if (input == .paste_end) self.form.paste = .idle else if (self.form.paste != .idle) self.form.paste = .discard;
             return ctx.consumeAndRedraw();
         },
         else => {},
     }
-    if (self.paste != .idle) {
-        if (input == .key_press and self.paste == .field) _ = self.edit(self.paste.field, input, true);
+    if (self.form.paste != .idle) {
+        if (input == .key_press and self.form.paste == .field) _ = self.edit(self.form.paste.field, input, true);
         return ctx.consumeAndRedraw();
     }
-    if (self.submitted) return ctx.consumeEvent();
+    if (self.form.submitted) return ctx.consumeEvent();
     if (input == .key_press) {
         const key = input.key_press;
         if (key.matchExact(vaxis.Key.escape, .{}) or key.matchExact('g', .{ .ctrl = true })) {
@@ -262,22 +202,22 @@ fn move(self: *Self, ctx: *vxfw.EventContext, reverse: bool) !void {
 fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (index == @backingInt(Field.authentication)) {
-        const first: usize = if (self.screen == .add) 1 else 0;
-        self.panel.openChoice(Authentication.labels[first..], @backingInt(self.authentication) - first);
+        const first: usize = if (self.form.screen == .add) 1 else 0;
+        self.panel.openChoice(Authentication.labels[first..], @backingInt(self.form.authentication) - first);
     } else if (index >= self.fields.len) {
         const at = index - self.fields.len;
-        const cancel_index: usize = if (self.screen == .remove) 0 else if (self.backend.check != null) 2 else 1;
-        if (at == cancel_index) self.cancel() else try self.perform(if (self.screen != .remove and at == 1) .check else .save);
+        const cancel_index: usize = if (self.form.screen == .remove) 0 else if (self.backend.check != null) 2 else 1;
+        if (at == cancel_index) self.cancel() else try self.perform(if (self.form.screen != .remove and at == 1) .check else .save);
     }
 }
 
 fn pick(raw: *anyopaque, _: *vxfw.EventContext, _: usize, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const mode: Authentication = @fromBackingInt(@intCast(index + @as(usize, if (self.screen == .add) 1 else 0)));
-    if (mode != self.authentication) {
+    const mode: Authentication = @fromBackingInt(@intCast(index + @as(usize, if (self.form.screen == .add) 1 else 0)));
+    if (mode != self.form.authentication) {
         self.updateCheck(.invalidate);
         self.wipeSource();
-        self.authentication = mode;
+        self.form.authentication = mode;
         // Tab can traverse the form before the selected source is painted.
         self.fields[@backingInt(Field.source)].visible = mode.sourceLabel() != null;
         self.issue = null;
@@ -288,8 +228,8 @@ fn pick(raw: *anyopaque, _: *vxfw.EventContext, _: usize, index: usize) !void {
 const Action = enum { save, check };
 
 fn perform(self: *Self, action: Action) !void {
-    if (action == .check and self.check == .pending) return;
-    if (self.screen != .remove) for ([_]Field{ .id, .label, .url, .source }) |field| {
+    if (action == .check and self.form.check == .pending) return;
+    if (self.form.screen != .remove) for ([_]Field{ .id, .label, .url, .source }) |field| {
         const input = self.editor(field) orelse continue;
         if (input.rejected != null) {
             self.panel.select(@backingInt(field));
@@ -297,13 +237,13 @@ fn perform(self: *Self, action: Action) !void {
             return;
         }
     };
-    const name = if (self.screen.target()) |target| target.name else connection.Name.parse(self.id.text()) orelse {
+    const name = if (self.form.screen.target()) |target| target.name else connection.Name.parse(self.id.text()) orelse {
         self.panel.select(@backingInt(Field.id));
         self.issue = "Use 1–16 lowercase letters, digits or hyphens, starting with a letter.";
         return;
     };
     const text = self.source.text();
-    const credential: ?host.CredentialEdit = switch (self.authentication) {
+    const credential: ?host.CredentialEdit = switch (self.form.authentication) {
         .keep => null,
         .keyless => .keyless,
         .pasted_key => .{ .pasted_key = @import("api_key.zig").trimNewline(text) },
@@ -313,7 +253,7 @@ fn perform(self: *Self, action: Action) !void {
     };
     const label = self.labelValue();
     const url = self.url.text();
-    const change: host.ConnectionChange = switch (self.screen) {
+    const change: host.ConnectionChange = switch (self.form.screen) {
         .add => .{ .add = .{ .label = label, .base_url = url, .credential = credential.? } },
         .edit => |saved| .{ .edit = .{ .expected = saved.target.revision, .patch = .{
             .label = if (saved.target.label.eql(label)) null else label,
@@ -336,7 +276,7 @@ fn perform(self: *Self, action: Action) !void {
         },
         .save => {
             try self.backend.submit(self.backend.context, name, change);
-            self.submitted = true;
+            self.form.submitted = true;
             self.wipeSource();
         },
     }
@@ -344,7 +284,7 @@ fn perform(self: *Self, action: Action) !void {
 
 fn labelValue(self: *const Self) []const u8 {
     const edited = self.label.text();
-    if (self.screen == .remove or (self.label_kept_outside_editor and edited.len == 0)) return self.screen.target().?.label.slice();
+    if (self.form.screen == .remove or (self.label_kept_outside_editor and edited.len == 0)) return self.form.screen.target().?.label.slice();
     return edited;
 }
 
@@ -367,14 +307,14 @@ fn view(ctx: vxfw.DrawContext, input: *const Editor, masked: bool, focused: bool
 }
 
 fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!?[]const u8 {
-    const path = switch (self.screen) {
+    const path = switch (self.form.screen) {
         .add => connection.Family.responses.defaultPath(),
-        .edit => if (self.screen.edit.responses_path) |*path| path.slice() else return null,
+        .edit => if (self.form.screen.edit.responses_path) |*path| path.slice() else return null,
         .remove => return null,
     };
-    const keyless = switch (self.authentication) {
+    const keyless = switch (self.form.authentication) {
         .keyless => true,
-        .keep => self.screen.edit.keyless,
+        .keep => self.form.screen.edit.keyless,
         else => false,
     };
     var buffer: [endpoint_bytes]u8 = undefined;
@@ -394,43 +334,43 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const width = Panel.valueWidth(ctx.max.size().width);
-    const target = self.screen.target();
-    const removing = self.screen == .remove;
-    const source_label = self.authentication.sourceLabel();
+    const target = self.form.screen.target();
+    const removing = self.form.screen == .remove;
+    const source_label = self.form.authentication.sourceLabel();
     self.fields = .{
-        .{ .label = "Route ID", .value = if (target) |saved| saved.name.slice() else "", .selectable = self.screen == .add },
+        .{ .label = "Route ID", .value = if (target) |saved| saved.name.slice() else "", .selectable = self.form.screen == .add },
         .{ .label = "Name", .value = self.labelValue(), .selectable = !removing },
         .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
-        .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.authentication)], .visible = !removing },
+        .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = !removing },
         .{ .label = source_label orelse "", .value = "", .visible = !removing and source_label != null },
     };
     var caret: ?struct { field: usize, col: u16 } = null;
     const active = self.activeEditor();
     for (std.enums.values(Field), &self.fields) |field, *row| {
-        if (self.submitted) row.selectable = false;
+        if (self.form.submitted) row.selectable = false;
         if (self.editor(field)) |input| {
-            const shown = try view(ctx, input, field == .source and self.authentication.masked(), active == field, width);
+            const shown = try view(ctx, input, field == .source and self.form.authentication.masked(), active == field, width);
             if (field != .label or !self.label_kept_outside_editor or input.text().len != 0) row.value = shown.text;
             if (active == field and width > 0) caret = .{ .field = @backingInt(field), .col = Panel.value_column + shown.caret };
         }
     }
-    const subtitle: ?[]const u8 = if (self.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
+    const subtitle: ?[]const u8 = if (self.form.submitted) "Saving to Host settings..." else self.issue orelse if (self.failure) |*failure|
         failure.message.slice()
-    else if (removing) @as(?[]const u8, "Chats stay readable. This route stops serving after the saved change is applied.") else switch (self.check) {
+    else if (removing) @as(?[]const u8, "Chats stay readable. This route stops serving after the saved change is applied.") else switch (self.form.check) {
         .idle => try self.requestPreview(ctx),
         .pending => "Testing connection…",
         .finished => |message| message,
     };
-    const save_label = if (self.screen == .add) "Save connection" else "Save changes";
+    const save_label = if (self.form.screen == .add) "Save connection" else "Save changes";
     const offers_check = !removing and self.backend.check != null;
-    const test_label = if (self.check == .pending) "Testing…" else "Test connection";
+    const test_label = if (self.form.check == .pending) "Testing…" else "Test connection";
     self.action_words = if (removing) .{ "Cancel", "Remove connection", "" } else .{ save_label, if (offers_check) test_label else "Cancel", "Cancel" };
-    const actions = self.action_words[0..if (self.submitted) @as(usize, 0) else if (offers_check) 3 else 2];
+    const actions = self.action_words[0..if (self.form.submitted) @as(usize, 0) else if (offers_check) 3 else 2];
     // The action row starts at column 3 and leaves five cells between buttons.
     var action_width: usize = 3 + 5 * (actions.len -| 1);
     for (actions) |action| action_width += ctx.stringWidth(action);
     self.panel.present(.{
-        .title = switch (self.screen) {
+        .title = switch (self.form.screen) {
             .add => "Add custom endpoint",
             .edit => "Edit connection",
             .remove => "Remove connection?",
@@ -458,7 +398,7 @@ const TestDriver = struct {
     editor: *Self,
     arena: std.heap.ArenaAllocator,
 
-    fn init(screen: Screen, fixture: *TestBackend) !TestDriver {
+    fn init(screen: form_core.Screen, fixture: *TestBackend) !TestDriver {
         return .{
             .editor = try create(std.testing.allocator, screen, .{ .context = fixture, .submit = TestBackend.submit, .cancel = TestBackend.cancel }, .{}),
             .arena = .init(std.testing.allocator),
@@ -558,7 +498,7 @@ const TestBackend = struct {
     }
 };
 
-fn testTarget() !Target {
+fn testTarget() !form_core.Target {
     return .{ .name = connection.Name.parse("edge-1").?, .label = try .from("Gateway"), .revision = @splat(42) };
 }
 
@@ -746,16 +686,16 @@ test "Connection draft Test uses the Save candidate and cancels when the draft c
     try std.testing.expectEqual(@as(usize, 1), fixture.checks);
     try drive.row("Name");
     try drive.key(vaxis.Key.left);
-    try std.testing.expect(drive.editor.check == .pending);
+    try std.testing.expect(drive.editor.form.check == .pending);
     try drive.paste(" ");
     try std.testing.expectEqual(@as(usize, 1), fixture.cancelled_checks);
     drive.editor.checked("Model list available.");
-    try std.testing.expect(drive.editor.check == .idle);
+    try std.testing.expect(drive.editor.form.check == .idle);
     try drive.key(vaxis.Key.backspace);
     try drive.row("Test connection");
     try std.testing.expectEqual(@as(usize, 2), fixture.checks);
     drive.editor.checked("Model list available.");
-    try std.testing.expectEqualStrings("Model list available.", drive.editor.check.finished);
+    try std.testing.expectEqualStrings("Model list available.", drive.editor.form.check.finished);
     try drive.row("Save changes");
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
 }
