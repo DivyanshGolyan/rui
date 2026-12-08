@@ -35,7 +35,6 @@ field-leak store/Store.Store.touched
 field-leak store/domain/configuration.Applied.head
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
-hand-set-flag Overview.Overview.lent_failed
 hand-set-flag http/H2Session.H2Session.protocol_failure
 hand-set-flag line.Line.resync_owed
 hand-set-flag server_execution.NativeTurn.fenced

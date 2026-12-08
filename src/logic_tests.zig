@@ -11,6 +11,8 @@ const shells = .{
     .{ "panel_editor.zig", @import("panel_editor.zig") },
     .{ "Root.zig", @import("Root.zig") },
     .{ "SessionFrontend.zig", @import("SessionFrontend.zig") },
+    .{ "Overview.zig", @import("Overview.zig") },
+    .{ "SignIn.zig", @import("SignIn.zig") },
 };
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
@@ -56,6 +58,7 @@ const per_client = .{
     .{ "widgets/Panel.zig", @import("widgets/Panel.zig") },
     .{ "PermissionCard.zig", @import("PermissionCard.zig") },
     .{ "overview_images.zig", @import("overview_images.zig") },
+    .{ "first_line_answer.zig", @import("first_line_answer.zig") },
     .{ "ReleaseWatch.zig", @import("ReleaseWatch.zig") },
     .{ "SessionChrome.zig", @import("SessionChrome.zig") },
     .{ "SessionInput.zig", @import("SessionInput.zig") },

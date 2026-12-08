@@ -2236,6 +2236,7 @@ pub fn back(self: *Self, room: bool) Back {
 }
 
 pub const Departure = departure.Exit;
+pub const Close = departure.Close;
 
 pub fn leave(self: *Self, ended: anyerror!Outcome, restored: anyerror!void) Departure {
     const result = self.settleDeparture(ended, restored);
