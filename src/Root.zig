@@ -162,6 +162,16 @@ pub const Link = struct {
     pub fn openSettings(self: Link, ctx: *vxfw.EventContext) !void {
         return self.root().openSettings(ctx);
     }
+
+    /// The draft area the root keeps fixed at the bottom of the screen.
+    pub fn bottom(self: Link) *@FieldType(Self, "bottom") {
+        return &self.root().bottom;
+    }
+
+    /// Makes the chat screen the owner the root asks about focus, pointer and clipboard.
+    pub fn ownSessionFocus(self: Link, owner: FocusOwner) void {
+        self.root().session_focus = owner;
+    }
 };
 
 pub fn listVisible(self: *const Self) bool {
