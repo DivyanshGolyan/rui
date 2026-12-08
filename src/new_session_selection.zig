@@ -5,6 +5,7 @@ const preferences = @import("preference_values.zig");
 const product_defaults = @import("product_defaults.zig");
 const protocol = @import("protocol.zig");
 const provider_selection = @import("provider_selection.zig");
+const connection = @import("connection.zig");
 
 pub const Intent = struct {
     store: ?[]const u8 = null,
@@ -100,6 +101,19 @@ pub const Snapshot = struct {
     }
 };
 
+/// The connection and model saved defaults leave the next new chat on: the intent's own names
+/// first, then the saved ones, then `fallback` for the connection; `served` limits the connections
+/// that may answer (null when the Host has not said). Null when the intent names everything or
+/// nothing resolves.
+pub fn afterDefaultsSaved(intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?[]const connection.Name) ?Binding {
+    if (!intent.needsPreferences()) return null;
+    var snapshot: Snapshot = .{ .intent = intent, .defaults = defaults };
+    snapshot.intent.provider = intent.provider orelse if (defaults.provider.len != 0) defaults.provider.slice() else fallback;
+    var usable: provider_selection.Readinesses = if (served == null) .initFill(.configured) else .{};
+    if (served) |names| for (names) |name| usable.set(name, .configured);
+    return snapshot.resolve(&usable) catch null;
+}
+
 pub const Binding = struct {
     provider: protocol.Bounded(16) = .{},
     model: protocol.Bounded(protocol.max_model_bytes) = .{},
@@ -169,7 +183,6 @@ test "CM-61 new Session store destination takes the explicit store, else the sav
 }
 
 test "CM-58 new Session binding takes a usable served name, and an unprompted caller takes its explicit, saved or product choice" {
-    const connection = @import("connection.zig");
     const alpha = connection.Name.parse("alpha").?;
     for (std.enums.values(provider_selection.Readiness)) |state| {
         var readiness: provider_selection.Readinesses = .initFill(.missing);
@@ -219,7 +232,6 @@ test "CM-58 new Session binding takes a usable served name, and an unprompted ca
 }
 
 test "CM-60 model precedence: a known or unknown name takes its explicit, saved-matching, saved-other or no model, through resolveUnprompted" {
-    const connection = @import("connection.zig");
     const known = connection.Name.parse("alpha").?;
     var usable: provider_selection.Readinesses = .initFill(.missing);
     usable.set(known, .configured);
@@ -276,5 +288,31 @@ test "startup model uses an explicit pin, a matching saved pin, or a recommendat
                 .absent, .other_connection => if (route == .chatgpt_device or route == .chatgpt_plan) product_defaults.recommended_model else "",
             }, binding.model.slice());
         };
+    }
+}
+
+test "saved defaults leave a new chat on the intent's names, then the saved ones, then the fallback, among served connections" {
+    const openai = connection.Name.parse("openai").?;
+    const codex = connection.Name.parse("codex").?;
+    var saved: preferences.Values = .{};
+    try saved.provider.set("openai");
+    try saved.model.set("saved-model");
+    const Case = struct { intent: Intent, defaults: preferences.Values, fallback: ?[]const u8, served: ?[]const connection.Name, provider: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .intent = .{ .store = "/s", .provider = "codex", .model = "m" }, .defaults = saved, .fallback = null, .served = null, .provider = null },
+        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = null, .provider = "openai" },
+        .{ .intent = .{}, .defaults = saved, .fallback = "codex", .served = &.{openai}, .provider = "openai" },
+        .{ .intent = .{}, .defaults = saved, .fallback = null, .served = &.{codex}, .provider = null },
+        .{ .intent = .{ .provider = "codex" }, .defaults = saved, .fallback = null, .served = &.{codex}, .provider = "codex" },
+        .{ .intent = .{}, .defaults = .{}, .fallback = "codex", .served = &.{codex}, .provider = "codex" },
+        .{ .intent = .{}, .defaults = .{}, .fallback = null, .served = &.{codex}, .provider = "codex" },
+    };
+    for (cases, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        const binding = afterDefaultsSaved(case.intent, case.defaults, case.fallback, case.served);
+        if (case.provider) |name| {
+            const got = binding orelse return error.TestExpectedBinding;
+            try std.testing.expectEqualStrings(name, got.provider.slice());
+        } else try std.testing.expectEqual(@as(?Binding, null), binding);
     }
 }
