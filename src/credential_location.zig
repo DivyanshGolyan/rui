@@ -28,6 +28,19 @@ pub fn default(environ: *const std.process.Environ.Map, comptime provider: Provi
     return std.fmt.bufPrint(buffer, "{s}/.config/rui/" ++ @tagName(provider) ++ extension, .{home}) catch error.InvalidCredentialPath;
 }
 
+pub const mcp_variable = "RUI_MCP_SIGN_IN_DIR";
+
+/// The private directory that holds each MCP server's sign-in record.
+pub fn mcpDirectory(environ: *const std.process.Environ.Map, buffer: []u8) Error![]const u8 {
+    if (environ.get(mcp_variable)) |path| {
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidCredentialPath;
+        return path;
+    }
+    const home = environ.get("HOME") orelse return error.HomeRequired;
+    if (!std.fs.path.isAbsolute(home)) return error.InvalidCredentialPath;
+    return std.fmt.bufPrint(buffer, "{s}/.config/rui/mcp", .{home}) catch error.InvalidCredentialPath;
+}
+
 pub fn connectionKeyFile(environ: *const std.process.Environ.Map, name: []const u8, buffer: []u8) Error![]const u8 {
     return connectionFile(environ, name, .key, buffer);
 }
@@ -134,6 +147,19 @@ test "a connection's saved key file is RUI_<NAME>_KEY_FILE or HOME's key file fo
     try std.testing.expectEqualStrings("/keys/alpha.key", try connectionKeyFile(&env, "my-alpha", &buffer));
     try env.put("RUI_MY_ALPHA_KEY_FILE", "relative");
     try std.testing.expectError(error.InvalidCredentialPath, connectionKeyFile(&env, "my-alpha", &buffer));
+}
+
+test "MCP sign-ins live in RUI_MCP_SIGN_IN_DIR or HOME's config directory" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectError(error.HomeRequired, mcpDirectory(&env, &buffer));
+    try env.put("HOME", "/home/test");
+    try std.testing.expectEqualStrings("/home/test/.config/rui/mcp", try mcpDirectory(&env, &buffer));
+    try env.put(mcp_variable, "/sign-ins");
+    try std.testing.expectEqualStrings("/sign-ins", try mcpDirectory(&env, &buffer));
+    try env.put(mcp_variable, "relative");
+    try std.testing.expectError(error.InvalidCredentialPath, mcpDirectory(&env, &buffer));
 }
 
 test "a sign-in connection's record is RUI_<NAME>_CREDENTIAL_FILE or HOME's json file for that name, apart from every other name" {
