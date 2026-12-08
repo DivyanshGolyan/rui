@@ -277,13 +277,12 @@ const SkillJob = struct {
     gpa: std.mem.Allocator = undefined,
     store: []const u8 = "",
     session: []const u8 = "",
-    read: u64 = 0,
-    prefix: protocol.Bounded(skill_completion.max_prefix_bytes) = .{},
+    ask: skill_completion.Ask = .{ .read = 0, .prefix = .{} },
     page: ?skill_suggestions.Page = null,
 
     fn work(raw: *anyopaque, task: *Task) !void {
         const job: *SkillJob = @ptrCast(@alignCast(raw));
-        job.page = try job.run(task.readContext(), job.gpa, job.store, job.session, job.prefix.slice());
+        job.page = try job.run(task.readContext(), job.gpa, job.store, job.session, job.ask.prefix.slice());
     }
 };
 
@@ -301,7 +300,7 @@ fn serviceSkills(self: *Self) !bool {
         job.page = null;
         const draft = self.input.composition();
         const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
-        switch (self.skills.end(job.read, ended, if (word) |at| at.name(draft.bytes) else null)) {
+        switch (self.skills.end(job.ask.read, ended, if (word) |at| at.name(draft.bytes) else null)) {
             .none => {},
             .free => |unheld| {
                 var freed = unheld;
@@ -315,8 +314,7 @@ fn serviceSkills(self: *Self) !bool {
     const draft = self.input.composition();
     const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
     const ask = self.skills.next(if (word) |at| at.name(draft.bytes) else null, self.upgradeHeld() or self.hostHeld()) orelse return changed;
-    self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .session = self.session, .read = ask.read };
-    self.skill_job.prefix.set(ask.prefix) catch unreachable;
+    self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .session = self.session, .ask = ask };
     self.skill_task.start(self.init.io, &self.skill_job, SkillJob.work) catch |err| {
         _ = self.skills.end(ask.read, .{ .failed = .{} }, null);
         return err;
@@ -3111,12 +3109,7 @@ fn startQueuedCommand(self: *Self) !void {
     };
 }
 
-const Updated = enum { active, waiting, retry };
-
-/// The phase after `update`, and whether it changed what the screen shows.
-const Progress = struct { phase: Updated, changed: bool };
-
-fn update(self: *Self, prefetch: feed_reads.Prefetch) !Progress {
+fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
     if (self.interrupted.stopped.load(.acquire)) return error.InteractiveInterrupted;
     var changed = false;
     const phase = self.upgradePhase();
@@ -3453,7 +3446,7 @@ test "prospective composer sends again after first admission outcomes" {
                     }
                 }.done);
                 try std.testing.expect(held.upgrade.start());
-                try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
+                try std.testing.expectEqual(.waiting, (try self.update(.allow_margin)).phase);
                 held.upgrade.stand(upgraded);
                 held.upgrade.reobserved();
                 try std.testing.expectEqualStrings("k7m2qx", self.session);
@@ -3496,9 +3489,9 @@ test "prospective composer sends again after first admission outcomes" {
             const self = &held.self;
             const creation = self.draftCreation().?;
             try std.testing.expect(held.upgrade.start());
-            try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
+            try std.testing.expectEqual(.waiting, (try self.update(.allow_margin)).phase);
             held.upgrade.stand(upgraded);
-            try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
+            try std.testing.expectEqual(.waiting, (try self.update(.allow_margin)).phase);
             try std.testing.expect(self.reader.thread == null and self.session.len == 0);
             const waiting = self.draftCreation().?;
             try std.testing.expectEqualStrings(creation.route.connection.slice(), waiting.route.connection.slice());
@@ -7079,7 +7072,7 @@ test "a run quiesces the conversation's Client work, and its end holds Host requ
     armActivityRead(held);
     try startReader(held, RowWorkers.ok);
     try std.testing.expect(held.upgrade.start());
-    try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
+    try std.testing.expectEqual(.waiting, (try self.update(.allow_margin)).phase);
     try std.testing.expect(self.atRest());
     held.upgrade.stand(.{ .ended = .{ .how = .cancelled, .outcome = .unchanged } });
     held.upgrade.reobserved();
@@ -7161,7 +7154,7 @@ test "an Upgrade hold refuses commands without losing their drafts" {
         try sendKeys(self, "\r");
         try std.testing.expect(self.pending.command() == null);
         try std.testing.expectEqualStrings(line, self.input.composition().bytes);
-        try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
+        try std.testing.expectEqual(.waiting, (try self.update(.allow_margin)).phase);
         try std.testing.expect(self.atRest());
     }
 }
@@ -8015,7 +8008,7 @@ test "skills transport recovery retains the held page and retries the same prefi
     try std.testing.expect(self.skills.end(old.read, .{ .answered = .{} }, "old") == .none);
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "please /re" });
     _ = try self.serviceSkills();
-    const first = self.skill_job.read;
+    const first = self.skill_job.ask.read;
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &self.skill_task, Discovery.completed);
     _ = try self.serviceSkills();
     try std.testing.expectError(error.FileNotFound, self.skill_task.result.outcome.?);
@@ -8024,7 +8017,7 @@ test "skills transport recovery retains the held page and retries the same prefi
     try std.testing.expect(self.skill_task.thread == null and self.skills.failed == null and self.skills.pending == null);
     try std.testing.expectEqual(old.read, self.skills.held.?.read);
     _ = try self.serviceSkills();
-    try std.testing.expectEqual(first, self.skill_job.read);
+    try std.testing.expectEqual(first, self.skill_job.ask.read);
     var endpoint = try host_endpoint.claim(io, try .init(std.fs.path.dirname(lease.paths.socket.slice()).?));
     defer endpoint.retire() catch @panic("unable to retire fixture endpoint");
     var listener = try endpoint.listen(.{});
@@ -8045,7 +8038,7 @@ test "skills transport recovery retains the held page and retries the same prefi
     thread.join();
     joined = true;
     try peer.result;
-    try std.testing.expect(self.skill_job.read > first);
+    try std.testing.expect(self.skill_job.ask.read > first);
     try std.testing.expectEqual(client.FailureOrigin.local, self.skill_task.result.failure_origin);
     try std.testing.expectEqual(@as(usize, 1), discovery.losses);
     try std.testing.expectEqualStrings("recap", self.skills.held.?.page.entries[0].name);
