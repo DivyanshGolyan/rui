@@ -52,7 +52,6 @@ scattered-transition host_launch.Result.outcome
 scattered-transition model_adapter.Preparation.MemoSpan.source
 scattered-transition model_adapter.Preparation.State.emission
 scattered-transition model_adapter.Preparation.State.stage
-scattered-transition model_choice.model_choice.focus
 scattered-transition server_execution.AuthWorker.state
 scattered-transition server_read_image.Active.preparation_failure
 scattered-transition store/Store.Store.scratch_use

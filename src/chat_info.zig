@@ -184,7 +184,7 @@ fn drawStandalone(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
 }
 
 pub fn hasChoice(self: *const Self) bool {
-    return self.editing.isRenaming() or self.panel.choosing() or self.model_choice.active;
+    return self.editing.isRenaming() or self.panel.choosing() or self.model_choice.isActive();
 }
 
 pub fn cancelChoice(self: *Self) void {
@@ -195,7 +195,7 @@ pub fn cancelChoice(self: *Self) void {
     if (self.editing.isRenaming()) {
         _ = self.rename_editor.blur();
         self.editing = .none;
-    } else if (self.model_choice.active) {
+    } else if (self.model_choice.isActive()) {
         self.model_choice.cancel();
     } else {
         self.panel.closeChoice();
@@ -241,7 +241,7 @@ fn draftChoice(self: *const Self) ?DraftChoice {
 }
 
 fn bind(self: *Self) void {
-    const model_was_active = self.model_choice.active;
+    const model_was_active = self.model_choice.isActive();
     if (!self.model_choice.validate() and model_was_active and self.rows.standalone != null) self.closeStandaloneChoice();
     const draft = self.draftChoice();
     if (draft) |choice| self.draft_connection = choice.connection;
@@ -283,7 +283,7 @@ fn bind(self: *Self) void {
     next.unicode = caps.unicode;
     next.style = look;
     next.title_widget = .{ .userdata = self, .drawFn = drawTitle };
-    next.custom_choice = if (self.model_choice.active) self.model_choice.field(model_row) else null;
+    next.custom_choice = if (self.model_choice.isActive()) self.model_choice.field(model_row) else null;
     self.panel.present(next);
 }
 
@@ -352,7 +352,7 @@ fn openModel(self: *Self, draft: ?DraftChoice) void {
     const provider = if (draft) |choice| choice.connection else self.session.provider;
     const model = if (draft) |choice| choice.model else self.session.model.slice();
     self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models }, provider, model);
-    if (!self.model_choice.active) self.note(model_row, " · models unavailable");
+    if (!self.model_choice.isActive()) self.note(model_row, " · models unavailable");
 }
 
 fn openConnections(self: *Self, draft: DraftChoice) void {
@@ -432,7 +432,7 @@ fn poll(self: *Self) void {
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.model_choice.active and !self.model_choice.validate()) {
+    if (self.model_choice.isActive() and !self.model_choice.validate()) {
         if (self.rows.standalone != null) self.closeStandaloneChoice();
         ctx.consumeAndRedraw();
         return;
@@ -456,7 +456,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.consumeAndRedraw();
         return;
     }
-    if (self.pasting and !self.editing.isRenaming() and !self.model_choice.active) {
+    if (self.pasting and !self.editing.isRenaming() and !self.model_choice.isActive()) {
         ctx.consume_event = true;
         return;
     }
@@ -501,7 +501,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         }
     }
     self.bind();
-    if (!self.pasting and !self.model_choice.active and input == .key_press) {
+    if (!self.pasting and !self.model_choice.isActive() and input == .key_press) {
         if (keypress.named(input.key_press)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
             if (!info_rows.pending(self.rows))
                 return self.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
@@ -1144,7 +1144,7 @@ test "Chat info model choice is a full-width field and saves a typed model" {
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     page.panel.cursor.selected = 4;
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expect(page.model_choice.active);
+    try std.testing.expect(page.model_choice.state.active);
     for ([_]u16{ 99, 46 }) |width| {
         const surface = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} });
         const parts = surface.children[0].surface.children;
@@ -1167,7 +1167,7 @@ test "Chat info model choice is a full-width field and saves a typed model" {
         try std.testing.expectEqualStrings("5", screen.readCell(19, 5).?.char.grapheme);
         try std.testing.expectEqualStrings("C", screen.readCell(3, 6 + page.panel.custom_height).?.char.grapheme);
     }
-    const id = page.model_choice.menu.entries[page.model_choice.focus.selected().?].id;
+    const id = page.model_choice.menu.entries[page.model_choice.state.focus.selected().?].id;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings(id, fixture.edit.?.model);
     try std.testing.expect(!page.hasChoice());
@@ -1317,7 +1317,7 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
                     else => 4,
                 };
                 try press(&page, &ctx, vaxis.Key.enter);
-                if (state == 4) page.model_choice.no_match = true;
+                if (state == 4) page.model_choice.state.no_match = true;
             }
             const text = try dump(&page, arena.allocator(), width, 20);
             for (text) |byte| try std.testing.expect(byte < 0x80);
@@ -1872,7 +1872,7 @@ test "Chat info standalone choices reuse edits hide pending preserve failures an
     page.closeStandaloneChoice();
     try std.testing.expect(!page.standaloneOpen());
     try page.openStandaloneChoice(&ctx, .model);
-    try std.testing.expect(page.model_choice.active);
+    try std.testing.expect(page.model_choice.state.active);
     for ([_]u16{ 0, 1, 2, 46, 140 }) |width| for (0..12) |height| {
         const model_surface = try page.standaloneWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = @intCast(height) }, .cell_size = .{} });
         try std.testing.expect(model_surface.size.height <= height);
@@ -2122,9 +2122,9 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
         try std.testing.expectEqual(field, page.standaloneField().?);
         try std.testing.expect(page.rows.notes[index] == null);
         if (field == .model) {
-            try std.testing.expect(page.model_choice.active);
-            try std.testing.expect(page.model_choice.provider.eql(fixture.session.provider));
-            try std.testing.expectEqualStrings(fixture.session.model.slice(), page.model_choice.current);
+            try std.testing.expect(page.model_choice.state.active);
+            try std.testing.expect(page.model_choice.state.provider.eql(fixture.session.provider));
+            try std.testing.expectEqualStrings(fixture.session.model.slice(), page.model_choice.state.current);
         } else {
             const choice = page.panel.cursor.choice.?;
             try std.testing.expectEqualStrings("high", choice.list.labels[choice.list.current.one.?]);

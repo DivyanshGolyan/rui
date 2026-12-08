@@ -8360,10 +8360,10 @@ test "App settings Model borrow rebinds on every Overview menu replacement and e
         try overview.root.openSettings(&ctx);
         const page = &overview.root.settings_page;
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(page.model_choice.active);
+        try std.testing.expect(page.model_choice.state.active);
         try std.testing.expectEqual(view.models(&overview.state).menu.?, page.model_choice.menu);
         try std.testing.expect(try overview.event(.{ .models = .unanswered }) == null);
-        try std.testing.expect(page.model_choice.active);
+        try std.testing.expect(page.model_choice.state.active);
         if (release) {
             try std.testing.expect(try overview.event(.leave) == null);
         } else {
@@ -8447,7 +8447,7 @@ fn sui4ModelFilter() !void {
         try overview.root.openSettings(&ctx);
         const page = &overview.root.settings_page;
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(page.model_choice.active);
+        try std.testing.expect(page.model_choice.state.active);
         try std.testing.expectEqual(view.models(&overview.state).menu.?, page.model_choice.menu);
         try app_events.send(&ctx, id, overview.root.widget(), page.widget());
         var filtered = try rig.shown(width, 24);
@@ -9546,7 +9546,7 @@ const EmptySessionOwner = struct {
 
     fn chooseModelFrom(self: *EmptySessionOwner, gesture: []const u8) !void {
         try std.testing.expect(try self.rig.press(gesture) == null);
-        try std.testing.expect(self.frontend().app_info.model_choice.active);
+        try std.testing.expect(self.frontend().app_info.model_choice.state.active);
         try std.testing.expect(try self.rig.press("gpt-5.5") == null);
         const choice = &self.frontend().app_info.model_choice;
         try std.testing.expectEqualStrings("gpt-5.5", choice.editor.text());
