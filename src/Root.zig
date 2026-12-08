@@ -125,8 +125,8 @@ pub fn widget(self: *Self) vxfw.Widget {
 pub const Link = struct {
     context: *anyopaque,
 
-    pub fn of(root: *Self) Link {
-        return .{ .context = root };
+    pub fn of(shown: *Self) Link {
+        return .{ .context = shown };
     }
 
     fn root(self: Link) *Self {

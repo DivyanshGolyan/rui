@@ -5408,10 +5408,15 @@ fn barShows(held: *HeldFrontend) ![]const u8 {
     return std.fmt.bufPrint(&bar_shown, "{s}{s}", .{ said.sign(), said.words });
 }
 
-fn sendKeys(frontend: *Self, bytes: []const u8) !void {
-    const held: *HeldFrontend = @fieldParentPtr("self", frontend);
-    try held.keys(bytes);
-}
+/// Types keys into a test frontend's held rig. A test helper, not a method: it lives in its own
+/// namespace so production code never reaches the rig.
+const sendKeys = TestKeys.send;
+const TestKeys = struct {
+    fn send(frontend: *Self, bytes: []const u8) !void {
+        const held: *HeldFrontend = @fieldParentPtr("self", frontend);
+        try held.keys(bytes);
+    }
+};
 
 const RowWorkers = struct {
     var release: std.atomic.Value(bool) = .init(false);

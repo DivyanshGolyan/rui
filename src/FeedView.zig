@@ -119,8 +119,8 @@ pub fn placeOnScreen(self: *Self, origin: Origin) void {
 }
 
 /// Takes a mouse event in screen cells and handles it in the feed's own cells.
-pub fn screenMouse(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
-    var local = mouse;
+pub fn screenMouse(self: *Self, ctx: *vxfw.EventContext, at: vaxis.Mouse) !void {
+    var local = at;
     local.col -= @intCast(self.screen_origin.col);
     local.row -= @intCast(self.screen_origin.row);
     try self.widget().handleEvent(ctx, .{ .mouse = local });
