@@ -6,17 +6,10 @@ const unicode = @import("terminal_unicode");
 const viewport = @import("ConversationViewport.zig");
 const View = @import("session_view.zig");
 const keymap = @import("keymap.zig");
+const feed_tools = @import("feed_tools.zig");
 const Say = @import("marks.zig").Say;
 
-pub const Key = struct {
-    position: u64,
-    ordinal: u64 = 0,
-
-    pub fn order(a: Key, b: Key) std.math.Order {
-        const primary = std.math.order(a.position, b.position);
-        return if (primary == .eq) std.math.order(a.ordinal, b.ordinal) else primary;
-    }
-};
+pub const Key = feed_tools.Key;
 pub const Point = struct { key: Key, offset: usize };
 pub const MessageTarget = struct { offset: usize, target: View.Collapsed };
 pub const tail_key: Key = .{ .position = std.math.maxInt(u64), .ordinal = std.math.maxInt(u64) };
@@ -71,8 +64,7 @@ pub const Images = struct {
 pub const row_capacity = 32 * 1024;
 pub const entry_capacity = 512;
 pub const byte_capacity = 65 * 1024;
-/// Open tool rows (one owner of the open-set type: tool_fold.Folds).
-pub const Opened = tool_fold.Folds(Key);
+pub const Opened = feed_tools.Opened;
 
 pub const RetryOffer = @import("session_work.zig").RetryOffer;
 
@@ -181,8 +173,8 @@ pub const Window = struct {
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,
-    opened: Opened = .{},
-    folds: Opened = .{},
+    /// What the person opened and unfolded; the window draws from it.
+    tools: feed_tools.State = .{},
     at_start: bool = false,
     at_end: bool = false,
     forward_partial: bool = false,
@@ -296,30 +288,22 @@ pub const Window = struct {
         return false;
     }
 
-    /// The open state a toggle of this tool row asks for; refuses to open a row past the open-rows cap.
     pub fn toolToggle(self: *const Window, key: Key) error{OpenToolsFull}!bool {
-        const has = self.opened.has(key);
-        if (!has and self.opened.full()) return error.OpenToolsFull;
-        return !has;
+        return self.tools.toolToggle(key);
     }
 
     /// Records the open state of a tool row and replaces its text when the row is resident; returns its index then.
     /// A row that is not resident records the state and returns null. A text that does not fit leaves the state unchanged.
     pub fn showTool(self: *Window, key: Key, open: bool, new_text: Text) Error!?usize {
         const index = self.indexOf(key) orelse {
-            self.setOpen(key, open);
+            self.tools.setOpen(key, open);
             return null;
         };
         try self.replace(key, new_text);
-        self.setOpen(key, open);
+        self.tools.setOpen(key, open);
         return index;
     }
 
-    /// Moves the tool row's open state to `open`. toolToggle refuses an opening past capacity before any caller gets here.
-    fn setOpen(self: *Window, key: Key, open: bool) void {
-        if (self.opened.has(key) == open) return;
-        self.opened = self.opened.update(.{ .toggle = key }) catch unreachable;
-    }
 
     pub fn trim(self: *Window, drop_front: usize, drop_back: usize) void {
         if (drop_front != 0 or drop_back != 0) self.revision +%= 1;
@@ -808,7 +792,7 @@ pub const Window = struct {
         const start = self.document.activityTextStart(entry.offset) orelse entry.offset;
         const end = self.document.lineEnd(entry.offset);
         if (end < start or end - start > step_heading_limit) return null;
-        const open = self.opened.has(entry.key);
+        const open = self.tools.isOpen(entry.key);
         const marker: []const u8 = if (!self.document.toolHeading(entry.offset))
             "    "
         else if (presentation.unicode)
@@ -886,11 +870,11 @@ pub const Window = struct {
     }
 
     pub fn toggleGroup(self: *Window, key: Key) error{Full}!void {
-        self.folds = try self.folds.update(.{ .toggle = key });
+        try self.tools.toggleGroup(key);
     }
 
     pub fn groupOpen(self: *const Window, key: Key) bool {
-        return self.folds.has(key);
+        return self.tools.groupOpen(key);
     }
 
     fn appendFmt(doc: *FoldDoc, comptime fmt: []const u8, args: anytype) void {
@@ -1233,11 +1217,11 @@ test "feed_window open keys survive trimming either edge and reloading" {
         try testing.expect(open);
         try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = position }, open, .{ .bytes = "" }));
     } else |err| try testing.expectEqual(error.OpenToolsFull, err);
-    try testing.expectEqual(Opened.capacity, window.opened.count);
+    try testing.expectEqual(Opened.capacity, window.tools.openRows().count);
     try testing.expectError(error.OpenToolsFull, window.toolToggle(.{ .position = position }));
     try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
     try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 100 }, false, .{ .bytes = "" }));
-    try testing.expect(!window.opened.full());
+    try testing.expect(!window.tools.openFull());
     try testing.expect(try window.toolToggle(.{ .position = position }));
 }
 
