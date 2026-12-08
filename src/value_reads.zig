@@ -93,7 +93,8 @@ fn labels(owner: content_value.Owner) part_text.Labels {
     return if (owner == .message) .compact else .detailed;
 }
 
-fn readList(reads: client.SessionReads, parts: content_value.Value.Parts, scratch: std.Io.File) !protocol_reply.PublicPartsReply {
+/// The part list of a value with parts, read into `scratch`: the caller iterates it before `scratch` is read again.
+pub fn readList(reads: client.SessionReads, parts: content_value.Value.Parts, scratch: std.Io.File) !protocol_reply.PublicPartsReply {
     var sink: ScratchSink = .{ .io = reads.io(), .file = scratch };
     var reply_buffer: client.ReplyBuffer = .{};
     const reply = try reads.readPublicParts(parts.owner, &sink, &reply_buffer);
