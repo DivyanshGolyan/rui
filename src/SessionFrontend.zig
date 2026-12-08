@@ -282,7 +282,7 @@ const SkillJob = struct {
 
     fn work(raw: *anyopaque, task: *Task) !void {
         const job: *SkillJob = @ptrCast(@alignCast(raw));
-        job.page = try job.run(task.readContext(), job.gpa, job.store, job.session, job.ask.prefix.slice());
+        job.page = try job.run(task.readContext(), job.gpa, job.store, job.session, job.ask.name());
     }
 };
 
@@ -300,7 +300,7 @@ fn serviceSkills(self: *Self) !bool {
         job.page = null;
         const draft = self.input.composition();
         const word = skill_completion.skillWordAt(draft.bytes, draft.cursor);
-        switch (self.skills.end(job.ask.read, ended, if (word) |at| at.name(draft.bytes) else null)) {
+        switch (self.skills.end(job.ask, ended, if (word) |at| at.name(draft.bytes) else null)) {
             .none => {},
             .free => |unheld| {
                 var freed = unheld;
@@ -316,7 +316,7 @@ fn serviceSkills(self: *Self) !bool {
     const ask = self.skills.next(if (word) |at| at.name(draft.bytes) else null, self.upgradeHeld() or self.hostHeld()) orelse return changed;
     self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .session = self.session, .ask = ask };
     self.skill_task.start(self.init.io, &self.skill_job, SkillJob.work) catch |err| {
-        _ = self.skills.end(ask.read, .{ .failed = .{} }, null);
+        _ = self.skills.end(ask, .{ .failed = .{} }, null);
         return err;
     };
     return changed;
@@ -376,9 +376,9 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.screen.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
-    self.app_document = .{ .colour = self.screen.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
+    self.app_document = .{ .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
     self.app_screen = .{ .content = &self.app_body, .input = self.app_input.widget(), .userdata = self, .on_event = appEvent };
 }
@@ -510,7 +510,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
         self.input.restoreWithImages(draft.snapshot, draft.images);
     };
     self.screen.setWidth(self.viewCaps().width);
-    self.app_preview = .{ .colour = self.screen.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
+    self.app_preview = .{ .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
@@ -1575,7 +1575,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const failure = style.of(caps, .{ .colour = .failure });
     self.app_screen.style = normal;
     const pages = screen.frame();
-    self.app_preview.present(.{ .caps = caps, .document = pages.preview });
+    self.app_preview.present(.{ .caps = caps, .document = pages.preview, .colour = self.screen.colour });
     const original_presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening.owing() and screen.anchor.following());
@@ -1587,7 +1587,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         const key = self.submission.facts().message_key orelse break :note null;
         break :note if (screen.feed.holdsPlaceholder(key)) note else null;
     } else null;
-    self.app_document.present(.{ .caps = caps, .document = pages.page });
+    self.app_document.present(.{ .caps = caps, .document = pages.page, .colour = self.screen.colour });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
@@ -1633,6 +1633,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .message_note = if (message_note) |note| .{ .key = self.submission.facts().message_key.?, .say = note } else null,
         .tail = chrome.activityWidget(),
         .retry = if (self.canSubmitRetry()) self.live.work.retry() else null,
+        .colour = self.screen.colour,
     });
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
@@ -1749,7 +1750,7 @@ test "App Session retains the draft across a permission card arriving during pas
         .{ .caps = .{ .depth = .none }, .ground = .default, .band = .default },
     }) |case| {
         caps = case.caps;
-        self.app_content.colour = case.caps.depth != .none;
+        self.screen.colour = case.caps.depth != .none;
         const surface = try widget_.draw(draw_context);
         var rendered: vaxis.Screen = try .init(arena.allocator(), .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 80, .height = 24, .screen = &rendered };
@@ -2730,7 +2731,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         defer _ = self.skills.reset();
         _ = self.input.append("use /ar");
         const initial = self.skills.next("ar", false).?;
-        try std.testing.expect(self.skills.end(initial.read, .{ .answered = .{ .entries = &first, .total = first.len + 1 } }, "ar") == .none);
+        try std.testing.expect(self.skills.end(initial, .{ .answered = .{ .entries = &first, .total = first.len + 1 } }, "ar") == .none);
         stage = "ranked frame";
         const before = try held.draw();
         const origin = surfaceOrigin(before, self.app_input.widget(), 0, 0).?;
@@ -2750,7 +2751,7 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
         try std.testing.expect(self.menu.drawnPick() == null);
         stage = "settled reply";
-        try std.testing.expect(self.skills.end(read.read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
+        try std.testing.expect(self.skills.end(read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         stage = "settled frame";
         const settled = try held.shown();
@@ -2801,7 +2802,7 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
                 const self = &held.self;
                 errdefer std.debug.print("draft domain: key={any} drawn={} draft={s}\n", .{ key, drawn, case.text });
                 defer _ = self.skills.reset();
-                try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
+                try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
                 _ = self.input.append(case.text);
                 self.input.editor().setCursor(case.caret orelse case.text.len);
                 if (drawn) _ = try held.draw();
@@ -2844,17 +2845,17 @@ test "Message routing ignores absent pending failed complete truncated and repla
             switch (preview) {
                 .absent => {},
                 .pending => _ = self.skills.next("", false),
-                .failed => _ = self.skills.end(self.skills.next("", false).?.read, .{ .failed = .{} }, null),
+                .failed => _ = self.skills.end(self.skills.next("", false).?, .{ .failed = .{} }, null),
                 .complete, .truncated, .replaced => {
                     const first = self.skills.next("", false).?;
                     const page: skill_suggestions.Page = if (preview == .truncated)
                         .{ .entries = @constCast(&other), .total = skill_suggestions.capacity + 1 }
                     else
                         .{ .entries = @constCast(&review), .total = if (preview == .complete) review.len else skill_suggestions.capacity + 1 };
-                    try std.testing.expect(self.skills.end(first.read, .{ .answered = page }, "") == .none);
+                    try std.testing.expect(self.skills.end(first, .{ .answered = page }, "") == .none);
                     if (preview == .replaced) {
                         const next = self.skills.next("unrelated", false).?;
-                        try std.testing.expect(self.skills.end(next.read, .{ .answered = .{ .entries = @constCast(&other), .total = other.len } }, "unrelated") != .none);
+                        try std.testing.expect(self.skills.end(next, .{ .answered = .{ .entries = @constCast(&other), .total = other.len } }, "unrelated") != .none);
                     }
                 },
             }
@@ -3249,8 +3250,8 @@ fn refreshAcceptedMessage(self: *Self) void {
     self.notice.update(.{ .post = Say.quiet("Message accepted; refreshing conversation.") });
 }
 
-fn settleAccepted(self: *Self, key: [36]u8, verdict: Submission.Verdict) void {
-    if (!((self.submission.send(.{ .settle = .{ .key = key, .verdict = verdict } }) catch unreachable).settled)) return;
+fn settleAccepted(self: *Self, probe: Submission.Probe, verdict: Submission.Verdict) void {
+    if (!((self.submission.send(.{ .settle = .{ .probe = probe, .verdict = verdict } }) catch unreachable).settled)) return;
     switch (verdict) {
         .taken => self.notice.update(.{ .post = Say.quiet("Message sent earlier in the conversation") }),
         .queued => self.notice.update(.{ .post = Say.quiet("Message accepted and still queued") }),
@@ -3332,11 +3333,7 @@ fn withdrawDecided(self: *Self) void {
 }
 
 fn beginMessage(self: *Self, message: Submission.Intent) !void {
-    const intent: Submission.Intent = if (self.prospective) |draft| first: {
-        var creation = draft;
-        creation.defaults_revision = self.preferencesRevision();
-        break :first .{ .first_message = .{ .ticket = message.ticket().?, .creation = creation } };
-    } else message;
+    const intent: Submission.Intent = if (self.prospective) |draft| .first(message.ticket().?, draft, self.preferencesRevision()) else message;
     const begun = self.beginSubmission(intent) catch |err| {
         if (intent == .first_message) {
             self.sayFirstFailure(err);
@@ -4383,7 +4380,7 @@ fn applyReader(self: *Self, end: ReadEnd, attached: ?Attached) !void {
         if (attached) |pending| if (self.screen.feed.indexOf(pending.row) != null) {
             _ = self.submission.send(.{ .observe = .{ .pending = .{ .key = pending.key, .position = pending.row.position, .page_all = true, .adopted = true, .queue = self.queue.facts() } } }) catch unreachable;
         };
-        if (request.accepted) |probe| if (adopted.accepted) |verdict| self.settleAccepted(probe.key, verdict);
+        if (request.accepted) |probe| if (adopted.accepted) |verdict| self.settleAccepted(probe, verdict);
         if (adopted.status or request.open_status or request.watch_status) try self.applyStatus();
         if (adopted.line) |*line| self.line.update(.{ .read = line.* });
         if (adopted.tools) |*rows| {
@@ -4650,7 +4647,7 @@ const HeldFrontend = struct {
         const held = try create();
         errdefer held.destroy();
         const ask = held.self.skills.next("", false).?;
-        try std.testing.expect(held.self.skills.end(ask.read, .{ .answered = .{} }, "") == .none);
+        try std.testing.expect(held.self.skills.end(ask, .{ .answered = .{} }, "") == .none);
         return held;
     }
 
@@ -6076,7 +6073,7 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         const self = &held.self;
         errdefer std.debug.print("skill row acceptance: text={s} key={any}\n", .{ case.text, key });
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         self.input.editor().setCursor(case.caret orelse case.text.len);
         _ = try held.draw();
@@ -6102,7 +6099,7 @@ test "Tab cannot take a stale row after draft caret or skill source changes" {
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append("please /rev");
         _ = try held.draw();
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = self.menu.drawnPick().? }) != null);
@@ -6138,7 +6135,7 @@ test "Tab takes the highlighted skill actually drawn while Enter retains pending
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append("Use /re");
         _ = try held.draw();
         try held.keys("\x1b[B");
@@ -7984,7 +7981,7 @@ test "skills transport recovery retains the held page and retries the same prefi
     var discovery: Discovery = .{};
     self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.never, .start = Discovery.start, .notice = Discovery.notice };
     const old = self.skills.next("old", false).?;
-    try std.testing.expect(self.skills.end(old.read, .{ .answered = .{} }, "old") == .none);
+    try std.testing.expect(self.skills.end(old, .{ .answered = .{} }, "old") == .none);
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "please /re" });
     _ = try self.serviceSkills();
     const first = self.skill_job.ask.read;
@@ -8521,7 +8518,7 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         try std.testing.expectEqual(key, self.freeze(.activity).request.accepted.?.key);
         try std.testing.expectEqualStrings("/canonical-store", self.job.request.accepted.?.store.slice());
         self.notice.update(.withdraw);
-        self.settleAccepted(key, verdict);
+        self.settleAccepted(.{ .store = store, .key = key }, verdict);
         const released = verdict == .taken or verdict == .stopped;
         try std.testing.expectEqual(!released, self.submission.facts().message_settled);
         const said: []const u8 = switch (verdict) {
@@ -8537,7 +8534,7 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         } else try say_text.expect(said, self.notice.pending().?);
         try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
         self.notice.update(.withdraw);
-        self.settleAccepted(key, verdict);
+        self.settleAccepted(.{ .store = store, .key = key }, verdict);
         try std.testing.expectEqual(released, self.notice.pending() == null and self.notice.current(self.nowMs()) == null);
         self.input.clear();
     }
@@ -11879,7 +11876,7 @@ test "App Session Escape closes drawn command list before leaving chat" {
             if (new_skills) {
                 _ = held.self.dropSkills();
                 const ask = held.self.skills.next(draft[1..], false).?;
-                try std.testing.expect(held.self.skills.end(ask.read, .{ .answered = .{} }, draft[1..]) == .none);
+                try std.testing.expect(held.self.skills.end(ask, .{ .answered = .{} }, draft[1..]) == .none);
                 try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
             }
             try held.keys("\x1b");
@@ -13010,7 +13007,7 @@ test "App Session Tab encodings preserve drafts except when accepting a drawn ro
         defer _ = self.skills.reset();
         errdefer std.debug.print("Tab domain: width={d} drawn={} key={any} draft={s}\n", .{ width, drawn, tab.bytes, case.text });
         held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
         const caret = case.caret orelse case.text.len;
         self.input.editor().setCursor(caret);
@@ -13033,7 +13030,7 @@ test "App Session bracketed paste keeps Tab literal with drawn command and skill
         defer _ = self.skills.reset();
         errdefer std.debug.print("paste domain: width={d} drawn={} caret={d} draft={s} paste={any}\n", .{ width, drawn, caret, draft, paste });
         held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?.read, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
+        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(draft);
         self.input.editor().setCursor(caret);
         if (drawn) try held.frame();
