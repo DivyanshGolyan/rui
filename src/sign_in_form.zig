@@ -65,3 +65,40 @@ pub const Form = struct {
         return .{ .provided = self.key.text() };
     }
 };
+
+test "the form submits the saved key only when nothing was typed and the endpoint is kept" {
+    const Typed = enum { empty, valid, spaced };
+    const Base = enum { kept, edited, restored };
+    const Want = enum { existing, provided, refused };
+    const saved_endpoint = "https://example.test/v1/responses";
+    for (std.enums.values(Typed)) |typed| for (std.enums.values(Base)) |base| for ([_]bool{ true, false }) |reusable| {
+        var original: host_start.ConnectionInfo = .{ .readiness = if (reusable) .configured else .missing, .key_source = .{ .file = .{} } };
+        try original.endpoint.set(saved_endpoint);
+        const form = try std.testing.allocator.create(Form);
+        defer std.testing.allocator.destroy(form);
+        form.init(original, null);
+        switch (base) {
+            .kept => {},
+            .edited => _ = form.base.set("https://other.test/v1", "https://other.test/v1".len),
+            .restored => {
+                _ = form.base.set("https://other.test/v1", "https://other.test/v1".len);
+                _ = form.base.set("https://example.test/v1", "https://example.test/v1".len);
+            },
+        }
+        switch (typed) {
+            .empty => {},
+            .valid => _ = form.key.set("sk-test-key", "sk-test-key".len),
+            .spaced => _ = form.key.set("sk test key", "sk test key".len),
+        }
+        const want: Want = switch (typed) {
+            .valid => .provided,
+            .spaced => .refused,
+            .empty => if (base != .edited and reusable) .existing else .refused,
+        };
+        const got: Want = if (form.submittedKey()) |key| switch (key) {
+            .existing => .existing,
+            .provided => .provided,
+        } else .refused;
+        try std.testing.expectEqual(want, got);
+    };
+}
