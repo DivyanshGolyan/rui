@@ -169,6 +169,8 @@ open_group: @import("activity_group.zig").OpenGroup = .{},
 asks: Asks = .{},
 presence: departure.Presence = .here,
 notice: session_chrome.Board(notice_capacity) = .{},
+/// The last key was an Escape that asked once to clear the chat box; any other key disarms it.
+clear_armed: bool = false,
 failures: held_failure.Hold(failure_capacity) = .{},
 chrome: SessionChrome = undefined,
 line: reads.Line = .{},
@@ -1099,6 +1101,8 @@ pub fn keyOwner(self: *Self) Root.Keys {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const clear_armed = self.clear_armed;
+    self.clear_armed = false;
     if (self.presence != .here) return;
     if (self.viewer.shown(self.input.images().len) != null) return self.viewerKey(ctx, event);
     const quote_held = self.app_content.cancelQuote();
@@ -1132,6 +1136,9 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .saving = self.app_info.saving(),
         .draft_empty = self.input.draftEmpty(),
         .recalled = self.input.recalled(),
+        .browsing = self.input.recalled() or self.input.stashed(),
+        .settled = self.settledView(),
+        .clear_armed = clear_armed,
         .menu_open = self.menu.onScreen(),
         .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
@@ -1939,7 +1946,13 @@ test "App Session approval routing gives the draft editor first refusal for sing
         _ = try held.draw();
         const before = self.app_preview.first;
         try held.keys(case.bytes);
-        if (row == .draft) {
+        if (row == .draft and case.key == .up and !draft.multiline) {
+            // Up on the first drawn row browses to an older sent message: the typed draft waits in the stash.
+            try std.testing.expect(self.input.stashed());
+            try std.testing.expectEqualStrings("", self.input.composition().bytes);
+            try std.testing.expectEqual(ConsentPolicy.Row.draft, self.app_consent.row);
+            try std.testing.expectEqual(ConsentPolicy.Choice.allow_once, self.app_consent.highlight);
+        } else if (row == .draft) {
             try std.testing.expectEqualStrings(normal.composition().bytes, self.input.composition().bytes);
             try std.testing.expectEqual(normal.composition().cursor, self.input.composition().cursor);
             try std.testing.expectEqual(ConsentPolicy.Row.draft, self.app_consent.row);
@@ -1957,7 +1970,8 @@ test "App Session approval routing gives the draft editor first refusal for sing
         }
         _ = try held.draw();
         const latest = row == .selector and case.key == .end;
-        const scroll_order: std.math.Order = if (latest) .lt else if (vertical and (row == .selector or falls_through)) if (case.key == .up) .lt else .gt else .eq;
+        // Arrows scroll only where the consent selector has the key; on the draft row they edit or browse.
+        const scroll_order: std.math.Order = if (latest) .lt else if (vertical and row == .selector) if (case.key == .up) .lt else .gt else .eq;
         try std.testing.expectEqual(scroll_order, self.app_preview.first.order(before));
         if (latest) try std.testing.expectEqualDeep(@as(viewport.Position, .{}), self.app_preview.first);
         try std.testing.expect(self.submission.core.intent == null);
@@ -3523,6 +3537,12 @@ fn editorOutcome(self: *Self, outcome: keymap.Outcome(ConversationAction), facts
         .action => |action| switch (session_keys.editorAction(action, facts)) {
             .recall => |older| self.input.press(older),
             .perform => |kept| try self.perform(kept),
+            .ignore => {},
+            .arm_clear => {
+                self.clear_armed = true;
+                self.notice.update(.{ .post = Say.quiet("esc again to clear") });
+            },
+            .clear => self.input.discardDraft(),
         },
         .refused => |why| if (why != .unbound) {
             self.notice.update(.{ .post = refusedNotice(why) });
@@ -5440,6 +5460,13 @@ fn sendKeys(frontend: *Self, bytes: []const u8) !void {
     try held.keys(bytes);
 }
 
+/// Leaves the session the way Esc from an empty box does, keeping the typed draft for the next visit.
+fn departHeld(held: *HeldFrontend) !void {
+    held.self.presence = .{ .leaving = .returned };
+    var ctx = held.context();
+    try held.self.depart(&ctx);
+}
+
 const RowWorkers = struct {
     var release: std.atomic.Value(bool) = .init(false);
     fn ok(_: *anyopaque, _: *Task) !void {}
@@ -5701,7 +5728,7 @@ test "App Session draft save failure retains the active text and does not leave"
     var failing: std.heap.FixedBufferAllocator = .init(&space);
     a.self.init.gpa = failing.allocator();
     defer a.self.init.gpa = std.testing.allocator;
-    try std.testing.expectError(error.OutOfMemory, a.keys("\x1b"));
+    try std.testing.expectError(error.OutOfMemory, departHeld(a));
     try std.testing.expect(a.left == null);
     try std.testing.expectEqualStrings("kept", a.self.input.composition().bytes);
     try std.testing.expectEqual(@as(usize, 3), a.self.input.composition().cursor);
@@ -5737,7 +5764,7 @@ test "App Session draft handoff preserves valid overflow-rejected and malformed-
                 try std.testing.expectEqual(cursor, a.self.input.composition().cursor);
                 try std.testing.expectEqual(case.rejected, a.self.input.snapshot().rejected);
                 switch (path) {
-                    .back => try a.keys("\x1b"),
+                    .back => try departHeld(a),
                     .peer => {
                         a.self.app_hooks.on_open = Open.peer;
                         var ctx = a.context();
@@ -5751,7 +5778,8 @@ test "App Session draft handoff preserves valid overflow-rejected and malformed-
                 const b = try HeldFrontend.createWithDrafts("bbbbbb", &drafts);
                 defer b.destroy();
                 try std.testing.expectEqualStrings("", b.self.input.composition().bytes);
-                try b.keys("other\x1b[D\x1b");
+                try b.keys("other\x1b[D");
+                try departHeld(b);
             }
             {
                 const a = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
@@ -5787,7 +5815,7 @@ test "App Session drafts survive switching chats with their caret and sending re
             try std.testing.expectEqualStrings("first\nαbeta", a.self.input.composition().bytes);
             try std.testing.expectEqual(@as(usize, "first\nαbe".len), a.self.input.composition().cursor);
             switch (path) {
-                .back => try a.keys("\x1b"),
+                .back => try departHeld(a),
                 .peer => {
                     a.self.app_hooks.on_open = Open.peer;
                     var ctx = a.context();
@@ -5801,7 +5829,8 @@ test "App Session drafts survive switching chats with their caret and sending re
             const b = try HeldFrontend.createWithDrafts("bbbbbb", &drafts);
             defer b.destroy();
             try std.testing.expectEqualStrings("", b.self.input.composition().bytes);
-            try b.keys("second\x1b[D\x1b");
+            try b.keys("second\x1b[D");
+            try departHeld(b);
             try std.testing.expectEqual(Outcome.returned, b.left.?);
         }
         {
@@ -5927,7 +5956,7 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     const self = &held.self;
     try sendKeys(self, "draft\x1b");
     try std.testing.expect(self.presence == .here);
-    try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", try barShows(held));
+    try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
     try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
     self.input.clear();
     self.submission.core.intent = .{ .decision = .{ .action = 1, .choice = .deny } };
@@ -6263,6 +6292,33 @@ test "a fresh Session draws its own command list after the first frame" {
     try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
 }
 
+test "Esc twice in a row clears a typed draft, and any other key in between disarms the clear" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try sendKeys(self, "draft\x1b");
+    try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
+    try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
+    try sendKeys(self, "\x1b");
+    try std.testing.expectEqualStrings("", self.input.composition().bytes);
+    try std.testing.expect(self.presence == .here);
+    try sendKeys(self, "draft\x1b");
+    try sendKeys(self, "x");
+    try sendKeys(self, "\x1b");
+    try std.testing.expectEqualStrings("draftx", self.input.composition().bytes);
+    try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
+    try std.testing.expect(self.presence == .here);
+}
+
+test "Esc in an empty box leaves at once" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    try std.testing.expectEqualStrings("", self.input.composition().bytes);
+    try sendKeys(self, "\x1b");
+    try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
+}
+
 test "Esc closes the command list first only when the latest frame drew it" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -6280,7 +6336,7 @@ test "Esc closes the command list first only when the latest frame drew it" {
     try std.testing.expect(held.self.menu.shown == null);
     try stepKeys(held, "/st\x1b");
     try std.testing.expectEqualStrings("/st", held.self.input.composition().bytes);
-    try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", try barShows(held));
+    try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
 }
 
 test "the /requests page lists its rows over an empty draft, Enter takes a row and Tab focuses the footer" {

@@ -70,7 +70,10 @@ For CLI inspection and progress updates, see [Read an Action](scripting.md#read-
 
 You can edit and paste multiline text at the prompt.
 On an empty prompt, ↑ brings back the last message you sent, for editing, and ↑ again goes further back; ↓ goes forward, and past your newest message the prompt is empty again.
-In a brought-back message you have not edited, ↑ and ↓ step the same way from its top and bottom lines; once you type in it, or when the prompt holds other text, ↑ and ↓ move the caret, and at the prompt's edge they scroll the chat.
+In a multiline prompt, ↑ and ↓ move the caret between lines; on the first or last drawn row they bring back an earlier or later message instead, even when the prompt holds typed text.
+Typed text is set aside while you browse and comes back when ↓ passes your newest message.
+Sending a message discards the set-aside text.
+Arrow keys never scroll the chat; use PgUp, PgDn or Shift+↑/↓ for that.
 Ctrl-N starts a new chat from the overview or from an open chat.
 Messages from other Sessions never come back this way.
 When a command or skill row is highlighted above a nonempty draft, Tab accepts that drawn row through the same path as Enter.
@@ -84,11 +87,12 @@ When a failed reply offers retry, press Ctrl-R or click the hint. Rui tries the 
 The conversation uses the full terminal screen.
 When you exit, your shell's screen returns as it was, and conversation text does not stay in your terminal's scrollback.
 
-Scroll with PgUp, PgDn, the arrow keys or the mouse wheel.
+Scroll with PgUp, PgDn, Shift+↑/↓ or the mouse wheel.
 Keep scrolling up to read older conversation in the same feed.
 Rui loads rows needed for the visible feed and your scroll before fetching an optional title from the first message; it loads extra rows around the feed afterward.
 While you are scrolled up, `↓ N new` counts arriving rows; click it to return to the end.
-Esc returns to the latest messages, and from there to the overview.
+With text in the prompt, Esc shows "esc again to clear"; a second Esc in a row clears the prompt, and any other key cancels that.
+In an empty prompt, Esc returns to the latest messages, and from there to the overview.
 Ctrl-End, or End on an empty draft, returns to the latest messages and stays in the conversation.
 
 Normal exit, Ctrl-C and SIGTERM restore the previous screen.

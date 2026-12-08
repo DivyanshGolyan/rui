@@ -178,6 +178,12 @@ pub const Facts = struct {
     menu_open: bool = false,
     /// A paste is running in the draft, so Up and Down stay with the paste.
     pasting: bool = false,
+    /// Up and Down browse sent messages: the draft shows one, or the typed draft is held while they browse.
+    browsing: bool = false,
+    /// The chat is live: its feed is followed and nothing else holds the screen, so Escape may clear the draft.
+    settled: bool = false,
+    /// The last key was an Escape with text in the box, and no other key came since.
+    clear_armed: bool = false,
     host_startable: bool = false,
     shown_row: bool = false,
     /// The chat's first message is still being saved, so only recover, close and leave act.
@@ -388,67 +394,106 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
 pub const Editing = union(enum) {
     /// Step the recall toward older messages (true) or newer ones (false).
     recall: bool,
-    /// The key keeps its own meaning: an open slash menu moves, or the chat scrolls.
+    /// The key keeps its own meaning: an open slash menu moves, or Escape leaves the chat.
     perform: Action,
+    /// Up or Down in a paste, or Down with nothing to browse: the key does nothing and the chat does not scroll.
+    ignore,
+    /// Escape with text in a live chat box: the first one asks once before it clears the box.
+    arm_clear,
+    /// Escape again in a row with text in the box: the box is cleared.
+    clear,
 };
 
-/// Up and Down step through sent messages only when the draft is empty or shows one of them, and
-/// never over an open slash menu or a paste. Otherwise they keep their own meaning.
+/// What an editor action from the chat box means. The chat box is the only owner of this decision:
+/// every route that reaches the editor asks here, and the shell only runs the answer. Up browses
+/// older sent messages and Down newer ones while browsing, and neither scrolls the chat. An open
+/// slash menu keeps Up and Down, and Escape clears a typed draft only after a first Escape asked.
 pub fn editorAction(action: Action, facts: Facts) Editing {
-    if (!facts.menu_open and !facts.pasting) switch (action) {
-        .previous => if (facts.draft_empty or facts.recalled) return .{ .recall = true },
-        .next => if (facts.recalled) return .{ .recall = false },
+    if (facts.menu_open) return .{ .perform = action };
+    switch (action) {
+        .previous => return if (facts.pasting) .ignore else .{ .recall = true },
+        .next => return if (facts.pasting or !facts.browsing) .ignore else .{ .recall = false },
+        .close => if (!facts.draft_empty and facts.settled and !facts.pasting and !facts.first_pending) {
+            return if (facts.clear_armed) .clear else .arm_clear;
+        },
         else => {},
-    };
+    }
     return .{ .perform = action };
 }
 
-test "Up and Down are decided once for every route: recall, keep their meaning, or are ignored" {
+test "Up, Down and Escape are decided once for every route: browse, keep their meaning, ignore, or clear the box" {
     const Route = enum { edit, consent_draft, first_pending };
-    const Draft = enum { empty, typed, recalled, recalled_then_edited };
-    const Overlay = enum { none, menu, paste };
-    const Direction = enum { up, down };
-    const Result = enum { recall_older, recall_newer, keeps_up, keeps_down, ignored, unexpected };
-    const Cell = struct { draft: Draft, overlay: Overlay, up: Result, down: Result };
-    // Every draft and overlay pair; a recalled draft that was then edited has the facts of a typed one.
+    const Draft = enum { empty, typed, recalled, stashed };
+    const Overlay = enum { live, menu, paste, not_live };
+    const Armed = enum { unarmed, armed };
+    const Arrow = enum { up, down, escape };
+    const Result = enum { recall_older, recall_newer, ignored, blocked, arm_clear, clear, keeps_up, keeps_down, keeps_escape, unexpected };
+    // Every draft, overlay and armed-Escape combination. `stashed` is a recalled message the person
+    // edited: the typed draft is held, so Down browses. `not_live` is a chat that is not settled.
+    const Cell = struct { draft: Draft, overlay: Overlay, armed: Armed, up: Result, down: Result, esc: Result };
     const cells = [_]Cell{
-        .{ .draft = .empty, .overlay = .none, .up = .recall_older, .down = .keeps_down },
-        .{ .draft = .typed, .overlay = .none, .up = .keeps_up, .down = .keeps_down },
-        .{ .draft = .recalled, .overlay = .none, .up = .recall_older, .down = .recall_newer },
-        .{ .draft = .recalled_then_edited, .overlay = .none, .up = .keeps_up, .down = .keeps_down },
-        .{ .draft = .empty, .overlay = .menu, .up = .keeps_up, .down = .keeps_down },
-        .{ .draft = .typed, .overlay = .menu, .up = .keeps_up, .down = .keeps_down },
-        .{ .draft = .recalled, .overlay = .menu, .up = .keeps_up, .down = .keeps_down },
-        .{ .draft = .recalled_then_edited, .overlay = .menu, .up = .keeps_up, .down = .keeps_down },
-        .{ .draft = .empty, .overlay = .paste, .up = .keeps_up, .down = .keeps_down },
-        .{ .draft = .typed, .overlay = .paste, .up = .keeps_up, .down = .keeps_down },
-        .{ .draft = .recalled, .overlay = .paste, .up = .keeps_up, .down = .keeps_down },
-        .{ .draft = .recalled_then_edited, .overlay = .paste, .up = .keeps_up, .down = .keeps_down },
+        .{ .draft = .empty, .overlay = .live, .armed = .unarmed, .up = .recall_older, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .empty, .overlay = .live, .armed = .armed, .up = .recall_older, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .empty, .overlay = .menu, .armed = .unarmed, .up = .keeps_up, .down = .keeps_down, .esc = .keeps_escape },
+        .{ .draft = .empty, .overlay = .menu, .armed = .armed, .up = .keeps_up, .down = .keeps_down, .esc = .keeps_escape },
+        .{ .draft = .empty, .overlay = .paste, .armed = .unarmed, .up = .ignored, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .empty, .overlay = .paste, .armed = .armed, .up = .ignored, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .empty, .overlay = .not_live, .armed = .unarmed, .up = .recall_older, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .empty, .overlay = .not_live, .armed = .armed, .up = .recall_older, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .typed, .overlay = .live, .armed = .unarmed, .up = .recall_older, .down = .ignored, .esc = .arm_clear },
+        .{ .draft = .typed, .overlay = .live, .armed = .armed, .up = .recall_older, .down = .ignored, .esc = .clear },
+        .{ .draft = .typed, .overlay = .menu, .armed = .unarmed, .up = .keeps_up, .down = .keeps_down, .esc = .keeps_escape },
+        .{ .draft = .typed, .overlay = .menu, .armed = .armed, .up = .keeps_up, .down = .keeps_down, .esc = .keeps_escape },
+        .{ .draft = .typed, .overlay = .paste, .armed = .unarmed, .up = .ignored, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .typed, .overlay = .paste, .armed = .armed, .up = .ignored, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .typed, .overlay = .not_live, .armed = .unarmed, .up = .recall_older, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .typed, .overlay = .not_live, .armed = .armed, .up = .recall_older, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .recalled, .overlay = .live, .armed = .unarmed, .up = .recall_older, .down = .recall_newer, .esc = .arm_clear },
+        .{ .draft = .recalled, .overlay = .live, .armed = .armed, .up = .recall_older, .down = .recall_newer, .esc = .clear },
+        .{ .draft = .recalled, .overlay = .menu, .armed = .unarmed, .up = .keeps_up, .down = .keeps_down, .esc = .keeps_escape },
+        .{ .draft = .recalled, .overlay = .menu, .armed = .armed, .up = .keeps_up, .down = .keeps_down, .esc = .keeps_escape },
+        .{ .draft = .recalled, .overlay = .paste, .armed = .unarmed, .up = .ignored, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .recalled, .overlay = .paste, .armed = .armed, .up = .ignored, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .recalled, .overlay = .not_live, .armed = .unarmed, .up = .recall_older, .down = .recall_newer, .esc = .keeps_escape },
+        .{ .draft = .recalled, .overlay = .not_live, .armed = .armed, .up = .recall_older, .down = .recall_newer, .esc = .keeps_escape },
+        .{ .draft = .stashed, .overlay = .live, .armed = .unarmed, .up = .recall_older, .down = .recall_newer, .esc = .arm_clear },
+        .{ .draft = .stashed, .overlay = .live, .armed = .armed, .up = .recall_older, .down = .recall_newer, .esc = .clear },
+        .{ .draft = .stashed, .overlay = .menu, .armed = .unarmed, .up = .keeps_up, .down = .keeps_down, .esc = .keeps_escape },
+        .{ .draft = .stashed, .overlay = .menu, .armed = .armed, .up = .keeps_up, .down = .keeps_down, .esc = .keeps_escape },
+        .{ .draft = .stashed, .overlay = .paste, .armed = .unarmed, .up = .ignored, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .stashed, .overlay = .paste, .armed = .armed, .up = .ignored, .down = .ignored, .esc = .keeps_escape },
+        .{ .draft = .stashed, .overlay = .not_live, .armed = .unarmed, .up = .recall_older, .down = .recall_newer, .esc = .keeps_escape },
+        .{ .draft = .stashed, .overlay = .not_live, .armed = .armed, .up = .recall_older, .down = .recall_newer, .esc = .keeps_escape },
     };
-    for (std.enums.values(Route)) |route| for (std.enums.values(Draft)) |draft| for (std.enums.values(Overlay)) |overlay| for (std.enums.values(Direction)) |key| {
-        errdefer std.debug.print("route={s} draft={s} overlay={s} key={s}\n", .{ @tagName(route), @tagName(draft), @tagName(overlay), @tagName(key) });
-        var matched: ?Cell = null;
-        for (cells) |cell| {
-            if (cell.draft != draft or cell.overlay != overlay) continue;
-            try std.testing.expect(matched == null);
-            matched = cell;
-        }
-        const cell = matched.?;
-        const want: Result = if (route == .first_pending) .ignored else switch (key) {
+    for (std.enums.values(Route)) |route| for (cells) |cell| for (std.enums.values(Arrow)) |key| {
+        errdefer std.debug.print("route={s} draft={s} overlay={s} armed={s} key={s}\n", .{ @tagName(route), @tagName(cell.draft), @tagName(cell.overlay), @tagName(cell.armed), @tagName(key) });
+        const cell_want: Result = switch (key) {
             .up => cell.up,
             .down => cell.down,
+            .escape => cell.esc,
+        };
+        // A consent draft row blocks Escape before the editor sees it; a first pending message keeps
+        // Up and Down from the editor, and Escape still leaves.
+        const want: Result = switch (route) {
+            .edit => cell_want,
+            .consent_draft => if (key == .escape) .blocked else cell_want,
+            .first_pending => if (key == .escape) .keeps_escape else .ignored,
         };
 
         const facts: Facts = .{
-            .draft_empty = draft == .empty,
-            .recalled = draft == .recalled,
-            .menu_open = overlay == .menu,
-            .pasting = overlay == .paste,
+            .draft_empty = cell.draft == .empty,
+            .recalled = cell.draft == .recalled,
+            .browsing = cell.draft == .recalled or cell.draft == .stashed,
+            .menu_open = cell.overlay == .menu,
+            .pasting = cell.overlay == .paste,
+            .settled = cell.overlay != .not_live,
+            .clear_armed = cell.armed == .armed,
             .first_pending = route == .first_pending,
         };
         const named: Input = .{ .key = .{ .named = switch (key) {
             .up => .up,
             .down => .down,
+            .escape => .escape,
         } } };
         var focus_owner: @import("app_input.zig").State = .{ .field = .input };
         var footer_state: session_chrome.Footer = .{};
@@ -458,17 +503,26 @@ test "Up and Down are decided once for every route: recall, keep their meaning, 
         const take = step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (route == .consent_draft) &consent else null }, facts, named);
         const want_take: std.meta.Tag(Take) = switch (route) {
             .edit => .edit,
-            .consent_draft => .consent_draft,
-            .first_pending => .ignored,
+            .consent_draft => if (key == .escape) .taken else .consent_draft,
+            .first_pending => if (key == .escape) .edit else .ignored,
         };
         try std.testing.expectEqual(want_take, std.meta.activeTag(take));
 
         const got: Result = switch (take) {
             .edit, .consent_draft => switch (editorAction(named.action().?, facts)) {
                 .recall => |older| if (older) .recall_older else .recall_newer,
-                .perform => |action| if (action == .previous) .keeps_up else .keeps_down,
+                .perform => |action| switch (action) {
+                    .previous => .keeps_up,
+                    .next => .keeps_down,
+                    .close => .keeps_escape,
+                    else => .unexpected,
+                },
+                .ignore => .ignored,
+                .arm_clear => .arm_clear,
+                .clear => .clear,
             },
             .ignored => .ignored,
+            .taken => .blocked,
             else => .unexpected,
         };
         try std.testing.expectEqual(want, got);

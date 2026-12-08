@@ -75,6 +75,9 @@ pub const Landing = union(enum) {
     show: Found,
 };
 
+/// The typed draft held while Up and Down browse sent messages: Down past the newest message brings it back.
+const Stash = struct { bytes: [capacity]u8, length: usize, cursor: usize, images: Images };
+
 banks: [2][capacity]u8 = undefined,
 editors: [2]Editor = undefined,
 attachments: [2]Images = @splat(.{}),
@@ -83,6 +86,7 @@ submitted: ?struct { bank: u1, literal: bool, length: usize, cursor: usize } = n
 serial: u64 = 0,
 recall: draft_recall.Recall = .{},
 revision: u64 = 0,
+stash: ?Stash = null,
 
 pub fn init(self: *Self) void {
     self.* = .{};
@@ -175,6 +179,7 @@ pub fn restore(self: *Self, draft: Snapshot) void {
 /// Takes ownership of `attachments`.
 pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void {
     std.debug.assert(draft.bytes.len <= capacity and draft.cursor <= draft.bytes.len);
+    self.dropStash();
     self.clear();
     self.attachments[self.active] = attachments;
     const current = &self.editors[self.active];
@@ -236,6 +241,7 @@ pub fn submitText(self: *Self, text: []const u8) Ticket {
 }
 
 fn seal(self: *Self, literal: bool, length: usize) Ticket {
+    self.dropStash();
     self.serial += 1;
     self.submitted = .{ .bank = self.active, .literal = literal, .length = length, .cursor = if (literal) length else self.composition().cursor };
     self.editors[self.active] = self.empty(self.active);
@@ -247,6 +253,12 @@ fn seal(self: *Self, literal: bool, length: usize) Ticket {
 pub fn clear(self: *Self) void {
     self.editors[self.active] = self.empty(self.active);
     self.dropImages();
+}
+
+/// Clears the box and the typed draft held while browsing: Escape twice in a row asks for this.
+pub fn discardDraft(self: *Self) void {
+    self.dropStash();
+    self.clear();
 }
 
 /// Adds `attachment` after the held images, unless the draft already holds `max_images`.
@@ -331,6 +343,7 @@ test "a draft holds max_images images, refuses one more, and keeps every one in 
 }
 
 pub fn deinit(self: *Self) void {
+    self.dropStash();
     for (&self.attachments) |*held| held.deinit();
 }
 
@@ -340,14 +353,45 @@ fn changed(self: *Self) void {
 }
 
 /// Up (older) or Down was pressed on a draft that browses sent messages: the caller has decided
-/// it is empty or a recalled Message and no paste is running (see session_keys.recallAt).
+/// it does (see session_keys.editorAction). The first Up holds the typed draft in the stash.
 pub fn press(self: *Self, older: bool) void {
+    if (!self.recalled() and self.stash == null) self.holdDraft();
     std.debug.assert(self.recall.update(.{ .pressed = older }) == .queued);
 }
 
 /// The draft shows a sent message the person has not edited.
 pub fn recalled(self: *const Self) bool {
     return self.recall.shown != null;
+}
+
+/// The typed draft is held while Up and Down browse sent messages.
+pub fn stashed(self: *const Self) bool {
+    return self.stash != null;
+}
+
+fn holdDraft(self: *Self) void {
+    const draft = self.composition();
+    var held: Stash = .{ .bytes = undefined, .length = draft.bytes.len, .cursor = draft.cursor, .images = self.attachments[self.active] };
+    @memcpy(held.bytes[0..draft.bytes.len], draft.bytes);
+    self.attachments[self.active] = .{};
+    self.editors[self.active] = self.empty(self.active);
+    self.stash = held;
+    self.revision +%= 1;
+}
+
+/// Puts the held draft back in the box, with its images and caret, and drops the stash.
+fn restoreStash(self: *Self) void {
+    const held = self.stash orelse return;
+    self.stash = null;
+    self.attachments[self.active].deinit();
+    self.attachments[self.active] = held.images;
+    self.editors[self.active].restore(held.bytes[0..held.length], held.cursor, null);
+    self.changed();
+}
+
+fn dropStash(self: *Self) void {
+    if (self.stash) |*held| held.images.deinit();
+    self.stash = null;
 }
 
 pub fn nextStep(self: *Self) ?Step {
@@ -368,7 +412,7 @@ pub fn land(self: *Self, step: Step, found: ?Found) Landing {
         .show => .{ .show = found.? },
         .oldest => .oldest,
         .emptied => {
-            self.clear();
+            if (self.stashed()) self.restoreStash() else self.clear();
             return .emptied;
         },
         else => unreachable,
@@ -529,6 +573,35 @@ test "a recalled Message is the draft until an edit, never a caret move" {
     try std.testing.expectEqual(.command, std.meta.activeTag(input.typed("\r")));
     input.clear();
     try std.testing.expect(input.recall.shown == null);
+}
+
+test "a typed draft is stashed when browsing starts, and Down past the newest message brings it back with its caret" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "newest", 0);
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    var input: Self = undefined;
+    input.init();
+
+    _ = input.typed("abc\x1b[D");
+    input.press(true);
+    try std.testing.expect(input.stashed());
+    try std.testing.expectEqualStrings("", input.composition().bytes);
+    var step = input.nextStep().?;
+    try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+    try input.fill(io, file, newest);
+    try std.testing.expectEqualStrings("newest", input.composition().bytes);
+
+    input.press(false);
+    step = input.nextStep().?;
+    try std.testing.expectEqual(Landing.emptied, input.land(step, null));
+    try std.testing.expect(!input.stashed());
+    try std.testing.expect(!input.recalled());
+    try std.testing.expectEqualStrings("abc", input.composition().bytes);
+    try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
 }
 
 test "a recall step lands only on the draft it began from, one at a time" {
