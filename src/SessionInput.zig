@@ -176,6 +176,18 @@ pub fn snapshot(self: *const Self) Snapshot {
     };
 }
 
+pub const Kept = struct { snapshot: Snapshot, images: []const Image };
+
+/// The draft to keep when the chat is left: the person's typed text, and the images that go with it. A sent
+/// message shown while browsing is only a view, so the typed draft it stands in for is what is kept.
+pub fn kept(self: *const Self) Kept {
+    if (self.recalled()) if (self.stash) |*held| return .{
+        .snapshot = .{ .bytes = held.bytes[0..held.length], .cursor = held.cursor },
+        .images = held.images.slice(),
+    };
+    return .{ .snapshot = self.snapshot(), .images = self.images() };
+}
+
 pub fn restore(self: *Self, draft: Snapshot) void {
     self.restoreWithImages(draft, .{});
 }
@@ -249,12 +261,23 @@ pub fn submitText(self: *Self, text: []const u8) Ticket {
     return self.seal(true, text.len);
 }
 
+/// Sending a recalled message leaves the typed draft it stood in for: the stash comes back into the emptied box.
 fn seal(self: *Self, literal: bool, length: usize) Ticket {
-    self.dropStash();
+    var held = self.stash;
+    self.stash = null;
+    if (!self.recalled()) if (held) |*draft| {
+        draft.images.deinit();
+        held = null;
+    };
     const typing = self.drafts.bank();
     const serial = self.drafts.lend(literal, length, if (literal) length else self.composition().cursor);
     self.editors[typing] = self.empty(typing);
     self.clear();
+    if (held) |draft| {
+        self.attachments[self.drafts.bank()] = draft.images;
+        self.editors[self.drafts.bank()].restore(draft.bytes[0..draft.length], draft.cursor, null);
+        self.changed();
+    }
     return .{ .owner = self, .serial = serial };
 }
 
@@ -654,6 +677,61 @@ test "a typed draft is stashed when browsing starts, and Down past the newest me
     try std.testing.expect(!input.recalled());
     try std.testing.expectEqualStrings("abc", input.composition().bytes);
     try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
+}
+
+test "sending a recalled message, or leaving while one shows, keeps the typed draft it stood in for" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "newest", 0);
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    const image = try Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    for ([_]enum { send, leave, send_before_shown }{ .send, .leave, .send_before_shown }) |way| {
+        const input = try std.testing.allocator.create(Self);
+        defer std.testing.allocator.destroy(input);
+        input.init();
+        defer input.deinit();
+        _ = input.typed("abc\x1b[D");
+        try input.addImage(image);
+        input.press(true);
+        const step = input.nextStep().?;
+        if (way != .send_before_shown) {
+            try std.testing.expectEqual(Landing{ .show = newest }, input.land(step, newest));
+            try input.fill(io, file, newest);
+            try std.testing.expectEqualStrings("newest", input.composition().bytes);
+        }
+        switch (way) {
+            .send => {
+                const ticket = input.typed("\r").message;
+                try std.testing.expectEqualStrings("newest", try input.message(ticket));
+                try std.testing.expectEqual(0, (try input.messageImages(ticket)).len);
+                try std.testing.expectEqualStrings("abc", input.composition().bytes);
+                try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
+                try std.testing.expectEqual(1, input.images().len);
+                try std.testing.expect(!input.stashed() and !input.recalled() and !input.browsing());
+                try input.release(ticket);
+                try std.testing.expectEqualStrings("abc", input.composition().bytes);
+            },
+            .leave => {
+                const saved = input.kept();
+                try std.testing.expectEqualStrings("abc", saved.snapshot.bytes);
+                try std.testing.expectEqual(@as(usize, 2), saved.snapshot.cursor);
+                try std.testing.expectEqual(null, saved.snapshot.anchor);
+                try std.testing.expectEqual(1, saved.images.len);
+            },
+            .send_before_shown => {
+                // The box still holds the typed draft, so that is what is sent, and nothing is left behind.
+                const ticket = input.typed("\r").message;
+                try std.testing.expectEqualStrings("abc", try input.message(ticket));
+                try std.testing.expectEqual(1, (try input.messageImages(ticket)).len);
+                try std.testing.expect(input.draftEmpty() and !input.stashed());
+                try input.release(ticket);
+                _ = input.land(step, newest);
+            },
+        }
+    }
 }
 
 test "browsing keeps typed text: Down past the newest message brings the draft back, and an edit or a typed key ends the browse" {
