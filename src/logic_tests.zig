@@ -35,13 +35,18 @@ const per_client = .{
     .{ "feed_window.zig", @import("feed_window.zig") },
     .{ "FeedView.zig", @import("FeedView.zig") },
     .{ "focus_place.zig", @import("focus_place.zig") },
+    .{ "GroupedList.zig", @import("GroupedList.zig") },
+    .{ "widgets/Hover.zig", @import("widgets/Hover.zig") },
     .{ "ImageViewer.zig", @import("ImageViewer.zig") },
     .{ "InputArea.zig", @import("InputArea.zig") },
     .{ "InputCapture.zig", @import("InputCapture.zig") },
     .{ "model_choice.zig", @import("model_choice.zig") },
+    .{ "overview_search_worker.zig", @import("overview_search_worker.zig") },
+    .{ "OverviewLines.zig", @import("OverviewLines.zig") },
     .{ "Palette.zig", @import("Palette.zig") },
     .{ "widgets/Panel.zig", @import("widgets/Panel.zig") },
     .{ "PermissionCard.zig", @import("PermissionCard.zig") },
+    .{ "ReleaseWatch.zig", @import("ReleaseWatch.zig") },
     .{ "SessionChrome.zig", @import("SessionChrome.zig") },
     .{ "SessionInput.zig", @import("SessionInput.zig") },
     .{ "SessionScreen.zig", @import("SessionScreen.zig") },
@@ -50,6 +55,7 @@ const per_client = .{
     .{ "settings_read.zig", @import("settings_read.zig") },
     .{ "settings_requests.zig", @import("settings_requests.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
+    .{ "UpgradeJob.zig", @import("UpgradeJob.zig") },
 };
 
 /// Values client cores exchange with their shells, which another client must be able to send and
