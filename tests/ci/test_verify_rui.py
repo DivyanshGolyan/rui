@@ -1567,9 +1567,16 @@ while True:
     def test_default_frames_cover_keys_reference(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         keys = next(state for state in scenario["states"] if state["name"] == "keys")
-        for meaning in ("next focus", "previous focus", "ctrl+o   tool output", "ctrl+c   leave",
-                        "open chat · info actions", "fold / expand tree"):
+        for meaning in ("next focus", "previous focus", "fold / expand tree"):
             self.assertIn(meaning, keys["expect"])
+        for row in (r"ctrl\+o[ ]+tool output", r"ctrl\+c[ ]+leave"):
+            self.assertIn(row, keys["expect_regex"])
+        wide = keys["expect_viewport"]["140x40"]
+        self.assertIn("open chat · info actions", wide["expect"])
+        for section in ("Connections", "Sign-in", "Chat with Host stopped"):
+            self.assertIn(section, wide["expect"])
+        for row in (r"\bc[ ]+check", r"\bx[ ]+remove", r"\bc[ ]+copy code", r"\br[ ]+start Host"):
+            self.assertIn(row, wide["expect_regex"])
         self.assertIn("/help", keys["absent"])
 
     def test_default_frames_cover_inline_tool_folds(self):
