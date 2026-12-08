@@ -90,7 +90,7 @@ def require_main(api, repo, pr):
         below = api("GET", f"repos/{repo}/pulls?state=open&head={owner}:{pr['base']['ref']}")
         if len(below) != 1:
             raise Stale(f"The PR targets {pr['base']['ref']}, which is neither main nor an open PR's branch")
-        compare = api("GET", f"repos/{repo}/compare/{pr['base']['sha']}...{pr['head']['sha']}")
+        compare = api("GET", f"repos/{repo}/compare/{below[0]['head']['sha']}...{pr['head']['sha']}")
         if compare["behind_by"]:
             raise Stale(f"The PR is behind {pr['base']['ref']}; merge its base branch into it")
         pr = below[0]
@@ -129,12 +129,15 @@ def local_merge(api, repo, number, main, head, pr, bundle):
 
 
 def prepare(api, repo, number, head, bundle):
+    pr = None
     try:
         merge, base, pr = snapshot(api, repo, number, head)
         if merge:
             return {"ref": merge, "base": base}
         return local_merge(api, repo, number, base, head, pr, bundle)
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError) as failure:
+        if pr and pr["base"]["ref"] != "main":
+            raise Stale(f"Could not merge the stacked PR onto main locally ({type(failure).__name__}: {failure})")
         print(f"Local candidate unavailable ({type(failure).__name__}); waiting for GitHub's preview", file=sys.stderr)
         merge, base = fresh_merge(api, repo, number, head)
         return {"ref": merge, "base": base}
