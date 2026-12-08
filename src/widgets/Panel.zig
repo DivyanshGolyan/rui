@@ -116,6 +116,12 @@ pub fn choosing(self: *const Self) bool {
     return self.cursor.choice != null;
 }
 
+/// The open value list's cursor, when the list is open under `field`.
+pub fn listCursor(self: *const Self, field: usize) ?usize {
+    const choice = self.cursor.choice orelse return null;
+    return if (choice.field == field) choice.selected else null;
+}
+
 /// The row the cursor is on: inside the open value list when there is one.
 pub fn cursorRow(self: *const Self) usize {
     return self.cursor.current();

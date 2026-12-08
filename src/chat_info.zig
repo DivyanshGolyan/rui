@@ -487,9 +487,11 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.consumeAndRedraw();
         return;
     }
+    // A tools draft lives only while its checklist is open; a click elsewhere closes the list.
+    if (self.tool_draft != null and self.panel.listCursor(tools_row) == null) self.tool_draft = null;
     if (self.tool_draft) |*draft| {
         if (input == .key_press and input.key_press.matches(' ', .{})) {
-            const tool = std.enums.values(tools.BuiltInTool)[self.panel.cursorRow()];
+            const tool = std.enums.values(tools.BuiltInTool)[self.panel.listCursor(tools_row).?];
             draft.toggle(tool);
             self.updateTools();
             ctx.consumeAndRedraw();
@@ -1785,6 +1787,31 @@ test "Chat info natural body matches the mock grows by actual Model rows and shr
         try std.testing.expectEqual(base_height + @as(u16, if (width == 46) 2 else 0), failed.size.height);
         try std.testing.expectEqual(width == 46, page.panel.props.stacked_actions);
     };
+}
+
+test "Chat info drops the tools draft when a click closes the tools checklist" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
+    page.refresh();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 99, .height = 24 }, .cell_size = .{} };
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    page.panel.cursor.selected = tools_row;
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect(page.tool_draft != null and page.panel.listCursor(tools_row) != null);
+    _ = try page.widget().draw(draw_ctx);
+    // The Effort row, above the open checklist.
+    try page.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 98, .row = 1, .button = .left, .type = .press, .mods = .{} } });
+    try std.testing.expect(page.panel.listCursor(tools_row) == null);
+    const tools_before = page.session.tools;
+    try press(&page, &ctx, ' ');
+    try std.testing.expect(page.tool_draft == null);
+    try press(&page, &ctx, vaxis.Key.escape);
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect(std.meta.eql(tools_before, page.session.tools));
+    if (fixture.edit) |edit| try std.testing.expect(edit != .tools);
 }
 
 test "Chat info hover follows editable fields and action click regions without changing selection" {
