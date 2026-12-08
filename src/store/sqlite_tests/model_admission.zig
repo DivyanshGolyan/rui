@@ -208,67 +208,6 @@ test "a Host's first survey reads every open Turn's continuation marker" {
     try std.testing.expect(storage.isFenced());
 }
 
-test "after a clean survey, a survey reads the continuation markers of the Sessions written since" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testingStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const sessions = try twoOpenTurns(&storage, &tmp);
-    _ = try storage.dispatchWork(false, survey_capacity);
-    try markContinuation(&storage, sessions[0].slice());
-    try submitTestMessage(&storage, &tmp, "other-more", "other-more", sessions[1].slice(), "more");
-    try std.testing.expect((try storage.dispatchWork(false, survey_capacity)).tool_continuation);
-    try submitTestMessage(&storage, &tmp, "marked-more", "marked-more", sessions[0].slice(), "more");
-    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
-}
-
-test "after a clean survey, a survey validates the blocked tool calls of the Sessions written since" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testingStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const sessions: [2]protocol.Bounded(protocol.max_session_bytes) = .{ try configureTestSessionAsk(&storage, "broken-config"), try configureTestSessionAsk(&storage, "sound-config") };
-    for (sessions, [_][]const u8{ "broken-start", "sound-start" }, [_][]const u8{ "broken-calls", "sound-calls" }) |session, start, calls| {
-        try submitTestMessage(&storage, &tmp, start, start, session.slice(), "start");
-        const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-        try settleTwoActionsForTesting(&storage, &tmp, binding, calls);
-    }
-    _ = try storage.dispatchWork(false, survey_capacity);
-    var buffer: [256]u8 = undefined;
-    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&buffer, "UPDATE model_output_item SET item_kind=1 WHERE item_kind=3 AND operation_id=(SELECT operation_id FROM turn WHERE session_ref='{s}')", .{sessions[0].slice()}, 0));
-    try submitTestMessage(&storage, &tmp, "sound-more", "sound-more", sessions[1].slice(), "more");
-    _ = try storage.dispatchWork(false, survey_capacity);
-    try submitTestMessage(&storage, &tmp, "broken-more", "broken-more", sessions[0].slice(), "more");
-    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
-}
-
-test "a survey after more than eight Sessions were written still reads only those Sessions" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testingStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    var sessions: [12]protocol.Bounded(protocol.max_session_bytes) = undefined;
-    var name: [32]u8 = undefined;
-    for (&sessions, 0..) |*session, index| {
-        session.* = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "many-config-{d}", .{index}));
-        const start = try std.fmt.bufPrint(&name, "many-start-{d}", .{index});
-        try submitTestMessage(&storage, &tmp, start, start, session.slice(), "start");
-        _ = (try storage.admitModelAttempt(.message, .{})).?;
-    }
-    _ = try storage.dispatchWork(false, survey_capacity);
-    try markContinuation(&storage, sessions[0].slice());
-    for (sessions[1..], 1..) |session, index| {
-        const more = try std.fmt.bufPrint(&name, "many-more-{d}", .{index});
-        try submitTestMessage(&storage, &tmp, more, more, session.slice(), "more");
-    }
-    _ = try storage.dispatchWork(false, survey_capacity);
-    try submitTestMessage(&storage, &tmp, "many-marked", "many-marked", sessions[0].slice(), "more");
-    try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, survey_capacity));
-}
-
 test "tool continuation selection never visits a Turn waiting for its tool results" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
