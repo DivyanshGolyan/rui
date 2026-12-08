@@ -1219,8 +1219,8 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
         var value: ?[]const u8 = field;
         if (is_content and std.mem.eql(u8, name, "digest")) {
             value = try canonicalDigest(arena, content_digests, field);
-        } else if (std.mem.eql(u8, name, "field_metadata")) {
-            const copy = try arena.dupe(u8, field orelse return error.CorruptStore);
+        } else if (std.mem.eql(u8, name, "field_metadata") and field != null) {
+            const copy = try arena.dupe(u8, field.?);
             var at: usize = 0;
             while (at + 40 <= copy.len) : (at += 40) {
                 if (content_digests.get(copy[at + 8 ..][0..32].*)) |canonical| @memcpy(copy[at + 8 ..][0..32], &canonical);
