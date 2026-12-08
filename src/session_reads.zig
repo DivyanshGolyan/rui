@@ -80,7 +80,7 @@ pub const RowImages = struct {
     /// The images as the feed window keeps them: digest and media, and the total.
     pub fn resident(self: *const RowImages) feed_window.Images {
         var images: feed_window.Images = .{ .total = self.total };
-        for (self.slice()) |image| images.add(.{ .digest = image.reference.digest, .media = image.media });
+        for (self.slice()) |image| images.addPart(image.reference, image.media);
         return images;
     }
 };

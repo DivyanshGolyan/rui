@@ -57,6 +57,11 @@ pub const Images = struct {
     count: u8 = 0,
     total: u32 = 0,
 
+    /// Adds a row image by the content it names and its media.
+    pub fn addPart(self: *Images, reference: @import("input_parts.zig").ContentReference, media: @import("input_media.zig").Metadata) void {
+        self.add(.{ .digest = reference.digest, .media = media });
+    }
+
     pub fn add(self: *Images, image: Image) void {
         std.debug.assert(self.count < max_row_images);
         self.shown[self.count] = image;
