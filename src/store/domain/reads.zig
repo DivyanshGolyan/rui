@@ -812,7 +812,8 @@ const hosted_call = rsql.Read(.{
     .sql = "SELECT item.hosted_action,item.call_failed,item.hosted_pattern_content_id AS pattern_content_id,op.resolved_at," ++
         "op.session_ref=item.session_ref AND op.attempt_ordinal=item.attempt_ordinal AND op.purpose=0 AND " ++
         store_schema.oneOf("op.resolution_code", &accepted_resolutions) ++
-        " AND (first_target.content_id IS NULL OR (first_content.private=0 AND first_content.form=0)) AND (item.hosted_pattern_content_id IS NULL OR (pattern.private=0 AND pattern.form=0))" ++
+        // A target or pattern a database team deleted reads as unavailable (#2371); a stored one must be public text.
+        " AND (first_content.content_id IS NULL OR (first_content.private=0 AND first_content.form=0)) AND (pattern.content_id IS NULL OR (pattern.private=0 AND pattern.form=0))" ++
         " AS consistent,(SELECT count(*) FROM hosted_target total WHERE total.operation_id=item.operation_id AND total.item_ordinal=item.item_ordinal) AS targets_total," ++
         content_domain.Field.publicTextHead("first_content", 400) ++ " AS target_prefix," ++
         content_domain.Field.publicTextHead("pattern", 400) ++ " AS pattern_prefix," ++
@@ -838,13 +839,13 @@ const hosted_call = rsql.Read(.{
 });
 
 const hosted_targets = rsql.Read(.{
-    .sql = "SELECT target.target_ordinal AS ordinal,target.content_id,target_content.byte_length AS length,target_content.digest,target_content.private=0 AND target_content.form=0 AS inline_public " ++
+    .sql = "SELECT target.target_ordinal AS ordinal,target.content_id,target_content.byte_length AS length,target_content.digest,target_content.content_id IS NULL OR (target_content.private=0 AND target_content.form=0) AS public_or_gone " ++
         "FROM model_output_item item @index(model_output_hosted_history) JOIN hosted_target target ON target.operation_id=item.operation_id AND target.item_ordinal=item.item_ordinal " ++
-        content_domain.Field.joinStored("target_content", "target.content_id") ++
+        content_domain.Field.join("target_content", "target.content_id") ++
         "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.item_kind=5 AND target.target_ordinal<" ++ std.fmt.comptimePrint("{d}", .{activity_facts.Item.HostedAction.Targets.max_served}) ++ " " ++
         "ORDER BY target.target_ordinal",
     .Args = struct { session: []const u8, position: u64 },
-    .Row = struct { ordinal: u64, content_id: rsql.Positive, length: u64, digest: [32]u8, inline_public: bool },
+    .Row = struct { ordinal: u64, content_id: rsql.Positive, length: ?u64, digest: ?[32]u8, public_or_gone: bool },
     .cardinality = .each,
 });
 
@@ -865,12 +866,16 @@ const HostedRead = struct {
 
         pub fn visit(read: *ServedTargets, row: *const hosted_targets.Row) bool {
             const out = read.out orelse return false;
-            if (row.ordinal != out.len or !row.inline_public) {
+            if (row.ordinal != out.len or !row.public_or_gone) {
                 read.failure = error.CorruptStore;
                 return false;
             }
             read.ids.?[out.len] = row.content_id.get();
-            out.append(.{ .length = row.length, .digest = row.digest }) catch {
+            const target: activity_facts.Item.HostedAction.Text = if (row.length) |length| .{ .text = .{ .length = length, .digest = row.digest orelse {
+                read.failure = error.CorruptStore;
+                return false;
+            } } } else .unavailable;
+            out.append(target) catch {
                 read.failure = error.CorruptStore;
                 return false;
             };
@@ -903,7 +908,7 @@ const HostedRead = struct {
         const action = read.action orelse return;
         action.kind = kind;
         action.targets_total = row.targets_total;
-        action.pattern = if (row.pattern_length) |length| .{ .length = length, .digest = row.pattern_digest orelse return error.CorruptStore } else null;
+        action.pattern = if (row.pattern_content_id == null) null else if (row.pattern_length) |length| .{ .text = .{ .length = length, .digest = row.pattern_digest orelse return error.CorruptStore } } else .unavailable;
         read.pattern_id = if (row.pattern_content_id) |id| id.get() else null;
     }
 
@@ -917,8 +922,8 @@ const HostedRead = struct {
     fn content(read: *const HostedRead, field: u8) ?struct { id: u64, reference: content_value.Reference } {
         const action = read.action orelse return null;
         const served = action.targets.served();
-        if (field < served.len) return .{ .id = read.target_ids[field], .reference = served[field] };
-        if (field == served.len) if (action.pattern) |pattern| return .{ .id = read.pattern_id.?, .reference = pattern };
+        if (field < served.len) return .{ .id = read.target_ids[field], .reference = served[field].reference() orelse return null };
+        if (field == served.len) if (action.pattern) |pattern| return .{ .id = read.pattern_id.?, .reference = pattern.reference() orelse return null };
         return null;
     }
 };
@@ -2072,14 +2077,11 @@ pub const ActivityBody = union(enum) {
 pub fn openActivityBody(a: *ReadAccess, request: *const activity_read.ReadActivityContent) !ActivityBody {
     var guard: activity_sequence_guard.Result = undefined;
     a.read(activity_sequence_guard, .{ .session = request.session.slice() }, &guard);
-    a.run() catch |err| return store_core.fence(a.store, if (err == error.StatementFailed) error.CorruptStore else err);
-    if (guard != null) return store_core.fence(a.store, error.CorruptStore);
+    try a.run();
+    if (guard != null) return error.CorruptStore;
     var item: activity_facts.Item = undefined;
     var projection: ItemProjection = undefined;
-    readItems(1, a, request.session.slice(), std.math.maxInt(i64), &.{.{ .position = request.position, .ordinal = request.ordinal, .field = request.field }}, (&item)[0..1], null, &projection) catch |err| switch (err) {
-        error.ContentNotFound => return err,
-        else => return store_core.fence(a.store, err),
-    };
+    try readItems(1, a, request.session.slice(), std.math.maxInt(i64), &.{.{ .position = request.position, .ordinal = request.ordinal, .field = request.field }}, (&item)[0..1], null, &projection);
     if (request.field != 0 and item.value != .hosted_call) return error.ContentNotFound;
     if (item.value == .model_call) return .{ .tool_set = item.value.model_call.tools orelse return error.ContentNotFound };
     const content = projection.content orelse return error.ContentNotFound;

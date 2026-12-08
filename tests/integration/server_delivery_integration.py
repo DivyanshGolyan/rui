@@ -102,11 +102,14 @@ def checkpoint_readers(repetitions=12_000, *, chunk_sizes=None):
                 peers.started(request, time.monotonic() + 5)
                 peers.held([request])
                 sizes = [(store / "rui.sqlite3-wal").stat().st_size]
-                for index in range(8):
+                # Write past one checkpoint interval (64 MB of WAL) and stop once the WAL restarts.
+                for index in range(160):
                     writer_session = peers.call("configure", lambda: model.configure(state, store, f"write-{case}-{index}",
                                                 writer_session, "gpt-6-sol", instructions=f"{case}:{index}:" + "x" * (1024 * 1024)))
                     sizes.append((store / "rui.sqlite3-wal").stat().st_size)
-                reused.append(any(after <= before for before, after in zip(sizes[-4:], sizes[-3:])))
+                    if sizes[-1] <= sizes[-2]:
+                        break
+                reused.append(any(after <= before for before, after in zip(sizes, sizes[1:])))
                 print(json.dumps({"reader": kind, "fields": fields, "bytes": length,
                                   "wal_sizes": sizes, "wal_reused_while_held": reused[-1]}), flush=True)
                 peer.close()

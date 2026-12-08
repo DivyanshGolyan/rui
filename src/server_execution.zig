@@ -1132,7 +1132,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| {
-                run.shared.store.settleForLines() catch |err| {
+                run.shared.store.requestSyncForLines() catch |err| {
                     run.shared.lifecycle.fenceDispatch("live line settlement", err);
                     break;
                 };

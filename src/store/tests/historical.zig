@@ -32,7 +32,7 @@ const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
-test "missing call outcome rows and a private result fence history and inspection, and a deleted result reads whole" {
+test "a missing action row fences history, missing call outcome rows and a private result read as a damaged Session in inspection, and a deleted result reads whole" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { action, call, result_private, result_deleted }{ .action, .call, .result_private, .result_deleted };
@@ -109,13 +109,15 @@ test "missing call outcome rows and a private result fence history and inspectio
                         } orelse return error.MissingCorruptionFailure;
                         position = entry.position;
                     }
+                    try std.testing.expect(storage.isFenced());
                 } else {
+                    // Inspection of one Session answers SessionDamaged and leaves the Store open (#3221).
                     try std.testing.expectError(
-                        error.CorruptStore,
+                        error.SessionDamaged,
                         testingSessionReport(&storage, &tmp, session_ref, 1024 * 1024),
                     );
+                    try std.testing.expect(!storage.isFenced());
                 }
-                try std.testing.expect(storage.isFenced());
             }
         }
     }.run);
