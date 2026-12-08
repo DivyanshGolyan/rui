@@ -101,6 +101,9 @@ pub fn replace(self: *Self, change: Editor.Replacement) Editor.KeyOutcome {
 }
 
 pub const Insertion = struct { owner: *const Self, revision: u64, bank: u1, caret: usize };
+/// Where a clipboard read lands: the draft position, and app_input's paste destination generation,
+/// which changes whenever the draft stopped taking pastes in between.
+pub const PasteTarget = struct { generation: u64, insertion: Insertion };
 
 pub fn insertionTarget(self: *const Self) ?Insertion {
     const current = &self.editors[self.drafts.bank()];

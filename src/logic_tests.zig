@@ -28,6 +28,7 @@ const per_client = .{
     .{ "DraftEditor.zig", @import("DraftEditor.zig") },
     .{ "feed_window.zig", @import("feed_window.zig") },
     .{ "FeedView.zig", @import("FeedView.zig") },
+    .{ "focus_place.zig", @import("focus_place.zig") },
     .{ "ImageViewer.zig", @import("ImageViewer.zig") },
     .{ "InputArea.zig", @import("InputArea.zig") },
     .{ "InputCapture.zig", @import("InputCapture.zig") },

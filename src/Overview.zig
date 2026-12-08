@@ -633,7 +633,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 .focused = self.root.input.listFocused() and self.root.input.layer == .main,
                 .click_clock_ms = if (self.root.input.pasting) null else self.animationMs(),
             } }));
-            while (self.retired.items.len != 0 and self.retired.items[0].frame < self.root.frames) {
+            while (self.retired.items.len != 0 and self.retired.items[0].frame < self.root.framesDrawn()) {
                 self.disposeSession(self.retired.orderedRemove(0).left);
             }
             const revision = self.state.presentation_revision;
@@ -1238,7 +1238,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
         .ended => |ended| left.ended = ended,
         .overview => |recovery| {
             if (recovery != .none) _ = try self.event(.{ .unconfirmed = .{ .reference = left.session, .recovery = recovery } });
-            try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.root.frames });
+            try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.root.framesDrawn() });
             self.app_session = null;
             _ = try self.event(.{ .conversation = null });
             try self.root.closeSession(ctx);
