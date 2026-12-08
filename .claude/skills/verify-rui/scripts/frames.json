@@ -3990,6 +3990,29 @@
       ]
     },
     {
+      "name": "chat-draft-row-up",
+      "note": "Up from the last line of a wrapped draft moves one row on screen, to the wrapped row above, keeping the column",
+      "open": "Fix retry deadline",
+      "sizes": ["46x30"],
+      "steps": [{"text": "First line of a multi-line draft\nsecond line long enough to wrap at forty-six columns of the narrow layout\nthird"}, {"keys": ["Up"]}, {"wait": "third"}],
+      "expect": ["First line of a multi-line draft", "third"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-draft-row-erase",
+      "note": "Ctrl+U (Cmd+Delete in Ghostty) on a wrapped row erases from that row's start to the caret, not from the line's start",
+      "open": "Fix retry deadline",
+      "sizes": ["46x30"],
+      "steps": [{"text": "First line of a multi-line draft\nsecond line long enough to wrap at forty-six columns of the narrow layout\nthird"}, {"keys": ["Up", "C-u"]}, {"wait": "-six columns"}],
+      "expect": ["second line long enough to wrap at", "-six columns", "third"],
+      "absent": ["forty-six"],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "chat-draft-images",
       "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and ✕ each where they fit, +N for the rest",
       "open": "Fix retry deadline",
