@@ -269,7 +269,7 @@ test "SUI-61 Action-sourced inputs draw nothing in the conversation" {
         };
         for ([_]protocol.ActivityItem.Value{ .{ .received = value }, .{ .user = value }, .{ .admission = value } }) |row| {
             const item: protocol.ActivityItem = .{ .position = 1, .at = 1, .value = row };
-            try std.testing.expect(!try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, false, "", .{ .viewport = .wcwidth }, .none));
+            try std.testing.expect(!try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, false, "", .{ .viewport = .wcwidth }, .none, false));
         }
     }
 }

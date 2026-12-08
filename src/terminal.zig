@@ -132,15 +132,29 @@ pub const Caps = struct {
 
     width: gwidth.Method = .wcwidth,
 
+    /// Whether the terminal places images (kitty graphics) at a known cell size, so history can draw image tiles.
+    images: bool = false,
+
     depth: Depth = .direct,
 
     background: ?Rgb = null,
 
     pub const Depth = enum { none, indexed, direct };
 
+    /// Takes what the terminal answered: the width method it measures graphemes with, and whether it places images.
+    pub fn answered(self: *Caps, width: gwidth.Method, images: bool) void {
+        self.width = width;
+        self.images = images;
+    }
+
     /// How the terminal measures a character's width, which every text measure must match.
     pub fn measure(self: Caps) gwidth.Method {
         return self.width;
+    }
+
+    /// Whether the terminal places images at a known cell size, so history can draw image tiles.
+    pub fn placesImages(self: Caps) bool {
+        return self.images;
     }
 
     /// Whether the terminal draws Unicode marks; when not, drawing falls back to ASCII.

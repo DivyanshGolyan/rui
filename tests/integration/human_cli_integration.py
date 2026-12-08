@@ -723,7 +723,7 @@ def clipboard_paste_case(*, protocol_only=False):
             handle = re.search(rb"type=read:id=([0-9]+)", request).group(1)
             prefix = b":id=" + handle
             os.write(master, frame(b"OK" + prefix) + b"\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n" + prefix + b";" + encoded[:12])
-            overview_frame(master, lambda screen: "Clipboard fixture" in screen, b"\x1b[27u")
+            overview_frame(master, lambda screen: "Clipboard fixture" in screen, b"\x1b[D" * (len("safe") + 1))
             reopened = reopen_fixture(master)
             assert "safe" in draft_area(reopened), "returning to the Session lost the draft"
             os.write(master, b"unframedtext\x01\x05\x1b[200~blockedpaste\x1b[121;1;121u\x1b[201~\x1b[120;1;120u")
@@ -1254,17 +1254,27 @@ def renderer_cases():
             generation = self.capture.generation
             payload = text.encode()
             failure = []
+            written = 0
             def write():
+                nonlocal written
                 try:
                     for offset in range(0, len(payload), 1024):
                         remaining = memoryview(payload)[offset:offset + 1024]
                         while remaining:
-                            remaining = remaining[os.write(self.master, remaining):]
+                            count = os.write(self.master, remaining)
+                            written += count
+                            remaining = remaining[count:]
                 except BaseException as error:
                     failure.append(error)
             writer = threading.Thread(target=write, daemon=True)
             writer.start()
-            result = self.wait(marker, predicate=predicate, after=generation)
+            try:
+                result = self.wait(marker, predicate=predicate, after=generation)
+            except AssertionError as error:
+                unread = struct.unpack("i", fcntl.ioctl(self.slave, termios.FIONREAD, b"\0" * 4))[0]
+                raise AssertionError(*error.args, f"input written {written} of {len(payload)} bytes, "
+                                     f"{unread} unread by the renderer; writer {'alive' if writer.is_alive() else repr(failure[0]) if failure else 'done'}",
+                                     os_semantics.thread_waits(self.caller.pid)) from error
             writer.join(timeout=5)
             assert not writer.is_alive(), "renderer input writer stalled"
             if failure:
@@ -2469,15 +2479,15 @@ def main(selected="all"):
             gesture = f"\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m".encode()
             app_settings = keyed_frame(master, gesture, lambda screen, x, y: "Notifications" in screen and "Version" in screen)
             assert any("Sign-in" in row and "ChatGPT" in row for row in app_settings.splitlines()), app_settings
-            keys = keyed_frame(master, b"\x1b[B" * 6 + b"\r", lambda screen, x, y: "earlier message" in screen)
-            for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       scroll', 'ctrl+o   tool output', 'ctrl+p   earlier message', 'ctrl+r   retry', '/        skills', 'ctrl+c   leave'):
+            keys = keyed_frame(master, b"\x1b[B" * 6 + b"\r", lambda screen, x, y: "ctrl+n   new chat" in screen)
+            for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       earlier/later message', '⇧↑↓      scroll', 'ctrl+o   tool output', 'ctrl+n   new chat', 'ctrl+r   retry', '/        skills', 'ctrl+c   leave'):
                 assert expected in keys, (expected, keys)
             for key, meaning in (('tab', 'next focus'), ('⇧tab', 'previous focus'),
                                  ('←→', 'open chat · info actions'), ('alt+←→', 'fold / expand tree')):
                 assert any(key in row and meaning in row for row in keys.splitlines()), (key, meaning, keys)
-            assert all(stale not in keys for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "shift+enter or ctrl+j", "‹ Rui · settings", 'ctrl+g', 'ctrl+d', 'ctrl+n', 'ctrl+end', 'ctrl+c/d', 'pgup/pgdn', 'first session', 'latest / last', 'scroll / select')), keys
+            assert all(stale not in keys for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "shift+enter or ctrl+j", "‹ Rui · settings", 'ctrl+g', 'ctrl+d', 'ctrl+end', 'ctrl+c/d', 'pgup/pgdn', 'first session', 'latest / last', 'scroll / select')), keys
             settings = keyed_frame(master, b"\x1b", lambda screen, x, y: "Notifications" in screen and "Version" in screen)
-            assert "earlier message" not in settings, settings
+            assert "ctrl+n   new chat" not in settings, settings
             keyed_frame(master, b"\x1b", lambda screen, x, y: "first answer" in screen and "Rui · settings" not in screen)
             terminal_capture(master).resize(80, 50)
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 80, 0, 0))

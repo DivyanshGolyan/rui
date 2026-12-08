@@ -426,6 +426,18 @@ class FramesTest(unittest.TestCase):
             ], "steps": [{"text": "/help"}, {"keys": ["Enter"]}, {"wait": "Keys", "timeout": 2}]},
         ]}
 
+    def test_tool_image_state_seeds_its_picture_and_opens_the_read_row(self):
+        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
+        state = {entry["name"]: entry for entry in scenario["states"]}["chat-tool-image"]
+        self.assertEqual(state["cast"][0]["image"], "design/checkout.png")
+        self.assertEqual(state["cast"][0]["mode"], "bypass")
+        self.assertIn({"mouse": {"at": "Read an image", "do": "click"}}, state["steps"])
+        for image, message in (("/etc/checkout.png", "relative"), ("design/../../checkout.png", "relative")):
+            data = self.scenario()
+            data["states"][1]["cast"][0]["image"] = image
+            with self.assertRaisesRegex(ValueError, message):
+                self.helper["validate_scenario"](data)
+
     def test_creator_cast_and_viewport_assertions_validate_before_launch(self):
         data = {"active_capacity": 4, "sizes": ["140x40", "46x30"], "states": [{
             "name": "creator", "open": "overview", "full_overview": True,
@@ -1555,9 +1567,16 @@ while True:
     def test_default_frames_cover_keys_reference(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         keys = next(state for state in scenario["states"] if state["name"] == "keys")
-        for meaning in ("next focus", "previous focus", "ctrl+o   tool output", "ctrl+c   leave",
-                        "open chat · info actions", "fold / expand tree"):
+        for meaning in ("next focus", "previous focus", "fold / expand tree"):
             self.assertIn(meaning, keys["expect"])
+        for row in (r"ctrl\+o[ ]+tool output", r"ctrl\+c[ ]+leave"):
+            self.assertIn(row, keys["expect_regex"])
+        wide = keys["expect_viewport"]["140x40"]
+        self.assertIn("open chat · info actions", wide["expect"])
+        for section in ("Connections", "Sign-in", "Chat with Host stopped"):
+            self.assertIn(section, wide["expect"])
+        for row in (r"\bc[ ]+check", r"\bx[ ]+remove", r"\bc[ ]+copy code", r"\br[ ]+start Host"):
+            self.assertIn(row, wide["expect_regex"])
         self.assertIn("/help", keys["absent"])
 
     def test_default_frames_cover_inline_tool_folds(self):

@@ -11,8 +11,8 @@
 (*   src/store/Store.zig              recoverRerun, armRerun, fence        *)
 (*                                                                         *)
 (* One write batch is one message: START TRANSACTION, the fence           *)
-(*   UPDATE store_owner SET commit_seq=commit_seq+1                        *)
-(*     WHERE epoch=<seen> AND commit_seq=<seen>                            *)
+(*   UPDATE store SET commit_seq=commit_seq+1                              *)
+(*     WHERE slot=1 AND epoch=<seen> AND commit_seq=<seen>                 *)
 (* with its guard, the batch's writes and COMMIT (`appendCommit`). The     *)
 (* server runs it whole or, when the fence's guard fails, runs nothing     *)
 (* past it. A server session outlives its client's connection until the   *)
@@ -43,8 +43,8 @@ Hosts == {"A", "B"}
 Work == [h \in Hosts |-> IF h = "A" THEN WorkA ELSE WorkB]
 
 VARIABLES
-    dbEpoch,    \* store_owner.epoch
-    dbSeq,      \* store_owner.commit_seq
+    dbEpoch,    \* store.epoch
+    dbSeq,      \* store.commit_seq
     log,        \* committed batches: <<host, batch, fence epoch, epoch at commit>>
     lock,       \* session holding GET_LOCK(database), or None
     sess,       \* [1..MaxSessions -> session]

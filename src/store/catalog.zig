@@ -134,18 +134,18 @@ const compaction_trigger_column: Column = .{ .name = "compaction_trigger", .type
 const reasoning_effort_column: Column = .{ .name = "reasoning_effort", .type = .{ .tag = &.{ "none", "low", "medium", "high", "xhigh", "max" } }, .nullable = true };
 const label_column: Column = .{ .name = "label", .type = .{ .text = .{ .min = 1, .max = 100 } }, .nullable = true };
 
-pub const MetaKey = enum { store_selector, format, store_id };
-const meta_keys = blk: {
-    var names: [1 + std.enums.values(MetaKey).len][]const u8 = undefined;
-    names[0] = "wire_version";
-    for (std.enums.values(MetaKey), 1..) |key, index| names[index] = @tagName(key);
-    break :blk names;
-};
 pub const content_chunk_bytes = 128 * 1024;
 
-/// Each identity the Host issues, with the table whose key it is. identity_mark holds, under the same column name, the
+/// Each identity the Host issues, with the table whose key it is. The store row holds, in the column `mark` names, the
 /// highest one ever issued, so a row a database team deleted never lends its identity to a new row (#2371).
-pub const IssuedIdentity = struct { column: []const u8, table: []const u8 };
+pub const IssuedIdentity = struct {
+    column: []const u8,
+    table: []const u8,
+
+    pub fn mark(comptime issued: IssuedIdentity) []const u8 {
+        return issued.column ++ "_mark";
+    }
+};
 pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "turn_id", .table = "turn" },
     .{ .column = "operation_id", .table = "model_operation" },
@@ -158,32 +158,43 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "tool_set_id", .table = "tool_set" },
     .{ .column = "forward_id", .table = "session_forward" },
 };
-const identity_mark_columns = blk: {
-    var columns: []const Column = &.{.{ .name = "slot", .type = .int, .range = .{ .min = 1, .max = 1 } }};
-    for (issued_identities) |issued| columns = columns ++ .{Column{ .name = issued.column, .type = .int, .range = .{ .min = 0 } }};
-    break :blk columns;
+/// The store table's one row: the Store's format and identity, the MySQL owner fence, the highest identity issued per
+/// identity column, the model catalog source, the Host's tool set and SQLite's search checkpoint.
+const store_columns = blk: {
+    var columns: []const Column = &.{
+        .{ .name = "slot", .type = .int, .range = .{ .min = 1, .max = 1 } },
+        .{ .name = "format", .type = .int, .range = .{ .min = 1 } },
+        .{ .name = "store_id", .type = .{ .text = .{ .min = 32, .max = 32 } }, .charset = "0123456789abcdef" },
+        .{ .name = "store_selector", .type = .{ .text = .{ .min = 1, .max = store_path.max_bytes } } },
+        .{ .name = "epoch", .type = .int, .range = .{ .min = 0 } },
+        .{ .name = "commit_seq", .type = .int, .range = .{ .min = 0 } },
+    };
+    for (issued_identities) |issued| columns = columns ++ .{Column{ .name = issued.mark(), .type = .int, .range = .{ .min = 0 } }};
+    break :blk columns ++ &[_]Column{
+        .{ .name = "host_tool_set_id", .type = .int, .nullable = true },
+        .{ .name = "catalog_etag", .type = .{ .text = .{ .min = 0, .max = 512 } }, .nullable = true },
+        .{ .name = "catalog_generation", .type = .int, .nullable = true },
+        .{ .name = "catalog_fetched_at", .type = .int, .nullable = true },
+        .{ .name = "corpus_generation", .type = .{ .text = .{ .min = 32, .max = 32 } }, .nullable = true },
+        .{ .name = "corpus_indexed", .type = .int, .nullable = true },
+        .{ .name = "corpus_initial", .type = .int, .nullable = true },
+        .{ .name = "corpus_field", .type = .int, .nullable = true },
+        .{ .name = "corpus_byte_offset", .type = .int, .nullable = true },
+        .{ .name = "corpus_chunk", .type = .int, .nullable = true },
+        .{ .name = "corpus_skipping", .type = .flag, .nullable = true },
+    };
 };
 
 pub const tables = blk: {
     @setEvalBranchQuota(200_000);
     break :blk [_]Table{
         .{
-            .name = "store_meta",
-            .columns = &.{
-                .{ .name = "meta_key", .type = .{ .tag = &meta_keys } },
-                .{ .name = "meta_value", .type = .{ .text = null } },
+            .name = "store",
+            .columns = store_columns,
+            .primary_key = &.{"slot"},
+            .foreign_keys = &.{
+                references("host_tool_set_id", "tool_set", &.{"tool_set_id"}),
             },
-            .primary_key = &.{"meta_key"},
-        },
-        .{
-            .name = "store_owner",
-            .columns = &.{
-                .{ .name = "owner_key", .type = .int, .range = .{ .min = 1, .max = 1 } },
-                .{ .name = "epoch", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "commit_seq", .type = .int, .range = .{ .min = 0 } },
-            },
-            .primary_key = &.{"owner_key"},
-            .engines = .mysql,
         },
         .{
             .name = "content",
@@ -288,17 +299,6 @@ pub const tables = blk: {
             .without_rowid = true,
         },
         .{
-            .name = "host_tool_set",
-            .columns = &.{
-                .{ .name = "slot", .type = .int, .range = .{ .min = 1, .max = 1 } },
-                .{ .name = "tool_set_id", .type = .int },
-            },
-            .primary_key = &.{"slot"},
-            .foreign_keys = &.{
-                references("tool_set_id", "tool_set", &.{"tool_set_id"}),
-            },
-        },
-        .{
             .name = "model_fact",
             .columns = &.{
                 .{ .name = "model_id", .type = .{ .text = .{ .min = 1, .max = 256 } } },
@@ -309,21 +309,6 @@ pub const tables = blk: {
                 .{ .name = "output_limit", .type = .int, .nullable = true, .range = .{ .min = 0, .max = 4294967295 } },
             },
             .primary_key = &.{"model_id"},
-        },
-        .{
-            .name = "identity_mark",
-            .columns = identity_mark_columns,
-            .primary_key = &.{"slot"},
-        },
-        .{
-            .name = "model_catalog_source",
-            .columns = &.{
-                .{ .name = "slot", .type = .int, .range = .{ .min = 1, .max = 1 } },
-                .{ .name = "etag", .type = .{ .text = .{ .min = 0, .max = 512 } }, .nullable = true },
-                .{ .name = "generation", .type = .int },
-                .{ .name = "fetched_at", .type = .int },
-            },
-            .primary_key = &.{"slot"},
         },
         .{
             .name = "session",
