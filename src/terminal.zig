@@ -147,6 +147,16 @@ pub const Caps = struct {
         self.images = images;
     }
 
+    /// Takes the width method the screen measured at startup, before the terminal answers.
+    pub fn measuredAt(self: *Caps, width: gwidth.Method) void {
+        self.width = width;
+    }
+
+    /// Takes the background colour the terminal reported.
+    pub fn backgroundReported(self: *Caps, rgb: Rgb) void {
+        self.background = rgb;
+    }
+
     /// How the terminal measures a character's width, which every text measure must match.
     pub fn measure(self: Caps) gwidth.Method {
         return self.width;

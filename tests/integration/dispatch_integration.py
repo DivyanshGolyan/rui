@@ -54,7 +54,7 @@ def report_retry_rows(store, endpoint):
     try:
         for row in database.execute(
             "SELECT o.operation_id,o.session_ref,o.attempt_ordinal,o.retry_due_at_ms,o.resolution_code,o.attempt_at,"
-            "t.operation_id=o.operation_id AS current,t.outcome_code FROM model_operation o LEFT JOIN turn t ON t.turn_id=o.turn_id "
+            "t.operation_id=o.operation_id AS current,t.outcome_code FROM model_call o LEFT JOIN turn t ON t.turn_id=o.turn_id "
             "WHERE o.retry_due_at_ms IS NOT NULL AND o.retry_due_at_ms<9000000000000000000"
         ):
             print(f"retry row: {row}", file=sys.stderr)
@@ -1204,7 +1204,7 @@ def phased_message_cases(state, processes, endpoints):
     stop_host(host)
     processes.remove(host)
     with sqlite3.connect(store / "rui.sqlite3") as database:
-        for table in ("model_output_item", "model_tool_call", "action_operation"):
+        for table in ("model_output_item", "action_operation"):
             assert database.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,), table
         assert database.execute("SELECT count(*) FROM conversation_entry WHERE entry_kind=3").fetchone() == (0,)
     assert not forbidden.exists(), "malformed candidate launched Bash"
@@ -2042,7 +2042,7 @@ def main(mode="all", correlation_case="all"):
                 "SELECT attempt_ordinal FROM model_call WHERE operation_id=2"
             ).fetchone() == (2,)
             assert database.execute(
-                "SELECT count(*),count(DISTINCT acceptance_position) FROM model_tool_call "
+                "SELECT count(*),count(DISTINCT acceptance_position) FROM model_output_item "
                 "WHERE rejection_code IS NOT NULL AND rejection_content_id IS NOT NULL "
                 "AND acceptance_position IS NOT NULL"
             ).fetchone() == (2, 2)
@@ -3050,7 +3050,6 @@ def main(mode="all", correlation_case="all"):
             processes.remove(schema_host)
             with sqlite3.connect(schema_store / "rui.sqlite3") as database:
                 assert database.execute("SELECT count(*) FROM model_output_item").fetchone()[0] == 0
-                assert database.execute("SELECT count(*) FROM model_tool_call").fetchone()[0] == 0
                 assert database.execute("SELECT count(*) FROM action_operation").fetchone()[0] == 0
                 assert database.execute(
                     "SELECT count(*) FROM conversation_entry WHERE entry_kind=3"
@@ -3252,7 +3251,7 @@ def main(mode="all", correlation_case="all"):
                 "SELECT count(*) FROM conversation_entry WHERE entry_kind=3"
             ).fetchone()[0] == 0
             assert database.execute("SELECT count(*) FROM action_operation").fetchone()[0] == 0
-            assert database.execute("SELECT count(*) FROM model_tool_call").fetchone()[0] == 0
+            assert database.execute("SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL").fetchone()[0] == 0
             assert database.execute("SELECT request_id FROM model_call").fetchone()[0] == expected_request_id
             database.close()
             reopened = start_host(invalid_store, None)
@@ -3452,7 +3451,6 @@ def main(mode="all", correlation_case="all"):
             processes.remove(fault_host)
             with sqlite3.connect(fault_store / "rui.sqlite3") as database:
                 assert database.execute("SELECT count(*) FROM model_output_item").fetchone()[0] == 0
-                assert database.execute("SELECT count(*) FROM model_tool_call").fetchone()[0] == 0
                 assert database.execute("SELECT count(*) FROM action_operation").fetchone()[0] == 0
 
         for index, fault in enumerate(("response-read", "response-import", "response-commit")):
@@ -3475,7 +3473,7 @@ def main(mode="all", correlation_case="all"):
             assert database.execute(
                 "SELECT (resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code FROM model_call"
             ).fetchone() == (1, None)
-            assert database.execute("SELECT count(*) FROM model_tool_call").fetchone()[0] == 0
+            assert database.execute("SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL").fetchone()[0] == 0
             assert database.execute("SELECT count(*) FROM action_operation").fetchone()[0] == 0
             database.close()
         assert not fault_effect.exists()

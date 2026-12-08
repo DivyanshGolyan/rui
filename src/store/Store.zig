@@ -809,7 +809,7 @@ pub const Store = struct {
     };
 
     pub fn configureWithCreationCommittedInto(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, receipt: ?*command_reply.CreationConfiguration, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.queue().write(configureHeld, .{ self, command, preset, initial_skills, reload_capture, allocator, committed, receipt, faults });
+        return self.queue().write(configureHeld, .{ self, command, preset, initial_skills, reload_capture, allocator, committed, receipt, null, faults });
     }
 
     pub fn configureWithCreationCommitted(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, faults: Faults) error{OutOfMemory}!ConfigureReply {
@@ -829,6 +829,7 @@ pub const Store = struct {
         allocator: std.mem.Allocator,
         committed: ?CreationCommitted,
         receipt: ?*command_reply.CreationConfiguration,
+        import_step: ?*const history_import_domain.Step,
         faults: Faults,
     ) error{OutOfMemory}!ConfigureReply {
         var reply: ConfigureReply = undefined;
@@ -844,6 +845,7 @@ pub const Store = struct {
             .committed = committed,
             .reply = &reply,
             .receipt = receipt,
+            .import_step = import_step,
         }, faults) catch |err| {
             stderr.print("rui: Store configure transition failed: {s}{f}\n", .{ @errorName(err), self.engine.lastError() });
             switch (err) {
@@ -1798,6 +1800,17 @@ pub const Store = struct {
             .lost => {},
         }
         return transition.apply(self, import_result.ResolveImported, .{ .session = session, .step = &step, .call_id = call_id, .outcome = recorded, .saving = saving, .io = self.io }, faults);
+    }
+
+    /// Land an instructions item of import `step.import_id` as the Session's next instructions
+    /// revision, so the last one landed is the system prompt the Session holds. Its key must be
+    /// `step.key`; a repeated item replays the revision it already made.
+    pub fn configureImported(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
+        return self.queue().write(configureImportedHeld, .{ self, command, step, faults });
+    }
+
+    fn configureImportedHeld(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
+        return configureHeld(self, command, null, null, null, std.heap.c_allocator, null, null, &step, faults);
     }
 
     /// Land a user item of import `step.import_id` as the Session's next Message. Its key must
