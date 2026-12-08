@@ -9,6 +9,7 @@ const shells = .{
     .{ "TerminalApp.zig", @import("TerminalApp.zig") },
     .{ "keys_panel.zig", @import("keys_panel.zig") },
     .{ "panel_editor.zig", @import("panel_editor.zig") },
+    .{ "SessionFrontend.zig", @import("SessionFrontend.zig") },
 };
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.
@@ -22,6 +23,7 @@ const per_client = .{
     .{ "chat_info_read.zig", @import("chat_info_read.zig") },
     .{ "ClientTask.zig", @import("ClientTask.zig") },
     .{ "Composer.zig", @import("Composer.zig") },
+    .{ "composer_thumbnails.zig", @import("composer_thumbnails.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
     .{ "DocumentView.zig", @import("DocumentView.zig") },
     .{ "DraftEditor.zig", @import("DraftEditor.zig") },

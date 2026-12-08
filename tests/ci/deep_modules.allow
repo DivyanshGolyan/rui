@@ -17,9 +17,6 @@ field-leak Chip.Chip.label
 field-leak Chip.Chip.method
 field-leak Chip.Chip.style
 field-leak OverviewLines.Settings.props
-field-leak Root.Root.bottom
-field-leak Root.Root.input
-field-leak Root.Root.session_focus
 field-leak SessionScreen.SessionScreen.anchor
 field-leak SessionScreen.SessionScreen.feed
 field-leak app_input.Frame.modal
