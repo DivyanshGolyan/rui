@@ -63,6 +63,7 @@ const cores = .{
     .{ "chat_core.zig", @import("chat_core.zig") },
     .{ "chat_creation.zig", @import("chat_creation.zig") },
     .{ "chat_info_focus.zig", @import("chat_info_focus.zig") },
+    .{ "chat_info_rows.zig", @import("chat_info_rows.zig") },
     .{ "chat_info_save.zig", @import("chat_info_save.zig") },
     .{ "chat_open.zig", @import("chat_open.zig") },
     .{ "chat_panel.zig", @import("chat_panel.zig") },
