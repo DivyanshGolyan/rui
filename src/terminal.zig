@@ -146,12 +146,12 @@ pub const Caps = struct {
         return self.width;
     }
 
-    /// Whether the terminal draws Unicode marks; when not, drawing falls back to ASCII.
     /// Whether the terminal places images at a known cell size, so history can draw image tiles.
     pub fn placesImages(self: Caps) bool {
         return self.images;
     }
 
+    /// Whether the terminal draws Unicode marks; when not, drawing falls back to ASCII.
     pub fn drawsUnicode(self: Caps) bool {
         return self.unicode;
     }
