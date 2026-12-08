@@ -38,7 +38,7 @@ const context_row = account_row + 1;
 const info_rows = @import("chat_info_rows.zig");
 const row_count = info_rows.row_count;
 
-pub const SaveState = enum { idle, pending, saved, failed, unconfirmed };
+pub const SaveState = @import("chat_info_save.zig").SaveState;
 pub const Edit = @import("pending_command.zig").Edit;
 
 pub const DraftEdit = union(enum) {
