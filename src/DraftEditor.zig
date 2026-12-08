@@ -51,6 +51,11 @@ pub fn cursor(self: *const Editor) usize {
     return self.area.byteOffsetToCursor();
 }
 
+/// Whether the caret is on the draft's first line, where a plain up arrow has no line above to move to.
+pub fn onFirstLine(self: *const Editor) bool {
+    return std.mem.lastIndexOfScalar(u8, self.text()[0..self.cursor()], '\n') == null;
+}
+
 pub fn setCursor(self: *Editor, at: usize) void {
     std.debug.assert(self.area.setCursor(at).failure == null);
 }
@@ -262,7 +267,7 @@ fn edit(self: *Editor, key_name: Key) ?KeyOutcome {
     const bytes = self.text();
     const at = self.cursor();
     return switch (key_name) {
-        .up => if (std.mem.lastIndexOfScalar(u8, bytes[0..at], '\n') == null) null else self.act(.up),
+        .up => if (self.onFirstLine()) null else self.act(.up),
         .down => if (std.mem.indexOfScalarPos(u8, bytes, at, '\n') == null) null else self.act(.down),
         .home => if (bytes.len == 0) null else self.act(.line_start),
         .end => if (bytes.len == 0) null else self.act(.line_end),
@@ -901,6 +906,19 @@ test "deleting a separator does not leave the caret inside a joined grapheme" {
     try std.testing.expectEqual(editor.text().len, editor.cursor());
     try std.testing.expectEqual(KeyOutcome.redraw, stream.send(&editor, &.{0x7f}));
     try std.testing.expectEqual(@as(usize, 0), editor.text().len);
+}
+
+test "the caret is on the first line until a newline precedes it" {
+    var storage: [80]u8 = undefined;
+    var editor: Editor = .init(&storage);
+    var stream: Typing = .{};
+    try std.testing.expect(editor.onFirstLine());
+    _ = stream.send(&editor, "\x1b[200~one\ntwo\x1b[201~");
+    try std.testing.expect(!editor.onFirstLine());
+    _ = stream.send(&editor, "\x1b[A");
+    try std.testing.expect(editor.onFirstLine());
+    _ = stream.send(&editor, "\x1b[B");
+    try std.testing.expect(!editor.onFirstLine());
 }
 
 test "arrows beyond the draft's lines are the screen's keys, not caret moves" {

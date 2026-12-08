@@ -38,7 +38,7 @@ test "INS-5 an activity content read whose SQL fails fences the Store instead of
     };
     c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, Interrupt.progress, null);
     defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
-    try std.testing.expectError(error.CorruptStore, storage.openActivityContent(&request));
+    try std.testing.expectError(error.StatementFailed, storage.openActivityContent(&request));
     try std.testing.expect(storage.isFenced());
     try std.testing.expectError(error.StoreFenced, storage.openActivityContent(&request));
 }
@@ -75,7 +75,7 @@ test "INS-5 an activity content read whose SQLite step fails fences after a succ
     var interrupt = Interrupt{ .database = storage.sqliteDatabase() };
     c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, Interrupt.progress, &interrupt);
     defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
-    try std.testing.expectError(error.CorruptStore, storage.openActivityContent(&request));
+    try std.testing.expectError(error.StatementFailed, storage.openActivityContent(&request));
     try std.testing.expect(interrupt.interrupted_step);
     try std.testing.expect(storage.isFenced());
     try std.testing.expectError(error.StoreFenced, storage.openActivityContent(&request));
@@ -120,28 +120,28 @@ fn testingOrdinaryPublicCorruption(route: TestingPublicReadRoute, foreign_turn: 
             break :blk {};
         } else |err| err
     else if (store_testing.conversationRows(&storage, request)) |_| {} else |err| err;
-    try std.testing.expectError(error.CorruptStore, result);
-    try std.testing.expect(storage.isFenced());
-    try std.testing.expectError(error.StoreFenced, store_testing.conversationRows(&storage, request));
+    try std.testing.expectError(error.SessionDamaged, result);
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectError(error.SessionDamaged, store_testing.conversationRows(&storage, request));
     try std.testing.expectEqual(@as(usize, 0), busyStatements(storage.sqliteDatabase()));
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
 }
 
-test "INS-4 a private user row fences its bytes and cursor" {
+test "INS-4 a private user row reads its bytes and cursor as a damaged Session" {
     try testingOrdinaryPublicCorruption(.content, false);
     try testingOrdinaryPublicCorruption(.cursor, false);
 }
 
-test "INS-4 a private user row fences its page" {
+test "INS-4 a private user row reads its page as a damaged Session" {
     try testingOrdinaryPublicCorruption(.page, false);
 }
 
-test "INS-4 a foreign Turn's user row fences its bytes and cursor" {
+test "INS-4 a foreign Turn's user row reads its bytes and cursor as a damaged Session" {
     try testingOrdinaryPublicCorruption(.content, true);
     try testingOrdinaryPublicCorruption(.cursor, true);
 }
 
-test "INS-4 a foreign Turn's user row fences its page" {
+test "INS-4 a foreign Turn's user row reads its page as a damaged Session" {
     try testingOrdinaryPublicCorruption(.page, true);
 }
 
@@ -198,9 +198,9 @@ fn testingToolPublicCorruption(route: TestingPublicReadRoute, damage: enum { pri
             break :blk {};
         } else |err| err
     else if (store_testing.conversationRows(&storage, request)) |_| {} else |err| err;
-    try std.testing.expectError(error.CorruptStore, result);
-    try std.testing.expect(storage.isFenced());
-    try std.testing.expectError(error.StoreFenced, store_testing.conversationRows(&storage, request));
+    try std.testing.expectError(error.SessionDamaged, result);
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectError(error.SessionDamaged, store_testing.conversationRows(&storage, request));
     try std.testing.expectEqual(@as(usize, 0), busyStatements(storage.sqliteDatabase()));
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
 }
@@ -230,15 +230,15 @@ fn testingDeletedRejection(storage: *Store, route: TestingPublicReadRoute, reque
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
 }
 
-test "public private tool bytes fence" {
+test "public private tool bytes read as a damaged Session" {
     try testingToolPublicCorruption(.content, .private, false);
 }
 
-test "INS-4 a private tool result fences its page" {
+test "INS-4 a private tool result reads its page as a damaged Session" {
     try testingToolPublicCorruption(.page, .private, false);
 }
 
-test "INS-4 a private tool result fences its cursor" {
+test "INS-4 a private tool result reads its cursor as a damaged Session" {
     try testingToolPublicCorruption(.cursor, .private, false);
 }
 
@@ -248,7 +248,7 @@ test "INS-4 a completed tool group whose rejection text a database team deleted 
     };
 }
 
-test "INS-4 a completed tool group with corrupt sibling provenance fences" {
+test "INS-4 a completed tool group with corrupt sibling provenance reads as a damaged Session" {
     for ([_]TestingPublicReadRoute{ .page, .cursor, .content }) |route| {
         try testingToolPublicCorruption(route, .sibling_ordinal, true);
         try testingToolPublicCorruption(route, .sibling_call_id, true);
@@ -257,7 +257,7 @@ test "INS-4 a completed tool group with corrupt sibling provenance fences" {
     }
 }
 
-test "INS-4 a completed Action sibling's corruption fences the first conversation read" {
+test "INS-4 a completed Action sibling's corruption reads the first conversation read as a damaged Session" {
     const faults = [_][:0]const u8{
         "UPDATE model_tool_call SET item_ordinal=item_ordinal+1000 WHERE call_ordinal=0",
         "UPDATE model_tool_call SET call_id_content_id=(SELECT name_content_id FROM model_tool_call WHERE call_ordinal=1) WHERE call_ordinal=0",
@@ -311,9 +311,9 @@ test "INS-4 a completed Action sibling's corruption fences the first conversatio
                 try std.testing.expect(!storage.isFenced());
                 _ = try store_testing.conversationRows(&storage, request);
             } else {
-                try std.testing.expectError(error.CorruptStore, result);
-                try std.testing.expect(storage.isFenced());
-                try std.testing.expectError(error.StoreFenced, store_testing.conversationRows(&storage, request));
+                try std.testing.expectError(error.SessionDamaged, result);
+                try std.testing.expect(!storage.isFenced());
+                try std.testing.expectError(error.SessionDamaged, store_testing.conversationRows(&storage, request));
             }
             try std.testing.expectEqual(@as(usize, 0), busyStatements(storage.sqliteDatabase()));
             try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
@@ -364,8 +364,8 @@ test "INS-4 an assistant row's provenance binds the exact accepted item" {
                     break :blk {};
                 } else |err| err,
             };
-            try std.testing.expectError(error.CorruptStore, result);
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, result);
+            try std.testing.expect(!storage.isFenced());
             try std.testing.expectEqual(@as(usize, 0), busyStatements(storage.sqliteDatabase()));
             try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
         }
@@ -404,7 +404,7 @@ test "INS-4 missing assistant certificates respect page windows and fixed ends" 
                     .position = cursor.position,
                     .ordinal = cursor.ordinal,
                 }) catch |err| {
-                    try std.testing.expectEqual(error.CorruptStore, err);
+                    try std.testing.expectEqual(error.SessionDamaged, err);
                     break;
                 };
                 try std.testing.expect(older.more);
@@ -415,13 +415,13 @@ test "INS-4 missing assistant certificates respect page windows and fixed ends" 
             const latest = try store_testing.conversationRows(&storage, .{ .session = missing.session });
             try std.testing.expectEqual(@as(usize, 16), latest.count);
             try std.testing.expect(latest.more);
-            try std.testing.expectError(error.CorruptStore, store_testing.conversationRows(&storage, .{
+            try std.testing.expectError(error.SessionDamaged, store_testing.conversationRows(&storage, .{
                 .session = missing.session,
                 .end = latest.end,
                 .before_position = latest.items[latest.count - 1].position,
                 .before_ordinal = latest.items[latest.count - 1].ordinal,
             }));
         }
-        try std.testing.expect(storage.isFenced());
+        try std.testing.expect(!storage.isFenced());
     }
 }

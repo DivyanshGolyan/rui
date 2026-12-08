@@ -4,6 +4,7 @@ const Transport = @import("Transport.zig");
 const post = @import("post.zig");
 const EventStream = @import("EventStream.zig");
 const reply = @import("reply.zig");
+const Challenge = @import("../oauth/challenge.zig").Challenge;
 
 const Request = @This();
 
@@ -17,7 +18,14 @@ pub const Error = Exchange.Error || reply.Invalid || @import("../codecs/json_doc
 pub const Outcome = union(enum) {
     waiting,
     answered: reply.Message,
-    failed: struct { status: u16, body: []const u8 },
+    failed: Failed,
+};
+
+pub const Failed = struct {
+    status: u16,
+    body: []const u8,
+    /// A 401 or 403's Bearer challenge, valid while the Request lives.
+    challenge: ?Challenge,
 };
 
 const Reading = union(enum) {
@@ -30,6 +38,7 @@ exchange: Exchange,
 id: u64,
 reading: Reading,
 stream: EventStream,
+challenge: ?Challenge,
 answer: std.Io.Writer,
 overflowed: bool,
 
@@ -37,6 +46,7 @@ pub fn init(self: *Request, server: Transport.Server, request: post.Request, id:
     self.id = id;
     self.reading = .head;
     self.stream = .{};
+    self.challenge = null;
     self.answer = .fixed(buffer);
     self.overflowed = false;
     try self.exchange.init(server, request);
@@ -66,9 +76,9 @@ pub fn advance(self: *Request) Error!Outcome {
     return self.advanceInner() catch |err| {
         if (err == error.AnswerTooLarge) return err;
         return switch (self.reading) {
-            .failed => |status| .{ .failed = .{ .status = status, .body = self.answer.buffered() } },
+            .failed => |status| .{ .failed = self.failed(status) },
             .body => |body| if (body.status >= 400)
-                .{ .failed = .{ .status = body.status, .body = self.answer.buffered() } }
+                .{ .failed = self.failed(body.status) }
             else
                 return err,
             .head => return err,
@@ -80,9 +90,12 @@ fn advanceInner(self: *Request) Error!Outcome {
     while (true) {
         switch (try self.exchange.advance()) {
             .waiting => return .waiting,
-            .head => |head| self.reading = switch (reply.reading(head.status, head.content_type)) {
-                .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
-                .failed => |status| .{ .failed = status },
+            .head => |head| {
+                self.challenge = head.challenge;
+                self.reading = switch (reply.reading(head.status, head.content_type)) {
+                    .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
+                    .failed => |status| .{ .failed = status },
+                };
             },
             .body => |bytes| if (try self.take(bytes)) |outcome| {
                 self.exchange.deinit();
@@ -126,10 +139,14 @@ fn take(self: *Request, bytes: []const u8) Error!?Outcome {
     }
 }
 
+fn failed(self: *const Request, status: u16) Failed {
+    return .{ .status = status, .body = self.answer.buffered(), .challenge = self.challenge };
+}
+
 fn ended(self: *Request) Error!Outcome {
     return switch (self.reading) {
         .head => unreachable,
-        .failed => |status| .{ .failed = .{ .status = status, .body = self.answer.buffered() } },
+        .failed => |status| .{ .failed = self.failed(status) },
         .body => |body| switch (body.kind) {
             .json => json: {
                 break :json switch (try reply.readMessage(self.answer.buffered(), self.id)) {
@@ -145,6 +162,13 @@ fn ended(self: *Request) Error!Outcome {
 const Script = @import("test_server.zig");
 
 fn run(script: *Script, buffer: []u8) !Outcome {
+    return runChecking(script, buffer, struct {
+        fn check(_: Outcome) !void {}
+    }.check);
+}
+
+/// Runs one tools/list against `script`; `check` sees the outcome while the Request lives.
+fn runChecking(script: *Script, buffer: []u8, comptime check: fn (Outcome) anyerror!void) !Outcome {
     try script.start();
     defer script.stop();
     var transport: Transport = undefined;
@@ -160,7 +184,10 @@ fn run(script: *Script, buffer: []u8) !Outcome {
     defer self.deinit();
     for (0..1000) |_| {
         const outcome = try self.advance();
-        if (outcome != .waiting) return outcome;
+        if (outcome != .waiting) {
+            try check(outcome);
+            return outcome;
+        }
         transport.wait(10);
     }
     return error.ConnectionLost;
@@ -221,6 +248,35 @@ test "HTTP refusals keep body bytes and signal overflow" {
             try std.testing.expectEqual(@as(u16, 401), outcome.failed.status);
             try std.testing.expectEqualStrings("bad token now", outcome.failed.body);
         }
+    }
+}
+
+test "a refusal carries the Bearer challenge from every WWW-Authenticate line" {
+    const Check = struct {
+        const metadata = "https://mcp.example.test/.well-known/oauth-protected-resource/mcp";
+
+        fn challenged(outcome: Outcome) !void {
+            const got = outcome.failed.challenge orelse return error.TestExpectedChallenge;
+            try std.testing.expectEqualStrings(metadata, got.resource_metadata.?);
+            try std.testing.expectEqualStrings("files:read", got.scope.?);
+            try std.testing.expectEqual(.insufficient_scope, got.refusal.?);
+        }
+
+        fn unchallenged(outcome: Outcome) !void {
+            try std.testing.expect(outcome.failed.challenge == null);
+        }
+    };
+    const Case = struct { status: []const u8, check: fn (Outcome) anyerror!void };
+    inline for ([_]Case{
+        .{ .status = "401 Unauthorized", .check = Check.challenged },
+        .{ .status = "403 Forbidden", .check = Check.challenged },
+        .{ .status = "500 Internal Server Error", .check = Check.unchallenged },
+    }) |case| {
+        var script: Script = .{ .reply = "HTTP/1.1 " ++ case.status ++ "\r\nWWW-Authenticate: Basic realm=\"mcp\"\r\n" ++
+            "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"files:read\", resource_metadata=\"" ++ Check.metadata ++ "\"\r\n" ++
+            "Content-Type: text/plain\r\nContent-Length: 2\r\n\r\nno" };
+        var buffer: [256]u8 = undefined;
+        try std.testing.expectEqualStrings("no", (try runChecking(&script, &buffer, case.check)).failed.body);
     }
 }
 
