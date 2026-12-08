@@ -1474,7 +1474,7 @@ fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     const draft_open = if (left) |held| held.session[0] == 0 else false;
     const open: ?view.Reference = if (left) |held| if (draft_open) null else held.session else null;
     const prospect: ?handoff.Prospect = if (self.prospect) |*retained| prospect: {
-        const creation = retained.creation.save();
+        const creation: @import("chat_creation.zig").Saved = .of(&retained.creation);
         break :prospect .{
             .active = draft_open,
             .connection = creation.connection,
@@ -1523,14 +1523,15 @@ fn restoreRelaunch(self: *Self) !void {
     if (value.prospect) |saved| {
         var images = try self.restoreImages(saved.images);
         defer images.deinit();
-        const creation = SessionFrontend.FirstCreation.restore(.{
+        const saved_creation: @import("chat_creation.zig").Saved = .{
             .connection = saved.connection,
             .model = saved.model,
             .effort = saved.effort,
             .workspace = saved.workspace,
             .preferred_effort = saved.preferred_effort,
             .permission = saved.permission,
-        }) catch |err| return switch (err) {
+        };
+        const creation = saved_creation.restore() catch |err| return switch (err) {
             error.InvalidConnection => error.InvalidHandoffDraft,
             else => |other| other,
         };
