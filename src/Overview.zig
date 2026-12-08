@@ -624,7 +624,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .tick => {
             try self.pumpLine(ctx);
             try self.pumpSearch(ctx);
-            if (self.state.pointerOver() and (!self.root.listVisible() or self.root.input.layer != .main)) {
+            if (self.state.pointerOver() and (!self.root.listVisible() or !self.root.input.onMain())) {
                 self.app_sessions.forgetPosition();
                 try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = false } }));
                 ctx.redraw = true;
@@ -632,8 +632,8 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.signInIsFirstRun()) return;
             if (self.search.presentation() == null) try self.appNext(ctx, try self.event(.{ .list_settled = .{
                 .wide = self.root.size.width >= Root.split_at,
-                .focused = self.root.input.listFocused() and self.root.input.layer == .main,
-                .click_clock_ms = if (self.root.input.pasting) null else self.animationMs(),
+                .focused = self.root.input.listFocused() and self.root.input.onMain(),
+                .click_clock_ms = if (self.root.input.inPaste()) null else self.animationMs(),
             } }));
             while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames_drawn) {
                 self.disposeSession(self.retired.orderedRemove(0).left);
@@ -667,7 +667,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             const launch = try self.eventResult(.launch_poll);
             try self.appNext(ctx, launch.next);
             if (self.state.initialPresentation(true) == .released) {
-                if (self.root.input.layer == .main and self.root.input.mainFocused()) {
+                if (self.root.input.onMain() and self.root.input.mainFocused()) {
                     if (self.root.session) |session| try ctx.requestFocus(session);
                 }
                 _ = try self.event(.presentation_presented);
@@ -675,11 +675,11 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             if (self.state.revision() != revision or self.hostState() != host_state or !std.meta.eql(self.host.launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
-            if (self.title.next(open, self.state.summary.counts.needs_you)) |text| try ctx.setTitle(text);
+            if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
         },
         .key_press, .paste_start, .paste_end => try appKey(self, ctx, input, .{
-            .under = if (self.root.input.layer.settingsOpen()) .settings else .main,
-            .pasted = self.root.input.pasting,
+            .under = if (self.root.input.settingsOpen()) .settings else .main,
+            .pasted = self.root.input.inPaste(),
         }),
         else => {},
     }
@@ -886,7 +886,7 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
         ctx.redraw = true;
         return;
     }
-    if (self.state.archive != .archived) return;
+    if (!self.state.showsArchived()) return;
     try self.appNext(ctx, try self.event(.{ .viewport = .{ .first = top, .end = top + height } }));
     ctx.redraw = true;
 }
@@ -930,7 +930,7 @@ fn appPointerFree(raw: *anyopaque, ctx: *vxfw.EventContext) anyerror!void {
 }
 
 fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void {
-    if (self.state.carry.pressed == null) return;
+    if (!self.state.carrying()) return;
     const revision = self.state.revision();
     try self.appNext(ctx, try self.event(.{ .pointer = value }));
     ctx.redraw = ctx.redraw or self.state.revision() != revision or value.phase == .released;
@@ -1650,7 +1650,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         .notice = if (view.footerNotice(&self.state)) |notice| try @import("session_chrome.zig").noticeLine(ctx.arena, notice) else null,
         .style = @import("widget_style.zig").of(self.caps, .{ .colour = .quiet }),
     };
-    if (self.state.notice) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
+    if (self.state.noticeShown()) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
     const notice = try view.noticeSegments(ctx.arena, &self.state, ctx.max.width.?, self.caps);
     var children: [3]vxfw.Widget = undefined;
     var count: usize = 0;
@@ -1694,7 +1694,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     // The list is a card like the composer, beside a chat or alone: a closed box whose sides take a column each, with the
     // tabs on its top edge and Settings on its bottom edge. Its edge is indigo while the keyboard is in it, which is always
     // when no chat is open.
-    const keys_here = self.root.session == null or self.root.input.listFocused() or self.root.input.area == .settings_row;
+    const keys_here = self.root.session == null or self.root.input.listFocused() or self.root.input.onSettingsRow();
     const card: ?OverviewLines.Edge = if (size.width >= 2) .{ .lit = keys_here } else null;
     const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
     _ = try view.step(&self.state, .{ .layout = .{
@@ -1716,7 +1716,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .on_pointer = .{ .userdata = self, .moved = appPointer },
     });
     self.app_settings_line.present(.{
-        .selected = self.root.input.area == .settings_row or (self.root.input.listFocused() and self.state.selection() == .settings),
+        .selected = self.root.input.onSettingsRow() or (self.root.input.listFocused() and self.state.selection() == .settings),
         .memory = self.state.memoryShown(),
         .run = self.state.upgradeFacts().run,
         .available = self.state.upgradeFacts().available,
@@ -1838,7 +1838,7 @@ fn listVisible(raw: *anyopaque) bool {
 }
 
 fn signInIsFirstRun(self: *const Self) bool {
-    return self.root.input.layer.signInOpen() and !self.root.input.layer.settingsOpen() and self.state.default == null;
+    return self.root.input.signInOpen() and !self.root.input.settingsOpen() and self.state.defaultChoice() == null;
 }
 
 fn closeSignIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
@@ -2805,7 +2805,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     }
     // Inside the card the mark sits in the list's mark column when the whole line still fits; the words come first.
     const room = max_width -| display_text.width(words, .terminal);
-    const inset: u16 = if (self.state.card and room >= 3) 3 else 0;
+    const inset: u16 = if (self.state.drawsCard() and room >= 3) 3 else 0;
     const text = try std.mem.concat(ctx.arena, u8, &.{ "   "[0..inset], words });
     const label: vxfw.Text = .{ .text = text, .softwrap = false, .style = @import("widget_style.zig").of(self.caps, .{ .colour = switch (mark.tone) {
         .ink => .ink,

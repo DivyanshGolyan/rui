@@ -1848,6 +1848,36 @@ pub const State = struct {
         return if (self.host) |host| host.served else null;
     }
 
+    /// How many chats need the person.
+    pub fn needsYou(self: *const State) @FieldType(Counts, "needs_you") {
+        return self.summary.counts.needs_you;
+    }
+
+    /// Whether the list shows archived chats.
+    pub fn showsArchived(self: *const State) bool {
+        return self.archive == .archived;
+    }
+
+    /// Whether a carried press is waiting for its release.
+    pub fn carrying(self: *const State) bool {
+        return self.carry.pressed != null;
+    }
+
+    /// The notice the footer shows.
+    pub fn noticeShown(self: *const State) ?Notice {
+        return self.notice;
+    }
+
+    /// Whether the list draws as a card.
+    pub fn drawsCard(self: *const State) bool {
+        return self.card;
+    }
+
+    /// The default provider and model, once known.
+    pub fn defaultChoice(self: *const State) ?Default {
+        return self.default;
+    }
+
     /// Whether the pointer is over the list.
     pub fn pointerOver(self: *const State) bool {
         return self.pointer_over;

@@ -170,6 +170,11 @@ pub const State = struct {
         };
     }
 
+    /// The list's Settings row has the keyboard.
+    pub fn onSettingsRow(self: State) bool {
+        return self.area == .settings_row;
+    }
+
     /// The list itself has the keyboard, so the root shows the caret a list field drew.
     pub fn listCaret(self: State) bool {
         return self.area == .list;
