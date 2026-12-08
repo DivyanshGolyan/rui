@@ -4,6 +4,10 @@
 
 const std = @import("std");
 const host_restart = @import("host_restart.zig");
+const keymap = @import("keymap.zig");
+const start_key = std.fmt.comptimePrint("{u}", .{keymap.letter(.start_host)});
+const start_label = start_key ++ " start";
+const retry_label = start_key ++ " retry";
 const start_report = @import("start_report.zig");
 const view = @import("overview_view.zig");
 
@@ -51,8 +55,8 @@ pub const Launch = union(enum) {
 
         pub fn label(self: Launch.Next) []const u8 {
             return switch (self) {
-                .start => "r start",
-                .retry => "r retry",
+                .start => start_label,
+                .retry => retry_label,
             };
         }
     };
@@ -215,6 +219,10 @@ test "Host facts keep a failed start until the Host is read ready or a new start
             }
         };
     };
+}
+
+test "the start and retry labels both lead with the letter the Host start key reads" {
+    for (std.enums.values(Launch.Next)) |next| try std.testing.expect(std.mem.startsWith(u8, next.label(), start_key));
 }
 
 test "a start that failed for good offers no retry" {

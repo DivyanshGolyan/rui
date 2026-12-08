@@ -304,7 +304,9 @@ pub fn readyCallSql(comptime session: []const u8, comptime lane: ready_set.Lane)
         "WHERE action.session_ref=" ++ session ++ " AND " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ laneSql(lane) ++ ")";
 }
 
-const ready_call_from_sql = "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+/// What a ready-call read joins: each Action with its Operation, Turn and call, the tools its Operation offered (a read
+/// keeps those `offered_name_sql` matches), and its arguments, NULL when a database team deleted them.
+pub const ready_call_from_sql = "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
     "JOIN turn active ON active.turn_id=operation.turn_id " ++
     "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
     content_domain.Field.join("arguments", "tool_call.arguments_content_id");

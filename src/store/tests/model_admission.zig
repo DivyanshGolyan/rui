@@ -10,6 +10,13 @@ const historical_domain = @import("../domain/historical.zig");
 const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
+const change_ring = @import("../../change_ring.zig");
+const ready_set = @import("../../ready_set.zig");
+const retry_policy = @import("../../retry_policy.zig");
+const tool_defs = @import("../../tools.zig");
+const history_import_domain = @import("../domain/history_import.zig");
+const readiness_domain = @import("../domain/readiness.zig");
+const reads_domain = @import("../domain/reads.zig");
 const ActionAttemptBinding = action_domain.ActionAttemptBinding;
 const ActionSettlement = action_domain.ActionSettlement;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
@@ -40,6 +47,7 @@ const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const settleCallsForTestingWithFaults = shared_fixtures.settleCallsForTestingWithFaults;
 const settleTwoActionsForTesting = shared_fixtures.settleTwoActionsForTesting;
 const testingBytesContent = shared_fixtures.testingBytesContent;
+const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 
 test "a quota reset is read from a saved record and never fences" {
     try store_testing.forEachEngine(struct {
@@ -627,6 +635,223 @@ test "the dispatch work read answers as each admission owner does, in every stat
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).core);
             try WorkParity.core(&storage);
+        }
+    }.run);
+}
+
+/// Each Session's readiness as the plain reads and the readiness rule find it, after checking that the `readiness`
+/// statement derives the same for it.
+fn agreedReadiness(storage: *Store, sessions: []const change_ring.Id, out: []?ready_set.Readiness) !void {
+    var start: usize = 0;
+    while (start < sessions.len) : (start += readiness_domain.batch) {
+        const end = @min(start + readiness_domain.batch, sessions.len);
+        const entry = try store_core.enter(storage, .none);
+        defer entry.release();
+        var a: reads_domain.ReadAccess = .open(&entry);
+        defer a.deinit();
+        var probe: readiness_domain.Probe = .{};
+        probe.queue(&a, sessions[start..end]);
+        try a.run();
+        for (out[start..end], 0..) |*answer, at| {
+            const found = probe.answers(at, storage.servedSet());
+            std.testing.expectEqualDeep(found.statement, found.plain) catch |err| {
+                std.debug.print("Session {s}: plain {any}, statement {any}\n", .{ &sessions[start + at], found.plain, found.statement });
+                return err;
+            };
+            answer.* = found.plain;
+        }
+    }
+}
+
+test "the plain reads and the readiness rule answer what the readiness statement derives, Session by Session, in every state the rule reads" {
+    try store_testing.forEachEngine(struct {
+        const records = testingHostToolRecords(&.{
+            .{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Fetch a docs page.", .input_schema = "{\"type\":\"object\"}" },
+        });
+        const digests = blk: {
+            @setEvalBranchQuota(1_000_000);
+            var out: [records.len][32]u8 = undefined;
+            for (&records, &out) |*record, *digest| digest.* = tool_defs.recordDigest(record);
+            break :blk out;
+        };
+        const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
+        /// The stopped Session's held Bash call is older than every call `lanes` starts.
+        const without_bash: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true, .bash_open = false };
+        const rejected = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+
+        fn configured(storage: *Store, key: []const u8, tools: []const []const u8) !Session {
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var command = try completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            command.configuration.tools = try .of(tools);
+            command.configuration.permission_mode.state = .value;
+            try command.configuration.permission_mode.value.set("bypass");
+            const reply = try storage.configure(&command, .{});
+            try std.testing.expect(reply == .accepted);
+            return reply.accepted.session;
+        }
+
+        /// A Session whose first Message opened a Turn that is now running its Operation.
+        fn running(storage: *Store, tmp: *std.testing.TmpDir, session: Session, key: []const u8) !AttemptBinding {
+            try submitTestMessage(storage, tmp, key, key, session.slice(), "start");
+            const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
+            return binding;
+        }
+
+        fn idOf(session: Session) change_ring.Id {
+            return session.slice()[0..change_ring.id_bytes].*;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
+            defer storage.close() catch unreachable;
+
+            // A Session stopped (below) while its first call runs: the stop resolves the second call and covers the
+            // Message queued before it.
+            const parent = try configured(&storage, "parent", &.{"bash"});
+            try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, parent, "parent-start"), "parent-calls", &.{
+                .{ .item_id = "first", .name = "bash", .encoded_call_id = "first", .decoded_call_id = "first", .encoded_arguments = "{\\\"description\\\":\\\"First\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"First\",\"cmd\":\"one\",\"timeout_ms\":null}" },
+                .{ .item_id = "held", .name = "bash", .encoded_call_id = "held", .decoded_call_id = "held", .encoded_arguments = "{\\\"description\\\":\\\"Held\\\",\\\"cmd\\\":\\\"two\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Held\",\"cmd\":\"two\",\"timeout_ms\":null}" },
+            });
+            _ = (try storage.admitActionAttempt((try storage.nextAction(.bash, capacity)).?, 300_000, .{})).?;
+
+            // A call in each lane, and a stop_action whose target still runs, which holds it out of the core lane.
+            const lanes = try configured(&storage, "lanes", &.{ "bash", "fetch_page", "read_image", "read_transcript", "stop_action" });
+            try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, lanes, "lanes-start"), "lanes-calls", &.{
+                .{ .item_id = "target", .name = "fetch_page", .encoded_call_id = "target", .decoded_call_id = "target", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                .{ .item_id = "stop", .name = "stop_action", .encoded_call_id = "stop", .decoded_call_id = "stop", .encoded_arguments = "{\\\"action\\\":\\\"1\\\"}", .decoded_arguments = "{\"action\":\"1\"}" },
+                .{ .item_id = "core", .name = "read_transcript", .encoded_call_id = "core", .decoded_call_id = "core", .encoded_arguments = "{\\\"gone\\\":true}", .decoded_arguments = "{\"gone\":true}" },
+                .{ .item_id = "mcp", .name = "fetch_page", .encoded_call_id = "mcp", .decoded_call_id = "mcp", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+                .{ .item_id = "local", .name = "read_image", .encoded_call_id = "local", .decoded_call_id = "local", .encoded_arguments = "{\\\"path\\\":\\\"./image.png\\\"}", .decoded_arguments = "{\"path\":\"./image.png\"}" },
+                .{ .item_id = "bash", .name = "bash", .encoded_call_id = "bash", .decoded_call_id = "bash", .encoded_arguments = "{\\\"description\\\":\\\"Lane\\\",\\\"cmd\\\":\\\"three\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Lane\",\"cmd\":\"three\",\"timeout_ms\":null}" },
+            });
+            const target = (try storage.admitActionAttempt((try storage.nextAction(.mcp, without_bash)).?, 300_000, .{})).?.permit.binding;
+            const stop = (try storage.nextCoreWork(without_bash)).?.action.binding;
+            try std.testing.expect(try storage.stopAction(stop, target.action_id, .{}) == .selected);
+
+            // A ready Bash call whose arguments a database team deleted.
+            const gone = try configured(&storage, "gone", &.{"bash"});
+            const gone_model = try running(&storage, &tmp, gone, "gone-start");
+            try settleCallsForTesting(&storage, &tmp, gone_model, "gone-calls", &.{
+                .{ .item_id = "gone", .name = "bash", .encoded_call_id = "gone", .decoded_call_id = "gone", .encoded_arguments = "{\\\"description\\\":\\\"Gone\\\",\\\"cmd\\\":\\\"gone\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Gone\",\"cmd\":\"gone\",\"timeout_ms\":null}" },
+            });
+            const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call WHERE operation_id=?1", .{gone_model.operation_id});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});
+
+            // An open Turn owed a continuation, and one that takes the Message queued after its calls were answered.
+            const continuing = try configureTestSessionAsk(&storage, "continuing");
+            try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, continuing, "continuing-start"), "continuing-calls", &rejected);
+            const joining = try configureTestSessionAsk(&storage, "joining");
+            try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, joining, "joining-start"), "joining-calls", &rejected);
+
+            // Approvals not decided: a later person Message declines one Session's, and none follows the other's.
+            const declining = try configureTestSessionAsk(&storage, "declining");
+            try settleTwoActionsForTesting(&storage, &tmp, try running(&storage, &tmp, declining, "declining-start"), "declining-calls");
+            const asking = try configureTestSessionAsk(&storage, "asking");
+            try settleTwoActionsForTesting(&storage, &tmp, try running(&storage, &tmp, asking, "asking-start"), "asking-calls");
+
+            // An Operation running, and one waiting to retry.
+            const retrying = try configureTestSession(&storage, "retrying");
+            _ = try running(&storage, &tmp, retrying, "retrying-start");
+            const waiting = try configureTestSession(&storage, "waiting");
+            try storage.settleModelAttemptFailure(try running(&storage, &tmp, waiting, "waiting-start"), .{ .uncorrelated = "provider_temporary_http_429" }, .{ .retryable = .{
+                .waits_ms = retry_policy.default_waits_ms,
+                .retry_after_ms = 7_000,
+                .retry_after_deadline_ms = 40_000,
+            } }, .{});
+
+            // A child of the stopped Session, owed its stop, with a ready call and a queued Message.
+            const child = try configured(&storage, "child", &.{"bash"});
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, child, "child-start"), "child-calls", &.{
+                .{ .item_id = "owed", .name = "bash", .encoded_call_id = "owed", .decoded_call_id = "owed", .encoded_arguments = "{\\\"description\\\":\\\"Owed\\\",\\\"cmd\\\":\\\"owed\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Owed\",\"cmd\":\"owed\",\"timeout_ms\":null}" },
+            });
+
+            // Stops that reach work only by a hand edit, since a stop resolves the calls it reaches: an action cutoff
+            // covering a ready call, and a stop selecting an open Turn owed a continuation, and one holding a ready call.
+            const restarted = try configured(&storage, "restarted", &.{"bash"});
+            try submitTestMessage(&storage, &tmp, "restarted-dropped", "restarted-dropped", restarted.slice(), "dropped");
+            var stop_restarted = try completeSessionStop("restarted-stop", restarted.slice());
+            try std.testing.expect(storage.stopSession(&stop_restarted, .{}) == .accepted);
+            try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, restarted, "restarted-start"), "restarted-calls", &.{
+                .{ .item_id = "reached", .name = "bash", .encoded_call_id = "reached", .decoded_call_id = "reached", .encoded_arguments = "{\\\"description\\\":\\\"Reached\\\",\\\"cmd\\\":\\\"reached\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Reached\",\"cmd\":\"reached\",\"timeout_ms\":null}" },
+            });
+            try store_testing.exec(&storage, "UPDATE command SET action_cutoff=?1 WHERE session_ref=?2", .{ try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{}), restarted.slice() });
+            const reselected = try configureTestSessionAsk(&storage, "reselected");
+            var stop_reselected = try completeSessionStop("reselected-stop", reselected.slice());
+            try std.testing.expect(storage.stopSession(&stop_reselected, .{}) == .accepted);
+            const reselected_model = try running(&storage, &tmp, reselected, "reselected-start");
+            try settleCallsForTesting(&storage, &tmp, reselected_model, "reselected-calls", &rejected);
+            try store_testing.exec(&storage, "UPDATE command SET selected_turn_id=?1 WHERE session_ref=?2", .{ reselected_model.turn_id, reselected.slice() });
+
+            const selected = try configured(&storage, "selected", &.{"bash"});
+            var stop_selected = try completeSessionStop("selected-stop", selected.slice());
+            try std.testing.expect(storage.stopSession(&stop_selected, .{}) == .accepted);
+            const selected_model = try running(&storage, &tmp, selected, "selected-start");
+            try settleCallsForTesting(&storage, &tmp, selected_model, "selected-calls", &.{
+                .{ .item_id = "selected", .name = "bash", .encoded_call_id = "selected", .decoded_call_id = "selected", .encoded_arguments = "{\\\"description\\\":\\\"Selected\\\",\\\"cmd\\\":\\\"selected\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Selected\",\"cmd\":\"selected\",\"timeout_ms\":null}" },
+            });
+            try store_testing.exec(&storage, "UPDATE command SET selected_turn_id=?1 WHERE session_ref=?2", .{ selected_model.turn_id, selected.slice() });
+
+            // A child of the stopped Session with no Turn, owed its stop, whose queued Message waits for it.
+            const idle_child = try configureTestSession(&storage, "idle-child");
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), idle_child.slice() });
+
+            // A Session importing a history, holding the import's first Message.
+            const importing = try configureTestSession(&storage, "importing");
+            const source: history_import_domain.Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "readiness/conversation" };
+            const begun = (try storage.beginHistoryImport(importing.slice(), source, 1, .{})).begun;
+            const step: history_import_domain.Step = .{ .import_id = begun.import_id, .ordinal = 0 };
+            var step_key: [history_import_domain.Step.max_key_bytes]u8 = undefined;
+            const item_file = try tmp.dir.createFile(std.testing.io, "imported-item", .{ .read = true });
+            try item_file.writeStreamingAll(std.testing.io, "imported");
+            try item_file.sync(std.testing.io);
+            var item = try store_testing.completeMessage(step.key(&step_key), importing.slice(), item_file, "imported");
+            defer item.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(storage.appendImportedMessage(&item, step, .{}) == .accepted);
+
+            // Input queued last, so no admission above takes it; the parent's stop covers its own.
+            const queued = try configureTestSession(&storage, "queued");
+            try submitTestMessage(&storage, &tmp, "queued-message", "queued-message", queued.slice(), "queued");
+            try submitTestMessage(&storage, &tmp, "joining-message", "joining-message", joining.slice(), "join");
+            try submitTestMessage(&storage, &tmp, "declining-message", "declining-message", declining.slice(), "no");
+            try submitTestMessage(&storage, &tmp, "parent-message", "parent-message", parent.slice(), "before the stop");
+            try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
+            try submitTestMessage(&storage, &tmp, "idle-child-message", "idle-child-message", idle_child.slice(), "owed");
+            var stop_parent = try completeSessionStop("parent-stop", parent.slice());
+            try std.testing.expect(storage.stopSession(&stop_parent, .{}) == .accepted);
+            for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_stop_owed WHERE child_ref=?1 AND settled=0", .{owed.slice()}));
+
+            const sessions = [_]change_ring.Id{
+                idOf(lanes),     idOf(gone),       idOf(continuing), idOf(joining),   idOf(declining), idOf(asking), idOf(retrying),
+                idOf(waiting),   idOf(parent),     idOf(child),      idOf(importing), idOf(queued),    @splat('z'),  idOf(idle_child),
+                idOf(restarted), idOf(reselected), idOf(selected),
+            };
+            var found: [sessions.len]?ready_set.Readiness = undefined;
+            try agreedReadiness(&storage, &sessions, &found);
+
+            const lane_work = found[0].?.actions;
+            for (std.enums.values(ready_set.Lane)) |lane| try std.testing.expect(lane_work.get(lane) != null);
+            try std.testing.expect(lane_work.get(.core).?.key > stop.action_id);
+            try std.testing.expect(found[1].?.actions.get(.bash).?.gone);
+            try std.testing.expect(found[2].?.continuation != null and found[2].?.message == null);
+            try std.testing.expect(found[3].?.open_turn_message != null and found[3].?.message != null and found[3].?.continuation == null);
+            try std.testing.expect(found[4].?.declined != null and found[5].?.declined == null);
+            try std.testing.expect(found[6].?.retrying and !found[6].?.retry_waiting);
+            try std.testing.expect(found[7].?.retrying and found[7].?.retry_waiting);
+            try std.testing.expect(found[8].?.message == null and found[8].?.actions.get(.bash) == null);
+            try std.testing.expect(found[9].?.message == null and found[9].?.actions.get(.bash) == null);
+            try std.testing.expect(found[10].?.message == null);
+            try std.testing.expect(found[11].?.message != null);
+            try std.testing.expect(found[12] == null);
+            try std.testing.expect(found[13].?.message == null);
+            try std.testing.expect(found[14].?.actions.get(.bash) == null and found[14].?.message == null);
+            try std.testing.expect(found[15].?.continuation == null);
+            try std.testing.expect(found[16].?.actions.get(.bash) == null);
         }
     }.run);
 }

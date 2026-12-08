@@ -235,6 +235,47 @@ test "a new Store draws its own Store id, keeps it, and is refused without it" {
     }
 }
 
+test "an existing Store is admitted by structure: another layout of the same table opens, another column type does not" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
+    const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
+    var storage: Store = undefined;
+    try opening.open(&storage, std.testing.io, database, root);
+    try storage.close();
+    const original = comptime for (store_schema.objects(.sqlite)) |object| {
+        if (std.mem.eql(u8, object.name, "content")) break object.sql;
+    } else unreachable;
+    const relaid = comptime blk: {
+        var text: []const u8 = "";
+        for (original) |byte| text = text ++ (if (byte == '\n') "\n    " else &[_]u8{byte});
+        break :blk text;
+    };
+    const retyped = comptime blk: {
+        const at = std.mem.indexOf(u8, original, "payload BLOB").?;
+        break :blk original[0..at] ++ "payload ANY" ++ original[at + "payload BLOB".len ..];
+    };
+    const Rebuild = struct {
+        fn run(path: []const u8, comptime create: []const u8) !void {
+            var raw: ?*c.sqlite3 = null;
+            var path_buffer: [platform.max_database_path_bytes + 1:0]u8 = undefined;
+            try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(try std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{path}, 0), &raw));
+            defer _ = c.sqlite3_close(raw);
+            try sqlite.exec(raw.?, "PRAGMA foreign_keys=OFF");
+            try sqlite.exec(raw.?, "BEGIN; CREATE TEMP TABLE kept AS SELECT * FROM content; DROP TABLE content; " ++
+                create ++ "; INSERT INTO content SELECT * FROM kept; DROP TABLE kept; COMMIT");
+        }
+    };
+    try Rebuild.run(database, relaid);
+    try opening.open(&storage, std.testing.io, database, root);
+    try storage.close();
+    try Rebuild.run(database, retyped);
+    var refused: Store = undefined;
+    try std.testing.expectError(error.WrongStoreSchema, opening.open(&refused, std.testing.io, database, root));
+}
+
 test "existing Store rejects a table rebuilt without one of its CHECKs, and stays unmodified" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
