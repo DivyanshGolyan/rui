@@ -12237,6 +12237,7 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         try std.testing.expectEqualStrings("Updating…", self.footerFacts().?.model);
         try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, null), self.footerFacts().?.effort);
         self.panel.save = .failed;
+        self.app_info.present(self.infoProps(self.nowMs()));
         try self.app_info.widget().handleEvent(&ctx, .tick);
         try std.testing.expect(self.app_info.standaloneOpen());
         try std.testing.expect(self.app_info.rows.notes[if (field == .model) @as(usize, 4) else 0] != null);
@@ -12288,6 +12289,7 @@ test "chat footer pending save retains the original choice owner when another wo
     try std.testing.expectEqual(@as(?ChatInfo.Row, .effort), self.app_info.standaloneField());
     try std.testing.expectEqualDeep(edit, self.pending.edit().?);
     self.panel.save = .failed;
+    self.app_info.present(self.infoProps(self.nowMs()));
     try self.app_info.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(self.app_info.standaloneOpen());
     try std.testing.expect(self.app_info.rows.notes[0] != null);
@@ -12649,6 +12651,7 @@ test "chat standalone lifetime shared domain closes every phase through real scr
         if (case.phase == .pending) {
             try std.testing.expect(self.app_info.rows.saving != null);
             self.panel.save = .failed;
+            self.app_info.present(self.infoProps(self.nowMs()));
             try self.app_info.widget().handleEvent(&ctx, .tick);
             try std.testing.expect(self.app_info.rows.saving == null);
             try std.testing.expect(!self.app_info.standaloneOpen() and self.app_info.standaloneField() == null);
