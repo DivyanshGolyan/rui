@@ -362,12 +362,15 @@ def startup_limits(root, env):
     assert "back up" in failed.stderr and "[internal_unexpected]" in failed.stderr, failed.stderr
     with sqlite3.connect(database) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 21
-    for saved_format in (None, "future"):
+    with closing(sqlite3.connect(database)) as connection:
+        saved_row = connection.execute("SELECT * FROM store").fetchone()
+    for saved_format in (SCHEMA + 1, None):
         with sqlite3.connect(database) as connection:
             connection.execute(f"PRAGMA user_version={SCHEMA}")
-            connection.execute("DELETE FROM store_meta WHERE meta_key='format'")
-            if saved_format is not None:
-                connection.execute("INSERT INTO store_meta(meta_key,meta_value) VALUES('format',?)", (saved_format,))
+            if saved_format is None:
+                connection.execute("DELETE FROM store")
+            else:
+                connection.execute("UPDATE store SET format=?", (saved_format,))
         original = hashlib.sha256(database.read_bytes()).digest()
         before = time.monotonic()
         failed = run_start(store, env)
@@ -378,6 +381,8 @@ def startup_limits(root, env):
         assert str(store) in failed.stderr and "back up" in failed.stderr and "No migration" in failed.stderr, failed.stderr
         assert hashlib.sha256(database.read_bytes()).digest() == original
 
+    with sqlite3.connect(database) as connection:
+        connection.execute(f"INSERT INTO store VALUES({','.join('?' * len(saved_row))})", saved_row)
     parent = root / ("\x01" * 150)
     parent.mkdir(mode=0o700)
     hostile = parent / ("\x01" * 150 + "\nforged\x1b[2J\r\u202e\\\"")
@@ -400,12 +405,13 @@ def startup_limits(root, env):
     with sqlite3.connect(database) as source, sqlite3.connect(hostile_database) as destination:
         source.backup(destination)
     hostile_database.chmod(0o600)
-    for schema, saved_format in ((21, "21"), (SCHEMA, None), (SCHEMA, "future")):
+    for schema, saved_format in ((21, 21), (SCHEMA, SCHEMA + 1), (SCHEMA, None)):
         with sqlite3.connect(hostile_database) as connection:
             connection.execute(f"PRAGMA user_version={schema}")
-            connection.execute("DELETE FROM store_meta WHERE meta_key='format'")
-            if saved_format is not None:
-                connection.execute("INSERT INTO store_meta(meta_key,meta_value) VALUES('format',?)", (saved_format,))
+            if saved_format is None:
+                connection.execute("DELETE FROM store")
+            else:
+                connection.execute("UPDATE store SET format=?", (saved_format,))
         original = hashlib.sha256(hostile_database.read_bytes()).digest()
         before = time.monotonic()
         failed = run_start(hostile, env)
@@ -425,7 +431,7 @@ def moved_store_identity(root, env, *, terminal=False):
     database = original / "rui.sqlite3"
     assert database.is_file(), list(original.iterdir())
     with closing(sqlite3.connect(database)) as connection:
-        metadata = connection.execute("SELECT meta_key,meta_value FROM store_meta ORDER BY meta_key").fetchall()
+        metadata = connection.execute("SELECT * FROM store").fetchall()
     original.rename(moved)
     database = moved / database.name
     digest = hashlib.sha256(database.read_bytes()).digest()
@@ -457,7 +463,7 @@ def moved_store_identity(root, env, *, terminal=False):
                 assert all(control not in diagnostic for control in ("\x1b", "\u0080", "\u202e")), diagnostic
                 assert hashlib.sha256(database.read_bytes()).digest() == digest
                 with closing(sqlite3.connect(database)) as connection:
-                    assert connection.execute("SELECT meta_key,meta_value FROM store_meta ORDER BY meta_key").fetchall() == metadata
+                    assert connection.execute("SELECT * FROM store").fetchall() == metadata
         failures = [json.loads(line) for path in (moved / "diagnostics").glob("host-*.jsonl")
                     for line in path.read_text().splitlines() if json.loads(line).get("phase") == "failed"]
         assert len(failures) == (2 if terminal else 4) and all(row["detail"] == "store_identity_mismatch" for row in failures), failures

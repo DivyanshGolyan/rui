@@ -322,7 +322,8 @@ pub const TestingStatements = struct {
 pub fn storeId(path: []const u8) ![2 * store_schema.store_id_bytes]u8 {
     const raw = try openRaw(path);
     defer _ = c.sqlite3_close(raw);
-    const statement = try sqlite.prepare(raw, "SELECT meta_value FROM store_meta WHERE meta_key='store_id'");
+    const row = try sqlite.pragmaInt(raw, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='store'") != 0;
+    const statement = try sqlite.prepare(raw, if (row) "SELECT store_id FROM store" else "SELECT meta_value FROM store_meta WHERE meta_key='store_id'");
     defer _ = c.sqlite3_finalize(statement);
     if (c.sqlite3_step(statement) != c.SQLITE_ROW) return error.NoStoreId;
     const text = c.sqlite3_column_text(statement, 0) orelse return error.NoStoreId;
@@ -364,13 +365,22 @@ pub fn openRaw(path: []const u8) !*c.sqlite3 {
 
 pub fn writeRows(database: *c.sqlite3, out: *std.Io.Writer) !void {
     inline for (store_schema.tables) |table| {
-        if (comptime std.mem.eql(u8, table.name, "store_meta") or !table.engines.on(.sqlite)) continue;
+        if (comptime !table.engines.on(.sqlite)) continue;
         const order = comptime blk: {
             var text: []const u8 = "";
             for (table.primary_key, 0..) |column, position| text = text ++ (if (position == 0) "" else ",") ++ column;
             break :blk text;
         };
-        const statement = try sqlite.prepare(database, "SELECT * FROM " ++ table.name ++ " ORDER BY " ++ order);
+        // Each Store draws its own id and search generation, and its search checkpoint follows its own publications.
+        const selected = comptime if (std.mem.eql(u8, table.name, "store")) blk: {
+            var names: []const u8 = "";
+            for (table.columns) |column| {
+                if (std.mem.eql(u8, column.name, "store_id") or std.mem.startsWith(u8, column.name, "corpus_")) continue;
+                names = names ++ (if (names.len == 0) "" else ",") ++ column.name;
+            }
+            break :blk names;
+        } else "*";
+        const statement = try sqlite.prepare(database, "SELECT " ++ selected ++ " FROM " ++ table.name ++ " ORDER BY " ++ order);
         defer _ = c.sqlite3_finalize(statement);
         try out.print("{s}\n", .{table.name});
         while (true) {
@@ -402,6 +412,16 @@ pub fn writeRows(database: *c.sqlite3, out: *std.Io.Writer) !void {
     }
 }
 
+/// Marks each identity at its table's highest row, as a store row the migration writes does.
+pub fn marksAtRows() [:0]const u8 {
+    comptime {
+        var sql: []const u8 = "UPDATE store SET ";
+        for (store_schema.issued_identities, 0..) |issued, index| sql = sql ++ (if (index == 0) "" else ",") ++ issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ")";
+        const terminated = sql ++ "\x00";
+        return terminated[0..sql.len :0];
+    }
+}
+
 pub fn freshStoreWithExpectedRows(path: []const u8, root: []const u8) !void {
     var storage: Store = undefined;
     try opening.open(&storage, std.testing.io, path, root);
@@ -410,9 +430,10 @@ pub fn freshStoreWithExpectedRows(path: []const u8, root: []const u8) !void {
         const raw = try openRaw(path);
         defer _ = c.sqlite3_close(raw);
         try sqlite.exec(raw, "PRAGMA foreign_keys=OFF");
-        // The Store takes the expected rows as its own history: its next open marks each identity at their highest row.
-        try sqlite.exec(raw, "DELETE FROM host_tool_set; DELETE FROM tool_set_member; DELETE FROM tool_set; DELETE FROM tool_record; DELETE FROM content; DELETE FROM identity_mark");
+        // The Store takes the expected rows as its own history, each identity marked at their highest row.
+        try sqlite.exec(raw, "UPDATE store SET host_tool_set_id=NULL; DELETE FROM tool_set_member; DELETE FROM tool_set; DELETE FROM tool_record; DELETE FROM content");
         try sqlite.exec(raw, store_testing.expected_rows);
+        try sqlite.exec(raw, comptime marksAtRows());
         const violations = try sqlite.prepare(raw, "PRAGMA foreign_key_check");
         defer _ = c.sqlite3_finalize(violations);
         try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(violations));
