@@ -154,8 +154,8 @@ pub const Importer = struct {
 
     /// An instructions item is the Session's next instructions revision, keyed by its step: a
     /// repeat replays it, and the last one landed is the system prompt the Session holds. The
-    /// revision is projected into the history at the next item that opens an Operation, so the
-    /// model reads it where the source's model read it.
+    /// revision is projected into the history at the next item that opens an Operation, in the
+    /// order native Rui gives a pending configuration.
     fn landInstructions(self: *Importer, session: []const u8, step: Step, text: []const u8) !Answer(Landed) {
         var key_buffer: [Step.max_key_bytes]u8 = undefined;
         var command: wire_request.ConfigureCommand = .{};
