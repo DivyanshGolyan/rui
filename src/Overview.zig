@@ -8533,10 +8533,10 @@ test "chat info Archive receives its worker answer after the ordinary ledger ent
         frontend.reading.opening.on(.{ .landed = .opening });
         const backend = frontend.app_info.backend;
         _ = try backend.archive(backend.context);
-        try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, backend.state(backend.context));
+        try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, frontend.infoProps(0).save);
         try std.testing.expect(try rig.settle() == null);
         const accepted = outcome == .completed or outcome == .pending;
-        try std.testing.expectEqual(if (accepted) @import("chat_info.zig").SaveState.saved else .failed, backend.state(backend.context));
+        try std.testing.expectEqual(if (accepted) @import("chat_info.zig").SaveState.saved else .failed, frontend.infoProps(0).save);
         try std.testing.expectEqual(@as(usize, @intFromBool(outcome == .unknown)), overview.state.request_count);
     }
 }
@@ -8590,17 +8590,17 @@ test "chat info Archive backend forwards exact core ledger admission through the
         const backend = frontend.app_info.backend;
         if (full or held != .none or archive != .active) {
             try std.testing.expectEqual(view.IntentAdmission.refused, try backend.archive(backend.context));
-            try std.testing.expectEqual(@import("chat_info.zig").SaveState.idle, backend.state(backend.context));
+            try std.testing.expectEqual(@import("chat_info.zig").SaveState.idle, frontend.infoProps(0).save);
             try std.testing.expectEqual(before, overview.state.request_count);
             try std.testing.expectEqualDeep(retained[0..before], overview.state.requests[0..before]);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
             try std.testing.expectEqual(@as(usize, 0), overview.commands.queued().len);
         } else {
             try std.testing.expectEqual(view.IntentAdmission.admitted, try backend.archive(backend.context));
-            try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, backend.state(backend.context));
+            try std.testing.expectEqual(@import("chat_info.zig").SaveState.pending, frontend.infoProps(0).save);
             try std.testing.expect(try rig.settle() == null);
             try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
-            try std.testing.expectEqual(@import("chat_info.zig").SaveState.saved, backend.state(backend.context));
+            try std.testing.expectEqual(@import("chat_info.zig").SaveState.saved, frontend.infoProps(0).save);
         }
     };
 }
