@@ -66,18 +66,7 @@ pub fn begin(self: *Self, intent: Intent, before: ?queue_lifecycle.Queue) !void 
     try self.stepCore(.launched);
 }
 
-/// What the chat screen may ask of a send between its begin and its join.
-pub const Request = union(enum) {
-    recover: ?[]const u8,
-    observe: queue_lifecycle.Event,
-    settle: @FieldType(Core.Event, "settle"),
-    dispose,
-    discard,
-    /// Disarms a retry and asks the worker to stop, before an upgrade.
-    quiesce,
-    /// Asks the worker to stop; the send ends at the next join.
-    cancel,
-};
+pub const Request = submission_core.Request;
 
 pub fn send(self: *Self, request: Request) !Core.Effect {
     switch (request) {
@@ -1125,7 +1114,7 @@ test "leaving disposes accepted presentation custody without changing current or
     var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .decision = .{ .action = 19, .choice = .deny } }, .key = @splat('B'), .settled_message = .{ .ticket = ticket, .key = @splat('A') }, .progress = .{ .state = .unconfirmed, .publication = .published } } };
     _ = self.send(.dispose) catch unreachable;
     _ = self.send(.dispose) catch unreachable;
-    try std.testing.expect(input.submitted == null);
+    try std.testing.expect(!input.lent());
     try std.testing.expectEqual(Kind.decision, self.facts().view.?.kind);
     try std.testing.expectEqual(@as([36]u8, @splat('B')), self.facts().recovery.saved.original.key);
 }
