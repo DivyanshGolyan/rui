@@ -464,10 +464,12 @@ jobs:
           cat selection.json
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
           git diff --check "$BASE" HEAD
-          echo '{"carried": [], "from_run": null}' > carried.json
+          CARRIED_FILE=$(mktemp)
+          export CARRIED_FILE
+          echo '{"carried": [], "from_run": null}' > "$CARRIED_FILE"
           if [ "$EVENT_NAME" = pull_request ] && [ "$DRAFT" != true ]; then
             python3 -B tests/ci/carry_results.py carried --selection selection.json \
-              --reach "${RUNNER_TEMP:-}/fixture-reach.json" > carried.json || echo '{"carried": [], "from_run": null}' > carried.json
+              --reach "${RUNNER_TEMP:-}/fixture-reach.json" > "$CARRIED_FILE" || echo '{"carried": [], "from_run": null}' > "$CARRIED_FILE"
           fi
           python3 - <<'PY'
           import json, os, sys
@@ -482,14 +484,14 @@ jobs:
                         draft=os.environ['DRAFT'] == 'true', promotion=os.environ['PROMOTION'] == 'true',
                         change_kind=kind, compile_only=os.environ['COMPILE_ONLY'] == 'true',
                         full_selection=os.environ.get('FULL_SELECTION') == 'true',
-                        carried=json.load(open('carried.json'))['carried'], **focused)
+                        carried=json.load(open(os.environ['CARRIED_FILE']))['carried'], **focused)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               print('candidate_ref=' + os.environ['CANDIDATE_REF'], file=f)
               for key, value in result.outputs.items():
                   print(key + '=' + (value if isinstance(value, str) else json.dumps(value)), file=f)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
               print('Selection (not acceptance):\n```json\n' + json.dumps(result.selection, indent=2) + '\n```', file=f)
-              carry = json.load(open('carried.json'))
+              carry = json.load(open(os.environ['CARRIED_FILE']))
               if result.selection.get('carried'):
                   print(f"Carried from run {carry['from_run']}, which passed them and the new diff cannot reach: "
                         + ', '.join(result.selection['carried']), file=f)
