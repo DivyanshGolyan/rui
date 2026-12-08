@@ -116,7 +116,7 @@ app_input: InputArea = undefined,
 /// The draft images' thumbnails the composer draws this frame.
 thumbnails_shown: composer_thumbnails.Shown = @splat(null),
 /// The images this frame's thumbnails were reconciled for: the draft's images, then the history images the feed showed.
-held_thumbnails: feed_window.Held(composer_thumbnails.max_tiles) = .{},
+held_thumbnails: composer_thumbnails.Holding = .{},
 /// The place of the draft image opened big, while one is.
 viewer: image_viewer.Viewer = .{},
 /// The sent message's image opened big, by the tile it was clicked from, while one is. Opening a draft image clears it.
@@ -1446,15 +1446,6 @@ fn reconcileThumbnails(self: *Self) void {
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.held_thumbnails.slice()) else @splat(null);
 }
 
-/// Whether the last feed draw showed a history image this frame's reconcile did not hold, while one more could be held.
-fn drawnUnheld(self: *const Self) bool {
-    if (self.held_thumbnails.full()) return false;
-    for (self.app_content.tileImages()) |image| {
-        if (!self.held_thumbnails.holds(image.digest)) return true;
-    }
-    return false;
-}
-
 /// The thumbnail the terminal holds for a history image, found by its digest; the feed draws it.
 fn thumbnailAt(raw: *anyopaque, digest: [32]u8) ?vaxis.Image {
     const self: *Self = @ptrCast(@alignCast(raw));
@@ -1737,7 +1728,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
     var surface = try self.app_screen.widget().draw(ctx);
-    if (self.drawnUnheld()) {
+    if (self.held_thumbnails.misses(self.app_content.tileImages())) {
         self.reconcileThumbnails();
         surface = try self.app_screen.widget().draw(ctx);
     }

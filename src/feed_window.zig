@@ -74,37 +74,6 @@ pub const Images = struct {
     }
 };
 
-/// The images a frame's thumbnails were reconciled for, in order, at most `capacity` of them.
-pub fn Held(comptime capacity: usize) type {
-    return struct {
-        images: [capacity]Image = undefined,
-        count: usize = 0,
-
-        const This = @This();
-
-        /// Adds `image` while there is room; `distinct` skips one whose digest is held already.
-        pub fn add(self: *This, image: Image, how: enum { any, distinct }) void {
-            if (self.full()) return;
-            if (how == .distinct and self.holds(image.digest)) return;
-            self.images[self.count] = image;
-            self.count += 1;
-        }
-
-        pub fn full(self: *const This) bool {
-            return self.count == capacity;
-        }
-
-        pub fn holds(self: *const This, digest: [32]u8) bool {
-            for (self.slice()) |image| if (std.mem.eql(u8, &image.digest, &digest)) return true;
-            return false;
-        }
-
-        pub fn slice(self: *const This) []const Image {
-            return self.images[0..self.count];
-        }
-    };
-}
-
 pub const row_capacity = 32 * 1024;
 pub const entry_capacity = 512;
 pub const byte_capacity = 65 * 1024;
