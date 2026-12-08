@@ -9,6 +9,7 @@ const shells = .{
     .{ "TerminalApp.zig", @import("TerminalApp.zig") },
     .{ "keys_panel.zig", @import("keys_panel.zig") },
     .{ "panel_editor.zig", @import("panel_editor.zig") },
+    .{ "SessionFrontend.zig", @import("SessionFrontend.zig") },
 };
 
 /// Per-client stores a shell may hold: text, layout geometry and editors, which each client keeps.

@@ -110,7 +110,6 @@ requests: Requests = undefined,
 status: Status = undefined,
 screen: *Screen = undefined,
 app_content: FeedView = .{ .window = undefined, .anchor = undefined },
-feed_origin: SurfaceOrigin = .{},
 app_document: DocumentView = .{},
 app_body: AppScreen.Content = undefined,
 app_input: InputArea = undefined,
@@ -418,7 +417,7 @@ pub const AppHooks = struct {
     configure: ?reads.Configure = null,
     drafts: ?*session_drafts.Drafts = null,
     caps: *const Caps,
-    root: *Root,
+    root: Root.Link,
     context: *anyopaque,
     leave: *const fn (*anyopaque, *vxfw.EventContext, Outcome) anyerror!void,
     copy: *const fn (*anyopaque, std.Io.File, u64, u64) anyerror!void,
@@ -525,13 +524,13 @@ fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.panel.shown() or self.prospective != null) return;
     self.closePresentation();
     self.toPanel(.open);
-    self.app_hooks.root.input.invalidateClipboardDestination();
+    self.app_hooks.root.input().invalidateClipboardDestination();
     if (self.panel.statusPage() != null) self.app_info.refresh();
     ctx.redraw = true;
 }
 
 fn requestFooterChoice(self: *Self, field: ?session_chrome.FooterField) void {
-    if (session_keys.footer(&self.footer, &self.app_hooks.root.input, self.footerKeyFacts(), .{ .click = field }) == .open_choice) self.prepareFooterChoice();
+    if (session_keys.footer(&self.footer, self.app_hooks.root.input(), self.footerKeyFacts(), .{ .click = field }) == .open_choice) self.prepareFooterChoice();
 }
 
 fn footerClick(self: *Self, ctx: *vxfw.EventContext, field: ?session_chrome.FooterField) !void {
@@ -564,7 +563,7 @@ fn startFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
 
 pub fn closePresentation(self: *Self) void {
     self.app_info.closeStandaloneChoice();
-    _ = self.footer.step(&self.app_hooks.root.input, false, .escape);
+    _ = self.footer.step(self.app_hooks.root.input(), false, .escape);
     self.toPanel(.close);
 }
 
@@ -581,7 +580,7 @@ fn openFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
         .models_ready = if (self.lender.models) |snapshot| snapshot(self.lender.context).ready else true,
     } }) orelse return;
     const choice_was_open = self.app_info.standaloneOpen();
-    defer if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
+    defer if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input().invalidateClipboardDestination();
     self.app_info.present(self.infoProps(self.nowMs()));
     try self.app_info.openStandaloneChoice(ctx, switch (field) {
         .connection => .connection,
@@ -868,15 +867,13 @@ pub fn widget(self: *Self) vxfw.Widget {
 }
 
 fn bodyVisible(self: *const Self) bool {
-    const root = self.app_hooks.root;
-    return self.presence == .here and !self.panel.covers(self.app_info.standaloneOpen()) and
-        @import("app_input.zig").mainPane(root.input, root.session != null, root.size.width >= Root.split_at) == .session;
+    return self.presence == .here and !self.panel.covers(self.app_info.standaloneOpen()) and self.app_hooks.root.sessionMain();
 }
 
 fn selectionContextActive(self: *const Self) bool {
-    const root = self.app_hooks.root;
+    const input = self.app_hooks.root.input();
     return self.bodyVisible() and self.screen.view == .feed and !self.app_consent.asking() and
-        root.input.mainFocused() and !root.input.inPaste();
+        input.mainFocused() and !input.inPaste();
 }
 
 fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
@@ -912,10 +909,7 @@ fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void
         ctx.consumeAndRedraw();
         return;
     }
-    var local = mouse;
-    local.col -= @intCast(self.feed_origin.col);
-    local.row -= @intCast(self.feed_origin.row);
-    try self.app_content.widget().handleEvent(ctx, .{ .mouse = local });
+    try self.app_content.screenMouse(ctx, mouse);
 }
 
 fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
@@ -925,7 +919,7 @@ fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
 }
 
 fn quoteReady(self: *const Self) bool {
-    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and !self.app_consent.asking() and !self.app_hooks.root.input.inPaste();
+    return self.presence == .here and self.screen.view == .feed and !self.panel.covers(self.app_info.standaloneOpen()) and !self.app_consent.asking() and !self.app_hooks.root.input().inPaste();
 }
 
 fn appQuoteBegin(raw: *anyopaque) ?Input.Insertion {
@@ -1125,7 +1119,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const previous = self.app_consent.focus();
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const tiles_shown = self.app_input.composer.tilesDrawn();
-    const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
+    const take = session_keys.step(.{ .footer = &self.footer, .focus = self.app_hooks.root.input(), .consent = consent }, .{
         .quote_held = quote_held,
         .tools_open = self.tools.shown(),
         .info_open = self.panel.shown(),
@@ -1221,7 +1215,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         },
         .paste_image => {
             self.notice.update(.withdraw);
-            if (self.input.insertionTarget() != null and delivery.under == .main and self.app_hooks.root.input.mainFocused()) try self.pasteLocalImage();
+            if (self.input.insertionTarget() != null and delivery.under == .main and self.app_hooks.root.input().mainFocused()) try self.pasteLocalImage();
         },
         .take_row => {
             self.notice.update(.withdraw);
@@ -1387,7 +1381,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             const choice_was_open = self.app_info.standaloneOpen();
             self.app_info.present(self.infoProps(self.nowMs()));
             try self.app_info.widget().handleEvent(ctx, .tick);
-            if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input.invalidateClipboardDestination();
+            if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input().invalidateClipboardDestination();
             try self.openFooterChoice(ctx);
             if (self.asks.update(.frame_drawn) == .expand_in_view) {
                 ctx.redraw = true;
@@ -1496,13 +1490,13 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         ctx.redraw = true;
     }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.inPaste(), self.admits(false));
+        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.screen.showFile(self.init.io, self.files.action, .action);
         self.app_consent.apply(.{ .adopt = request });
-        self.app_hooks.root.input.invalidateClipboardDestination();
+        self.app_hooks.root.input().invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
-        if (!self.panel.covers(self.app_info.standaloneOpen()) and !self.app_hooks.root.input.settingsOpen())
+        if (!self.panel.covers(self.app_info.standaloneOpen()) and !self.app_hooks.root.input().settingsOpen())
             try ctx.requestFocus(self.app_card.widget());
         ctx.redraw = true;
     };
@@ -1538,7 +1532,7 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .leaving) {
         const outcome = self.presence.leaving;
         self.closePresentation();
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.inPaste(), self.admits(false));
+        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.keepDraft();
         self.app_card.withdraw();
@@ -1547,7 +1541,7 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     }
 }
 
-const SurfaceOrigin = struct { row: i32 = 0, col: i32 = 0 };
+const SurfaceOrigin = FeedView.Origin;
 
 fn surfaceOrigin(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32) ?SurfaceOrigin {
     if (surface.widget.eql(target)) return .{ .row = row, .col = col };
@@ -1584,7 +1578,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
-    const keyboard = self.app_hooks.root.input.draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());
+    const keyboard = self.app_hooks.root.input().draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());
     self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.input.images()) else @splat(null);
@@ -1632,8 +1626,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
         .caps = caps,
-        .footer_focus = self.app_hooks.root.input.mainField(),
-        .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
+        .footer_focus = self.app_hooks.root.input().mainField(),
+        .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input().*),
         .activity = .{
             .live = View.Live.init(self.live.calls),
             .work = if (self.app_consent.asking()) null else work_line.ofWork(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work, now_ms),
@@ -1684,7 +1678,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             surface = try self.app_screen.widget().draw(ctx);
         };
     }
-    if (screen.view == .feed) self.feed_origin = surfaceOrigin(surface, self.app_content.widget(), 0, 0) orelse .{};
+    if (screen.view == .feed) self.app_content.placeOnScreen(surfaceOrigin(surface, self.app_content.widget(), 0, 0) orelse .{});
     const size = if (self.app_consent.asking()) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
     screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.asking()) self.app_preview.first else self.app_document.first);
     self.observeFeed();
@@ -1726,7 +1720,7 @@ test "App Session retains the draft across a permission card arriving during pas
     };
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
     var caps: Caps = .{ .depth = .none };
-    const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
+    const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
     self.reading.opening.on(.{ .landed = .opening });
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
@@ -2013,7 +2007,7 @@ test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps th
         Hooks.left = null;
         var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
         var caps: Caps = .{ .depth = .none };
-        const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
+        const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
         self.reading.opening.on(.{ .landed = .opening });
         self.screen.feed.at_end = true;
         self.screen.feed.at_start = true;
@@ -2078,7 +2072,7 @@ test "App Session link click leaves for the peer only where Esc would leave" {
     Hooks.left = null;
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
     var caps: Caps = .{ .depth = .none };
-    const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
+    const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
     self.reading.opening.on(.{ .landed = .opening });
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
@@ -4665,7 +4659,7 @@ const HeldFrontend = struct {
         screen.feed.at_start = true;
         held.self.pace.next_ns = std.math.maxInt(i96);
         held.self.submission.environment = .empty;
-        const child = held.self.attach(.{ .drafts = drafts, .root = &held.root, .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen, .caps = &held.caps, .keep_image = keepImage });
+        const child = held.self.attach(.{ .drafts = drafts, .root = .of(&held.root), .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen, .caps = &held.caps, .keep_image = keepImage });
         held.root.session = child;
         held.root.session_keys = held.self.keyOwner();
         return held;
@@ -6033,7 +6027,7 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
         try held.keys(key);
         try std.testing.expectEqualStrings(case.draft, self.input.composition().bytes);
         try std.testing.expectEqual(case.cursor orelse case.draft.len, self.input.composition().cursor);
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
         try std.testing.expect(self.submission.core.intent == null);
         if (case.command) |command| {
             try std.testing.expectEqualStrings(command, self.pending.takeCommand().?);
@@ -6078,7 +6072,7 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         try held.keys(key);
         try std.testing.expectEqualStrings(case.draft, self.input.composition().bytes);
         try std.testing.expectEqual(case.cursor, self.input.composition().cursor);
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
         try std.testing.expect(self.submission.core.intent == null);
         try std.testing.expect(self.pending.command() == null);
     };
@@ -6112,7 +6106,7 @@ test "Tab cannot take a stale row after draft caret or skill source changes" {
         try held.keys("\t");
         try std.testing.expectEqualStrings(expected, self.input.composition().bytes);
         try std.testing.expectEqual(draft.cursor, self.input.composition().cursor);
-        try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
         try std.testing.expect(self.submission.core.intent == null);
         try std.testing.expect(self.pending.command() == null);
     }
@@ -6135,7 +6129,7 @@ test "Tab takes the highlighted skill actually drawn while Enter retains pending
         try held.keys(key);
         try std.testing.expectEqualStrings(if (key[0] == '\r') "Use /review " else "Use /recap ", self.input.composition().bytes);
         try std.testing.expect(self.submission.core.intent == null);
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
     }
 }
 
@@ -6159,7 +6153,7 @@ test "Tab and pointer refuse effort rows from the previous model until repaint" 
         try std.testing.expect(self.pending.command() == null);
         try std.testing.expect(self.pending.edit() == null);
         try std.testing.expect(self.submission.core.intent == null);
-        self.app_hooks.root.input.field = .input;
+        self.app_hooks.root.input().field = .input;
         _ = try held.draw();
         const fresh = self.menu.drawnPick().?;
         try std.testing.expectEqualStrings("default", self.menu.shown.?.list.entries[fresh.index].word);
@@ -6195,7 +6189,7 @@ test "Tab outside a drawn slash row retains footer navigation and the draft" {
         try held.keys("\t");
         try std.testing.expectEqualStrings(case.text, self.input.composition().bytes);
         try std.testing.expectEqual(case.text.len, self.input.composition().cursor);
-        try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
         try std.testing.expect(self.submission.core.intent == null);
         try std.testing.expect(self.pending.command() == null);
     }
@@ -6239,7 +6233,7 @@ test "a fresh Session draws its own command list after the first frame" {
     try held.keys("\t");
     try std.testing.expectEqualStrings("/setup", self.pending.takeCommand().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+    try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
 }
 
 test "Esc closes the command list first only when the latest frame drew it" {
@@ -6315,7 +6309,7 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     try held.keys("\t\t\t");
     try std.testing.expectEqual(@as(usize, 1), held.self.menu.shown.?.highlight);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
+    try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
     try held.keys("\x1b");
     try held.keys("\r");
     try std.testing.expectEqualStrings("/result " ++ newer, self.pending.takeCommand().?);
@@ -6336,7 +6330,7 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     try held.frame();
     try held.keys("\t\t");
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
+    try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
 }
 
 test "a pending decision, or a Message that carries one, has no /recover row, and Enter on the page sends nothing" {
@@ -8165,7 +8159,7 @@ const ChromeFixture = struct {
         }.line;
         fixture.self.begin(init_, "unused", "k7m2qx", "unused", .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page }, undefined, undefined, undefined, fixture.screen, &fixture.interrupted, lender);
         fixture.root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-        fixture.widget = fixture.self.attach(.{ .root = &fixture.root, .context = fixture.self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &fixture.caps });
+        fixture.widget = fixture.self.attach(.{ .root = .of(&fixture.root), .context = fixture.self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &fixture.caps });
         fixture.self.reading.opening.on(.{ .landed = .opening });
         fixture.screen.feed.at_end = true;
         fixture.screen.feed.at_start = true;
@@ -12199,17 +12193,17 @@ test "chat footer navigation opens existing standalone choices and preserves dra
         const cursor = self.input.composition().cursor;
         try held.frame();
         try held.keys("\t\t");
-        try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input().field);
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
         try held.keys("\x1b[Z\x1b[Z");
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
         if (effort != null) {
             try held.keys("\t\t\t");
-            try std.testing.expectEqual(session_chrome.FooterFocus.effort, self.app_hooks.root.input.field);
+            try std.testing.expectEqual(session_chrome.FooterFocus.effort, self.app_hooks.root.input().field);
         }
         try held.keys("\x1b");
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
         try std.testing.expect(held.left == null);
         try held.keys("\t\t\r");
         try std.testing.expect(!self.panel.open and self.app_info.standaloneOpen() and self.app_info.model_choice.state.active);
@@ -12225,10 +12219,10 @@ test "chat footer navigation opens existing standalone choices and preserves dra
             try held.keys("\x1b");
         }
         try held.keys("\t!");
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
         try std.testing.expectEqualStrings("kept dra!ft", self.input.composition().bytes);
         try held.keys("\t\x1b[200~\t\x1b[201~");
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
         try std.testing.expectEqualStrings("kept dra!\tft", self.input.composition().bytes);
     }
 }
@@ -12358,7 +12352,7 @@ test "a deferred footer choice opens when the footer settles it, and Escape canc
         try std.testing.expectEqual(!cancel, self.app_info.standaloneOpen());
         try std.testing.expectEqual(!cancel, self.app_info.model_choice.state.active);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, null), self.footer.pending);
-        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
     };
@@ -12454,7 +12448,7 @@ test "chat footer deferred model choice is cancelled by text paste tab or backgr
             1 => "draft!\t",
             else => "draft",
         }, self.input.composition().bytes);
-        try std.testing.expectEqual(if (interaction == 2) session_chrome.FooterFocus.model else .input, self.app_hooks.root.input.field);
+        try std.testing.expectEqual(if (interaction == 2) session_chrome.FooterFocus.model else .input, self.app_hooks.root.input().field);
     }
 }
 
@@ -12584,17 +12578,17 @@ test "chat standalone footer close clicks match Escape preserve paste and preser
             var text: std.Io.Writer.Allocating = .init(held.arena.allocator());
             for (footer.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
             try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text.written(), " "), if (failed) "enter retry · esc close" else "enter pick · esc close"));
-            self.app_hooks.root.input.pasting = true;
+            self.app_hooks.root.input().pasting = true;
             for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
                 ctx.consume_event = false;
                 try held.root.widget().captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind } });
                 try std.testing.expect(ctx.consume_event);
             }
             try std.testing.expect(self.app_info.standaloneOpen());
-            self.app_hooks.root.input.pasting = false;
+            self.app_hooks.root.input().pasting = false;
             for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, footer, .{ .row = 0, .col = @intCast(close.origin.col), .button = .left, .mods = .{}, .type = kind });
             try std.testing.expect(!self.app_info.standaloneOpen() and !self.panel.open);
-            try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
+            try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input().field);
             try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
             try std.testing.expectEqual(cursor, self.input.composition().cursor);
             try std.testing.expect(self.pending.edit() == null);
@@ -12644,7 +12638,7 @@ test "chat standalone lifetime shared domain closes every phase through real scr
         defer held.destroy();
         const self = &held.self;
         try captureInfo(held, "Chat");
-        self.app_hooks.root.main_presentation = .{ .context = self, .close = Fault.close };
+        held.root.main_presentation = .{ .context = self, .close = Fault.close };
         try held.keys("kept draft");
         const cursor = self.input.composition().cursor;
         const row: ChatInfo.Row = if (case.field == .model) .model else .effort;
@@ -13391,7 +13385,7 @@ test "SUI-44 empty chat welcome is centred until the first message" {
     };
 }
 
-pub fn sui4DraftHandoff() !void {
+test "SUI-4 a draft keeps its text and caret across Settings" {
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |escape| {
         const held = try HeldFrontend.create();
         defer held.destroy();

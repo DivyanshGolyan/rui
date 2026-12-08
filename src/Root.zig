@@ -120,6 +120,50 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .captureHandler = capture, .eventHandler = event, .drawFn = draw };
 }
 
+/// What a chat screen may ask of the app root: the shared input core and the root's navigation. The
+/// chat screen holds this, never the root itself, so it cannot read or write the root's fields.
+pub const Link = struct {
+    context: *anyopaque,
+
+    pub fn of(root: *Self) Link {
+        return .{ .context = root };
+    }
+
+    fn root(self: Link) *Self {
+        return @ptrCast(@alignCast(self.context));
+    }
+
+    pub fn input(self: Link) *app_input.State {
+        return &self.root().input;
+    }
+
+    /// Whether the chat pane is the one the root shows as main at its current width.
+    pub fn sessionMain(self: Link) bool {
+        const shown = self.root();
+        return app_input.mainPane(shown.input, shown.session != null, shown.size.width >= split_at) == .session;
+    }
+
+    pub fn listVisible(self: Link) bool {
+        return self.root().listVisible();
+    }
+
+    pub fn showMain(self: Link, ctx: *vxfw.EventContext) !void {
+        return self.root().showMain(ctx);
+    }
+
+    pub fn focusInput(self: Link, ctx: *vxfw.EventContext) !void {
+        return self.root().focusInput(ctx);
+    }
+
+    pub fn focusList(self: Link, ctx: *vxfw.EventContext) !bool {
+        return self.root().focusList(ctx);
+    }
+
+    pub fn openSettings(self: Link, ctx: *vxfw.EventContext) !void {
+        return self.root().openSettings(ctx);
+    }
+};
+
 pub fn listVisible(self: *const Self) bool {
     const layout = self.chooseLayout();
     return self.size.width > 0 and self.size.height > 0 and (layout.split or layout.pane == .overview);

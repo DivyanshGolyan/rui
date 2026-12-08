@@ -60,6 +60,8 @@ size: vxfw.Size = .{},
 handler: ?Handler = null,
 selection: ?Selection = null,
 retry_press: ?struct { cell: Cell, offer: u64 } = null,
+/// Where the chat screen last drew the feed, so a mouse event in screen cells lands on feed cells.
+screen_origin: Origin = .{},
 reveal: Reveal.State = .{},
 drawn: Drawn = .{},
 
@@ -108,6 +110,21 @@ const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
 const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
 const RetryHit = union(enum) { link: u64, padding };
 const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
+
+pub const Origin = struct { row: i32 = 0, col: i32 = 0 };
+
+/// Records where the feed was drawn on the chat screen.
+pub fn placeOnScreen(self: *Self, origin: Origin) void {
+    self.screen_origin = origin;
+}
+
+/// Takes a mouse event in screen cells and handles it in the feed's own cells.
+pub fn screenMouse(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
+    var local = mouse;
+    local.col -= @intCast(self.screen_origin.col);
+    local.row -= @intCast(self.screen_origin.row);
+    try self.widget().handleEvent(ctx, .{ .mouse = local });
+}
 
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
