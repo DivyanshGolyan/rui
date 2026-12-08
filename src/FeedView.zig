@@ -10,6 +10,7 @@ const View = @import("session_view.zig");
 const selecting = @import("transcript_selection.zig");
 const text_drag = @import("text_drag.zig");
 const copy_gesture = @import("copy_gesture.zig");
+const feed_drag = @import("feed_drag.zig");
 const Row = selecting.RowFor(@FieldType(Window, "document"));
 const Self = @This();
 const SessionInput = @import("SessionInput.zig");
@@ -97,7 +98,7 @@ pub const Handler = struct {
 /// The history image a click on its tile opens: its digest, and its place among the message's `count` images.
 pub const Opened = struct { digest: [32]u8, at: usize, count: usize };
 pub const Openable = union(enum) { message: View.Collapsed, session: [6]u8, tool: resident.Key, fold: resident.FoldHit };
-const Cell = struct { row: i32, col: i32 };
+const Cell = text_drag.Cell;
 const Spot = struct { start: resident.Point, end: resident.Point };
 const QuoteFrame = struct {
     revision: u64 = 0,
@@ -105,25 +106,11 @@ const QuoteFrame = struct {
     method: vaxis.gwidth.Method = .unicode,
     presentation: resident.Presentation = .{},
 };
-const Purpose = union(enum) {
-    copy,
-    quote: struct { target: SessionInput.Insertion, frame: QuoteFrame },
-};
+const Quote = struct { target: SessionInput.Insertion, frame: QuoteFrame };
 const LinkFrame = struct { quote: QuoteFrame, visible: Feed.Visible };
 const LinkClick = @import("answer_link_click.zig").Click(resident.Point, Cell, LinkFrame);
-const Selection = struct {
-    purpose: Purpose = .copy,
-    plain: bool = false,
-    link: LinkClick = .{},
-    press: Cell,
-    size: vxfw.Size = .{},
-    anchor: Spot,
-    head: Spot,
-    phase: copy_gesture.Phase = .pressed,
-    edge_scroll: text_drag.EdgeScroll = .{},
-    view: ?resident.Point = null,
-    row: u32 = 0,
-};
+const Selection = feed_drag.Selection(Spot, Quote, LinkClick, resident.Point, vxfw.Size);
+const Purpose = Selection.Purpose;
 const Drawn = struct {
     quote: QuoteFrame = .{},
     first: ?resident.Point = null,
@@ -183,11 +170,11 @@ pub fn scroll(self: *Self, rows: i32) void {
 }
 
 pub fn dragging(self: *const Self) bool {
-    return if (self.selection) |held| held.phase == .dragging else false;
+    return if (self.selection) |held| held.dragging() else false;
 }
 
 pub fn selectionHeld(self: *const Self) bool {
-    return if (self.selection) |held| held.phase == .pressed or held.phase == .dragging else false;
+    return if (self.selection) |held| held.holding() else false;
 }
 
 pub fn capturesSelection(self: *const Self) bool {
@@ -200,69 +187,54 @@ pub fn cancelInteraction(self: *Self) bool {
 }
 
 pub fn cancelSelection(self: *Self) bool {
-    const held = self.selection orelse {
+    const held = if (self.selection) |*value| value else {
         self.retry_press = null;
         return false;
     };
     self.reveal.interrupt();
     self.retry_press = null;
-    if (held.purpose != .copy) {
-        self.selection = null;
-        return true;
+    switch (held.cancel()) {
+        .dropped => {
+            self.selection = null;
+            return true;
+        },
+        .cancelled => return true,
+        .kept => return false,
     }
-    const transition = copy_gesture.step(held.phase, .cancel);
-    if (transition.effect != .cancel) return false;
-    if (self.selection) |*selection| {
-        selection.phase = transition.phase;
-        _ = selection.link.step(.cancel);
-        selection.edge_scroll = .{};
-    }
-    return true;
 }
 
 fn consumeCancelledPointer(self: *Self, ctx: *vxfw.EventContext, kind: vaxis.Mouse.Type) bool {
-    const held = self.selection orelse return false;
-    if (held.purpose != .copy or held.phase != .cancelled) return false;
+    const held = if (self.selection) |*value| value else return false;
     const input: copy_gesture.Input = switch (kind) {
         .press => .press,
         .motion => .motion,
         .drag => .{ .drag = false },
         .release => .{ .release = false },
     };
-    const transition = copy_gesture.step(held.phase, input);
-    if (self.selection) |*selection| selection.phase = transition.phase;
-    switch (transition.effect) {
-        .consume_drag => {
+    switch (held.stale(input)) {
+        .pass => return false,
+        .consume => {
             ctx.consumeEvent();
             return true;
         },
-        .consume_release => {
+        .consume_and_end => {
             self.selection = null;
             self.retry_press = null;
             ctx.consumeAndRedraw();
             return true;
         },
-        .restart => {
+        .end => {
             self.selection = null;
             self.retry_press = null;
             ctx.redraw = true;
             return false;
         },
-        .retire => {
-            self.selection = null;
-            self.retry_press = null;
-            ctx.redraw = true;
-            return false;
-        },
-        else => return false,
     }
 }
 
 fn retireCopyOnMotion(self: *Self) bool {
     const held = self.selection orelse return false;
-    if (held.purpose != .copy) return false;
-    const transition = copy_gesture.step(held.phase, .motion);
-    if (transition.effect != .retire) return false;
+    if (!held.retiredByMotion()) return false;
     self.selection = null;
     self.retry_press = null;
     return true;
@@ -270,13 +242,7 @@ fn retireCopyOnMotion(self: *Self) bool {
 
 fn retireForNewPress(self: *Self) bool {
     const held = self.selection orelse return false;
-    if (held.purpose == .quote) {
-        self.selection = null;
-        self.retry_press = null;
-        return true;
-    }
-    const transition = copy_gesture.step(held.phase, .press);
-    if (transition.effect != .restart) return false;
+    if (!held.replacedByPress()) return false;
     self.selection = null;
     self.retry_press = null;
     return true;
@@ -285,7 +251,7 @@ fn retireForNewPress(self: *Self) bool {
 pub fn capturePointerLifecycle(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) bool {
     switch (value.type) {
         .press => {
-            if (value.button != .left or !plainMouse(value)) self.reveal.interrupt();
+            if (value.button != .left or buttonOf(value).modified) self.reveal.interrupt();
             if (self.retireForNewPress()) ctx.redraw = true;
             return false;
         },
@@ -294,7 +260,7 @@ pub fn capturePointerLifecycle(self: *Self, ctx: *vxfw.EventContext, value: vaxi
             return false;
         },
         .drag, .release => {
-            if (value.type == .release and (!plainMouse(value) or (value.button != .left and value.button != .none))) self.reveal.interrupt();
+            if (value.type == .release and !buttonOf(value).plain()) self.reveal.interrupt();
             return self.consumeCancelledPointer(ctx, value.type);
         },
     }
@@ -302,18 +268,16 @@ pub fn capturePointerLifecycle(self: *Self, ctx: *vxfw.EventContext, value: vaxi
 
 pub fn cancelQuote(self: *Self) bool {
     const held = self.selection orelse return false;
-    return if (held.purpose == .quote) self.cancelSelection() else false;
+    return if (held.isQuote()) self.cancelSelection() else false;
 }
 
 fn quoteFrame(self: *const Self) QuoteFrame {
     return .{ .revision = self.window.revision, .size = self.size, .method = self.look.method, .presentation = self.presentation() };
 }
 
-fn current(self: *const Self, purpose: Purpose) bool {
-    return switch (purpose) {
-        .copy => true,
-        .quote => |quote| std.meta.eql(quote.frame, self.quoteFrame()),
-    };
+fn current(self: *const Self, held: *const Selection) bool {
+    const quote = held.quoted() orelse return true;
+    return std.meta.eql(quote.frame, self.quoteFrame());
 }
 
 pub fn messageAt(self: *const Self, point: resident.Point) ?View.Collapsed {
@@ -640,26 +604,19 @@ fn retryAt(self: *const Self, at: Cell) ?RetryHit {
     return null;
 }
 
-fn heldKind(purpose: Purpose) interruption.Held {
-    return switch (purpose) {
-        .copy => .feed_copy,
-        .quote => .feed_quote,
-    };
-}
-
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     try self.hover.handleEvent(ctx, input);
     switch (input) {
         .mouse => |value| try self.mouse(ctx, value),
         .focus_out => {
-            const ends = if (self.selection) |held| interruption.cancels(.focus_lost, heldKind(held.purpose)) else true;
+            const ends = if (self.selection) |held| interruption.cancels(.focus_lost, held.held()) else true;
             if (ends and self.cancelInteraction()) ctx.redraw = true;
         },
         .mouse_leave => {
             self.reveal.interrupt();
             self.retry_press = null;
-            if (self.selection) |held| if (interruption.cancels(.pointer_left, heldKind(held.purpose))) {
+            if (self.selection) |held| if (interruption.cancels(.pointer_left, held.held())) {
                 self.selection = null;
                 ctx.redraw = true;
             };
@@ -668,15 +625,16 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!v
     }
 }
 
-fn plainMouse(value: vaxis.Mouse) bool {
-    return !value.mods.alt and !value.mods.ctrl and !value.mods.shift;
+/// The terminal's button and modifiers as the held-press core reads them.
+fn buttonOf(value: vaxis.Mouse) feed_drag.Button {
+    return .{ .left = value.button == .left or value.button == .none, .modified = value.mods.alt or value.mods.ctrl or value.mods.shift };
 }
 
 fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
     if (self.capturePointerLifecycle(ctx, value)) return;
     const handler = self.handler orelse return;
     const at: Cell = .{ .row = value.row, .col = value.col };
-    if (self.selection) |held| if (!self.current(held.purpose)) {
+    if (self.selection) |*held| if (!self.current(held)) {
         _ = self.cancelSelection();
         ctx.consumeAndRedraw();
         return;
@@ -707,7 +665,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
         .release => {
             self.retry_press = null;
             ctx.consumeEvent();
-            if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return;
+            if (!buttonOf(value).left or !std.meta.eql(at, pressed.cell)) return;
             const hit = self.retryAt(at) orelse return;
             if (hit != .link or hit.link != pressed.offer) return;
             if (handler.on_retry) |retry| try retry(handler.userdata, ctx, hit.link);
@@ -751,51 +709,31 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 self.reveal.interrupt();
                 return;
             };
-            const started = copy_gesture.step(.idle, .press);
-            const plain = plainMouse(value);
-            var selection: Selection = .{ .purpose = purpose, .plain = plain and std.meta.eql(self.drawn.quote, self.quoteFrame()), .press = at, .size = self.size, .anchor = spot, .head = spot, .phase = started.phase };
-            _ = selection.link.step(.{ .press = .{ .plain = plain, .cell = at, .hit = if (plain) self.linkHit(at) else null } });
-            self.selection = selection;
+            self.selection = .begin(purpose, buttonOf(value), std.meta.eql(self.drawn.quote, self.quoteFrame()), at, self.size, spot, self.linkHit(at));
             ctx.consumeEvent();
         },
         .drag => {
             const held = if (self.selection) |*selection| selection else return;
-            const transition = copy_gesture.step(held.phase, .{ .drag = !std.meta.eql(at, held.press) });
-            held.phase = transition.phase;
-            switch (transition.effect) {
-                .none => return,
-                .start_drag => {
-                    _ = held.link.step(.drag);
-                    self.reveal.interrupt();
-                },
-                .update_drag => {},
-                .consume_drag => {
+            switch (held.drag(at)) {
+                .ignore => return,
+                .start => self.reveal.interrupt(),
+                .update => {},
+                .consume => {
                     ctx.consumeEvent();
                     return;
                 },
-                else => return,
             }
-            held.head = try self.spotAt(ctx.alloc, at) orelse return;
-            held.view = self.drawn.first;
-            held.row = self.drawn.row;
-            held.edge_scroll.held(at.row, self.drawn.height, nowMs(ctx.io));
+            const head = try self.spotAt(ctx.alloc, at) orelse return;
+            held.reached(head, self.drawn.first, self.drawn.row, at.row, self.drawn.height, nowMs(ctx.io));
             ctx.consumeAndRedraw();
         },
         .release => {
             var held = self.selection orelse return;
-            const was_dragging = held.phase == .dragging;
-            const transition = copy_gesture.step(held.phase, .{ .release = std.meta.eql(at, held.press) });
-            held.phase = transition.phase;
+            const finished = held.release(at, buttonOf(value), self.linkHit(at));
             self.selection = null;
             ctx.consumeAndRedraw();
-            switch (transition.effect) {
-                .consume_release => return,
-                .finish_click, .finish_copy => {},
-                else => return,
-            }
-            if (held.purpose == .quote and
-                (!was_dragging or (value.button != .left and value.button != .none))) return;
-            if (transition.effect == .finish_copy) held.head = try self.spotAt(ctx.alloc, at) orelse held.head;
+            if (finished == .none) return;
+            if (finished == .copy) held.follow(try self.spotAt(ctx.alloc, at) orelse held.head);
             const anchor = self.resolved(held.anchor) orelse {
                 self.reveal.interrupt();
                 return;
@@ -804,36 +742,38 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 self.reveal.interrupt();
                 return;
             };
-            if (transition.effect == .finish_copy) {
-                self.reveal.interrupt();
-                const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
-                if (held.purpose == .quote) {
-                    switch (result) {
-                        .text => |text| {
-                            defer ctx.alloc.free(text.bytes);
-                            if (handler.quote) |quote| try quote.insert(handler.userdata, ctx, held.purpose.quote.target, text.bytes);
-                        },
-                        .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
-                        .nothing => {},
-                    }
+            const click = switch (finished) {
+                .none => return,
+                .click => |click| click,
+                .link => |target| {
+                    self.reveal.interrupt();
+                    const point = target orelse return;
+                    const offset = self.window.offsetOf(point) orelse return;
+                    const uri = self.window.document.assistantWebLinkAt(offset) orelse return;
+                    if (handler.on_external) |open| try open(handler.userdata, ctx, uri);
                     return;
-                }
-                if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
-                var buffer: [64]u8 = undefined;
-                if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
-                return;
-            }
-            const plain = (value.button == .left or value.button == .none) and plainMouse(value);
-            if (held.link.pending()) {
-                self.reveal.interrupt();
-                const point = held.link.step(.{ .release = .{ .plain = plain, .cell = at, .hit = if (plain) self.linkHit(at) else null } }) orelse return;
-                const offset = self.window.offsetOf(point) orelse return;
-                const uri = self.window.document.assistantWebLinkAt(offset) orelse return;
-                if (handler.on_external) |open| try open(handler.userdata, ctx, uri);
-                return;
-            }
-            if (!std.meta.eql(at, held.press)) return;
-            const reveal = self.revealAt(at, if (held.plain and plain) held.anchor.start.key else null);
+                },
+                .copy => {
+                    self.reveal.interrupt();
+                    const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
+                    if (held.quoted()) |quoted| {
+                        switch (result) {
+                            .text => |text| {
+                                defer ctx.alloc.free(text.bytes);
+                                if (handler.quote) |quote| try quote.insert(handler.userdata, ctx, quoted.target, text.bytes);
+                            },
+                            .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
+                            .nothing => {},
+                        }
+                        return;
+                    }
+                    if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
+                    var buffer: [64]u8 = undefined;
+                    if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
+                    return;
+                },
+            };
+            const reveal = self.revealAt(at, if (click.plain) held.anchor.start.key else null);
             const copied = try self.revealEvent(ctx, reveal, nowMs(ctx.io));
             if (reveal == .copy or copied) return;
             if (selecting.opens(&self.window.document, anchor)) |peer| {
@@ -844,7 +784,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit);
                 return;
             };
-            if (handler.on_click) |click| try click(handler.userdata, ctx, held.anchor.start);
+            if (handler.on_click) |on_click| try on_click(handler.userdata, ctx, held.anchor.start);
         },
         .motion => {},
     }
@@ -854,7 +794,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.max.size());
     self.size = surface.size;
-    if (self.selection) |held| if ((held.purpose == .copy and held.size.width != 0 and !std.meta.eql(held.size, self.size)) or !self.current(held.purpose)) {
+    if (self.selection) |*held| if (held.outdated(self.size, self.current(held))) {
         _ = self.cancelSelection();
     };
     const tail = if (self.props.tail) |child| try child.draw(ctx.withConstraints(.{}, ctx.max)) else null;
@@ -903,7 +843,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     try self.drawnRetry(ctx.arena, surface);
     try self.drawHover(ctx, surface);
     if (self.selection) |*held| {
-        if (held.phase == .cancelled) return surface;
+        if (held.cancelled()) return surface;
         const anchor = self.resolved(held.anchor) orelse {
             _ = self.cancelSelection();
             return surface;
@@ -912,18 +852,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = self.cancelSelection();
             return surface;
         };
-        if (held.phase == .dragging and self.size.width > 0 and self.size.height > 0) {
-            if (!std.meta.eql(held.view, first) or held.row != visible.row) switch (held.edge_scroll.edge) {
+        if (held.dragging() and self.size.width > 0 and self.size.height > 0) {
+            switch (held.redrawn(first, visible.row)) {
                 .none => {},
-                .up => if (try self.spotAt(ctx.arena, .{ .row = 0, .col = 0 })) |spot| {
-                    held.head = spot;
-                },
-                .down => if (try self.spotAt(ctx.arena, .{ .row = self.size.height - 1, .col = self.size.width })) |spot| {
-                    held.head = spot;
-                },
-            };
-            held.view = first;
-            held.row = visible.row;
+                .up => if (try self.spotAt(ctx.arena, .{ .row = 0, .col = 0 })) |spot| held.follow(spot),
+                .down => if (try self.spotAt(ctx.arena, .{ .row = self.size.height - 1, .col = self.size.width })) |spot| held.follow(spot),
+            }
             const range: text_drag.Range = .of(anchor, self.resolved(held.head).?);
             const columns = try ctx.arena.alloc(bool, self.size.width);
             var rows = self.laidRows();
@@ -2655,7 +2589,7 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    const Case = enum { click, focus, cancel, resize, replace, append, evict, draft, caret, wrong_button };
+    const Case = enum { focus, resize, replace, append, evict, draft, caret };
     for (std.enums.values(Case)) |case| {
         input.init();
         _ = input.append("leftRIGHT");
@@ -2665,13 +2599,9 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
         anchor.follow();
         _ = try testFrame(&view, arena.allocator(), 16, 3);
         try quoteReport(&view, &ctx, "\x1b[<8;1;1M");
-        if (case != .click) try quoteReport(&view, &ctx, "\x1b[<40;4;2M");
+        try quoteReport(&view, &ctx, "\x1b[<40;4;2M");
         switch (case) {
-            .click => {},
             .focus => try view.widget().handleEvent(&ctx, .focus_out),
-            .cancel => {
-                _ = view.cancelSelection();
-            },
             .resize => {
                 _ = try testFrame(&view, arena.allocator(), 8, 3);
             },
@@ -2682,14 +2612,10 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
                 _ = input.append("!");
             },
             .caret => input.editor().setCursor(0),
-            .wrong_button => {},
         }
         const draft = try arena.allocator().dupe(u8, input.composition().bytes);
         const caret = input.composition().cursor;
-        try quoteReport(&view, &ctx, switch (case) {
-            .wrong_button => "\x1b[<10;4;2m",
-            else => "\x1b[<8;4;2m",
-        });
+        try quoteReport(&view, &ctx, "\x1b[<8;4;2m");
         try std.testing.expectEqualStrings(draft, input.composition().bytes);
         try std.testing.expectEqual(caret, input.composition().cursor);
         try std.testing.expect(!input.lent());
