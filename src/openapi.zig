@@ -188,6 +188,27 @@ pub const routes = [_]Route{
         .reply = jsonReply(.{protocol.app_call_result_reply}),
     },
     .{
+        .path = "/v1/history-import-begin",
+        .kind = .history_import_begin,
+        .summary = "Binds a fresh Session to one foreign conversation, or answers the import already bound to it. Send items from `next_ordinal` on; `transcript_version` is the hub version their reader writes, and only 1 is read.",
+        .variants = &.{variant(protocol.history_import_begin_request, .{.{ 1, "\"k7m2qx\"" }})},
+        .reply = jsonReply(.{protocol.history_import_begin_reply}),
+    },
+    .{
+        .path = "/v1/history-import-item",
+        .kind = .history_import_item,
+        .summary = "Lands one `transcript/1` item of an open import at `ordinal`. A 200 means it landed; an item re-sent after a crash lands what is still missing. Every rule the item breaks and every Store refusal answers 409 with that rule's own name.",
+        .variants = &.{variant(protocol.history_import_item_request, .{.{ 1, "\"k7m2qx\"" }})},
+        .reply = jsonReply(.{protocol.history_import_item_reply}),
+    },
+    .{
+        .path = "/v1/history-import-seal",
+        .kind = .history_import_seal,
+        .summary = "Ends an import once `item_count` items have landed. `sealed` is false when another count landed, and the import stays open.",
+        .variants = &.{variant(protocol.history_import_seal_request, .{})},
+        .reply = jsonReply(.{protocol.history_import_seal_reply}),
+    },
+    .{
         .path = "/v1/read-action",
         .kind = .read_action,
         .summary = "Reads one Session-owned Action's status and one bounded final-result window without waiting or consuming it.",

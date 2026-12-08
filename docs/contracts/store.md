@@ -32,7 +32,6 @@ Migration choices a reader of the step text cannot recover:
 
 - Step 63 frees pages that the file keeps until vacuumed.
 - Step 69 pins legacy escalation policy; the old rows did not retain their admission-time window, and migration does not claim to recover it.
-- `store_meta`'s key CHECK still names `wire_version` after step 74, because narrowing it would rebuild the table on SQLite.
 - Steps 75 and 101 match constraints by live catalog name because generated names differ between Stores.
 - Content that step 89's deleted rejections referenced stays unreferenced: no step or transition deletes content, and a migration that tried would have to prove no other row shares it.
 - Under step 94 an existing detached child starts its own lane, because the Store recorded no fact separating a creation parent from a provenance-only sender ([app lane rule](sessions.md#app-lane)).
@@ -44,7 +43,9 @@ Migration choices a reader of the step text cannot recover:
 - For this release Message inserts also fill the old required key and time columns; the old binding and queue indexes can be removed after a release carries the replacement.
 - Step 107 assigns historical SQLite search entries a Store-wide order from saved publication times, breaking ties by Session reference and Activity position. Format 106 did not record a Store-wide publication order.
 - [Session provenance](sessions.md#session-provenance) owns the creator rules of steps 80 and 88.
-- The step that creates `identity_mark` leaves it empty, and each engine's open writes its row from each table's highest row, because a MySQL Store a database team creates from the DDL has no bootstrap of its own. A deleted `identity_mark` row restarts there at the next open, so it no longer guards identities whose rows were deleted too (Divyansh chose the persisted high-water mark, 2026-12-07).
+- The step that creates `identity_mark` leaves it empty, and each engine's open writes its row from each table's highest row, because a MySQL Store a database team creates from the DDL has no bootstrap of its own (Divyansh chose the persisted high-water mark, 2026-12-07).
+- The step that creates the single-row `store` table folds `store_meta`, `store_owner`, `identity_mark`, `host_tool_set`, `model_catalog_source` and `corpus_checkpoint` into it and drops them in the same step (#2369). Each mark starts at the larger of the old mark and its table's highest row. A MySQL Store whose `store_meta` lacked an id or selector gets a fresh id and its database's name, as an open of a row-less Store would.
+- A MySQL Store whose `store` row a database team deletes gets a new row at the next open: a fresh Store id, the connected database as selector, epoch restarting at 1, and each mark at its table's highest row, so the row no longer guards identities whose rows were deleted too (#2371). A SQLite Store without its row refuses to open, as it refused missing format metadata before.
 
 The schema writes each closed value set as fixed literals, so the Store format never silently follows a code enum, and changing a set is a format change.
 Provider labels and codec names are open by design (Divyansh, 2026-10-31 provider-plugin design).
@@ -95,6 +96,7 @@ Four rules govern each Store format step, so a database team applies few stateme
 2. Once the Host owns closed sets ([column rules](#store-format-and-upgrades)), a new enum value or command kind is a code change, not a format step.
 3. A drop or rename ships at least one release after the step that added its replacement (expand, then contract): 9 of the 46 steps before schema 97 reversed an earlier design in one breath.
    No check can judge this; a reader of the step history does.
+   Exception: the #2369 table folds before v1 drop their old tables in the step that fills the replacement (Divyansh, 2026-12-08).
 4. On MySQL a column added to a large table is nullable with no CHECK and no foreign key.
    Measured on MySQL 8.4.13 against a 2,000,000-row table, a nullable `ADD COLUMN` runs `ALGORITHM=INSTANT`, while an inline CHECK, a separate `ADD CHECK` or a foreign key refuses INSTANT (errors 1845 and 1846) and `ADD INDEX` is never instant.
 
