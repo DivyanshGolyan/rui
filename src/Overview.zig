@@ -215,7 +215,6 @@ const DefaultsEdit = struct {
 const MoveRequest = struct { name: @import("connection.zig").Name, direction: @import("connection_order.zig").Direction };
 
 const Prospect = struct {
-    restore_open: bool = false,
     creation: SessionFrontend.FirstCreation,
     input: @import("session_drafts.zig").Draft,
 };
@@ -426,6 +425,30 @@ test "launch intent maps the command line to one launch choice" {
     };
 }
 
+test "a relaunch reopens the new-chat composer only when it was open" {
+    for ([_]bool{ false, true }) |active| {
+        var cancellation: client.Cancellation = .{};
+        const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+        defer rig.close();
+        const payload: handoff.Payload = .{ .v = 3, .store = "/store", .overview = .{ .bytes = "", .cursor = 0 }, .drafts = &.{}, .line = "", .prospect = .{
+            .active = active,
+            .connection = "codex",
+            .model = "gpt-6-luna",
+            .effort = null,
+            .workspace = "/work",
+            .preferred_effort = null,
+            .permission = null,
+            .snapshot = .{ .bytes = "hi", .cursor = 2 },
+        } };
+        rig.overview.options.restoration = &payload;
+        try rig.overview.restoreRelaunch();
+        try rig.overview.prepareLaunch(.restoring);
+        try std.testing.expect(rig.overview.prospect != null);
+        const next = rig.overview.initial_next;
+        try std.testing.expectEqual(active, next != null and next.? == .compose);
+    }
+}
+
 pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     const self = try create(init, options, hooks, client_operations, &Signals.cancellation);
     defer self.destroy();
@@ -460,7 +483,8 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
 }
 
 fn prepareLaunch(self: *Self, intent: view.LaunchIntent) !void {
-    self.initial_next = try self.event(.{ .launch_start = intent });
+    // A relaunch that restored an open new-chat composer has already asked to compose.
+    if (try self.event(.{ .launch_start = intent })) |next| self.initial_next = next;
 }
 
 fn notifyReader(raw: *anyopaque, io: std.Io) void {
@@ -528,7 +552,6 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             try self.attention.queryGround(false);
             try self.paintCursor();
             try ctx.requestFocus(self.widget());
-            if (self.prospect) |retained| if (retained.restore_open) return self.openComposer(ctx, null);
             if (self.initial_next) |next| {
                 self.initial_next = null;
                 return self.appNext(ctx, next);
@@ -1435,7 +1458,7 @@ fn restoreRelaunch(self: *Self) !void {
             else => |other| other,
         };
         try keepProspect(self, &creation, saved.snapshot, images.slice());
-        self.prospect.?.restore_open = saved.active;
+        if (saved.active) self.initial_next = .{ .compose = null };
     }
     if (value.open) |id| self.options.open = id[0..session_id.bytes].*;
 }
