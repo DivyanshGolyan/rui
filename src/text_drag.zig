@@ -45,6 +45,29 @@ pub const Release = union(enum) {
     none,
 };
 
+/// Where a held drag sits against the pane's edges and when its next edge scroll is due. Every
+/// pane that scrolls under a drag keeps one, so the edge rows and the cadence have one owner.
+pub const EdgeScroll = struct {
+    edge: Edge = .none,
+    /// When the next edge scroll is due; null while the drag is not at an edge.
+    scroll_at: ?u64 = null,
+
+    /// The drag reached row `row` of a pane `height` rows tall: the top row or above holds the
+    /// top edge, the last row or below the bottom one. Staying at an edge keeps the cadence.
+    pub fn held(self: *EdgeScroll, row: i32, height: u16, now_ms: u64) void {
+        self.edge = if (row <= 0) .up else if (row >= @as(i32, height) - 1) .down else .none;
+        if (self.edge == .none) self.scroll_at = null else if (self.scroll_at == null) self.scroll_at = now_ms + edge_scroll_ms;
+    }
+
+    /// The edge to scroll toward when a scroll is due by `now_ms`, scheduling the next one.
+    pub fn due(self: *EdgeScroll, now_ms: u64) ?Edge {
+        const at = self.scroll_at orelse return null;
+        if (now_ms < at) return null;
+        self.scroll_at = nextEdgeScroll(at, now_ms);
+        return self.edge;
+    }
+};
+
 /// The next edge scroll after one due at `due`: keep the cadence through ordinary wake jitter,
 /// and start afresh after a missed interval.
 pub fn nextEdgeScroll(due: u64, now_ms: u64) u64 {
@@ -60,8 +83,7 @@ pub fn Drag(comptime View: type) type {
         anchor: Spot,
         head: Spot,
         dragging: bool = false,
-        edge: Edge = .none,
-        scroll_at: ?u64 = null,
+        edge_scroll: EdgeScroll = .{},
         /// The first row shown when `head` was last placed.
         view: View = .{},
 
@@ -76,24 +98,15 @@ pub fn Drag(comptime View: type) type {
             self.dragging = true;
             self.head = spot;
             self.view = view;
-            self.edge = if (at.row <= 0) .up else if (at.row >= @as(i32, height) - 1) .down else .none;
-            if (self.edge == .none) self.scroll_at = null else if (self.scroll_at == null) self.scroll_at = now_ms + edge_scroll_ms;
+            self.edge_scroll.held(at.row, height, now_ms);
             return true;
-        }
-
-        /// The edge to scroll toward when a scroll is due by `now_ms`, scheduling the next one.
-        pub fn scrollDue(self: *Self, now_ms: u64) ?Edge {
-            const due = self.scroll_at orelse return null;
-            if (now_ms < due) return null;
-            self.scroll_at = nextEdgeScroll(due, now_ms);
-            return self.edge;
         }
 
         /// The edge whose row the head should move to now that the pane shows `view`: the pane
         /// scrolled under a drag held at an edge. `.none` when the head stays.
         pub fn behind(self: Self, view: View) Edge {
             if (!self.dragging or View.order(self.view, view) == .eq) return .none;
-            return self.edge;
+            return self.edge_scroll.edge;
         }
 
         /// The pane drew `view`; `edge_spot` is the spot at the edge `behind` named, if any.
@@ -146,15 +159,15 @@ test "a drag over text decides edges, scrolls and what a release means" {
         var gesture: Gesture = .begin(at, start);
         if (case.held_edge) |due| {
             gesture.dragging = true;
-            gesture.scroll_at = due;
+            gesture.edge_scroll.scroll_at = due;
         }
         if (case.to) |to| {
             const moved = gesture.moved(to, .{ .start = 19, .end = 20 }, .{ .offset = 1 }, 5, case.clock_ms);
             try std.testing.expectEqual(case.moved, moved);
         }
         if (case.moved) {
-            try std.testing.expectEqual(case.edge, gesture.edge);
-            try std.testing.expectEqual(case.scroll_at, gesture.scroll_at);
+            try std.testing.expectEqual(case.edge, gesture.edge_scroll.edge);
+            try std.testing.expectEqual(case.scroll_at, gesture.edge_scroll.scroll_at);
         }
         try std.testing.expectEqualDeep(case.ends, gesture.release(case.release));
     }
@@ -162,14 +175,14 @@ test "a drag over text decides edges, scrolls and what a release means" {
 
 test "an edge scroll comes due on its cadence" {
     var gesture: Gesture = .begin(.{ .row = 2, .col = 0 }, .point(0));
-    try std.testing.expectEqual(@as(?Edge, null), gesture.scrollDue(100));
+    try std.testing.expectEqual(@as(?Edge, null), gesture.edge_scroll.due(100));
     _ = gesture.moved(.{ .row = 0, .col = 0 }, .point(0), .{}, 5, 100);
-    try std.testing.expectEqual(@as(?Edge, null), gesture.scrollDue(149));
-    try std.testing.expectEqual(@as(?Edge, .up), gesture.scrollDue(155));
-    try std.testing.expectEqual(@as(?u64, 200), gesture.scroll_at);
+    try std.testing.expectEqual(@as(?Edge, null), gesture.edge_scroll.due(149));
+    try std.testing.expectEqual(@as(?Edge, .up), gesture.edge_scroll.due(155));
+    try std.testing.expectEqual(@as(?u64, 200), gesture.edge_scroll.scroll_at);
     // A wake that missed an interval starts the cadence afresh.
-    try std.testing.expectEqual(@as(?Edge, .up), gesture.scrollDue(400));
-    try std.testing.expectEqual(@as(?u64, 450), gesture.scroll_at);
+    try std.testing.expectEqual(@as(?Edge, .up), gesture.edge_scroll.due(400));
+    try std.testing.expectEqual(@as(?u64, 450), gesture.edge_scroll.scroll_at);
 }
 
 test "the head follows the edge row only when the pane scrolled under a held edge" {

@@ -133,7 +133,7 @@ pub fn advance(self: *Self, ctx: *vxfw.EventContext, now_ms: u64, document: *con
         return;
     }
     const handler = self.handler orelse return;
-    const edge = selection.scrollDue(now_ms) orelse return;
+    const edge = selection.edge_scroll.due(now_ms) orelse return;
     try handler.on_scroll(handler.userdata, ctx, edge == .up);
     ctx.redraw = true;
 }

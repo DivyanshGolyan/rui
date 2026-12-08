@@ -100,9 +100,7 @@ const Selection = struct {
     anchor: Spot,
     head: Spot,
     phase: copy_gesture.Phase = .pressed,
-    edge: enum { none, up, down } = .none,
-    /// When the drag's next edge scroll is due; null while the drag is not at an edge.
-    scroll_at: ?u64 = null,
+    edge_scroll: text_drag.EdgeScroll = .{},
     view: ?resident.Point = null,
     row: u32 = 0,
 };
@@ -197,8 +195,7 @@ pub fn cancelSelection(self: *Self) bool {
     if (self.selection) |*selection| {
         selection.phase = transition.phase;
         _ = selection.link.step(.cancel);
-        selection.edge = .none;
-        selection.scroll_at = null;
+        selection.edge_scroll = .{};
     }
     return true;
 }
@@ -588,9 +585,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
             held.head = try self.spotAt(ctx.alloc, at) orelse return;
             held.view = self.drawn.first;
             held.row = self.drawn.row;
-            held.edge = if (at.row <= 0) .up else if (at.row >= self.drawn.height - 1) .down else .none;
-            const now_ms = nowMs(ctx.io);
-            if (held.edge == .none) held.scroll_at = null else if (held.scroll_at == null) held.scroll_at = now_ms + text_drag.edge_scroll_ms;
+            held.edge_scroll.held(at.row, self.drawn.height, nowMs(ctx.io));
             ctx.consumeAndRedraw();
         },
         .release => {
@@ -724,7 +719,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             return surface;
         };
         if (held.phase == .dragging and self.size.width > 0 and self.size.height > 0) {
-            if (!std.meta.eql(held.view, first) or held.row != visible.row) switch (held.edge) {
+            if (!std.meta.eql(held.view, first) or held.row != visible.row) switch (held.edge_scroll.edge) {
                 .none => {},
                 .up => if (try self.spotAt(ctx.arena, .{ .row = 0, .col = 0 })) |spot| {
                     held.head = spot;
@@ -755,10 +750,8 @@ pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
 
 pub fn advanceDrag(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     const held = if (self.selection) |*value| value else return;
-    const due = held.scroll_at orelse return;
-    if (now_ms < due) return;
-    held.scroll_at = text_drag.nextEdgeScroll(due, now_ms);
-    if (self.handler) |handler| try handler.on_scroll(handler.userdata, ctx, held.edge == .up);
+    const edge = held.edge_scroll.due(now_ms) orelse return;
+    if (self.handler) |handler| try handler.on_scroll(handler.userdata, ctx, edge == .up);
     ctx.redraw = true;
 }
 
@@ -2395,7 +2388,7 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
         // Press on "next", then drag to the top row: the drag is held at the top edge.
         try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;1;{d}M", .{row + 4}));
         try quoteReport(&view, &ctx, "\x1b[<32;1;1M");
-        const first = view.selection.?.scroll_at.?;
+        const first = view.selection.?.edge_scroll.scroll_at.?;
         const end = first + span_ms;
         var now = first - 16;
         while (now <= end + 15) : (now += 16) {
