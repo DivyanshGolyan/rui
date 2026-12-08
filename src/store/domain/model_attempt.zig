@@ -31,7 +31,7 @@ pub fn Write(comptime spec: Spec) type {
     types[original.field_names.len + 1] = ?u64;
     const Args = @Struct(.auto, null, &names, &types, &@splat(.{}));
     const query = rsql.Write(.{
-        .sql = "UPDATE model_operation SET latency_ms=CASE WHEN attempt_at IS NOT NULL THEN ?" ++ std.fmt.comptimePrint("{d}", .{original.field_names.len + 1}) ++
+        .sql = "UPDATE model_call SET latency_ms=CASE WHEN attempt_at IS NOT NULL THEN ?" ++ std.fmt.comptimePrint("{d}", .{original.field_names.len + 1}) ++
             " ELSE latency_ms END,first_event_ms=CASE WHEN attempt_at IS NOT NULL THEN ?" ++ std.fmt.comptimePrint("{d}", .{original.field_names.len + 2}) ++
             " ELSE first_event_ms END," ++ spec.set ++ "," ++ spec.end.sql() ++ " WHERE " ++ spec.where,
         .Args = Args,

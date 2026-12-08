@@ -18,6 +18,10 @@ const settleTwoActionsForTesting = tests.settleTwoActionsForTesting;
 const testingStore = store_testing.testingSqliteStore;
 const statementWorkSince = shared_fixtures.statementWorkSince;
 
+/// The one statement the obligation reconciliation reads a level of Sessions with: its cost is what must stay flat in
+/// a Session's children and in its finished Actions.
+const reconcile_read = "SELECT s.session_ref,s.workspace_key,s.next_position,s.parent_ref";
+
 const DescendantHistory = enum { settled, queued, active };
 
 fn expectDescendantHistoryCost(kind: DescendantHistory) !void {
@@ -124,7 +128,7 @@ test "obligation frontier read cost is flat in finished children" {
         var statement = c.sqlite3_next_stmt(storage.sqliteDatabase(), null);
         var writer_measured = false;
         while (statement) |each| : (statement = c.sqlite3_next_stmt(storage.sqliteDatabase(), each)) {
-            if (!std.mem.startsWith(u8, std.mem.span(c.sqlite3_sql(each)), "UPDATE session SET obligation_since=")) continue;
+            if (!std.mem.startsWith(u8, std.mem.span(c.sqlite3_sql(each)), reconcile_read)) continue;
             try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_RUN, 0));
             writer_cost.* = c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_VM_STEP, 0);
             writer_measured = true;
@@ -154,7 +158,7 @@ test "obligation frontier read cost is flat in finished children" {
     }
     std.debug.print("obligation finished children: 10={d} VM steps; 10000={d} VM steps\n", .{ costs[0], costs[1] });
     try std.testing.expectEqual(costs[0], costs[1]);
-    std.debug.print("obligation owner finished children: 10={d} VM steps; 10000={d} VM steps\n", .{ writer_costs[0], writer_costs[1] });
+    std.debug.print("obligation reconcile read, finished children: 10={d} VM steps; 10000={d} VM steps\n", .{ writer_costs[0], writer_costs[1] });
     try std.testing.expectEqual(writer_costs[0], writer_costs[1]);
 }
 
@@ -206,7 +210,7 @@ test "obligation reconciliation cost is flat in completed background Actions" {
             var statement = c.sqlite3_next_stmt(storage.sqliteDatabase(), null);
             var measured = false;
             while (statement) |each| : (statement = c.sqlite3_next_stmt(storage.sqliteDatabase(), each)) {
-                if (!std.mem.startsWith(u8, std.mem.span(c.sqlite3_sql(each)), "UPDATE session SET obligation_since=")) continue;
+                if (!std.mem.startsWith(u8, std.mem.span(c.sqlite3_sql(each)), reconcile_read)) continue;
                 try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_RUN, 0));
                 cost.* = c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_VM_STEP, 0);
                 measured = true;
@@ -215,7 +219,7 @@ test "obligation reconciliation cost is flat in completed background Actions" {
         }
         try std.testing.expect(!storage.isFenced());
     }
-    std.debug.print("obligation owner completed background Actions: 10={d} VM steps; 10000={d} VM steps\n", .{ costs[0], costs[1] });
+    std.debug.print("obligation reconcile read, completed background Actions: 10={d} VM steps; 10000={d} VM steps\n", .{ costs[0], costs[1] });
     try std.testing.expectEqual(costs[0], costs[1]);
 }
 
@@ -231,7 +235,7 @@ test "Session work dates a tool group by its last acceptance, even when the cloc
     try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "stepped-ask-calls");
     const first = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
     try denyForTesting(&storage, ask.slice(), "stepped-deny-first", first);
-    try store_testing.sqlite_only.exec(&storage, "UPDATE model_operation SET resolved_at=300;UPDATE action_operation SET resolved_at=100 WHERE resolution_code IS NOT NULL", .{});
+    try store_testing.sqlite_only.exec(&storage, "UPDATE model_call SET resolved_at=300;UPDATE action_operation SET resolved_at=100 WHERE resolution_code IS NOT NULL", .{});
     try std.testing.expectEqual(@as(u64, 100), try expectOneWork(&storage, &tmp, ask.slice(), "approval"));
     try denyForTesting(&storage, ask.slice(), "stepped-deny-second", try store_testing.sqlite_only.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{}));
     try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET resolved_at=" ++
@@ -250,7 +254,7 @@ test "Session work dates a tool group by its last acceptance, even when the cloc
     const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
     _ = try storage.settleActionAttempt(action, .succeeded, "Bash succeeded.", .{});
     var sql: [256]u8 = undefined;
-    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&sql, "UPDATE model_operation SET resolved_at=300 WHERE session_ref='{0s}';" ++
+    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&sql, "UPDATE model_call SET resolved_at=300 WHERE session_ref='{0s}';" ++
         "UPDATE action_operation SET decided_at=300 WHERE session_ref='{0s}';" ++
         "UPDATE action_operation SET resolved_at=70 WHERE session_ref='{0s}' AND resolution_code IS NOT NULL", .{bypass.slice()}, 0));
     try std.testing.expectEqual(@as(u64, 70), try expectOneWork(&storage, &tmp, bypass.slice(), "pending"));

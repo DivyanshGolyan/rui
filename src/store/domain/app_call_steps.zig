@@ -18,27 +18,28 @@ const rules = @import("../rules/rule.zig");
 const ActionAttemptBinding = @import("../../attempt.zig").ActionAttemptBinding;
 
 const oldest_due = rsql.Read(.{
-    .sql = "SELECT action_id FROM app_call WHERE wait_until IS NOT NULL AND wait_until<=?1 ORDER BY wait_until,action_id LIMIT 1",
+    .sql = "SELECT action.action_id,s.session_ref,s.workspace_key,s.next_position FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++
+        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 ORDER BY action.app_wait_until,action.action_id LIMIT 1",
     .Args = struct { now_ms: u64 },
-    .Row = struct { action_id: rsql.Positive },
+    .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead },
     .cardinality = .optional,
 });
 
 const oldest_waiting = rsql.Read(.{
-    .sql = "SELECT waiting.action_id,waiting.wait_ms,action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++
+    .sql = "SELECT action.action_id,action.app_wait_ms AS wait_ms,action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++
         "action.attempt_ordinal<>0 AS claimed," ++ rules.render(action.directStop("action")) ++ " AS direct_stop," ++
         "s.session_ref,s.workspace_key,s.next_position " ++
-        "FROM app_call waiting JOIN action_operation action ON action.action_id=waiting.action_id " ++
-        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE waiting.wait_until IS NOT NULL AND waiting.wait_until<=?1 AND action.resolution_code IS NULL " ++
-        "ORDER BY waiting.wait_until,waiting.action_id LIMIT 1",
+        "FROM action_operation action " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
+        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND action.resolution_code IS NULL " ++
+        "ORDER BY action.app_wait_until,action.action_id LIMIT 1",
     .Args = struct { now_ms: u64 },
     .Row = struct { action_id: rsql.Positive, wait_ms: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, claimed: bool, direct_stop: bool, session: rsql.SessionHead },
     .cardinality = .optional,
 });
 
 const next_due = rsql.Read(.{
-    .sql = "SELECT wait_until FROM app_call WHERE wait_until IS NOT NULL ORDER BY wait_until LIMIT 1",
+    .sql = "SELECT app_wait_until AS wait_until FROM action_operation WHERE app_wait_until IS NOT NULL ORDER BY app_wait_until LIMIT 1",
     .Args = struct {},
     .Row = struct { wait_until: u64 },
     .cardinality = .optional,
@@ -122,7 +123,7 @@ pub const ExpireOne = struct {
         };
         const due = t.due orelse return .{ .done = false };
         const waiting = t.waiting orelse {
-            app_call.endWait(r, due.action_id.get());
+            app_call.endWait(r, due.action_id.get(), due.session);
             t.ended = true;
             return .commit;
         };
@@ -146,7 +147,7 @@ pub const ExpireOne = struct {
             try action.queueResolution(r, .{ .action_id = action_id, .parent_operation_id = waiting.parent_operation_id.get(), .turn_id = waiting.turn_id.get() }, waiting.session, .failed, content_id, .call_line);
             try t.final_input.admit(r, &waiting.session, action_id, content_id, .{ .background = waiting.background, .stopped = false });
         }
-        app_call.endWait(r, action_id);
+        app_call.endWait(r, action_id, waiting.session);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.ended = true;
         return .commit;
@@ -161,16 +162,16 @@ pub const ExpireOne = struct {
 /// authorized, unattempted, eligible, not stopped) and inside their wait, with the frozen record each
 /// was made against.
 const offered = rsql.Read(.{
-    .sql = "SELECT waiting.action_id,waiting.wait_ms,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms AS record_wait_ms," ++
+    .sql = "SELECT action.action_id,action.app_wait_ms AS wait_ms,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms AS record_wait_ms," ++
         "description.digest AS description,input_schema.digest AS input_schema " ++
-        "FROM app_call waiting JOIN action_operation action ON action.action_id=waiting.action_id " ++
+        "FROM action_operation action " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
-        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+        "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
         action.callOfferJoinsSql("operation") ++ "AND " ++ action.offered_name_sql ++ " AND tool.owner='app' " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE s.app_lane=?1 AND waiting.wait_until>?2 AND " ++ action.ready_sql ++ " " ++
-        "ORDER BY waiting.action_id",
+        "WHERE s.app_lane=?1 AND action.app_wait_until>?2 AND " ++ action.ready_sql ++ " " ++
+        "ORDER BY action.action_id",
     .Args = struct { lane: []const u8, now_ms: u64 },
     .Row = struct {
         action_id: rsql.Positive,
@@ -190,7 +191,7 @@ const offered = rsql.Read(.{
 
 const claim_facts = rsql.Read(.{
     .sql = "SELECT action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position FROM action_operation action " ++
-        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
         "JOIN session s ON s.session_ref=action.session_ref WHERE action.action_id=?1 AND " ++ action.ready_sql,
     .Args = struct { action_id: u64 },
     .Row = struct { parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead },
@@ -237,7 +238,7 @@ pub const max_served = 64;
 const held_by_handle = rsql.Read(.{
     .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position," ++
         "(" ++ action.offeredCallSelectSql("action", "operation", "tool.name") ++ " LIMIT 1) AS name FROM action_operation action " ++
-        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.sender_handle=?1 AND action.resolution_code IS NULL AND action.attempt_ordinal=1",
     .Args = struct { handle: []const u8 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, name: ?Bounded(tool_record.max_name_bytes) },

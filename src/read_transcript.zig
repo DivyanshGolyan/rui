@@ -473,9 +473,9 @@ test "read_transcript core runner reads other Session outlines before full windo
     try settleCallsForTesting(&database, &tmp, model, "transcript-metadata", &calls);
     try std.testing.expectEqual(@as(u64, args.len), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM action_operation WHERE authorized=1 AND approval_position IS NULL", .{}));
     try std.testing.expect(try database.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}) == null);
-    try std.testing.expectEqual(@as(u64, 8), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM model_tool_call WHERE subject=?1 AND label IS NULL", .{other.slice()}));
-    try std.testing.expectEqual(@as(u64, 2), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM model_tool_call WHERE subject IS NULL AND label IS NULL", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM model_tool_call WHERE subject='zzzzzz'", .{}));
+    try std.testing.expectEqual(@as(u64, 8), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM model_output_item WHERE call_subject=?1 AND call_label IS NULL", .{other.slice()}));
+    try std.testing.expectEqual(@as(u64, 2), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM model_output_item WHERE call_subject IS NULL AND call_label IS NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM model_output_item WHERE call_subject='zzzzzz'", .{}));
 
     for (args, 0..) |_, index| {
         const work = (try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;

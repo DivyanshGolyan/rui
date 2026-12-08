@@ -449,7 +449,7 @@ test "a call field or rejection text a database team deleted reads as unavailabl
                 .{ .item_id = "gone-fields-item-0", .name = "bash", .encoded_call_id = "gone-fields-call-0", .decoded_call_id = "gone-fields-call-0", .encoded_arguments = "{\\\"description\\\":\\\"Run a gone command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run a gone command\",\"cmd\":\"true\",\"timeout_ms\":null}" },
                 .{ .item_id = "gone-fields-item-1", .name = "gone_fields_tool", .encoded_call_id = "gone-fields-call-1", .decoded_call_id = "gone-fields-call-1", .encoded_arguments = "{\\\"q\\\":\\\"refused\\\"}", .decoded_arguments = "{\"q\":\"refused\"}" },
             });
-            const content_id = try store_testing.queryU64(&storage, "SELECT CASE ?2 WHEN 0 THEN name_content_id WHEN 1 THEN call_id_content_id WHEN 2 THEN arguments_content_id ELSE rejection_content_id END FROM model_tool_call WHERE call_ordinal=?1", .{ ordinal(target), @as(u64, field(target) orelse 3) });
+            const content_id = try store_testing.queryU64(&storage, "SELECT CASE ?2 WHEN 0 THEN name_content_id WHEN 1 THEN call_id_content_id WHEN 2 THEN arguments_content_id ELSE rejection_content_id END FROM model_output_item WHERE call_ordinal=?1", .{ ordinal(target), @as(u64, field(target) orelse 3) });
             var request: protocol.ActivityPage = .{};
             try request.session.set(session.slice());
             const before = try store_core.activityPageForTesting(&storage, request);
@@ -649,7 +649,7 @@ test "every activity row is dated by the fact that owns it" {
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try store_testing.exec(&storage, "UPDATE admission SET admitted_at=101;" ++
                 "UPDATE conversation_entry SET recorded_at=CASE entry_kind WHEN 1 THEN 102 WHEN 3 THEN 103 ELSE 109 END;" ++
-                "UPDATE model_operation SET resolved_at=104;" ++
+                "UPDATE model_call SET resolved_at=104;" ++
                 "UPDATE action_operation SET resolved_at=CASE call_ordinal WHEN 0 THEN 105 ELSE 106 END;" ++
                 "UPDATE turn SET outcome_at=107;" ++
                 "UPDATE command SET stopped_at=108 WHERE session_ref IS NOT NULL", .{});
@@ -806,7 +806,7 @@ test "tool label observation trusts admission over damaged call field bytes" {
                 var request: protocol.ActivityPage = .{};
                 try request.session.set(session.slice());
                 const before = try store_core.activityPageForTesting(&storage, request);
-                try store_testing.zeroContent(&storage, "SELECT arguments_content_id FROM model_tool_call");
+                try store_testing.zeroContent(&storage, "SELECT arguments_content_id FROM model_output_item WHERE call_ordinal IS NOT NULL");
                 const report = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current);
                 defer std.testing.allocator.free(report);
                 try std.testing.expect(std.mem.indexOf(u8, report, "Run first command") != null);
@@ -839,7 +839,7 @@ test "completed tool labels trust admission while model replay authenticates pay
             var request: protocol.ActivityPage = .{ .kinds = .initMany(&.{ .user, .assistant, .tool_result, .hosted_call }) };
             try request.session.set(session.slice());
             const before = try store_core.activityPageForTesting(&storage, request);
-            try store_testing.zeroContent(&storage, "SELECT name_content_id FROM model_tool_call");
+            try store_testing.zeroContent(&storage, "SELECT name_content_id FROM model_output_item WHERE call_ordinal IS NOT NULL");
             const after = try store_core.activityPageForTesting(&storage, request);
             try std.testing.expectEqual(before.count, after.count);
             var results: usize = 0;
@@ -973,7 +973,7 @@ test "live tool activity counts calls past the sixteenth Operation" {
             var request: protocol.ActivityPage = .{};
             try request.session.set(session.slice());
             const page = try store_core.activityPageForTesting(&storage, request);
-            const after = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE acceptance_position>?1", .{page.items[page.count - 1].position});
+            const after = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE acceptance_position>?1", .{page.items[page.count - 1].position});
             try std.testing.expect(after > protocol.CallActivity.max_entries);
             try std.testing.expectEqual(after, page.aggregates.?.call_activity.total);
             try std.testing.expectEqual(@as(usize, protocol.CallActivity.max_entries), page.aggregates.?.call_activity.count);
@@ -1012,7 +1012,7 @@ test "the Current report's resolved and rejected calls carry their group's publi
             const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
             _ = try storage.settleActionAttempt(action, .succeeded, "Bash succeeded.", .{});
             const group = try store_testing.queryU64(&storage, "SELECT max(acceptance_position) FROM action_operation", .{});
-            try std.testing.expect(group > try store_testing.queryU64(&storage, "SELECT acceptance_position FROM model_tool_call WHERE rejection_code IS NOT NULL", .{}));
+            try std.testing.expect(group > try store_testing.queryU64(&storage, "SELECT acceptance_position FROM model_output_item WHERE rejection_code IS NOT NULL", .{}));
 
             const bytes = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
             defer std.testing.allocator.free(bytes);
@@ -1158,8 +1158,8 @@ test "a web search that names many targets serves the first eight, keeps up to s
             var items: [counts.len][]const u8 = undefined;
             for (counts, &items) |count, *item| item.* = try manyQueries(arena, count);
             const session = try settleHostedItems(&storage, &tmp, &items);
-            try std.testing.expectEqual(@as(u64, 9 + 64 + 64), try store_testing.queryU64(&storage, "SELECT count(*) FROM hosted_target", .{}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM hosted_target WHERE target_ordinal>=64", .{}));
+            try std.testing.expectEqual(@as(u64, 9 + 64 + 64), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part WHERE part_array=3", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part WHERE part_array=3 AND part_ordinal>=64", .{}));
             const activity = try store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward });
             var seen: usize = 0;
             for (activity.items[0..activity.count]) |item| switch (item.value) {
@@ -1203,16 +1203,16 @@ test "a hosted search whose saved facts cannot have come from a settlement reads
             const mutations = [_]Corruption{
                 .{ .name = "an action of none that holds targets", .sql = "UPDATE model_output_item SET hosted_action=0 WHERE item_ordinal=0 AND item_kind=5" },
                 .{ .name = "an action of none that holds a pattern", .sql = "UPDATE model_output_item SET hosted_action=0 WHERE item_ordinal=1 AND item_kind=5" },
-                .{ .name = "a gap before the first target", .sql = "UPDATE hosted_target SET target_ordinal=3 WHERE item_ordinal=0 AND target_ordinal=0" },
-                .{ .name = "a gap between targets", .sql = "UPDATE hosted_target SET target_ordinal=5 WHERE item_ordinal=0 AND target_ordinal=1" },
-                .{ .name = "a private first target", .sql = "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM hosted_target WHERE item_ordinal=0 AND target_ordinal=0)" },
-                .{ .name = "a private later target", .sql = "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM hosted_target WHERE item_ordinal=0 AND target_ordinal=1)" },
-                .{ .name = "a non-inline first target", .sql = "UPDATE content SET form=1 WHERE content_id IN (SELECT content_id FROM hosted_target WHERE item_ordinal=0 AND target_ordinal=0)" },
-                .{ .name = "a non-inline later target", .sql = "UPDATE content SET form=1 WHERE content_id IN (SELECT content_id FROM hosted_target WHERE item_ordinal=0 AND target_ordinal=1)" },
+                .{ .name = "a gap before the first target", .sql = "UPDATE model_output_part SET part_ordinal=3 WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=0" },
+                .{ .name = "a gap between targets", .sql = "UPDATE model_output_part SET part_ordinal=5 WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=1" },
+                .{ .name = "a private first target", .sql = "UPDATE content SET private=1 WHERE content_id IN (SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=0)" },
+                .{ .name = "a private later target", .sql = "UPDATE content SET private=1 WHERE content_id IN (SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=1)" },
+                .{ .name = "a non-inline first target", .sql = "UPDATE content SET form=1 WHERE content_id IN (SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=0)" },
+                .{ .name = "a non-inline later target", .sql = "UPDATE content SET form=1 WHERE content_id IN (SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=1)" },
                 .{ .name = "a private pattern", .sql = "UPDATE content SET private=1 WHERE content_id IN (SELECT hosted_pattern_content_id FROM model_output_item WHERE item_ordinal=1 AND item_kind=5)" },
                 .{ .name = "a non-inline pattern", .sql = "UPDATE content SET form=1 WHERE content_id IN (SELECT hosted_pattern_content_id FROM model_output_item WHERE item_ordinal=1 AND item_kind=5)" },
-                .{ .name = "more targets than an item may hold", .sql = "INSERT INTO hosted_target(operation_id,item_ordinal,target_ordinal,content_id) " ++ sequence_to_first_argument ++
-                    "SELECT t.operation_id,t.item_ordinal,value,t.content_id FROM hosted_target t CROSS JOIN sequence WHERE t.item_ordinal=0 AND t.target_ordinal=0 AND value>=2", .count = 65 },
+                .{ .name = "more targets than an item may hold", .sql = "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) " ++ sequence_to_first_argument ++
+                    "SELECT t.operation_id,t.item_ordinal,value,3,0,NULL,NULL,t.extras_content_id FROM model_output_part t CROSS JOIN sequence WHERE t.part_array=3 AND t.item_ordinal=0 AND t.part_ordinal=0 AND value>=2", .count = 65 },
             };
             var seed_tmp = std.testing.tmpDir(.{});
             defer seed_tmp.cleanup();
@@ -1256,7 +1256,7 @@ test "a hosted target or pattern a database team deleted reads as unavailable, a
                 "{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"queries\":[\"first-target\",\"second-target\"]}}",
                 "{\"type\":\"web_search_call\",\"id\":\"ws2\",\"action\":{\"type\":\"find_in_page\",\"url\":\"site.example\",\"pattern\":\"the-pattern\"}}",
             });
-            const first = try store_testing.queryU64(&storage, "SELECT content_id FROM hosted_target WHERE item_ordinal=0 AND target_ordinal=0", .{});
+            const first = try store_testing.queryU64(&storage, "SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=0", .{});
             const pattern = try store_testing.queryU64(&storage, "SELECT hosted_pattern_content_id FROM model_output_item WHERE item_ordinal=1 AND item_kind=5", .{});
             for ([_]u64{ first, pattern }) |content_id| {
                 if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
@@ -1333,7 +1333,7 @@ test "the step to format 96 reads a search saved as a sentence as a search with 
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT hosted_action FROM model_output_item WHERE item_kind=5", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE (hosted_action IS NOT NULL)<>(item_kind=5)", .{}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM hosted_target", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part WHERE part_array=3", .{}));
             var request: protocol.ActivityPage = .{};
             try request.session.set("d8mv7p");
             const page = try store_core.activityPageForTesting(&storage, .{ .session = request.session, .direction = .backward });
@@ -1360,11 +1360,17 @@ fn callLines97() old_format.Start {
     return .{ .format = 97, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(100,X'2d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c8',13,0,X'6d6573736167655f6167656e74'),(101,X'0d38ecfd3259949a32faa2b7729ae39148750e83cca4a0477d1499c5f439c5b5',15,0,X'726561645f7472616e736372697074'),(102,X'59bdea1dc6d57f7e3449c2e9e2d80fcc83236681969ac401ccec2e5adbb99c9e',10,0,X'66657463685f70616765'),(103,X'19def275b4f6517f179272b70ba3c7bc3fd56069c4f50b04c0b8811d1d9693dd',10,0,X'66696e645f746f6f6c73'),(104,X'504f3efb93f8334c0c667ca164d6be548cc14d583d8f04cd037eb5e8861310ab',6,0,X'63616c6c2d30'),(105,X'6eb3318760b251c70e4da6f829f65508c756e4932ac1fb77c884210f43d3274c',6,0,X'63616c6c2d31'),(106,X'9f183c02ba21bb6312bfb58c5372fc8784e96e4e3904abf11d80e7e05d0ab92b',6,0,X'63616c6c2d32'),(107,X'a65a971eb71791a3de3c80887dbbe37a100a8870d66ab594eab25acc90b2858a',6,0,X'63616c6c2d33'),(108,X'960fb5898e77f51790604f705eacbde5f1a1b90a7539515906d737b62085a751',6,0,X'63616c6c2d34'),(109,X'ae305eb6f9697fbb744602086e4ca27648b6e090cff0db9602922d9dfa20381e',6,0,X'63616c6c2d35');" ++
             "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(110,X'261cbf342cfe9ed87658daa6c6414c02739fab9be8f85bc18a3cf0b30d8e1b92',6,0,X'63616c6c2d36');" ++
+            "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) VALUES" ++
+            "(2,2,'brhkcj',6,3,1,X'0000000000000000000000000000000000000000000000000000000000000021',0,7,0),(2,3,'brhkcj',7,3,1,X'0000000000000000000000000000000000000000000000000000000000000022',0,7,0),(2,4,'brhkcj',8,3,1,X'0000000000000000000000000000000000000000000000000000000000000023',0,7,0),(2,5,'brhkcj',9,3,1,X'0000000000000000000000000000000000000000000000000000000000000024',0,7,0),(2,6,'brhkcj',10,3,1,X'0000000000000000000000000000000000000000000000000000000000000025',0,7,0),(2,7,'brhkcj',11,3,1,X'0000000000000000000000000000000000000000000000000000000000000026',0,7,0),(2,8,'brhkcj',12,3,1,X'0000000000000000000000000000000000000000000000000000000000000027',0,7,0);" ++
+            "UPDATE session SET next_position=13 WHERE session_ref='brhkcj';" ++
             "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,description,field_metadata,action_kind) VALUES(2,'brhkcj',2,2,100,104,100,'Message d8mv7p',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',3,3,101,105,101,'Read d8mv7p''s transcript',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',4,4,101,106,101,'Read own transcript',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',5,5,102,107,102,'Fetch the docs page',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',6,6,102,108,102,'fetch_page',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',7,7,103,109,103,'Find tools',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',8,8,9,110,9,'bash',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1);",
         .mysql = "INSERT INTO content(content_id,digest,byte_length,private) VALUES(100,X'2d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c8',13,0),(101,X'0d38ecfd3259949a32faa2b7729ae39148750e83cca4a0477d1499c5f439c5b5',15,0),(102,X'59bdea1dc6d57f7e3449c2e9e2d80fcc83236681969ac401ccec2e5adbb99c9e',10,0),(103,X'19def275b4f6517f179272b70ba3c7bc3fd56069c4f50b04c0b8811d1d9693dd',10,0),(104,X'504f3efb93f8334c0c667ca164d6be548cc14d583d8f04cd037eb5e8861310ab',6,0),(105,X'6eb3318760b251c70e4da6f829f65508c756e4932ac1fb77c884210f43d3274c',6,0),(106,X'9f183c02ba21bb6312bfb58c5372fc8784e96e4e3904abf11d80e7e05d0ab92b',6,0),(107,X'a65a971eb71791a3de3c80887dbbe37a100a8870d66ab594eab25acc90b2858a',6,0),(108,X'960fb5898e77f51790604f705eacbde5f1a1b90a7539515906d737b62085a751',6,0),(109,X'ae305eb6f9697fbb744602086e4ca27648b6e090cff0db9602922d9dfa20381e',6,0);" ++
             "INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(100,0,X'6d6573736167655f6167656e74'),(101,0,X'726561645f7472616e736372697074'),(102,0,X'66657463685f70616765'),(103,0,X'66696e645f746f6f6c73'),(104,0,X'63616c6c2d30'),(105,0,X'63616c6c2d31'),(106,0,X'63616c6c2d32'),(107,0,X'63616c6c2d33'),(108,0,X'63616c6c2d34'),(109,0,X'63616c6c2d35');" ++
             "INSERT INTO content(content_id,digest,byte_length,private) VALUES(110,X'261cbf342cfe9ed87658daa6c6414c02739fab9be8f85bc18a3cf0b30d8e1b92',6,0);" ++
             "INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(110,0,X'63616c6c2d36');" ++
+            "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) VALUES" ++
+            "(2,2,'brhkcj',6,3,1,X'0000000000000000000000000000000000000000000000000000000000000021',0,7,0),(2,3,'brhkcj',7,3,1,X'0000000000000000000000000000000000000000000000000000000000000022',0,7,0),(2,4,'brhkcj',8,3,1,X'0000000000000000000000000000000000000000000000000000000000000023',0,7,0),(2,5,'brhkcj',9,3,1,X'0000000000000000000000000000000000000000000000000000000000000024',0,7,0),(2,6,'brhkcj',10,3,1,X'0000000000000000000000000000000000000000000000000000000000000025',0,7,0),(2,7,'brhkcj',11,3,1,X'0000000000000000000000000000000000000000000000000000000000000026',0,7,0),(2,8,'brhkcj',12,3,1,X'0000000000000000000000000000000000000000000000000000000000000027',0,7,0);" ++
+            "UPDATE session SET next_position=13 WHERE session_ref='brhkcj';" ++
             "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,description,field_metadata,action_kind) VALUES(2,'brhkcj',2,2,100,104,100,'Message d8mv7p',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',3,3,101,105,101,'Read d8mv7p''s transcript',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',4,4,101,106,101,'Read own transcript',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',5,5,102,107,102,'Fetch the docs page',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',6,6,102,108,102,'fetch_page',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',7,7,103,109,103,'Find tools',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1),(2,'brhkcj',8,8,9,110,9,'bash',X'000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',1);",
     } } };
 }
@@ -1392,16 +1398,16 @@ test "the step to format 98 keeps a Bash or MCP call's saved line as its label a
             };
             for (rows) |row| {
                 const where = "operation_id=2 AND call_ordinal=?1";
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE " ++ where, .{row.ordinal}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE " ++ where, .{row.ordinal}));
                 if (row.label) |label| {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE " ++ where ++ " AND label=?2", .{ row.ordinal, label }));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE " ++ where ++ " AND call_label=?2", .{ row.ordinal, label }));
                 } else {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE " ++ where ++ " AND label IS NULL", .{row.ordinal}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE " ++ where ++ " AND call_label IS NULL", .{row.ordinal}));
                 }
                 if (row.subject) |subject| {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE " ++ where ++ " AND subject=?2", .{ row.ordinal, subject }));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE " ++ where ++ " AND call_subject=?2", .{ row.ordinal, subject }));
                 } else {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE " ++ where ++ " AND subject IS NULL", .{row.ordinal}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE " ++ where ++ " AND call_subject IS NULL", .{row.ordinal}));
                 }
             }
         }
@@ -1471,15 +1477,13 @@ test "an Activity page costs the same steps after 10 or 10,000 earlier rows, in 
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
                 sequence_to_first_argument ++
                 "SELECT value,?2,value+1000000,value,?4,?3+4*(value-1),1,1 FROM sequence", .{ history, session.slice(), start, content });
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 sequence_to_first_argument ++
                 "SELECT value,value,?2,1,value,?3+4*(value-1),0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+                "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
                 sequence_to_first_argument ++
-                "SELECT value,0,?2,?3+4*(value-1)+1,3,1,zeroblob(32),0,?4,0 FROM sequence", .{ history, session.slice(), start, content });
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
-                sequence_to_first_argument ++
-                "SELECT value,?2,0,0,?4,?4,?4,zeroblob(120),'unknown_tool',?4,?3+4*(value-1)+2 FROM sequence", .{ history, session.slice(), start, content });
+                "SELECT value,0,?2,?3+4*(value-1)+1,3,1,zeroblob(32),0,?4,0,0,?4,?4,?4,zeroblob(120),'unknown_tool',?4,?3+4*(value-1)+2 FROM sequence", .{ history, session.slice(), start, content });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 sequence_to_first_argument ++
                 "SELECT value,?2,value,value,value,'completed',?3+4*(value-1)+3,1 FROM sequence", .{ history, session.slice(), start });
@@ -1568,15 +1572,13 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
             const first = try store_testing.queryU64(&storage, "SELECT min(admission_position) FROM admission", .{});
             const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{session.slice()});
             const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 sequence_to_first_argument ++
                 "SELECT 1000+value,1000+value,?2,1,1000+value,?3+3*(value-1),0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?2),?4 FROM sequence", .{ history, session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
+            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+                "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
                 sequence_to_first_argument ++
-                "SELECT 1000+value,0,?2,?3+3*(value-1),3,1,zeroblob(32),0,?4,0 FROM sequence", .{ history, session.slice(), start, content });
-            try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
-                sequence_to_first_argument ++
-                "SELECT 1000+value,?2,0,0,?4,?4,?4,zeroblob(120),'unknown_tool',?4,?3+3*(value-1)+1 FROM sequence", .{ history, session.slice(), start, content });
+                "SELECT 1000+value,0,?2,?3+3*(value-1),3,1,zeroblob(32),0,?4,0,0,?4,?4,?4,zeroblob(120),'unknown_tool',?4,?3+3*(value-1)+1 FROM sequence", .{ history, session.slice(), start, content });
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,1000+value,1000+value,1000+value,'cancelled',?3+3*(value-1)+2,1 FROM sequence", .{ history, session.slice(), start });

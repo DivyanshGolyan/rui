@@ -1813,13 +1813,17 @@ pub const Store = struct {
         return configureHeld(self, command, null, null, null, std.heap.c_allocator, null, null, &step, faults);
     }
 
-    /// Land a user item of import `step.import_id` as the Session's next Message. Its key must
-    /// be `step.key`; a repeated item replays the Message it already landed.
-    pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, step: history_import_domain.Step, faults: Faults) MessageReply {
-        return self.queue().write(appendImportedMessageHeld, .{ self, command, step, faults });
+    /// Land a user item of import `step.import_id` as the Session's next Message: from `loan` when
+    /// the item holds an image, so it stores the part list a live Message's parts store, and from
+    /// `command.text` otherwise. Its key must be `step.key`; a repeated item replays the Message it
+    /// already landed.
+    pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, loan: ?@import("../InputCapture.zig").Loan, step: history_import_domain.Step, faults: Faults) !MessageReply {
+        var saving: ?content_parts.Saving = null;
+        if (loan) |captured| saving = try content_parts.Saving.init(.{ .captured = captured });
+        return self.queue().write(appendImportedMessageHeld, .{ self, command, if (saving) |*value| value else null, step, faults });
     }
 
-    fn appendImportedMessageHeld(self: *Store, command: *const content_custody.MessageCommand, step: history_import_domain.Step, faults: Faults) MessageReply {
+    fn appendImportedMessageHeld(self: *Store, command: *const content_custody.MessageCommand, saving: ?*content_parts.Saving, step: history_import_domain.Step, faults: Faults) MessageReply {
         var reply: MessageReply = undefined;
         transition.apply(self, command_domain.SubmitMessage, .{
             .io = self.io,
@@ -1829,6 +1833,7 @@ pub const Store = struct {
             .committed = null,
             .initial_skills = null,
             .captured = null,
+            .parts_saving = saving,
             .reply = &reply,
             .receipt = null,
             .import_step = &step,
@@ -1908,12 +1913,12 @@ pub const Store = struct {
         return transition.apply(self, command_domain.DeliverChildEnding, .{ .turn_id = turn_id, .captured = captured, .ending = &ending }, faults);
     }
 
-    pub fn deliverSessionForward(self: *Store, forward_id: u64, faults: Faults) !bool {
-        return self.queue().write(deliverSessionForwardHeld, .{ self, forward_id, faults });
+    pub fn deliverSessionForward(self: *Store, link_id: u64, faults: Faults) !bool {
+        return self.queue().write(deliverSessionForwardHeld, .{ self, link_id, faults });
     }
 
-    fn deliverSessionForwardHeld(self: *Store, forward_id: u64, faults: Faults) !bool {
-        return transition.apply(self, forward_domain.Deliver, .{ .forward_id = forward_id }, faults);
+    fn deliverSessionForwardHeld(self: *Store, link_id: u64, faults: Faults) !bool {
+        return transition.apply(self, forward_domain.Deliver, .{ .link_id = link_id }, faults);
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
@@ -3080,7 +3085,7 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
     return page;
 }
 
-pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, forward_id };
+pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, link_id };
 comptime {
     const values = std.enums.values(Identity);
     if (values.len != store_schema.issued_identities.len) @compileError("Identity and the store row's marks differ: a new identity is a Store format step");

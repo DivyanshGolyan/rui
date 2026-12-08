@@ -83,7 +83,7 @@ test "a missing action row answers SessionDamaged in history without fencing, mi
 
                 switch (corruption) {
                     .action => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{}),
-                    .call => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation; DELETE FROM model_tool_call", .{}),
+                    .call => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation; DELETE FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}),
                     .result_private => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT resolution_content_id FROM action_operation LIMIT 1)", .{}),
                     // A database team may delete the result (#2371): the Session's report and next request read it as unavailable.
                     .result_deleted => {
@@ -157,7 +157,7 @@ test "historical tool-result EOF revalidates complete canonical coverage" {
                 position = entry.position;
                 if (entry.kind == .tool_results) break;
             }
-            try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call WHERE call_ordinal=1", .{});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal=1", .{});
             try std.testing.expect((try view.nextToolResult()) != null);
             // The tool-result EOF revalidation is a history read: its damage answers SessionDamaged without fencing (#3221).
             try std.testing.expectError(error.SessionDamaged, view.nextToolResult());
@@ -259,7 +259,7 @@ test "a compaction that makes no room is admitted with its base's floor" {
             const base = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(base));
             try store_testing.setHistoryFloorForTesting(&storage, base.operation_id, "first", 1);
-            const floor = try store_testing.queryU64(&storage, "SELECT history_floor FROM model_operation WHERE operation_id=?1", .{base.operation_id});
+            const floor = try store_testing.queryU64(&storage, "SELECT history_floor FROM model_call WHERE operation_id=?1", .{base.operation_id});
             try settleCompactionForTesting(&storage, &tmp, base, &.{.compaction});
             const answered = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleItemsForTesting(&storage, &tmp, answered, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
@@ -269,8 +269,8 @@ test "a compaction that makes no room is admitted with its base's floor" {
             try storage.settleModelAttemptFailure(request, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
             const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(next));
-            try std.testing.expectEqual(floor, try store_testing.queryU64(&storage, "SELECT history_floor FROM model_operation WHERE operation_id=?1", .{next.operation_id}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND history_level IS NULL", .{next.operation_id}));
+            try std.testing.expectEqual(floor, try store_testing.queryU64(&storage, "SELECT history_floor FROM model_call WHERE operation_id=?1", .{next.operation_id}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND history_level IS NULL", .{next.operation_id}));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
@@ -381,18 +381,19 @@ test "the tool-group scan refuses a source with a call past its call items or on
                     try settleCallsForTesting(&seed, &seed_tmp, binding, try std.fmt.bufPrint(&prefix, "group-bounds-{d}", .{i}), calls[0..count]);
                     binding = (try seed.admitNextModelAttempt(.{})).?.permit.binding;
                 }
-                for ([_]bool{ true, false }) |extra| {
+                for ([_]bool{ true, false }) |past| {
                     var tmp = std.testing.tmpDir(.{});
                     defer tmp.cleanup();
                     var storage: Store = undefined;
                     try store_testing.StoreFork.openCurrent(case, &seed, &seed_tmp, &storage, &tmp);
                     defer storage.close() catch unreachable;
                     try std.testing.expectEqual(@as(usize, 3), try walk(&storage, binding));
-                    if (extra) {
-                        try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,action_kind) " ++
-                            "SELECT operation_id,session_ref,?2,item_ordinal+100000,name_content_id,rejection_content_id,arguments_content_id,field_metadata,1 FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=0", .{ tampered, size });
+                    if (past) {
+                        // A call sits on the kind-3 item that proposes it, so an extra call is no longer a row of its
+                        // own: a call past its call items is an ordinal past the last of them (#2369).
+                        try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET call_ordinal=?2 WHERE operation_id=?1 AND call_ordinal=0", .{ tampered, size });
                     } else {
-                        try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 });
+                        try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 });
                     }
                     // The scan's page reads are history reads: damage answers SessionDamaged without fencing (#3221).
                     try std.testing.expectError(error.SessionDamaged, walk(&storage, binding));
@@ -720,7 +721,7 @@ test "a prefix seal is recorded only while its Attempt is current" {
             view.open(&storage, attempt.binding);
             defer view.close();
             var seal = TestingAttempt.seal;
-            seal.admission_position = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_operation WHERE operation_id=?1", .{attempt.binding.operation_id});
+            seal.admission_position = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_call WHERE operation_id=?1", .{attempt.binding.operation_id});
             try view.recordPrefixSeal(&seal);
             try std.testing.expectEqualDeep(seal, (try storage.prefixSealForTesting(attempt.binding)).?);
             try storage.settleModelAttemptFailure(attempt.binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});
@@ -826,11 +827,11 @@ test "complete historical tool-result traversal scales with groups and calls, in
     }.run);
 }
 
-const failed_operations_sql = "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position," ++
+const failed_operations_sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position," ++
     "attempt_ordinal,output_reservation,resolution_code,resolved_at,tool_set_id,context_window) " ++
     "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<?1) " ++
     "SELECT 100+value,current.turn_id,current.session_ref,current.settings_revision,current.input_cutoff,100+value," ++
-    "1,0,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_operation current WHERE current.operation_id=?2";
+    "1,0,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_call current WHERE current.operation_id=?2";
 
 test "historical accepted output selection work excludes failed Operation population, in rounds" {
     try store_testing.forEachEngine(struct {
@@ -847,7 +848,7 @@ test "historical accepted output selection work excludes failed Operation popula
             const session = try configureTestSession(&storage, "selection-config");
             try submitTestMessage(&storage, &tmp, "selection-input", "selection-input", session.slice(), "retain");
             const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try store_testing.exec(&storage, "UPDATE model_operation SET admission_position=100000 WHERE resolution_code IS NULL", .{});
+            try store_testing.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL", .{});
             try store_testing.exec(&storage, failed_operations_sql, .{ population, current.operation_id });
             var view: TestingPage = undefined;
             view.open(&storage, current);
@@ -882,7 +883,7 @@ test "historical context selection work excludes nonmatching Operation populatio
                 try settleCompactionForTesting(&storage, &tmp, current, &.{ .reasoning, .compaction, .message });
                 current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             }
-            try store_testing.exec(&storage, "UPDATE model_operation SET admission_position=100000 WHERE resolution_code IS NULL", .{});
+            try store_testing.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL", .{});
             try store_testing.exec(&storage, failed_purpose_operations_sql, .{ population, current.operation_id });
             var view: TestingPage = undefined;
             view.open(&storage, current);
@@ -1237,9 +1238,9 @@ test "a Turn runs without a tool call's name, id, arguments and result a databas
             const effect = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
             _ = try storage.settleActionAttempt(effect, .succeeded, "the tool's output", .{});
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const name = try store_testing.queryU64(&storage, "SELECT name_content_id FROM model_tool_call WHERE operation_id=?1", .{source.operation_id});
-            const call_id = try store_testing.queryU64(&storage, "SELECT call_id_content_id FROM model_tool_call WHERE operation_id=?1", .{source.operation_id});
-            const call_arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call WHERE operation_id=?1", .{source.operation_id});
+            const name = try store_testing.queryU64(&storage, "SELECT name_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL", .{source.operation_id});
+            const call_id = try store_testing.queryU64(&storage, "SELECT call_id_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL", .{source.operation_id});
+            const call_arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL", .{source.operation_id});
             const output = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE parent_operation_id=?1", .{source.operation_id});
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (?1,?2,?3,?4)", .{ name, call_id, call_arguments, output });
             var view: TestingPage = undefined;
@@ -1385,10 +1386,10 @@ test "a Session whose Message, answer, tool result, background receipt, rejectio
                         .decoded_arguments = arguments,
                     }});
                     switch (target) {
-                        .rejection => break :id try store_testing.queryU64(&storage, "SELECT rejection_content_id FROM model_tool_call", .{}),
-                        .name => break :id try store_testing.queryU64(&storage, "SELECT name_content_id FROM model_tool_call", .{}),
-                        .call_id => break :id try store_testing.queryU64(&storage, "SELECT call_id_content_id FROM model_tool_call", .{}),
-                        .arguments => break :id try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call", .{}),
+                        .rejection => break :id try store_testing.queryU64(&storage, "SELECT rejection_content_id FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}),
+                        .name => break :id try store_testing.queryU64(&storage, "SELECT name_content_id FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}),
+                        .call_id => break :id try store_testing.queryU64(&storage, "SELECT call_id_content_id FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}),
+                        .arguments => break :id try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}),
                         .background => {
                             var command: @import("../../command_input.zig").ActionBackgroundCommand = .{ .action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{}) };
                             try command.session.set(session.slice());

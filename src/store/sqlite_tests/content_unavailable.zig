@@ -60,7 +60,7 @@ fn settleCall(storage: *Store, tmp: *std.testing.TmpDir, runner: Runner, comptim
 // Foreign keys stay off so the call keeps naming a content row that does not exist, as a database team's delete would leave it.
 fn loseCallName(storage: *Store, action_id: u64) !void {
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    try store_testing.sqlite_only.exec(storage, "UPDATE model_tool_call SET name_content_id=999999 WHERE operation_id=(SELECT parent_operation_id FROM action_operation WHERE action_id=?1)", .{action_id});
+    try store_testing.sqlite_only.exec(storage, "UPDATE model_output_item SET name_content_id=999999 WHERE call_ordinal IS NOT NULL AND operation_id=(SELECT parent_operation_id FROM action_operation WHERE action_id=?1)", .{action_id});
 }
 
 fn nextAny(storage: *Store) !?action_domain.ReadyAction {

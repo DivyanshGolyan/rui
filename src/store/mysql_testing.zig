@@ -556,7 +556,7 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
 }
 
 test "store.mysql row corruption keeps the schema reusable and restores foreign keys after refusal" {
-    const insert_pin = "INSERT INTO session_skill_catalog(session_ref,position,catalog_content_id) VALUES(?1,0,1)";
+    const insert_pin = "INSERT INTO session_link(link_id,target_ref,child_ref,kind,ordinal,cause_position,settled) VALUES(1,'zzzzzz',?1,3,0,1,0)";
     const database_name = scope: {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -564,7 +564,7 @@ test "store.mysql row corruption keeps the schema reusable and restores foreign 
         try openLive(&storage, &tmp);
         defer storage.close() catch unreachable;
         try testing.withoutForeignKeys(&storage, insert_pin, .{"aaaaaa"});
-        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog", .{}));
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_link", .{}));
         try std.testing.expectError(error.MysqlFixtureFailed, testing.withoutForeignKeys(&storage, insert_pin, .{"aaaaaa"}));
         try std.testing.expectError(error.MysqlFixtureFailed, testing.exec(&storage, insert_pin, .{"bbbbbb"}));
         break :scope try Bounded(39).from(database(&storage));
@@ -575,7 +575,7 @@ test "store.mysql row corruption keeps the schema reusable and restores foreign 
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     try std.testing.expectEqualStrings(database_name.slice(), database(&storage));
-    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM session_link", .{}));
 }
 
 test "store.mysql fixture disables binary logging only on its root session" {
@@ -1602,13 +1602,13 @@ test "store.mysql live a carried survey whose read fails fences as the Host's ow
     };
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     const generation = storage.commitGeneration();
-    try rawExec(&storage, "RENAME TABLE session_stop_owed TO session_stop_owed_gone");
+    try rawExec(&storage, "RENAME TABLE session_link TO session_link_gone");
     try storage.queue().write(insertHeld, .{ &storage, 9000950 });
     try std.testing.expect(storage.isFenced());
     try std.testing.expectEqual(generation + 1, storage.commitGeneration());
     try std.testing.expectEqual(generation, storage.settledGeneration());
     try std.testing.expectError(error.StoreFenced, storage.diagnostic());
-    try rawExec(&storage, "RENAME TABLE session_stop_owed_gone TO session_stop_owed");
+    try rawExec(&storage, "RENAME TABLE session_link_gone TO session_link");
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000950", .{}));
 }
 

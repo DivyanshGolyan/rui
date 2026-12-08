@@ -734,17 +734,17 @@ fn damaged(storage: *Store, tmp: *std.testing.TmpDir, damage: anytype) !protocol
     switch (@as(Damage, damage)) {
         .resolved_without_code => {
             const session = try TestingWorkShape.finished.make(storage, tmp, "sl7-resolved");
-            try store_testing.sqlite_only.exec(storage, "UPDATE model_operation SET resolution_code=NULL,last_failure_code=NULL WHERE session_ref=?1", .{session.slice()});
+            try store_testing.sqlite_only.exec(storage, "UPDATE model_call SET resolution_code=NULL,last_failure_code=NULL WHERE session_ref=?1", .{session.slice()});
             return session;
         },
         .in_flight_without_attempt => {
             const session = try liveSession(storage, tmp, "sl7-in-flight");
-            try store_testing.sqlite_only.exec(storage, "UPDATE model_operation SET attempt_at=NULL WHERE session_ref=?1", .{session.slice()});
+            try store_testing.sqlite_only.exec(storage, "UPDATE model_call SET attempt_at=NULL WHERE session_ref=?1", .{session.slice()});
             return session;
         },
         .waiting_without_schedule => {
             const session = try liveSession(storage, tmp, "sl7-waiting");
-            try store_testing.sqlite_only.exec(storage, "UPDATE model_operation SET retry_due_at_ms=5,retry_scheduled_at=NULL WHERE session_ref=?1", .{session.slice()});
+            try store_testing.sqlite_only.exec(storage, "UPDATE model_call SET retry_due_at_ms=5,retry_scheduled_at=NULL WHERE session_ref=?1", .{session.slice()});
             return session;
         },
         .ended_without_outcome_time => {
@@ -761,7 +761,7 @@ fn damaged(storage: *Store, tmp: *std.testing.TmpDir, damage: anytype) !protocol
             const session = try TestingWorkShape.running.make(storage, tmp, "sl7-call");
             try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
             defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON") catch unreachable;
-            try store_testing.sqlite_only.exec(storage, "DELETE FROM model_tool_call WHERE operation_id=(SELECT parent_operation_id FROM action_operation WHERE attempt_ordinal=1)", .{});
+            try store_testing.sqlite_only.exec(storage, "DELETE FROM model_output_item WHERE call_ordinal IS NOT NULL AND operation_id=(SELECT parent_operation_id FROM action_operation WHERE attempt_ordinal=1)", .{});
             return session;
         },
         .excluded_without_position => {

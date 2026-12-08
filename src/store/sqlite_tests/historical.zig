@@ -244,11 +244,13 @@ test "large historical readers leave checkpoints free" {
 test "historical preparation rejects missing extra and reordered sibling classifications incrementally" {
     for ([_]bool{ false, true }) |covered| {
         cases: for ([_]struct { sql: [:0]const u8, corrupts_bytes: bool = false }{
-            .{ .sql = "UPDATE model_tool_call SET call_ordinal=99 WHERE call_ordinal=0; UPDATE model_tool_call SET call_ordinal=0 WHERE call_ordinal=1; UPDATE model_tool_call SET call_ordinal=1 WHERE call_ordinal=99" },
-            .{ .sql = "DELETE FROM model_tool_call WHERE call_ordinal=1" },
-            .{ .sql = "UPDATE model_output_item SET item_kind=1 WHERE item_ordinal=1" },
-            .{ .sql = "DELETE FROM model_output_item WHERE item_ordinal=1; DELETE FROM model_tool_call WHERE call_ordinal=1" },
-            .{ .sql = "DELETE FROM model_output_item WHERE operation_id IN (SELECT operation_id FROM model_tool_call); DELETE FROM model_tool_call" },
+            .{ .sql = "UPDATE model_output_item SET call_ordinal=99 WHERE call_ordinal=0; UPDATE model_output_item SET call_ordinal=0 WHERE call_ordinal=1; UPDATE model_output_item SET call_ordinal=1 WHERE call_ordinal=99" },
+            .{ .sql = "DELETE FROM model_output_item WHERE call_ordinal=1" },
+            // A call sits on the kind-3 item that proposes it, so the Store's CHECK refuses a call filed under another
+            // item kind; the damage that remains is a kind-3 item whose call was never written (#2369).
+            .{ .sql = "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE item_ordinal=1" },
+            .{ .sql = "DELETE FROM model_output_item WHERE item_ordinal=1; DELETE FROM model_output_item WHERE call_ordinal=1" },
+            .{ .sql = "DELETE FROM model_output_item WHERE operation_id IN (SELECT operation_id FROM model_output_item WHERE call_ordinal IS NOT NULL)" },
             .{ .sql = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1", .corrupts_bytes = true },
         }) |fault| {
             var tmp = std.testing.tmpDir(.{});
@@ -336,13 +338,13 @@ test "historical accepted output selection work excludes failed Operation popula
             const session = try configureTestSession(&storage, "selection-config");
             try submitTestMessage(&storage, &tmp, "selection-input", "selection-input", session.slice(), "retain");
             const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try store_testing.sqlite_only.exec(&storage, "UPDATE model_operation SET admission_position=100000 WHERE resolution_code IS NULL", .{});
+            try store_testing.sqlite_only.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL", .{});
             const insert = try sqlite.prepare(storage.sqliteDatabase(), "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL " ++
                 "SELECT value+1 FROM sequence WHERE value<?1) " ++
-                "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position," ++
+                "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position," ++
                 "attempt_ordinal,output_reservation,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT 100+value,current.turn_id,current.session_ref,current.settings_revision,current.input_cutoff,100+value," ++
-                "1,0,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_operation current WHERE current.operation_id=?2");
+                "1,0,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_call current WHERE current.operation_id=?2");
             defer _ = c.sqlite3_finalize(insert);
             try sqlite.bindU64(insert, 1, population);
             try sqlite.bindU64(insert, 2, current.operation_id);
@@ -440,8 +442,8 @@ test "historical accepted output damage reads as a damaged Session on both read 
     for ([_]enum { no_base, base, suffix, tied_base, tied_suffix }{ .no_base, .base, .suffix, .tied_base, .tied_suffix }) |scenario| {
         for ([_][:0]const u8{
             "DELETE FROM model_output_item WHERE operation_id=?1",
-            "UPDATE model_operation SET output_item_count=output_item_count+1 WHERE operation_id=?1",
-            "UPDATE model_operation SET output_item_count=output_item_count-1 WHERE operation_id=?1",
+            "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=?1",
+            "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=?1",
             "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=2",
             "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=1",
             "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=0",
@@ -480,8 +482,8 @@ test "historical accepted output damage reads as a damaged Session on both read 
                 try settleCompactionForTesting(&storage, &tmp, output, &.{ .reasoning, .message, .reasoning });
                 const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 if (tied_id) |previous| {
-                    const tie = try sqlite.prepare(storage.sqliteDatabase(), "UPDATE model_operation SET admission_position=" ++
-                        "(SELECT admission_position FROM model_operation WHERE operation_id=?1) WHERE operation_id=?2");
+                    const tie = try sqlite.prepare(storage.sqliteDatabase(), "UPDATE model_call SET admission_position=" ++
+                        "(SELECT admission_position FROM model_call WHERE operation_id=?1) WHERE operation_id=?2");
                     defer _ = c.sqlite3_finalize(tie);
                     try sqlite.bindU64(tie, 1, previous);
                     try sqlite.bindU64(tie, 2, output.operation_id);
@@ -535,13 +537,13 @@ test "historical context selection work excludes nonmatching Operation populatio
                 try settleCompactionForTesting(&storage, &tmp, current, &.{ .reasoning, .compaction, .message });
                 current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             }
-            try store_testing.sqlite_only.exec(&storage, "UPDATE model_operation SET admission_position=100000 WHERE resolution_code IS NULL", .{});
+            try store_testing.sqlite_only.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL", .{});
             const insert = try sqlite.prepare(storage.sqliteDatabase(), "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL " ++
                 "SELECT value+1 FROM sequence WHERE value<?1) " ++
-                "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose," ++
+                "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose," ++
                 "output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT 100+value,current.turn_id,current.session_ref,current.settings_revision,current.input_cutoff,100+value,value%2," ++
-                "0,1,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_operation current WHERE current.operation_id=?2");
+                "0,1,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_call current WHERE current.operation_id=?2");
             defer _ = c.sqlite3_finalize(insert);
             try sqlite.bindU64(insert, 1, population);
             try sqlite.bindU64(insert, 2, current.operation_id);

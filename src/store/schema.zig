@@ -1703,7 +1703,8 @@ fn retiredByFold(statement: []const u8) bool {
         "action_stop_command", "permission_decision_command",     "model_interruption_command", "session_archive_command",
         "session_admission",   "message_admission",               "message_skill",              "agents_md_capture",
         "session_pin(",        "session_compaction_choice",       "history_import",             "session_change(",
-        "session_metadata",    "session_compaction_instructions",
+        "session_metadata",    "session_compaction_instructions", "model_operation",            "model_tool_call",
+        "hosted_target",       "session_skill_catalog",           "session_change_report",
     };
     for (retired) |name| if (std.mem.indexOf(u8, statement, name) != null) return true;
     return false;
@@ -1997,10 +1998,10 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
         try std.testing.expectEqual(@as(c_int, @intFromBool(each.parent_caused)), c.sqlite3_column_int(provenance, 0));
     }
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM command WHERE command_key='fixture-stop'"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_endings EXCEPT SELECT source_id,message_delivered FROM session_forward WHERE message_delivered IS NOT NULL)"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT source_id,message_delivered FROM session_forward WHERE message_delivered IS NOT NULL EXCEPT SELECT * FROM original_endings)"));
-    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_forward WHERE suppress_message=0"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_forward_message' AND sql='CREATE INDEX session_forward_message ON session_forward(message_delivered,source_id)'"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_endings EXCEPT SELECT source_id,message_delivered FROM session_link WHERE message_delivered IS NOT NULL)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT source_id,message_delivered FROM session_link WHERE message_delivered IS NOT NULL EXCEPT SELECT * FROM original_endings)"));
+    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_link WHERE suppress_message=0"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_link_message' AND sql='CREATE INDEX session_link_message ON session_link(message_delivered,source_id)'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE archive_seq IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE archived IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
@@ -2008,13 +2009,13 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try sqlite.exec(database, "INSERT INTO command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,archived,session_ref,selected_turn_id,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++
         "VALUES('archive-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,10,1,'rhvzwc',NULL,NULL,0,0,1,0),('restore-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,11,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL)");
     try sqlite.exec(database, "UPDATE session SET archive_seq=10 WHERE session_ref='rhvzwc'");
-    try sqlite.exec(database, "UPDATE session_forward SET suppress_message=1 WHERE source_id=1");
+    try sqlite.exec(database, "UPDATE session_link SET suppress_message=1 WHERE source_id=1");
     try sqlite.exec(database, "UPDATE session SET archive_seq=NULL WHERE session_ref='rhvzwc'");
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND archive_seq IS NULL"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='archive-request'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='restore-request'"));
     try openExisting(std.testing.io, database, root, null, null);
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT suppress_message FROM session_forward WHERE source_id=1"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT suppress_message FROM session_link WHERE source_id=1"));
 }
 
 test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes" {
@@ -2075,25 +2076,36 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
         const columns = if (comptime std.mem.eql(u8, name, "model_output_item") or std.mem.eql(u8, name, "model_tool_call")) dropped: {
             try std.testing.expect(std.mem.indexOf(u8, read_columns, "\"description\",") != null);
             break :dropped try std.mem.replaceOwned(u8, std.testing.allocator, read_columns, "\"description\",", "");
+            // Format 121 replaces an entry's catalog position with the content row that snapshot named, so the position
+            // itself is not carried forward and leaves this comparison (#2369); the entry's other columns must come through.
+        } else if (comptime std.mem.eql(u8, name, "conversation_entry")) dropped: {
+            try std.testing.expect(std.mem.indexOf(u8, read_columns, "\"source_catalog_position\",") != null);
+            break :dropped try std.mem.replaceOwned(u8, std.testing.allocator, read_columns, "\"source_catalog_position\",", "");
         } else try std.testing.allocator.dupe(u8, read_columns);
         defer std.testing.allocator.free(columns);
         const current_columns = if (comptime std.mem.eql(u8, name, "action_operation")) columns: {
             try std.testing.expect(std.mem.indexOf(u8, columns, "\"bash_timeout_ms\"") != null);
             break :columns try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"bash_timeout_ms\"", "\"attempt_timeout_ms\"");
+            // Format 121 folds the call onto the kind-3 item it proposes, where its line and subject take the call_ prefix.
+        } else if (comptime std.mem.eql(u8, name, "model_tool_call")) columns: {
+            const labelled = try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"label\"", "\"call_label\"");
+            defer std.testing.allocator.free(labelled);
+            break :columns try std.mem.replaceOwned(u8, std.testing.allocator, labelled, "\"subject\"", "\"call_subject\"");
         } else try std.testing.allocator.dupe(u8, columns);
         defer std.testing.allocator.free(current_columns);
-        const forward = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM original_{s} EXCEPT SELECT {s} FROM {s})", .{ columns, name, current_columns, name }, 0);
+        const current_table = if (comptime std.mem.eql(u8, name, "model_tool_call")) "model_output_item WHERE call_ordinal IS NOT NULL" else name;
+        const forward = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM original_{s} EXCEPT SELECT {s} FROM {s})", .{ columns, name, current_columns, current_table }, 0);
         defer std.testing.allocator.free(forward);
-        const reverse = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM {s} EXCEPT SELECT {s} FROM original_{s})", .{ current_columns, name, columns, name }, 0);
+        const reverse = try std.fmt.allocPrintSentinel(std.testing.allocator, "SELECT count(*) FROM (SELECT {s} FROM {s} EXCEPT SELECT {s} FROM original_{s})", .{ current_columns, current_table, columns, name }, 0);
         defer std.testing.allocator.free(reverse);
         try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, forward));
         try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, reverse));
     }
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM action_operation WHERE background_content_id IS NOT NULL OR background_position IS NOT NULL OR background_at IS NOT NULL"));
     // The saved Bash line is the call's label, and a call that said nothing has none.
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_tool_call WHERE operation_id=2 AND call_ordinal=0 AND label='Run first command' AND subject IS NULL"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_tool_call WHERE operation_id=2 AND call_ordinal=1 AND label IS NULL AND subject IS NULL"));
-    inline for (.{"UPDATE model_tool_call SET label=?1 WHERE operation_id=2 AND call_ordinal=0"}) |sql| {
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item WHERE operation_id=2 AND call_ordinal=0 AND call_label='Run first command' AND call_subject IS NULL"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item WHERE operation_id=2 AND call_ordinal=1 AND call_label IS NULL AND call_subject IS NULL"));
+    inline for (.{"UPDATE model_output_item SET call_label=?1 WHERE operation_id=2 AND call_ordinal=0"}) |sql| {
         for ([_][]const u8{ &ascii_line, &utf8_line }) |line| {
             const statement = try sqlite.prepare(database, sql);
             defer _ = c.sqlite3_finalize(statement);
@@ -2101,10 +2113,10 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
             try sqlite.expectDone(statement);
         }
     }
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_tool_call WHERE operation_id=2 AND call_ordinal=0 AND length(CAST(label AS BLOB))=200 AND label='" ++ utf8_line ++ "'"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item WHERE operation_id=2 AND call_ordinal=0 AND length(CAST(call_label AS BLOB))=200 AND call_label='" ++ utf8_line ++ "'"));
     // The hosted item the step carried reads as an action of none: its old sentence is not kept.
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item WHERE operation_id=2 AND item_ordinal=2 AND hosted_action=0 AND hosted_pattern_content_id IS NULL"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM hosted_target"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_part WHERE part_array=3"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
     try openExisting(std.testing.io, database, root, null, null);
 }
@@ -2238,7 +2250,7 @@ test "schema 80 creator migration retains all prior session facts and backfills 
         for (tables) |table| {
             if (!std.mem.eql(u8, table.name, "session")) continue;
             for (table.columns) |column| {
-                // creator_ref (80), archive_seq (85), app_tool_set_id and app_lane (94), and the pin, compaction choice and
+                // creator_ref (80), archive_seq (85), app_tool_set_id and app_lane (94), the pin, compaction choice and
                 // history import columns (120) are added after format 79.
                 if (std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
                     std.mem.eql(u8, column.name, "app_tool_set_id") or std.mem.eql(u8, column.name, "app_lane") or
@@ -2429,9 +2441,11 @@ pub const unfold_store_row_for_testing = blk: {
     var mark_columns: []const u8 = "";
     var mark_values: []const u8 = "";
     for (issued_identities) |issued| {
-        marks = marks ++ ",\n " ++ issued.column ++ " INTEGER NOT NULL";
-        mark_columns = mark_columns ++ "," ++ issued.column;
-        mark_values = mark_values ++ "," ++ issued.mark();
+        // Link ids were forward ids before format 123; unfold_link_for_testing renames the mark back first.
+        const column = if (std.mem.eql(u8, issued.column, "link_id")) "forward_id" else issued.column;
+        marks = marks ++ ",\n " ++ column ++ " INTEGER NOT NULL";
+        mark_columns = mark_columns ++ "," ++ column;
+        mark_values = mark_values ++ "," ++ column ++ "_mark";
     }
     break :blk "CREATE TABLE store_meta(meta_key TEXT PRIMARY KEY NOT NULL, meta_value TEXT NOT NULL) STRICT;" ++
         "INSERT INTO store_meta(meta_key,meta_value) SELECT 'format',CAST(format AS TEXT) FROM store UNION ALL SELECT 'store_id',store_id FROM store UNION ALL SELECT 'store_selector',store_selector FROM store;" ++
@@ -2501,6 +2515,43 @@ pub const unfold_session_for_testing: []const u8 = blk: {
         "INSERT INTO session_change SELECT session_ref,refused_position,0,revision,'reasoning_effort_refused',refused_at,'',refused_operation_id FROM session_revision WHERE refused_operation_id IS NOT NULL;";
 };
 
+/// Splits a current Store's model_call, output items, output parts and conversation entries back into the four tables
+/// format 120 held beside them, and gives the call its old name, so a test can recreate an older format from a fresh
+/// Store. It leaves the folded columns in place, because the step from 120 names the columns it reads.
+/// Splits Session links back into the forward and owed-stop tables they were before format 123.
+pub const unfold_link_for_testing: []const u8 =
+    "ALTER TABLE store RENAME COLUMN link_id_mark TO forward_id_mark;" ++
+    "CREATE TABLE session_forward(forward_id INTEGER PRIMARY KEY NOT NULL, target_ref TEXT NOT NULL, child_ref TEXT NOT NULL, kind INTEGER NOT NULL, source_id INTEGER NOT NULL, position INTEGER, ordinal INTEGER NOT NULL, delivered_at INTEGER, message_delivered INTEGER, suppress_message INTEGER NOT NULL DEFAULT 0, UNIQUE(target_ref,kind,source_id)) STRICT;" ++
+    "INSERT INTO session_forward SELECT link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message FROM session_link WHERE kind<3;" ++
+    "CREATE TABLE session_stop_owed(child_ref TEXT NOT NULL, cause_ref TEXT NOT NULL, cause_position INTEGER NOT NULL, settled INTEGER NOT NULL, PRIMARY KEY(child_ref,cause_ref,cause_position)) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO session_stop_owed SELECT child_ref,target_ref,cause_position,settled FROM session_link WHERE kind=3;" ++
+    "DROP TABLE session_link;";
+
+/// Puts an Action's app wait and server task back in the side tables they lived in before format 121.
+pub const unfold_action_for_testing: []const u8 =
+    "CREATE TABLE app_call(action_id INTEGER PRIMARY KEY NOT NULL, wait_ms INTEGER NOT NULL, wait_until INTEGER, restarts_left INTEGER) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO app_call SELECT action_id,app_wait_ms,app_wait_until,app_restarts_left FROM action_operation WHERE app_wait_ms IS NOT NULL;" ++
+    "CREATE TABLE action_task(action_id INTEGER PRIMARY KEY NOT NULL, server TEXT NOT NULL, task_id TEXT NOT NULL, ttl_ms INTEGER, poll_interval_ms INTEGER, handed_at INTEGER NOT NULL) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO action_task SELECT action_id,task_server,task_id,task_ttl_ms,task_poll_interval_ms,task_handed_at FROM action_operation WHERE task_handed_at IS NOT NULL;" ++
+    "DROP INDEX action_operation_app_due;" ++
+    "ALTER TABLE action_operation DROP COLUMN task_handed_at;ALTER TABLE action_operation DROP COLUMN task_poll_interval_ms;ALTER TABLE action_operation DROP COLUMN task_ttl_ms;" ++
+    "ALTER TABLE action_operation DROP COLUMN task_id;ALTER TABLE action_operation DROP COLUMN task_server;ALTER TABLE action_operation DROP COLUMN app_restarts_left;" ++
+    "ALTER TABLE action_operation DROP COLUMN app_wait_until;ALTER TABLE action_operation DROP COLUMN app_wait_ms;";
+
+pub const unfold_model_call_for_testing: []const u8 =
+    "ALTER TABLE model_call RENAME TO model_operation;" ++
+    "CREATE TABLE model_tool_call(operation_id INTEGER NOT NULL, session_ref TEXT NOT NULL, call_ordinal INTEGER NOT NULL, item_ordinal INTEGER NOT NULL, name_content_id INTEGER NOT NULL, call_id_content_id INTEGER NOT NULL, arguments_content_id INTEGER NOT NULL, label TEXT, subject TEXT, field_metadata BLOB NOT NULL, rejection_code TEXT, rejection_content_id INTEGER, acceptance_position INTEGER, action_kind INTEGER, PRIMARY KEY(operation_id,call_ordinal)) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO model_tool_call SELECT operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,call_label,call_subject,field_metadata,rejection_code,rejection_content_id,acceptance_position,action_kind FROM model_output_item WHERE call_ordinal IS NOT NULL;" ++
+    "CREATE TABLE hosted_target(operation_id INTEGER NOT NULL, item_ordinal INTEGER NOT NULL, target_ordinal INTEGER NOT NULL, content_id INTEGER NOT NULL, PRIMARY KEY(operation_id,item_ordinal,target_ordinal)) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO hosted_target SELECT operation_id,item_ordinal,part_ordinal,extras_content_id FROM model_output_part WHERE part_array=3;" ++
+    "DELETE FROM model_output_part WHERE part_array=3;" ++
+    "CREATE TABLE session_skill_catalog(session_ref TEXT NOT NULL, position INTEGER NOT NULL, catalog_content_id INTEGER NOT NULL, PRIMARY KEY(session_ref,position)) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO session_skill_catalog SELECT session_ref,session_position,catalog_content_id FROM conversation_entry WHERE catalog_content_id IS NOT NULL;" ++
+    "CREATE TABLE session_change_report(session_ref TEXT NOT NULL, position INTEGER NOT NULL, ordinal INTEGER NOT NULL, report_code TEXT, report_message TEXT, report_code_cut INTEGER NOT NULL, report_message_cut INTEGER NOT NULL, PRIMARY KEY(session_ref,position,ordinal)) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO session_change_report SELECT r.session_ref,r.refused_position,0,o.refusal_report_code,o.refusal_report_message,o.refusal_report_code_cut,o.refusal_report_message_cut FROM session_revision r JOIN model_operation o ON o.operation_id=r.refused_operation_id AND o.session_ref=r.session_ref;" ++
+    "ALTER TABLE conversation_entry ADD COLUMN source_catalog_position INTEGER;" ++
+    "UPDATE conversation_entry SET source_catalog_position=session_position WHERE catalog_content_id IS NOT NULL;";
+
 test "schema 107 migration preserves the SQLite Store's CHECK form" {
     inline for (.{ Form.strict, Form.plain }) |form| {
         var tmp = std.testing.tmpDir(.{});
@@ -2516,7 +2567,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2539,7 +2590,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2550,18 +2601,25 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
     }
 }
 
-test "schema migrations rebuild canonical admission, conversation and Session tables" {
-    const rebuilt = [_]struct { name: []const u8, step: u32, form: Form }{
-        .{ .name = "admission", .step = 118, .form = .strict },
-        .{ .name = "context_capture", .step = 118, .form = .strict },
-        .{ .name = "action_value", .step = 118, .form = .strict },
-        .{ .name = "conversation_entry", .step = 118, .form = .strict },
-        .{ .name = "session", .step = 119, .form = .strict },
-        .{ .name = "session_revision", .step = 119, .form = .strict },
-        .{ .name = "turn", .step = 119, .form = .strict },
+test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
+    const rebuilt = [_]struct { name: []const u8, step: u32 }{
+        .{ .name = "admission", .step = 118 },
+        .{ .name = "context_capture", .step = 118 },
+        .{ .name = "action_value", .step = 118 },
+        .{ .name = "turn", .step = 119 },
+        .{ .name = "session", .step = 119 },
+        .{ .name = "session_revision", .step = 120 },
+        .{ .name = "conversation_entry", .step = 120 },
+        .{ .name = "model_call", .step = 120 },
+        .{ .name = "model_output_item", .step = 120 },
+        .{ .name = "model_output_part", .step = 120 },
+        .{ .name = "action_operation", .step = 121 },
+        .{ .name = "session_link", .step = 122 },
+        .{ .name = "store", .step = 122 },
     };
-    inline for (rebuilt) |table| {
-        const object = for (comptime objectsIn(.sqlite, table.form)) |object| {
+    const canonical = comptime objectsIn(.sqlite, .strict);
+    for (rebuilt) |table| {
+        const object = for (canonical) |object| {
             if (std.mem.eql(u8, object.name, table.name)) break object;
         } else return error.MissingTable;
         var found = false;
@@ -2993,14 +3051,26 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
             const start = std.mem.indexOf(u8, statement, marker) orelse continue;
             const rest = statement[start + marker.len ..];
             const name = rest[0..std.mem.indexOfScalar(u8, rest, '\'').?];
-            // A table a later step drops is no longer in the strict form.
+            // A table a later step drops is no longer in the strict form, and one a later step renames to a table the
+            // catalog still owns keeps its dropped constraints under the new name (#2369).
+            var current: []const u8 = name;
             var dropped = false;
             for (migrations[101 - migration_baseline + 1 ..]) |step| for (step.mysql) |later| {
-                if (!std.mem.startsWith(u8, later, "DROP TABLE ")) continue;
-                var dropped_tables = std.mem.tokenizeAny(u8, later["DROP TABLE ".len..], ", ;\n");
-                while (dropped_tables.next()) |table| dropped = dropped or std.mem.eql(u8, table, name);
+                if (std.mem.startsWith(u8, later, "DROP TABLE ")) {
+                    var dropped_tables = std.mem.tokenizeAny(u8, later["DROP TABLE ".len..], ", ;\n");
+                    while (dropped_tables.next()) |table| dropped = dropped or std.mem.eql(u8, table, current);
+                } else if (std.mem.startsWith(u8, later, "RENAME TABLE ")) {
+                    var words = std.mem.tokenizeAny(u8, later["RENAME TABLE ".len..], " ;\n");
+                    const from = words.next() orelse continue;
+                    const keyword = words.next() orelse continue;
+                    const to = words.next() orelse continue;
+                    if (!std.mem.eql(u8, keyword, "TO") or !std.mem.eql(u8, from, current)) continue;
+                    var owned = false;
+                    for (tables) |table| owned = owned or std.mem.eql(u8, table.name, to);
+                    if (owned) current = to;
+                }
             };
-            if (!dropped) result = result ++ .{name};
+            if (!dropped) result = result ++ .{current};
         }
         break :blk result;
     };

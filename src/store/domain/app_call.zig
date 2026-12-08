@@ -107,10 +107,10 @@ pub const CutOff = enum { indeterminate, offer_again, restart_limit };
 
 /// Decides what a claimed call whose claimant is gone becomes, from its row's `restarts_left` (null
 /// for an unsafe call). A call offered again spends one restart here, and its wait starts over.
-pub fn cutOff(a: anytype, action_id: u64, restarts_left: ?u64) CutOff {
+pub fn cutOff(a: anytype, action_id: u64, session: rsql.SessionHead, restarts_left: ?u64) CutOff {
     const cut = decide(restarts_left);
     if (cut == .offer_again) {
-        a.write(restart, .{ .action_id = action_id });
+        a.write(restart, .{ .action_id = action_id, .session = session });
         noteWaits(a);
     }
     return cut;
@@ -128,19 +128,24 @@ test "a cut-off call is offered again only while it is safe and has restarts lef
     try std.testing.expectEqual(CutOff.restart_limit, decide(0));
 }
 
+/// The frozen offer's app record for the call: `tool` in each subquery. Tied to the Action's own Session.
+const offered_app = " FROM model_call operation JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
+    "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
+    "WHERE operation.operation_id=?2 AND operation.session_ref=action_operation.session_ref AND tool.name=?3 AND tool.owner='app')";
+
 const insert = rsql.Write(.{
-    .sql = "INSERT INTO app_call(action_id,wait_ms,wait_until,restarts_left) SELECT ?1,tool.wait_ms,CASE WHEN ?4 THEN @now*1000+tool.wait_ms END," ++
-        "CASE WHEN tool.replay='safe' THEN tool.restart_limit END " ++
-        "FROM model_operation operation JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE operation.operation_id=?2 AND tool.name=?3 AND tool.owner='app'",
-    .Args = struct { action_id: u64, operation_id: u64, name: []const u8, ready: bool },
-    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+    .sql = "UPDATE action_operation SET app_wait_ms=(SELECT tool.wait_ms" ++ offered_app ++
+        ",app_wait_until=CASE WHEN ?4 THEN @now*1000+(SELECT tool.wait_ms" ++ offered_app ++ " END" ++
+        ",app_restarts_left=(SELECT CASE WHEN tool.replay='safe' THEN tool.restart_limit END" ++ offered_app ++
+        " WHERE action_id=?1 AND session_ref=@session(?5) AND app_wait_ms IS NULL AND EXISTS(SELECT 1" ++ offered_app,
+    .Args = struct { action_id: u64, operation_id: u64, name: []const u8, ready: bool, session: rsql.SessionHead },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// Writes the row beside its Action, in the transaction that writes the Action. The wait limit is the
+/// Marks the Action an app call, in the transaction that writes the Action. The wait limit is the
 /// frozen offer's record's, so a later declaration never changes a call already made.
-pub fn record(a: anytype, action_id: u64, operation_id: u64, name: []const u8, ready: bool) void {
-    a.writeCount(insert, .{ .action_id = action_id, .operation_id = operation_id, .name = name, .ready = ready }, 1);
+pub fn record(a: anytype, action_id: u64, session: rsql.SessionHead, operation_id: u64, name: []const u8, ready: bool) void {
+    a.write(insert, .{ .action_id = action_id, .operation_id = operation_id, .name = name, .ready = ready, .session = session });
     if (ready) noteWaits(a);
 }
 
@@ -152,31 +157,31 @@ fn noteWaits(a: anytype) void {
 }
 
 const start_wait = rsql.Write(.{
-    .sql = "UPDATE app_call SET wait_until=@now*1000+wait_ms WHERE action_id=?1 AND wait_until IS NULL",
-    .Args = struct { action_id: u64 },
+    .sql = "UPDATE action_operation SET app_wait_until=@now*1000+app_wait_ms WHERE action_id=?1 AND session_ref=@session(?2) AND app_wait_ms IS NOT NULL AND app_wait_until IS NULL",
+    .Args = struct { action_id: u64, session: rsql.SessionHead },
     .expect = .{ .at_most = 1 },
 });
 
 /// An allowed Action starts its wait now when it is an app call; any other Action has no row.
-pub fn allowed(a: anytype, action_id: u64) void {
-    a.write(start_wait, .{ .action_id = action_id });
+pub fn allowed(a: anytype, action_id: u64, session: rsql.SessionHead) void {
+    a.write(start_wait, .{ .action_id = action_id, .session = session });
     noteWaits(a);
 }
 
 const end_wait = rsql.Write(.{
-    .sql = "UPDATE app_call SET wait_until=NULL WHERE action_id=?1 AND wait_until IS NOT NULL",
-    .Args = struct { action_id: u64 },
+    .sql = "UPDATE action_operation SET app_wait_until=NULL WHERE action_id=?1 AND session_ref=@session(?2) AND app_wait_until IS NOT NULL",
+    .Args = struct { action_id: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 /// The call's wait is over: it expired, or its Action resolved first.
-pub fn endWait(a: anytype, action_id: u64) void {
-    a.write(end_wait, .{ .action_id = action_id });
+pub fn endWait(a: anytype, action_id: u64, session: rsql.SessionHead) void {
+    a.write(end_wait, .{ .action_id = action_id, .session = session });
     noteWaits(a);
 }
 
 const restart = rsql.Write(.{
-    .sql = "UPDATE app_call SET restarts_left=restarts_left-1,wait_until=@now*1000+wait_ms WHERE action_id=?1 AND restarts_left>0",
-    .Args = struct { action_id: u64 },
+    .sql = "UPDATE action_operation SET app_restarts_left=app_restarts_left-1,app_wait_until=@now*1000+app_wait_ms WHERE action_id=?1 AND session_ref=@session(?2) AND app_restarts_left>0",
+    .Args = struct { action_id: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });

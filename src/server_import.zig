@@ -13,6 +13,9 @@
 //! Every refusal answers under the name of the rule that refused it: the hub's own reasons
 //! (`import_transcript.Refusal`), the Store's (`history_import`, `import_open`, `import_result`,
 //! `protocol.MessageRejection`), or `Refusal` below for what this importer does not land yet.
+//! A fault of the capture an item's parts take is none of these: it refuses the request itself,
+//! under the name the capture gives it (`InputCapture.inputRefusal`), so an imported input past
+//! the capture's limits and a live Message past them are refused alike.
 //! A reader resumes through begin, at `next_ordinal`; the item there, re-sent after a crash, finds
 //! each commit that already landed answering so, and lands what is left: an opening answering `nothing_to_answer` means the settlement landed, and the
 //! results are what remains; a result answering `unknown_call` already landed, and is skipped.
@@ -28,10 +31,16 @@ const store_module = @import("store.zig");
 const tool_name = @import("tool_name.zig");
 const tool_record = @import("tool_record.zig");
 const wire_request = @import("wire_request.zig");
+const InputCapture = @import("InputCapture.zig");
 const ScratchBudget = @import("ScratchBudget.zig");
 const createUnfilled = @import("heap_unfilled.zig").createUnfilled;
 
 const Step = store_module.HistoryImport.Step;
+
+/// The scratch ordinals an item's part spool and index take, which are the ordinals a live
+/// Message's parts take under the same request number (`wire_request.anonymousPartFile`).
+const parts_spool_ordinal = 250;
+const parts_index_ordinal = 251;
 
 /// What this importer does not land yet. Every other refusal keeps the name its own owner gave it.
 pub const Refusal = enum {
@@ -41,9 +50,6 @@ pub const Refusal = enum {
     invalid_source,
     /// Where the model's context starts has no Store door yet.
     head_unsupported,
-    /// An imported image has no Store door yet: a Message's parts and an Action's result parts
-    /// are captured on the Host, and an import carries neither.
-    image_part_unsupported,
     /// A call names something that is no tool name here, so no record can hold it.
     invalid_tool_name,
     /// One item names more distinct tools than a tool set holds.
@@ -85,6 +91,8 @@ pub const Importer = struct {
     retained_scratch: *?named_scratch.Owner,
     /// The provider routes, which fix each connection's wire format.
     served: *const protocol.Served,
+    /// This request's number, which names the scratch files one item's parts are captured in.
+    request_number: u64,
     faults: store_module.Faults = .{},
 
     pub fn begin(self: *Importer, command: *const @FieldType(wire_request.Request, "history_import_begin")) !Answer(Begun) {
@@ -135,16 +143,25 @@ pub const Importer = struct {
         };
     }
 
-    /// A user item is the Session's next Message, keyed by its step: a repeat replays it.
+    /// A user item is the Session's next Message, keyed by its step: a repeat replays it. An item
+    /// holding an image is captured first, so the Message stores the part list a live Message's
+    /// parts store, and the capture stays open until the Store has read the loan. An all-text item
+    /// is its text parts joined, as every landed import's Message already is.
     fn landUser(self: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, parts: []const import_transcript.Part) !Answer(Landed) {
-        const text = (try joinedText(arena, parts)) orelse return .{ .refused = @tagName(Refusal.image_part_unsupported) };
+        var capture: InputCapture = undefined;
+        var captured: ?InputCapture.Loan = null;
+        defer if (captured != null) capture.close();
+        var command: wire_request.MessageCommand = .{};
+        if (imaged(parts)) {
+            captured = try self.captureParts(&capture, parts);
+        } else {
+            const text = try joinedText(arena, parts);
+            command.text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) };
+        }
         var key_buffer: [Step.max_key_bytes]u8 = undefined;
-        var command: wire_request.MessageCommand = .{
-            .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) },
-        };
         command.session.set(session) catch return error.InvalidSession;
         command.key.set(step.key(&key_buffer)) catch unreachable;
-        return switch (self.store.appendImportedMessage(&command, step, self.faults)) {
+        return switch (try self.store.appendImportedMessage(&command, captured, step, self.faults)) {
             .accepted => .{ .answered = .{ .dropped_reasoning = 0 } },
             .rejected => |rejected| .{ .refused = @tagName(rejected.code) },
             .conflict => .{ .refused = @tagName(Refusal.conflict) },
@@ -217,21 +234,70 @@ pub const Importer = struct {
         var resolved = false;
         for (assistant.replies) |reply| {
             if (reply != .call) continue;
-            const recorded = switch (try recordedResult(arena, &reply.call)) {
-                .result => |value| value,
-                .refused => |reason| return .{ .refused = @tagName(reason) },
-            };
-            switch (try self.store.resolveImportedCall(session, step, reply.call.call_id, recorded, self.faults)) {
-                .resolved => resolved = true,
-                // Its result already landed, or the settlement left nothing waiting on it.
-                .refused => |reason| switch (reason) {
-                    .unknown_call => {},
-                    .not_next => return .{ .refused = @tagName(reason) },
-                },
+            switch (try self.resolveCall(arena, session, step, &reply.call)) {
+                .answered => |landed_result| resolved = resolved or landed_result,
+                .refused => |reason| return .{ .refused = reason },
             }
         }
         if (!settled and !resolved) return .{ .refused = @tagName(store_module.ImportOpen.Refusal.nothing_to_answer) };
         return .{ .answered = landed };
+    }
+
+    /// Resolves one call of an assistant item with what the source recorded for it, answering
+    /// whether that result landed here. A result holding an image is captured first, and the
+    /// capture stays open until the Store has read it.
+    fn resolveCall(self: *Importer, arena: std.mem.Allocator, session: []const u8, step: Step, call: *const import_transcript.Call) !Answer(bool) {
+        var capture: InputCapture = undefined;
+        var captured: ?InputCapture.Loan = null;
+        defer if (captured != null) capture.close();
+        if (imaged(call.parts)) captured = try self.captureParts(&capture, call.parts);
+        const recorded = try recordedResult(arena, call, captured);
+        return switch (try self.store.resolveImportedCall(session, step, call.call_id, recorded, self.faults)) {
+            .resolved => .{ .answered = true },
+            // Its result already landed, or the settlement left nothing waiting on it.
+            .refused => |reason| switch (reason) {
+                .unknown_call => .{ .answered = false },
+                .not_next => .{ .refused = @tagName(reason) },
+            },
+        };
+    }
+
+    /// Captures `parts` as the one input they are, in this request's own spool and index: the
+    /// capture a live Message or tool result takes, so the Store stores an imported image exactly
+    /// as it stores a native one. The caller closes `capture` once the Store has read the loan.
+    fn captureParts(self: *Importer, capture: *InputCapture, parts: []const import_transcript.Part) !InputCapture.Loan {
+        var spool_buffer: [96]u8 = undefined;
+        var index_buffer: [96]u8 = undefined;
+        const spool_name = named_scratch.NumericName.request.format(&spool_buffer, self.request_number, parts_spool_ordinal) catch unreachable;
+        const index_name = named_scratch.NumericName.request.format(&index_buffer, self.request_number, parts_index_ordinal) catch unreachable;
+        const spool = try self.openScratch(spool_name);
+        const index = self.openScratch(index_name) catch |err| {
+            spool.close(self.io);
+            return err;
+        };
+        capture.init(self.io, spool, index, self.budget);
+        errdefer capture.close();
+        for (parts) |part| {
+            const bytes = switch (part) {
+                .text => |text| text,
+                .image => |image| image.bytes,
+            };
+            switch (part) {
+                .text => try capture.begin(.text, bytes.len),
+                // The hub read this format from the bytes, so the capture's scanner reads it back.
+                .image => |image| try capture.begin(.{ .image = .{ .assertion = image.format } }, bytes.len),
+            }
+            var at: usize = 0;
+            while (at < bytes.len) {
+                var allowance = bytes.len - at;
+                at += try capture.append(bytes[at..], &allowance, false);
+            }
+            switch (part) {
+                .text => try capture.end(),
+                .image => |image| try capture.endImage(image.format),
+            }
+        }
+        return capture.seal();
     }
 
     /// Settles the item's Operation from `framed`, read back through the live decoder so an
@@ -243,7 +309,9 @@ pub const Importer = struct {
         var metadata_buffer: [96]u8 = undefined;
         const response_name = named_scratch.NumericName.response.format(&response_buffer, binding.operation_id, binding.attempt_ordinal) catch unreachable;
         const metadata_name = named_scratch.NumericName.@"response-metadata".format(&metadata_buffer, binding.operation_id, binding.attempt_ordinal) catch unreachable;
-        if (!self.budget.allocate(framed.bytes.len)) return error.ImportScratchExhausted;
+        // A full shared budget is the Host's own storage limit, under the name every door that
+        // spools a caller's bytes answers it by (`wire_request.zig`), which is answered 507.
+        if (!self.budget.allocate(framed.bytes.len)) return error.ScratchCapacityExhausted;
         defer self.budget.release(framed.bytes.len);
         const source = try self.openScratch(response_name);
         defer source.close(self.io);
@@ -356,32 +424,32 @@ fn lessThanName(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.order(u8, left, right) == .lt;
 }
 
-pub const Recorded = union(enum) {
-    result: store_module.Store.ImportedResult,
-    refused: Refusal,
-};
-
-/// What the source recorded for `call`, as the Store resolves it. A call the source lost resolves
-/// with the imported runner's own text, which the Store writes.
-pub fn recordedResult(arena: std.mem.Allocator, call: *const import_transcript.Call) error{OutOfMemory}!Recorded {
-    if (call.outcome == .lost) return .{ .result = .lost };
-    const joined = (try joinedText(arena, call.parts)) orelse return .{ .refused = .image_part_unsupported };
-    const text = if (joined.len == 0) no_recorded_output else joined;
-    return .{ .result = switch (call.outcome) {
-        .succeeded => .{ .succeeded = .{ .text = text } },
-        .failed => .{ .failed = .{ .text = text } },
+/// What the source recorded for `call`, as the Store resolves it: `captured` when its result holds
+/// an image, else its text parts joined. A call the source lost resolves with the imported
+/// runner's own text, which the Store writes.
+pub fn recordedResult(arena: std.mem.Allocator, call: *const import_transcript.Call, captured: ?InputCapture.Loan) error{OutOfMemory}!store_module.Store.ImportedResult {
+    if (call.outcome == .lost) return .lost;
+    const value: store_module.Store.ActionValue = if (captured) |loan| .{ .parts = loan } else value: {
+        const joined = try joinedText(arena, call.parts);
+        break :value .{ .text = if (joined.len == 0) no_recorded_output else joined };
+    };
+    return switch (call.outcome) {
+        .succeeded => .{ .succeeded = value },
+        .failed => .{ .failed = value },
         .lost => unreachable,
-    } };
+    };
 }
 
-/// The text of an imported part list: its text parts in order, one line each. Null when it holds
-/// an image, which has no door into the Store yet.
-fn joinedText(arena: std.mem.Allocator, parts: []const import_transcript.Part) error{OutOfMemory}!?[]const u8 {
+/// Whether a part list holds an image, which only a capture can carry into the Store.
+fn imaged(parts: []const import_transcript.Part) bool {
+    for (parts) |part| if (part == .image) return true;
+    return false;
+}
+
+/// The text of an imported part list that holds no image: its text parts in order, one line each.
+fn joinedText(arena: std.mem.Allocator, parts: []const import_transcript.Part) error{OutOfMemory}![]const u8 {
     var total: usize = 0;
-    for (parts, 0..) |part, index| switch (part) {
-        .text => |text| total += text.len + @intFromBool(index != 0),
-        .image => return null,
-    };
+    for (parts, 0..) |part, index| total += part.text.len + @intFromBool(index != 0);
     const joined = try arena.alloc(u8, total);
     var at: usize = 0;
     for (parts, 0..) |part, index| {
@@ -439,22 +507,73 @@ test "an imported result carries the text the source recorded, and never an empt
     const arena = arena_state.allocator();
     const two = [_]import_transcript.Part{ .{ .text = "first" }, .{ .text = "second" } };
     const succeeded = testCall("c1", "read_file", .succeeded, &two);
-    const joined = (try recordedResult(arena, &succeeded.call)).result;
+    const joined = try recordedResult(arena, &succeeded.call, null);
     try std.testing.expectEqualStrings("first\nsecond", joined.succeeded.text);
 
     const failed = testCall("c2", "read_file", .failed, &.{.{ .text = "no such file" }});
-    try std.testing.expectEqualStrings("no such file", (try recordedResult(arena, &failed.call)).result.failed.text);
+    try std.testing.expectEqualStrings("no such file", (try recordedResult(arena, &failed.call, null)).failed.text);
 
     // A finished call whose result holds no part still resolves, since the Store refuses empty text.
     const silent = testCall("c3", "read_file", .succeeded, &.{});
-    try std.testing.expectEqualStrings(no_recorded_output, (try recordedResult(arena, &silent.call)).result.succeeded.text);
+    try std.testing.expectEqualStrings(no_recorded_output, (try recordedResult(arena, &silent.call, null)).succeeded.text);
 
     // A call the source lost resolves with the imported runner's own text, which the Store writes.
     const lost = testCall("c4", "read_file", .lost, &.{});
-    try std.testing.expectEqual(import_transcript.Outcome.lost, std.meta.activeTag((try recordedResult(arena, &lost.call)).result));
+    try std.testing.expectEqual(import_transcript.Outcome.lost, std.meta.activeTag(try recordedResult(arena, &lost.call, null)));
+}
 
-    // An image has no door into the Store yet, in a result or in a user item.
-    const pictured = testCall("c5", "read_file", .succeeded, &.{.{ .image = .{ .format = .png, .bytes = "" } }});
-    try std.testing.expectEqual(Refusal.image_part_unsupported, (try recordedResult(arena, &pictured.call)).refused);
-    try std.testing.expectEqual(@as(?[]const u8, null), try joinedText(arena, &.{ .{ .text = "look" }, .{ .image = .{ .format = .png, .bytes = "" } } }));
+test "a part list holding an image takes the capture route, and only that list" {
+    const image: import_transcript.Part = .{ .image = .{ .format = .png, .bytes = "" } };
+    try std.testing.expect(imaged(&.{image}));
+    try std.testing.expect(imaged(&.{ .{ .text = "look" }, image }));
+    try std.testing.expect(!imaged(&.{.{ .text = "look" }}));
+    try std.testing.expect(!imaged(&.{}));
+}
+
+test "an imported part list is captured as the ordered input a live one is, and charges nothing after it closes" {
+    const png = @import("input_media.zig").png_fixture;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [4096]u8 = undefined;
+    const root_length = try tmp.dir.realPath(std.testing.io, &root);
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained: ?named_scratch.Owner = null;
+    // Capturing an item's parts reaches no Store and no route, so this importer holds neither.
+    var importer: Importer = .{
+        .io = std.testing.io,
+        .allocator = std.testing.allocator,
+        .store = undefined,
+        .scratch_path = root[0..root_length],
+        .budget = .{ .used = &used, .limit = 1 << 20 },
+        .retained_scratch = &retained,
+        .served = undefined,
+        .request_number = 7,
+    };
+    const parts = [_]import_transcript.Part{ .{ .text = "look" }, .{ .image = .{ .format = .png, .bytes = png } } };
+
+    var capture: InputCapture = undefined;
+    const loan = try importer.captureParts(&capture, &parts);
+    defer capture.close();
+    // Two parts, so the input is a part list and not one text value: the image forces the manifest.
+    try std.testing.expectEqual(@as(u32, 2), loan.count);
+    try std.testing.expectEqual(@as(?InputCapture.Loan.TextIdentity, null), loan.single_text);
+
+    var cursor = loan.cursor();
+    const text = (try cursor.next()).?;
+    try std.testing.expect(text.kind == .text);
+    try std.testing.expectEqual(@as(u64, "look".len), text.range.length);
+    try std.testing.expectEqual(@import("content_string.zig").digest("look"), text.range.digest);
+    const pictured = (try cursor.next()).?;
+    // The image's semantic metadata is the capture's own scan of the bytes, as a live image's is.
+    try std.testing.expectEqual(@import("input_media.zig").Metadata{ .format = .png, .width = 1, .height = 1 }, pictured.kind.image.media);
+    try std.testing.expectEqual(@as(?@import("input_parts.zig").Name, null), pictured.kind.image.name);
+    try std.testing.expectEqual(@as(u64, png.len), pictured.range.length);
+    try std.testing.expectEqual(@import("content_string.zig").digest(png), pictured.range.digest);
+    try std.testing.expect((try cursor.next()) == null);
+    try std.testing.expect(used.load(.acquire) != 0);
+
+    // The spool and index were unlinked as they were created, so closing the capture ends the charge.
+    capture.close();
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+    try std.testing.expect(retained == null);
 }

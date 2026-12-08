@@ -350,9 +350,9 @@ test "loaded tools configure fallback changes saved and resumed Sessions only wi
                     try expectCurrentLoadedRevision(&storage, session.slice(), 3);
                     try expectLoadedRevision(&storage, session.slice(), 1, original_tools, original_loaded);
                     try expectLoadedRevision(&storage, session.slice(), 2, original_tools, original_loaded);
-                    const old_offer = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE session_ref=?1 AND settings_revision=2", .{session.slice()});
+                    const old_offer = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE session_ref=?1 AND settings_revision=2", .{session.slice()});
                     try expectToolSetNames(&storage, old_offer, original_loaded);
-                    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE session_ref=?1 AND settings_revision=1 AND tool_set_id=?2", .{ session.slice(), old_offer }));
+                    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1 AND settings_revision=1 AND tool_set_id=?2", .{ session.slice(), old_offer }));
                 }
                 {
                     var storage: Store = undefined;
@@ -571,7 +571,7 @@ test "tool membership settlement covers builtin provider MCP withdrawn unknown a
                         update.configuration.loaded_tools = try .of(&offered);
                     }
                     try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1 AND o.settings_revision<s.revision", .{binding.operation_id}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1 AND o.settings_revision<s.revision", .{binding.operation_id}));
                 }
                 const calls = [_]TestingCall{membershipCall(test_case.name)};
                 const before = storage.testing_content_work.rounds;
@@ -580,9 +580,9 @@ test "tool membership settlement covers builtin provider MCP withdrawn unknown a
                 if (!engine.rerun and test_case.outcome == .removed and std.mem.eql(u8, test_case.name, "bash"))
                     try std.testing.expect(rounds <= 4);
                 const accepted = test_case.outcome == .accepted;
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=0 AND name_content_id IN (SELECT content_id FROM content WHERE digest=?2)", .{ binding.operation_id, store_testing.Blob{ .bytes = &protocol.contentDigest(test_case.name) } }));
-                try std.testing.expectEqual(@as(u64, @intFromBool(accepted)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE rejection_code IS NULL AND rejection_content_id IS NULL AND action_kind IS NOT NULL", .{}));
-                try std.testing.expectEqual(@as(u64, @intFromBool(!accepted)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE rejection_code='unknown_tool' AND rejection_content_id IS NOT NULL AND action_kind IS NULL", .{}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND call_ordinal=0 AND name_content_id IN (SELECT content_id FROM content WHERE digest=?2)", .{ binding.operation_id, store_testing.Blob{ .bytes = &protocol.contentDigest(test_case.name) } }));
+                try std.testing.expectEqual(@as(u64, @intFromBool(accepted)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE rejection_code IS NULL AND rejection_content_id IS NULL AND action_kind IS NOT NULL", .{}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(!accepted)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE rejection_code='unknown_tool' AND rejection_content_id IS NOT NULL AND action_kind IS NULL", .{}));
                 try std.testing.expectEqual(@as(u64, @intFromBool(accepted)), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND call_ordinal=0 AND authorized=1 AND resolution_code IS NULL", .{binding.operation_id}));
                 try std.testing.expectEqual(@as(u64, @intFromBool(accepted)), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
                 if (test_case.outcome == .removed) try expectMembershipRemovedOutput(&storage, binding);
@@ -610,7 +610,7 @@ test "tool membership settlement fences an offered nonbuiltin with a corrupt own
                 const calls = [_]TestingCall{membershipCall("fetch_page")};
                 try std.testing.expectError(error.CorruptStore, settleCallsForTesting(&storage, &tmp, binding, "membership-corrupt", &calls));
                 try std.testing.expect(storage.isFenced());
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call", .{}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
             }
         }
@@ -892,14 +892,14 @@ test "a model admission freezes an offer the Host's tool set no longer holds, an
 
             const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(sets + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
-            const frozen = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE operation_id=?1", .{first.operation_id});
+            const frozen = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{first.operation_id});
             try std.testing.expect(frozen != offered);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member m JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?1 AND t.name='read_page'", .{frozen}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member m JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?1 AND t.name='write_page'", .{frozen}));
 
             const second = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(sets + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
-            try std.testing.expectEqual(frozen, try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE operation_id=?1", .{second.operation_id}));
+            try std.testing.expectEqual(frozen, try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{second.operation_id}));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
@@ -926,7 +926,7 @@ test "stop_action is offered exactly when it is loaded" {
                 const session = (try storage.configure(&configure, .{})).accepted.session;
                 try submitTestMessage(&storage, &tmp, "paired-input", "paired-input", session.slice(), "check tools");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                const frozen = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE operation_id=?1", .{model.operation_id});
+                const frozen = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{model.operation_id});
                 const count = try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member m JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?1 AND t.name='stop_action'", .{frozen});
                 try std.testing.expectEqual(@as(u64, if (mask & 2 != 0) 1 else 0), count);
             }
@@ -1716,9 +1716,9 @@ fn appCall(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, mode: []c
 }
 
 fn waitUntil(storage: *Store, action_id: u64) !?u64 {
-    const set = try store_testing.queryU64(storage, "SELECT count(*) FROM app_call WHERE action_id=?1 AND wait_until IS NOT NULL", .{action_id});
+    const set = try store_testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND app_wait_until IS NOT NULL", .{action_id});
     if (set == 0) return null;
-    return try store_testing.queryU64(storage, "SELECT wait_until FROM app_call WHERE action_id=?1", .{action_id});
+    return try store_testing.queryU64(storage, "SELECT app_wait_until FROM action_operation WHERE action_id=?1", .{action_id});
 }
 
 fn resolutionText(storage: *Store, action_id: u64, expected: []const u8) !void {
@@ -1771,7 +1771,7 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
             try std.testing.expect(storage.appCallWaits() != waits_before);
             const unresolved = "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL AND attempt_ordinal=0";
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, unresolved, .{call.action_id}));
-            try std.testing.expectEqual(@as(u64, tool_record.default_app_wait_ms), try store_testing.queryU64(&storage, "SELECT wait_ms FROM app_call WHERE action_id=?1", .{call.action_id}));
+            try std.testing.expectEqual(@as(u64, tool_record.default_app_wait_ms), try store_testing.queryU64(&storage, "SELECT app_wait_ms FROM action_operation WHERE action_id=?1", .{call.action_id}));
             const due = (try waitUntil(&storage, call.action_id)).?;
             const decided_ms = 1000 * try store_testing.queryU64(&storage, "SELECT decided_at FROM action_operation WHERE action_id=?1", .{call.action_id});
             try std.testing.expectEqual(decided_ms + tool_record.default_app_wait_ms, due);
@@ -1801,7 +1801,7 @@ test "SH-190 an app call's wait is its frozen record's: a declared wait sets the
             var buffer: [128]u8 = undefined;
             const declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"wait_ms\":90000}]";
             const call = try appCall(&storage, &tmp, "sh190", "bypass", declaration, &buffer);
-            try std.testing.expectEqual(@as(u64, 90_000), try store_testing.queryU64(&storage, "SELECT wait_ms FROM app_call WHERE action_id=?1", .{call.action_id}));
+            try std.testing.expectEqual(@as(u64, 90_000), try store_testing.queryU64(&storage, "SELECT app_wait_ms FROM action_operation WHERE action_id=?1", .{call.action_id}));
             try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, call.action_id)).?, .{}));
             try resolutionText(&storage, call.action_id, "No app claimed this call within 90 seconds.");
         }
@@ -1847,7 +1847,7 @@ test "SH-191 in ask mode an app call's wait starts when it is allowed, and a den
     }.run);
 }
 
-test "SH-192 a passed wait whose app call already resolved, or whose Action row is gone, only ends" {
+test "SH-192 a passed wait whose app call already resolved only ends, and a deleted Action takes its wait with it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1866,12 +1866,12 @@ test "SH-192 a passed wait whose app call already resolved, or whose Action row 
             try std.testing.expect(try storage.expireAppCall(due, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='cancelled'", .{call.action_id}));
             try std.testing.expectEqual(@as(?u64, null), try waitUntil(&storage, call.action_id));
-            // A database team deleted an Action row: its wait ends without touching anything else.
-            try store_testing.exec(&storage, "UPDATE app_call SET wait_until=5 WHERE action_id=?1", .{call.action_id});
-            try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{call.action_id});
+            // A database team deleted an Action row: its wait goes with it.
+            try store_testing.exec(&storage, "UPDATE action_operation SET app_wait_until=5 WHERE action_id=?1", .{call.action_id});
             try std.testing.expectEqual(@as(?u64, 5), try storage.nextAppCallDue());
-            try std.testing.expect(try storage.expireAppCall(5, .{}));
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{call.action_id});
             try std.testing.expectEqual(@as(?u64, null), try storage.nextAppCallDue());
+            try std.testing.expect(!try storage.expireAppCall(5, .{}));
         }
     }.run);
 }
@@ -2237,7 +2237,7 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
                     .decoded_arguments = "{}",
                 }});
                 // The frozen offer made it an app call: it waits as one, then fails at its limit.
-                const app_action = try store_testing.queryU64(&storage, "SELECT a.action_id FROM app_call c JOIN action_operation a ON a.action_id=c.action_id WHERE a.parent_operation_id=?1 AND a.resolution_code IS NULL", .{binding.operation_id});
+                const app_action = try store_testing.queryU64(&storage, "SELECT a.action_id FROM action_operation a WHERE a.app_wait_ms IS NOT NULL AND a.parent_operation_id=?1 AND a.resolution_code IS NULL", .{binding.operation_id});
                 try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, app_action)).?, .{}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code='failed'", .{binding.operation_id}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code IS NULL", .{binding.operation_id}));
@@ -2392,7 +2392,7 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             defer storage.close() catch unreachable;
             var buffer: [128]u8 = undefined;
             const call = try appCall(&storage, &tmp, "sh195", "bypass", safe_ask_tool, &buffer);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT restarts_left FROM app_call WHERE action_id=?1", .{call.action_id}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT app_restarts_left FROM action_operation WHERE action_id=?1", .{call.action_id}));
             const now = (try waitUntil(&storage, call.action_id)).? - 1;
             storage.instance[0..4].* = .{ 0, 0, 0, 7 };
             const first = (app_call_domain.Claimant{ .instance = hostId(7), .line = 1 }).handle(1);
@@ -2406,7 +2406,7 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             };
             try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = NoLine.contains }));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{call.action_id}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT restarts_left FROM app_call WHERE action_id=?1", .{call.action_id}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT app_restarts_left FROM action_operation WHERE action_id=?1", .{call.action_id}));
             try std.testing.expect((try waitUntil(&storage, call.action_id)) != null);
             // The first claimant's late answer settles nothing; a new claim gets the same call.
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "late" }, .claimant = &first }, .{}));
@@ -2511,7 +2511,7 @@ test "SH-198 an app call's line is its tool's name, and arguments that are not o
                 .{ .item_id = "cut", .name = "ask", .encoded_call_id = "cut", .decoded_call_id = "cut", .encoded_arguments = "{\\\"q\\\":", .decoded_arguments = "{\"q\":" },
             };
             try settleCallsForTesting(&storage, &tmp, operation, "sh198-calls", &calls);
-            const row = "SELECT count(*) FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=?2 AND label=?3 AND ";
+            const row = "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND call_ordinal=?2 AND call_label=?3 AND ";
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, row ++ "rejection_code IS NULL", .{ operation.operation_id, @as(u64, 0), "ask" }));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, row ++ "rejection_code='invalid_arguments'", .{ operation.operation_id, @as(u64, 1), "ask" }));
             var request: protocol.ActivityPage = .{};

@@ -180,7 +180,6 @@ pub const Listed = struct {
     subtree_state_change_at: u64,
     descendant_count: u64,
     descendant_needs_you_count: u64,
-    workspace: []const u8,
     provider: Provider,
     model: []const u8 = "",
     label: ?[]const u8 = null,
@@ -208,7 +207,6 @@ pub const Listed = struct {
             .subtree_state_change_at = row.subtree_state_change_at,
             .descendant_count = row.descendant_count,
             .descendant_needs_you_count = row.descendant_needs_you_count,
-            .workspace = row.workspace.slice(),
             .provider = row.provider,
             .model = row.model.slice(),
             .label = if (row.label) |*text| text.slice() else null,
@@ -245,7 +243,6 @@ pub const Listed = struct {
             .archive_state = .archived,
             .archive_seq = row.archive_seq,
             .label = if (row.label) |*text| text.slice() else null,
-            .workspace = "",
             .provider = pn(.codex),
             .state = .{ .stopped = .{ .since = row.stopped_at, .cause = .stop } },
             .state_change_at = 0,
@@ -1001,8 +998,43 @@ const Walk = struct {
     /// The last walk failed or was refused after the Host stopped being trusted, so what the rows show may be out of date.
     stale: bool = false,
     token: ?Token = null,
-    /// Rows of the walk under way, staged until its answer commits them.
+    /// Rows of the walk under way, staged until its answer commits them; at most `max_rows` active ones.
     pending: Vec(Row) = .{},
+    /// Active chats the walk passed over or let go past the cap, by the side they left from.
+    seen_above: u32 = 0,
+    seen_below: u32 = 0,
+
+    fn clear(self: *Walk) void {
+        self.pending.items.len = 0;
+        self.seen_above = 0;
+        self.seen_below = 0;
+    }
+
+    /// Stages a listed row, keeping the walk within `max_rows` active chats of the band: on a full
+    /// read a chat outside the band is passed over unless kept, and past the cap the chat farthest
+    /// from the band's anchor leaves (`Window.leavesFirst`).
+    fn stage(self: *Walk, row: Row, window: Window) void {
+        // A full read passes over chats outside the band so it never holds more than the cap; a
+        // changes-only read stages every row, so a held chat that moved across an edge is updated
+        // and `capListed` lets it go by its new rank.
+        const full = !self.phase.walking.since;
+        if (full and row.active() and !window.kept.holds(&row)) switch (window.side(&row)) {
+            .above => {
+                self.seen_above += 1;
+                return;
+            },
+            .below => {
+                self.seen_below += 1;
+                return;
+            },
+            .inside => {},
+        };
+        self.pending.appendAssumeCapacity(row);
+        if (!row.active()) return;
+        const dropped = trimActive(&self.pending.items, window);
+        self.seen_above += @intFromBool(dropped.above);
+        self.seen_below += @intFromBool(dropped.below);
+    }
 
     fn apply(self: *Walk, event: WalkEvent) WalkEffect {
         const effect: WalkEffect = switch (event) {
@@ -1013,7 +1045,7 @@ const Walk = struct {
                 break :blk .{ .start = .{ .since = self.token, .archive = .active } };
             },
             .page_rejected => |page| blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.token = null;
                 if (!page.answered) {
                     self.phase.walking.wanted = false;
@@ -1024,26 +1056,26 @@ const Walk = struct {
                 break :blk effect;
             },
             .failed => blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 var effect = self.goStale();
                 effect.ended = self.ended(false);
                 break :blk effect;
             },
             // A dropped answer still owes host_link a read, so it ends as failed and is read again.
             .answered => |since| if (!self.phase.walking.wanted) .{ .ended = self.ended(false) } else blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.token = since;
                 self.listed = true;
                 self.stale = false;
                 break :blk .{ .ended = self.ended(true) };
             },
             .restart => blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.phase.walking.since = false;
                 break :blk .{ .start = .{ .since = null, .archive = .active } };
             },
             .host_changed => blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.token = null;
                 if (self.phase == .walking) self.phase.walking.wanted = false;
                 break :blk .{};
@@ -1430,7 +1462,6 @@ pub const Row = struct {
     born_held: bool = false,
     flash_until_ms: u64 = 0,
 
-    workspace: u32,
     provider: ?Provider = null,
     model: Bounded(model_capability.max_model_bytes) = .{},
     label: ?Bounded(max_label_bytes),
@@ -1483,6 +1514,11 @@ pub const Row = struct {
         if (std.mem.eql(u8, &self.reference, &reference) and std.mem.eql(u8, &read.instance, &version.instance) and read.generation < version.generation) self.membership_superseded = true;
     }
 
+    /// A listed member of the active list, the rows the cap counts.
+    fn active(self: *const Row) bool {
+        return self.hasMembership() and self.archive_state != .archived;
+    }
+
     fn hasMembership(self: *const Row) bool {
         return !self.membership_superseded;
     }
@@ -1496,7 +1532,6 @@ pub const State = struct {
     gpa: Allocator,
     home: []const u8,
 
-    cwd: u32,
     now_ms: u64 = 0,
 
     login_at: ?u64 = null,
@@ -1514,14 +1549,17 @@ pub const State = struct {
 
     summary: Summary = .{},
 
-    workspaces: Vec([]const u8) = .{},
-    workspace_order: Vec(Keyed) = .{},
-
     lines: Vec(Bounded(max_line_bytes)) = .{},
 
     cursor: Cursor = .{},
 
     conversing: ?Reference = null,
+    /// Which slice of the active chats, in display order, the overview holds; the person moves it by scrolling past an edge.
+    band: Slice = .head,
+    /// The Host has active chats ranked below the held ones.
+    older: bool = false,
+    /// The Host has active chats ranked above the held ones (only away from the head).
+    newer: bool = false,
     /// The read host_link owes a chat it watches, until a scan of it starts; only the chat it was
     /// issued for may take it.
     chat_owed: ?struct { chat: Reference, ticket: host_link.Ticket } = null,
@@ -1590,7 +1628,6 @@ pub const State = struct {
     releasing: bool = false,
 
     pub const Options = struct {
-        cwd: []const u8,
         home: []const u8,
         login_at: ?u64 = null,
         default: ?Default = null,
@@ -1604,9 +1641,7 @@ pub const State = struct {
     }
 
     pub fn init(self: *State, gpa: Allocator, options: Options) error{OutOfMemory}!void {
-        self.* = .{ .gpa = gpa, .home = options.home, .cwd = 0, .login_at = options.login_at, .default = options.default };
-        errdefer self.deinit();
-        self.cwd = try self.intern(options.cwd);
+        self.* = .{ .gpa = gpa, .home = options.home, .login_at = options.login_at, .default = options.default };
     }
 
     pub fn nextBinding(self: *const State) Binding {
@@ -1673,8 +1708,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State) void {
         self.models.menu.deinit(self.gpa);
-        for (self.workspaces.items) |bytes| self.gpa.free(bytes);
-        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.workspaces, &self.workspace_order, &self.lines, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
+        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.lines, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
     }
 
     pub fn find(self: *const State, ref: Reference) ?*const Row {
@@ -1968,7 +2002,6 @@ pub const State = struct {
                 try self.rows.append(self.gpa, .{
                     .reference = read.reference,
                     .listed = false,
-                    .workspace = self.cwd,
                     .label = null,
                     .state = .{ .idle = .{ .since = 0 } },
                     .turn = null,
@@ -2141,26 +2174,6 @@ pub const State = struct {
         }
     }
 
-    fn intern(self: *State, bytes: []const u8) error{OutOfMemory}!u32 {
-        const key = workspaceKey(bytes);
-        const order = self.workspace_order.items;
-        var low: usize = 0;
-        var high = order.len;
-        while (low < high) {
-            const middle = low + (high - low) / 2;
-            if (order[middle].key < key) low = middle + 1 else high = middle;
-        }
-        while (low < order.len and order[low].key == key) : (low += 1) {
-            if (std.mem.eql(u8, self.workspaces.items[order[low].index], bytes)) return order[low].index;
-        }
-        try self.workspaces.ensure(self.gpa, self.workspaces.items.len + 1);
-        try self.workspace_order.ensure(self.gpa, self.workspace_order.items.len + 1);
-        const added: u32 = @intCast(self.workspaces.items.len);
-        self.workspaces.appendAssumeCapacity(try self.gpa.dupe(u8, bytes));
-        self.workspace_order.insertAssumeCapacity(low, .{ .key = key, .index = added });
-        return added;
-    }
-
     fn say(self: *State, colour: Colour, comptime format: []const u8, args: anytype) void {
         var notice: Notice = .{ .colour = colour };
         var writer = std.Io.Writer.fixed(&notice.bytes);
@@ -2264,12 +2277,6 @@ fn Vec(comptime T: type) type {
             self.* = .{};
         }
     };
-}
-
-fn workspaceKey(bytes: []const u8) u64 {
-    var hash: u64 = 0xcbf29ce484222325;
-    for (bytes) |byte| hash = (hash ^ byte) *% 0x100000001b3;
-    return hash;
 }
 
 fn referenceKey(ref: Reference) u64 {
@@ -2675,6 +2682,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .start_upgrade => startUpgrade(state),
     }
     try archivedReads(state, &effects);
+    rosterPages(state, &effects);
     for (effects.slice()) |effect| switch (effect) {
         .open => |reference| {
             if (state.entryOf(reference)) |entry| state.want(entry, attention.Status.opened(entry.status), false);
@@ -2789,14 +2797,14 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
         rejectPage(state, page, effects);
         return;
     };
-    if (page.restarts) state.walk.pending.items.len = 0;
+    if (page.restarts) state.walk.clear();
     try state.walk.pending.ensure(state.gpa, state.walk.pending.items.len + page.rows.len);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
             rejectPage(state, page, effects);
             return;
         }
-        state.walk.pending.appendAssumeCapacity(try pendingRow(state, listed));
+        state.walk.stage(try pendingRow(state, listed), windowOf(state));
     }
     const answer = page.answer orelse return;
     if (answer.delta == .full and state.walk.asksChangesOnly()) {
@@ -2891,7 +2899,6 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
             row.list_needs_you = incoming.list_needs_you;
             row.clock_version = incoming.read_version;
         }
-        row.workspace = incoming.workspace;
         row.provider = incoming.provider;
         row.model = incoming.model;
         row.label = incoming.label;
@@ -2904,6 +2911,15 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         const after = RowPresentation.of(state, row);
         if (was_visible and classOf(state, row).visible and !before.eql(&after)) state.presentation_revision +%= 1;
     };
+    const dropped = capListed(state);
+    if (answer.delta == .full) {
+        state.older = state.walk.seen_below != 0 or dropped.below;
+        state.newer = state.walk.seen_above != 0 or dropped.above;
+        if (state.band == .above and !state.newer) state.band = .head;
+    } else {
+        state.older = state.older or dropped.below;
+        state.newer = state.newer or dropped.above;
+    }
     for (state.rows.items) |row| if (!row.listed) {
         if (state.entryOf(row.reference)) |entry| {
             state.want(entry, null, false);
@@ -3112,7 +3128,8 @@ fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCur
 }
 
 fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
-    if (state.archive != .archived) return null;
+    // Windowed lists page by what is on screen: the archived tab always, the active list once it holds a band.
+    if (state.archive != .archived and !(state.older or state.newer)) return null;
     var first: ?usize = null;
     var last: usize = 0;
     var line = span.first;
@@ -3171,6 +3188,208 @@ fn settleRow(state: *State, row: *Row, read: session_list.Snapshot) void {
     row.operation = read.work.operation;
     row.first_action = read.work.first_action;
     row.actions = read.work.actions;
+}
+
+/// The overview holds at most this many active chats; the Host keeps the rest (#2442).
+pub const max_rows = 1024;
+
+/// The order `arrange` gives top-level chats, as data: a greater rank shows earlier. Pins first,
+/// then the latest change in the chat's tree, then the reference (arrange's tie-break). A child
+/// ranks by its own tree, which is never newer than its parent's, so a child whose parent falls
+/// in the other band shows at top level in its own.
+pub const Rank = struct {
+    pin: u64,
+    at: u64,
+    reference: u64,
+
+    fn of(row: *const Row) Rank {
+        return .{ .pin = if (row.pin_order) |order| order +| 1 else 0, .at = row.subtree_state_change_at, .reference = std.math.maxInt(u64) - referenceKey(row.reference) };
+    }
+
+    fn below(self: Rank, other: Rank) bool {
+        inline for (.{ "pin", "at", "reference" }) |field| {
+            if (@field(self, field) != @field(other, field)) return @field(self, field) < @field(other, field);
+        }
+        return false;
+    }
+};
+
+/// Chats held outside the band: pinned, needing the person, at work or queued, open, or
+/// selected. Past the cap the others leave first, then these, but never the open or selected one,
+/// so the cap bounds every held chat.
+const Kept = struct {
+    open: ?Reference,
+    selected: ?Reference,
+
+    const Hold = enum { none, standing, always };
+
+    fn hold(self: Kept, row: *const Row) Hold {
+        for ([_]?Reference{ self.open, self.selected }) |held| if (held) |reference| if (std.mem.eql(u8, &reference, &row.reference)) return .always;
+        if (row.pin_order != null or row.list_needs_you or row.descendant_needs_you_count != 0) return .standing;
+        return switch (session_work.standing(row.state, row.actions.decide != null)) {
+            .needs_you, .working, .queued => .standing,
+            .failed, .done => .none,
+        };
+    }
+
+    fn holds(self: Kept, row: *const Row) bool {
+        return self.hold(row) != .none;
+    }
+};
+
+/// A slice of the active chats in display order: the newest (`head`), those ranked below an
+/// edge, or those ranked above one.
+pub const Slice = union(enum) {
+    head,
+    below: Rank,
+    above: Rank,
+};
+
+/// What the cap judges with: the band the person scrolled to and the chats it never drops.
+const Window = struct {
+    band: Slice,
+    kept: Kept,
+
+    const Side = enum { above, inside, below };
+
+    fn side(self: Window, row: *const Row) Side {
+        const rank = Rank.of(row);
+        return switch (self.band) {
+            .head => .inside,
+            .below => |edge| if (rank.below(edge)) .inside else .above,
+            .above => |edge| if (edge.below(rank)) .inside else .below,
+        };
+    }
+
+    /// Past the cap, a chat the window does not keep leaves before a kept one; among equals one
+    /// outside the band leaves before one inside it, so the band the person scrolled to stays
+    /// held; then the one farthest from the band: inside it the lowest ranked, or the highest when
+    /// the band reaches up from an edge. The open and selected chats never leave (`droppable`).
+    fn leavesFirst(self: Window, a: *const Row, b: *const Row) bool {
+        const hold_a = self.kept.hold(a);
+        const hold_b = self.kept.hold(b);
+        if (hold_a != hold_b) return @backingInt(hold_a) < @backingInt(hold_b);
+        const out_a = self.side(a) != .inside;
+        if (out_a != (self.side(b) != .inside)) return out_a;
+        // Outside the band, the farthest from its edge leaves first: the highest above a band
+        // reaching down, the lowest below one reaching up.
+        if (out_a) return if (self.band == .above) Rank.of(a).below(Rank.of(b)) else Rank.of(b).below(Rank.of(a));
+        return if (self.band == .above) Rank.of(b).below(Rank.of(a)) else Rank.of(a).below(Rank.of(b));
+    }
+
+    fn droppable(self: Window, row: *const Row) bool {
+        return row.active() and self.kept.hold(row) != .always;
+    }
+
+    /// The side of the held chats a chat dropped past the cap leaves from: its side of the band,
+    /// or for one inside it, the side away from the band's anchor.
+    fn dropSide(self: Window, row: *const Row) Side {
+        return switch (self.side(row)) {
+            .inside => if (self.band == .above) .above else .below,
+            else => |outside| outside,
+        };
+    }
+};
+
+fn windowOf(state: *const State) Window {
+    return .{ .band = state.band, .kept = .{ .open = state.conversing, .selected = if (state.cursor.selected == .session) state.cursor.selected.session else null } };
+}
+
+/// Removes the active rows the window drops first until at most `max_rows` stay active. Returns
+/// which sides they left from.
+fn trimActive(rows: *[]Row, window: Window) Dropped {
+    var active: usize = 0;
+    for (rows.*) |*row| active += @intFromBool(row.active());
+    var dropped: Dropped = .{};
+    while (active > max_rows) : (active -= 1) {
+        var first: ?usize = null;
+        for (rows.*, 0..) |*row, i| {
+            if (!window.droppable(row)) continue;
+            if (first == null or window.leavesFirst(row, &rows.*[first.?])) first = i;
+        }
+        const at = first orelse break;
+        dropped.add(window.dropSide(&rows.*[at]));
+        std.mem.copyForwards(Row, rows.*[at..], rows.*[at + 1 ..]);
+        rows.len -= 1;
+    }
+    return dropped;
+}
+
+/// Which sides held chats left from.
+const Dropped = struct {
+    above: bool = false,
+    below: bool = false,
+
+    fn add(self: *Dropped, side: Window.Side) void {
+        switch (side) {
+            .above => self.above = true,
+            .below => self.below = true,
+            .inside => unreachable,
+        }
+    }
+};
+
+/// Unlists held chats outside the band and, past `max_rows`, those the window drops first, so
+/// `retainRows` lets them go.
+fn capListed(state: *State) Dropped {
+    const window = windowOf(state);
+    var dropped: Dropped = .{};
+    var active: usize = 0;
+    for (state.rows.items) |*row| {
+        if (!row.listed or !row.active()) continue;
+        if (!window.kept.holds(row) and window.side(row) != .inside) {
+            row.listed = false;
+            dropped.add(window.side(row));
+            continue;
+        }
+        active += 1;
+    }
+    while (active > max_rows) : (active -= 1) {
+        var first: ?*Row = null;
+        for (state.rows.items) |*row| {
+            if (!row.listed or !window.droppable(row)) continue;
+            if (first == null or window.leavesFirst(row, first.?)) first = row;
+        }
+        const row = first orelse break;
+        row.listed = false;
+        dropped.add(window.dropSide(row));
+    }
+    return dropped;
+}
+
+/// Moves the band when the person nears an edge of the held chats with more beyond it, and
+/// reads the roster again for the new band. The new edge sits half the cap away from where the
+/// person is, so they land in the middle of the new band, away from both of its edges.
+fn rosterPages(state: *State, effects: *Effects) void {
+    if (state.archive != .active or state.walk.phase != .idle or !(state.older or state.newer)) return;
+    const order = state.order.items;
+    if (order.len == 0) return;
+    const screen = @max(@as(usize, state.size.height), 1);
+    const focus = archivedFocus(state);
+    const half = max_rows / 2;
+    const next: Slice = if (state.older and order.len -| focus.end <= screen)
+        .{ .below = edgeRank(state, focus.first -| half, .down) orelse return }
+    else if (state.newer and focus.first < screen)
+        .{ .above = edgeRank(state, @min(focus.end + half, order.len - 1), .up) orelse return }
+    else
+        return;
+    state.band = next;
+    state.presentation_revision +%= 1;
+    state.walk.token = null;
+    state.listSoon(effects);
+}
+
+/// The rank of the first unpinned top-level chat shown from `at` in `direction`: pinned chats are
+/// always held, and a child sits inside its parent's tree, so neither can mark an edge.
+fn edgeRank(state: *const State, at: usize, direction: enum { up, down }) ?Rank {
+    const order = state.order.items;
+    var index = at;
+    while (index < order.len) {
+        const row = &state.rows.items[order[index]];
+        if (row.pin_order == null and row.active() and state.nodes.items[order[index]].parent == null) return Rank.of(row);
+        if (direction == .down) index += 1 else index = std.math.sub(usize, index, 1) catch return null;
+    }
+    return null;
 }
 
 fn retainRows(state: *State) error{OutOfMemory}!void {
@@ -3263,7 +3482,6 @@ fn pendingRow(state: *State, input: Listed) error{OutOfMemory}!Row {
         .descendant_count = listed.descendant_count,
         .descendant_needs_you_count = listed.descendant_needs_you_count,
         .list_needs_you = session_work.standing(listed.state, listed.actions.decide != null) == .needs_you,
-        .workspace = try state.intern(listed.workspace),
         .provider = listed.provider,
         .model = bounded(model_capability.max_model_bytes, listed.model),
         .label = if (listed.label) |text| labelOf(text) else null,
@@ -4315,7 +4533,12 @@ fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize 
 }
 
 pub const Lines = struct {
-    const Entry = union(enum) { gap, row: usize, empty };
+    const Entry = union(enum) { gap, row: usize, empty, loading_older };
+
+    /// Older chats are being read for the band the person scrolled down to.
+    fn loadingOlder(state: *const State) bool {
+        return state.band == .below and state.walk.phase == .walking and state.walk.token == null;
+    }
 
     fn gapAt(state: *const State) ?usize {
         return if (state.pin_end != 0 and state.pin_end < state.order.items.len) state.pin_end else null;
@@ -4323,7 +4546,7 @@ pub const Lines = struct {
 
     pub fn count(state: *const State) usize {
         if (searchPresentation(state)) |search| return @max(1, search.rows.len * 2 + searchNoticeLines(search));
-        return @max(1, state.order.items.len + @intFromBool(gapAt(state) != null));
+        return @max(1, state.order.items.len + @intFromBool(gapAt(state) != null) + @intFromBool(loadingOlder(state)));
     }
 
     fn lineOf(state: *const State, row: usize) usize {
@@ -4368,6 +4591,7 @@ pub const Lines = struct {
 
     fn kind(state: *const State, line: usize) ?Entry {
         if (line >= count(state)) return null;
+        if (loadingOlder(state) and line + 1 == count(state)) return .loading_older;
         if (state.order.items.len == 0) return .empty;
         const row = if (gapAt(state)) |gap| blk: {
             if (line == gap) return .gap;
@@ -4396,6 +4620,10 @@ pub const Lines = struct {
         }
         var built: Spans = .of(arena, caps, width);
         built.begin();
+        if (entry == .loading_older) {
+            _ = try built.put(1, "Loading older chats…", width -| 2, .{ .colour = .quiet });
+            return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
+        }
         const spans = if (entry == .empty) try emptyLine(&built, state) else &.{};
         return .{ .segments = try segmentsOf(arena, spans, width, .{}), .heading = entry == .empty };
     }
@@ -4826,7 +5054,7 @@ const test_now_s = 1_792_937_000;
 /// makes it: the first walk has started, and each later one is due a poll interval apart.
 fn testState() error{OutOfMemory}!State {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
+    try state.init(std.testing.allocator, .{ .home = "/home/d" });
     errdefer state.deinit();
     try testPolling(&state, test_now_s * 1000, .{ .instance = testToken(0).instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 });
     return state;
@@ -4907,7 +5135,6 @@ const TestSession = struct {
     archive_seq: ?u64 = null,
     pin_order: ?@import("session_pin.zig").PinOrder = null,
     label: ?[]const u8 = null,
-    workspace: []const u8 = "/home/d/code/rui",
     provider: Provider = pn(.codex),
     model: []const u8 = "gpt-6-luna",
     first: ?First = .{ .position = 1, .admission = 4, .sender = null, .content = test_first },
@@ -4929,7 +5156,6 @@ fn session(ref: *const [6]u8, state: WorkState, options: TestSession) Listed {
         .archive_state = options.archive_state,
         .archive_seq = options.archive_seq,
         .pin_order = options.pin_order,
-        .workspace = options.workspace,
         .provider = options.provider,
         .model = options.model,
         .label = options.label,
@@ -5222,13 +5448,13 @@ const mixed = [_]Listed{
     session("c3d4e5", .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = (test_now_s + 12) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_error"), .attempt = 2 } }, .{ .label = "Audit permission paths" }),
     session("d4e5f6", .{ .pending = ago(5) }, .{ .label = "Trace Host shutdown order" }),
     session("e5f6g7", .{ .stopping = ago(8) }, .{ .label = "List unused build steps" }),
-    session("f6g7h8", .{ .working = ago(90) }, .{ .workspace = "/home/d/code/other", .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } }),
+    session("f6g7h8", .{ .working = ago(90) }, .{ .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } }),
     session("g7h8j9", .{ .idle = ago(2 * 3600) }, .{ .label = "Check macOS socket cleanup" }),
     session("m1n2p3", .{ .finished = ago(20 * 60) }, .{ .label = "Explain provider output parsing" }),
     session("n2p3q4", .{ .finished = ago(45 * 60) }, .{ .label = "Find the commit that broke WAL" }),
     session("p3q4r5", .{ .finished = ago(3600) }, .{}),
     session("q4r5s6", .{ .finished = ago(3 * 3600) }, .{ .label = "Summarize the build cache study" }),
-    session("s6t7v8", .{ .finished = ago(2 * 86400) }, .{ .label = "Check the release notes", .workspace = "/srv/work" }),
+    session("s6t7v8", .{ .finished = ago(2 * 86400) }, .{ .label = "Check the release notes" }),
     session("v8w9x0", .{ .finished = ago(3 * 86400) }, .{ .label = "Count flaky tests" }),
     session("w9x0y1", .{ .finished = ago(4 * 86400) }, .{ .label = "Map the CI shards" }),
     session("t7v8w9", .{ .failed = .{ .since = test_now_s - 15 * 60, .code = bounded(session_work.max_code_bytes, "provider_output_invalid"), .resets_at = null } }, .{ .label = "Bisect the WAL regression", .first = .{ .position = 1, .admission = 2, .sender = "k7m2qx".*, .content = test_first } }),
@@ -6529,7 +6755,7 @@ test "a first line arriving titles its unlabelled row" {
     try expectScreenLine(&state, position(&state, "h8q2mz".*).? + 1, "   summarize yesterday's CI failures                                        12m");
     try expectEffects(&.{}, try refresh(&state, .changed, testToken(2), &.{session("h8q2mz", .{ .working = ago(0) }, .{ .yours = true })}));
     try std.testing.expectEqualStrings("summarize yesterday's CI failures", state.lineOf(state.find("h8q2mz".*).?).?);
-    const f6g7h8 = session("f6g7h8", .{ .idle = ago(0) }, .{ .workspace = "/home/d/code/other", .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } });
+    const f6g7h8 = session("f6g7h8", .{ .idle = ago(0) }, .{ .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } });
     try expectEffects(&.{}, try refresh(&state, .changed, testToken(3), &.{f6g7h8}));
     var next_turn = mixed;
     next_turn[1].turn = 2;
@@ -6581,8 +6807,8 @@ test "Host facts change only the counts line, and a row from before a restart st
 
 test "a row from another Workspace keeps its title at every width" {
     var state = try opened(&.{
-        session("a1b2c3", .{ .working = ago(5) }, .{ .label = "Profile the queue", .workspace = "/srv/elsewhere/project" }),
-        session("d4e5f6", .{ .working = ago(5) }, .{ .label = "Trace the shutdown", .workspace = "/srv/elsewhere/project" }),
+        session("a1b2c3", .{ .working = ago(5) }, .{ .label = "Profile the queue" }),
+        session("d4e5f6", .{ .working = ago(5) }, .{ .label = "Trace the shutdown" }),
     });
     defer state.deinit();
     for (40..120) |width| {
@@ -7074,7 +7300,7 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
     {
         // A link that cannot read yet leaves the chat to poll on its own.
         var idle: State = undefined;
-        try idle.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
+        try idle.init(std.testing.allocator, .{ .home = "/home/d" });
         defer idle.deinit();
         _ = try step(&idle, .{ .conversation = ref });
         _ = try step(&idle, .{ .tick = test_now_s * 1000 });
@@ -8089,7 +8315,7 @@ test "archived window reads the line of a window row that has none, once, and dr
     const pending = try step(&moved, .{ .archived = .{ .read = moved_effects.slice()[0].read_archived, .page = hostPage(&host, .head, &buffer) } });
     try expectLineReads(pending, &.{"w00009".*});
     _ = try step(&moved, .{ .tick = moved.now_ms + list_interval_ms });
-    var live = [_]Listed{session("w00009", .{ .idle = ago(0) }, .{ .workspace = "/home/d/code/other" })};
+    var live = [_]Listed{session("w00009", .{ .idle = ago(0) }, .{})};
     _ = try respond(&moved, .changed, testToken(2), &live);
     try std.testing.expectEqual(ArchiveState.active, moved.find("w00009".*).?.archive_state);
     try std.testing.expectEqual(FirstLineRead.unread, moved.find("w00009".*).?.line);
@@ -9020,7 +9246,7 @@ test "a model list Rui cannot read says so; any other failure is no answer" {
 
 test "an Upgrade's end lists again at once, whatever it leaves Host intents" {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     for ([_]session_upgrade.Outcome{ .unchanged, .incompatible, .unchanged, .compatible }, [_]session_upgrade.After{ .reobserving, .blocked, .blocked, .reobserving }) |outcome, after| {
         _ = try step(&state, .start_upgrade);
@@ -9204,7 +9430,7 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
 
 test "overview long name truncates while mark and state age remain visible" {
     const name = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij";
-    const listed = session("k7m2qx", .{ .finished = ago(19) }, .{ .label = name, .workspace = "/work/drift" });
+    const listed = session("k7m2qx", .{ .finished = ago(19) }, .{ .label = name });
     var state = try opened(&.{listed});
     defer state.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -9748,7 +9974,7 @@ test "every line fits the screen as the terminal measures it" {
     const rockets = comptime repeated("🚀", 50);
     var state = try opened(&.{
         session("k7m2qx", .{ .working = ago(1) }, .{ .label = rockets[0..max_label_bytes] }),
-        session("r4t9vw", .{ .idle = ago(60) }, .{ .label = "修复存储测试在第二次运行时失败的原因并说明哪些是新问题", .workspace = "/home/d/代码/存储" }),
+        session("r4t9vw", .{ .idle = ago(60) }, .{ .label = "修复存储测试在第二次运行时失败的原因并说明哪些是新问题" }),
         session("h8q2mz", .{ .finished = ago(90) }, .{ .label = comptime repeated("👨‍👩‍👧‍👦", 4) }),
         session("m3n8pd", .{ .failed = .{ .since = test_now_s - 120, .code = bounded(session_work.max_code_bytes, "provider_output_invalid"), .resets_at = null } }, .{ .label = comptime repeated("Cafe\u{301} ", 14) }),
     });
@@ -9799,12 +10025,10 @@ test "empty Session projection retains full and delta metadata until any sender'
         try std.testing.expectEqual(@as(usize, 0), state.order.items.len);
         try std.testing.expect(state.cursor.selected == .new_session);
         empty.label = "Renamed";
-        empty.workspace = "/another/workspace";
         empty.provider = pn(.openai);
         _ = try refresh(&state, .changed, testToken(2), &.{empty});
         const row = state.find(empty.reference).?;
         try std.testing.expectEqualStrings("Renamed", row.label.?.slice());
-        try std.testing.expectEqualStrings("/another/workspace", state.workspaces.items[row.workspace]);
         try std.testing.expectEqual(@as(usize, 0), state.order.items.len);
         _ = try refresh(&state, .not_modified, testToken(2), &.{});
         try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
@@ -10629,7 +10853,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
     }
     {
         for (kind_cases, 0..) |case, index| for ([_]u16{ 40, 140 }) |width| {
-            var listed = session("k7m2qx", case.state, .{ .label = "A useful Session name", .first_action = 7, .workspace = "/work/drift" });
+            var listed = session("k7m2qx", case.state, .{ .label = "A useful Session name", .first_action = 7 });
             var state = try opened(&.{listed});
             defer state.deinit();
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -10852,7 +11076,7 @@ test "sidebar update admission binds drawn availability run and frontend readine
     const failed: upgrade_status.Run = .{ .ended = .{ .how = .{ .failed = .download }, .outcome = .unchanged } };
     for (versions) |drawn| for (versions) |current| for ([_]?upgrade_status.Run{ null, failed, .checking }) |drawn_run| for ([_]?upgrade_status.Run{ null, failed, .checking }) |current_run| for ([_]bool{ false, true }) |admitted| {
         var state: State = undefined;
-        try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+        try state.init(std.testing.allocator, .{ .home = "/h" });
         defer state.deinit();
         _ = try step(&state, .{ .available_upgrade = current });
         state.upgrade.run = current_run;
@@ -12450,7 +12674,7 @@ test "overview redraw ignores roster animation while search results are visible"
 
 test "overview search renders result lines and search control" {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -12504,4 +12728,172 @@ test "a new chat opens on the given defaults, else the first served connection, 
     try std.testing.expect(first.provider.eql(codex) and first.needsModel());
     const given = Default.of("openai", "gpt").?;
     try std.testing.expect(std.meta.eql(given, Default.orFirstServed(given, &served).?));
+}
+
+test "the overview holds the newest 1,024 chats and never drops one that needs the person" {
+    const total = max_rows + 6;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total + 1][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "c{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
+    rows[total - 1] = session(&refs[total - 1], .{ .approval = ago(10 + total) }, .{});
+    rows[total - 2] = session(&refs[total - 2], .{ .finished = ago(10 + total) }, .{ .pin_order = 1 });
+    var state = try opened(rows);
+    defer state.deinit();
+    var active: usize = 0;
+    for (state.rows.items) |*row| active += @intFromBool(row.active());
+    try std.testing.expectEqual(@as(usize, max_rows), active);
+    try std.testing.expect(state.older);
+    try std.testing.expect(state.find(refs[total - 1]) != null);
+    try std.testing.expect(state.find(refs[total - 2]) != null);
+    for (total - 8..total - 2) |dropped| try std.testing.expect(state.find(refs[dropped]) == null);
+    try std.testing.expect(state.find(refs[total - 9]) != null);
+
+    _ = try refresh(&state, .changed, testToken(2), &.{session(&refs[total], .{ .working = ago(1) }, .{})});
+    try std.testing.expect(state.find(refs[total]) != null);
+    try std.testing.expect(state.find(refs[total - 9]) == null);
+    try std.testing.expect(state.older);
+
+    _ = try refresh(&state, .full, testToken(3), rows[0..3]);
+    try std.testing.expect(!state.older);
+}
+
+test "past the cap even chats at work leave, oldest first, but never the open one" {
+    const total = max_rows + 4;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "w{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .working = ago(10 + i) }, .{});
+    rows[0] = session(&refs[0], .{ .finished = ago(5) }, .{});
+    var state = try opened(rows[total - 1 ..]);
+    defer state.deinit();
+    state.conversing = refs[total - 1];
+    _ = try refresh(&state, .full, testToken(2), rows);
+    var active: usize = 0;
+    for (state.rows.items) |*row| active += @intFromBool(row.active());
+    try std.testing.expectEqual(@as(usize, max_rows), active);
+    try std.testing.expect(state.older);
+    // The finished chat leaves before any at work, then the oldest at work, never the open one.
+    try std.testing.expect(state.find(refs[0]) == null);
+    try std.testing.expect(state.find(refs[total - 1]) != null);
+    for (total - 4..total - 1) |dropped| try std.testing.expect(state.find(refs[dropped]) == null);
+    try std.testing.expect(state.find(refs[total - 5]) != null);
+}
+
+test "past the cap of chats at work, the band scrolled to stays held, and the open chat beside it" {
+    const total = max_rows + 40;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "k{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .working = ago(10 + i) }, .{});
+    var state = try opened(rows);
+    defer state.deinit();
+    try std.testing.expect(state.older and !state.newer);
+    try std.testing.expect(state.find(refs[total - 1]) == null);
+    state.conversing = refs[5];
+
+    const order = state.order.items;
+    state.cursor.selected = .{ .session = state.rows.items[order[order.len - 1]].reference };
+    const down = try step(&state, .{ .tick = state.now_ms });
+    try std.testing.expect(state.band == .below);
+    if (!hasEffect(down, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    _ = try respond(&state, .full, testToken(4), rows);
+    // The oldest chats at work are held now, the newest leave, except the open one.
+    try std.testing.expect(state.find(refs[total - 1]) != null);
+    try std.testing.expect(state.find(refs[0]) == null and state.find(refs[6]) == null);
+    try std.testing.expect(state.find(refs[5]) != null);
+    try std.testing.expect(state.newer and !state.older);
+
+    state.cursor.selected = .{ .session = state.rows.items[state.order.items[0]].reference };
+    const up = try step(&state, .{ .tick = state.now_ms });
+    try std.testing.expect(state.band == .above);
+    if (!hasEffect(up, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    _ = try respond(&state, .full, testToken(50), rows);
+    try std.testing.expect(state.find(refs[1]) != null);
+    try std.testing.expect(state.find(refs[total - 1]) == null);
+    try std.testing.expect(state.older);
+}
+
+test "scrolling past the held chats reads the older ones, and back up reads the newer ones" {
+    const total = max_rows + 40;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "p{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
+    var state = try opened(rows);
+    defer state.deinit();
+    try std.testing.expect(state.older and !state.newer);
+    try std.testing.expect(state.find(refs[total - 1]) == null);
+
+    const order = state.order.items;
+    state.cursor.selected = .{ .session = state.rows.items[order[order.len - 1]].reference };
+    const down = try step(&state, .{ .tick = state.now_ms });
+    try std.testing.expect(state.band == .below);
+    if (!hasEffect(down, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const last = (try Lines.at(arena.allocator(), &state, Lines.count(&state) - 1, 80, .{}, 0)).?;
+        var found = false;
+        for (last.segments) |segment| found = found or std.mem.indexOf(u8, segment.text, "Loading older chats") != null;
+        try std.testing.expect(found);
+    }
+    _ = try respond(&state, .full, testToken(4), rows);
+    try std.testing.expect(state.find(refs[total - 1]) != null);
+    try std.testing.expect(state.find(refs[0]) == null);
+    try std.testing.expect(state.newer and !state.older);
+
+    // A changes-only read: a held chat that finished just now ranks above the edge and leaves the
+    // band; one that started working is kept where it is.
+    const finished = total - 2;
+    const working = total - 3;
+    try std.testing.expect(state.find(refs[finished]) != null and state.find(refs[working]) != null);
+    _ = try refresh(&state, .changed, testToken(40), &.{
+        session(&refs[finished], .{ .finished = ago(1) }, .{}),
+        session(&refs[working], .{ .working = ago(1) }, .{}),
+    });
+    try std.testing.expect(state.find(refs[finished]) == null);
+    try std.testing.expect(state.find(refs[working]).?.state == .working);
+
+    state.cursor.selected = .{ .session = state.rows.items[state.order.items[0]].reference };
+    const up = try step(&state, .{ .tick = state.now_ms });
+    try std.testing.expect(state.band == .above);
+    if (!hasEffect(up, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    _ = try respond(&state, .full, testToken(50), rows);
+    // The 1,024 chats nearest above the edge: the newest one is still beyond them.
+    try std.testing.expect(state.find(refs[1]) != null);
+    try std.testing.expect(state.find(refs[0]) == null);
+    try std.testing.expect(state.newer and state.older);
+
+    // Paging up again reaches the head: fewer than 1,024 chats rank above the edge.
+    var token: u64 = 60;
+    while (state.band != .head and token < 64) : (token += 1) {
+        if (state.walk.phase == .idle) {
+            state.cursor.selected = .{ .session = state.rows.items[state.order.items[0]].reference };
+            if (!hasEffect(try step(&state, .{ .tick = state.now_ms }), .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+        }
+        _ = try respond(&state, .full, testToken(token), rows);
+    }
+    try std.testing.expect(state.band == .head);
+    try std.testing.expect(state.find(refs[0]) != null);
+    try std.testing.expect(!state.newer and state.older);
+}
+
+test "scrolling the mouse to the end of the held chats pages too" {
+    const total = max_rows + 8;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "m{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
+    var state = try opened(rows);
+    defer state.deinit();
+    state.cursor.selected = .{ .session = refs[0] };
+    const lines = Lines.count(&state);
+    _ = try step(&state, .{ .viewport = .{ .first = lines - 10, .end = lines } });
+    try std.testing.expect(state.band == .below);
 }

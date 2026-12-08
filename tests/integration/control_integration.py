@@ -404,7 +404,7 @@ def check_schema(database_path):
             row[1:] for row in database.execute("PRAGMA table_info(command)")
         ]
         operation_columns = [
-            row[1] for row in database.execute("PRAGMA table_info(model_operation)")
+            row[1] for row in database.execute("PRAGMA table_info(model_call)")
         ]
         # One command row per request: an interruption names its Turn and Operation, a stop carries its selection.
         assert [
@@ -435,7 +435,7 @@ def check_schema(database_path):
         ]
         assert "interrupted_by_command_key" in operation_columns
         provenances = database.execute(
-            "SELECT resolution_code,interrupted_by_command_key FROM model_operation "
+            "SELECT resolution_code,interrupted_by_command_key FROM model_call "
             "WHERE interrupted_by_command_key IS NOT NULL ORDER BY operation_id"
         ).fetchall()
         assert provenances == [("interrupted", "exact-interrupt"), ("interrupted", "active-stop")]
@@ -1399,10 +1399,10 @@ def prove_retry_wait_control(state, kind):
         database = sqlite3.connect(store / "rui.sqlite3")
         try:
             assert database.execute(
-                "SELECT attempt_ordinal FROM model_operation ORDER BY operation_id LIMIT 1"
+                "SELECT attempt_ordinal FROM model_call ORDER BY operation_id LIMIT 1"
             ).fetchall() == [(1,)]
             assert database.execute(
-                "SELECT count(*) FROM model_output_item WHERE operation_id=(SELECT min(operation_id) FROM model_operation)"
+                "SELECT count(*) FROM model_output_item WHERE operation_id=(SELECT min(operation_id) FROM model_call)"
             ).fetchone()[0] == 0
         finally:
             database.close()

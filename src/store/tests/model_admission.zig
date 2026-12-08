@@ -230,7 +230,7 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
             // finds the edit.
             inline for (.{
                 "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref=?1",
-                "UPDATE model_output_item SET item_kind=1 WHERE session_ref=?1 AND item_kind=3",
+                "UPDATE model_output_item SET item_kind=1," ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3",
             }) |edit| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -242,7 +242,7 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
                 const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
                 try settleTwoActionsForTesting(&storage, &tmp, binding, "written-calls");
                 _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-                try store_testing.exec(&storage, edit, .{session.slice()});
+                try store_testing.withoutForeignKeys(&storage, edit, .{session.slice()});
                 storage.identities().hand_edits.left(storage.engine.totalChanges());
                 try submitTestMessage(&storage, &tmp, "written-more", "written-more", session.slice(), "more");
                 // MySQL's commit tail reads the Session its commit wrote, unless the connection dropped after the commit:
@@ -494,7 +494,7 @@ test "production turn preserves skipped continuation preference through actual S
                 const key = try std.fmt.bufPrint(&key_buffer, "fresh-loop-{d}", .{fresh_number});
                 fresh_number += 1;
                 try submitTestMessage(&sustained, &sustained_tmp, key, key, allocated_session_3.slice(), "more input");
-                try store_testing.exec(&sustained, "UPDATE model_operation SET retry_due_at_ms=1 WHERE retry_due_at_ms>0 AND resolution_code IS NULL", .{});
+                try store_testing.exec(&sustained, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms>0 AND resolution_code IS NULL", .{});
                 sustained_context.model = null;
                 sustained_context.action = null;
                 sustained_state.last_retry_poll = null;
@@ -553,7 +553,7 @@ test "the dispatch work read fences structurally incomplete current tool calls" 
                 }};
                 try settleCallsForTesting(&storage, &tmp, source, metadata[index], &calls);
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{});
-                if (corruption == .call) try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call", .{});
+                if (corruption == .call) try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal IS NOT NULL", .{});
                 try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
                 try std.testing.expect(storage.isFenced());
             }
@@ -771,15 +771,15 @@ test "the plain reads and the consistency rule judge each open Turn as the scope
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=0", .{unbound.slice()});
             const uncalled = try asking(&storage, &tmp, "uncalled");
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE session_ref=?1", .{uncalled.slice()});
-            try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call WHERE session_ref=?1", .{uncalled.slice()});
+            try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3", .{uncalled.slice()});
             const unproposed = try asking(&storage, &tmp, "unproposed");
-            try store_testing.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE session_ref=?1 AND item_kind=3", .{unproposed.slice()});
+            try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET item_kind=1," ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3", .{unproposed.slice()});
 
             // A call field a database team made private: the scoped statements certified the waiting calls' fields;
             // the facts leave that to the request that continues the Turn, which reads and certifies them (a private
             // one answers SessionDamaged; see tests/historical.zig).
             const private = try answered(&storage, &tmp, "private", "unknown-private");
-            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT name_content_id FROM model_tool_call WHERE session_ref=?1)", .{private.slice()});
+            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT name_content_id FROM model_output_item WHERE session_ref=?1 AND call_ordinal IS NOT NULL)", .{private.slice()});
 
             const queued = try configureTestSession(&storage, "queued");
             try submitTestMessage(&storage, &tmp, "queued-message", "queued-message", queued.slice(), "queued");
@@ -832,7 +832,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
         fn running(storage: *Store, tmp: *std.testing.TmpDir, session: Session, key: []const u8) !AttemptBinding {
             try submitTestMessage(storage, tmp, key, key, session.slice(), "start");
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
             return binding;
         }
 
@@ -877,7 +877,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try settleCallsForTesting(&storage, &tmp, gone_model, "gone-calls", &.{
                 .{ .item_id = "gone", .name = "bash", .encoded_call_id = "gone", .decoded_call_id = "gone", .encoded_arguments = "{\\\"description\\\":\\\"Gone\\\",\\\"cmd\\\":\\\"gone\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Gone\",\"cmd\":\"gone\",\"timeout_ms\":null}" },
             });
-            const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_tool_call WHERE operation_id=?1", .{gone_model.operation_id});
+            const arguments = try store_testing.queryU64(&storage, "SELECT arguments_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal IS NOT NULL", .{gone_model.operation_id});
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{arguments});
 
             // An open Turn owed a continuation, and one that takes the Message queued after its calls were answered.
@@ -950,7 +950,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try item_file.sync(std.testing.io);
             var item = try store_testing.completeMessage(step.key(&step_key), importing.slice(), item_file, "imported");
             defer item.removeTemporaryContent(std.testing.io) catch unreachable;
-            try std.testing.expect(storage.appendImportedMessage(&item, step, .{}) == .accepted);
+            try std.testing.expect((try storage.appendImportedMessage(&item, null, step, .{})) == .accepted);
 
             // Input queued last, so no admission above takes it; the parent's stop covers its own.
             const queued = try configureTestSession(&storage, "queued");
@@ -962,7 +962,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try submitTestMessage(&storage, &tmp, "idle-child-message", "idle-child-message", idle_child.slice(), "owed");
             var stop_parent = try completeSessionStop("parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop_parent, .{}) == .accepted);
-            for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_stop_owed WHERE child_ref=?1 AND settled=0", .{owed.slice()}));
+            for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE child_ref=?1 AND settled=0", .{owed.slice()}));
 
             const sessions = [_]change_ring.Id{
                 idOf(lanes),     idOf(gone),       idOf(continuing), idOf(joining),   idOf(declining), idOf(asking), idOf(retrying),
@@ -1022,7 +1022,7 @@ test "the plain reads and the admission rule select what the scoped selection st
         fn running(storage: *Store, tmp: *std.testing.TmpDir, session: Session, key: []const u8) !AttemptBinding {
             try submitTestMessage(storage, tmp, key, key, session.slice(), "start");
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2", .{ binding.operation_id, session.slice() }));
             return binding;
         }
 
@@ -1136,7 +1136,7 @@ test "the plain reads and the admission rule select what the scoped selection st
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
             try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
             try stop(&storage, parent, "parent-stop");
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_stop_owed WHERE child_ref=?1 AND settled=0", .{child.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE child_ref=?1 AND settled=0", .{child.slice()}));
 
             // A Session importing a history, holding the import's first Message.
             const importing = try configureTestSession(&storage, "importing");
@@ -1149,7 +1149,7 @@ test "the plain reads and the admission rule select what the scoped selection st
             try item_file.sync(std.testing.io);
             var item = try store_testing.completeMessage(step.key(&step_key), importing.slice(), item_file, "imported");
             defer item.removeTemporaryContent(std.testing.io) catch unreachable;
-            try std.testing.expect(storage.appendImportedMessage(&item, step, .{}) == .accepted);
+            try std.testing.expect((try storage.appendImportedMessage(&item, null, step, .{})) == .accepted);
 
             const sessions = [_]change_ring.Id{
                 idOf(fresh),      idOf(skilled),             idOf(joining),             idOf(continuing), idOf(asking), idOf(busy),  idOf(reselected),
@@ -1231,7 +1231,9 @@ test "the dispatch work read fences a Store whose blocked Operation's calls fail
             try submitTestMessage(&storage, &tmp, "outcome", "outcome", session.slice(), "start");
             const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, first, "outcome-admission");
-            try store_testing.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE item_kind=3", .{});
+            // A call now sits on the kind-3 item that proposes it, so an item of another kind cannot hold one (#2369).
+            // The nearest damage is a kind-3 item whose call was never written, which no Settlement leaves behind.
+            try store_testing.withoutForeignKeys(&storage, "UPDATE model_output_item SET " ++ store_testing.unwritten_call_set ++ " WHERE item_kind=3", .{});
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
             try std.testing.expect(storage.isFenced());
@@ -1462,7 +1464,7 @@ test "model admission work excludes failed historical Operation population, in r
                 const session = try configureTestSession(&storage, "config");
                 try submitTestMessage(&storage, &tmp, "input", "input", session.slice(), "retain");
                 const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try store_testing.exec(&storage, "UPDATE model_operation SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
+                try store_testing.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
                 try store_testing.exec(&storage, failed_purpose_operations_sql, .{ population, current.operation_id });
                 try storage.settleModelAttemptFailure(current, .{ .uncorrelated = if (overflow) "overflow" else "provider_http_422" }, if (overflow) .context_overflow else .ordinary, .{});
                 try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "pending input");
@@ -1528,7 +1530,7 @@ test "model admission work excludes accepted compaction base history, in rounds"
             var branch: Store = undefined;
             try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &branch, &tmp);
             defer branch.close() catch unreachable;
-            try std.testing.expectEqual(3 * rounds, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_operation", .{}));
+            try std.testing.expectEqual(3 * rounds, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_call", .{}));
             return Measure.measure(&branch, &tmp, seed.history.?, suffix);
         }
 
@@ -1646,7 +1648,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
             try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &branch, &tmp);
             defer branch.close() catch unreachable;
             const operations: u64 = if (kind == .action) 2 * count else count;
-            try std.testing.expectEqual(operations, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_operation", .{}));
+            try std.testing.expectEqual(operations, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_call", .{}));
             return Measure.measure(&branch, &tmp, seed.session.?, count, kind, compact);
         }
 

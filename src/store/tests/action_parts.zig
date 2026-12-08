@@ -463,7 +463,7 @@ test "image floor retains whole inputs and tool group until overflow exhaustion"
             try storage.settleModelAttemptFailure(current, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
-            try std.testing.expectEqual(@as(u64, 2), try testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code='context_overflow'", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code='context_overflow'", .{}));
         }
     }.run);
 }

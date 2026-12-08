@@ -536,7 +536,7 @@ def refused_stream(root, endpoint, phase):
         dispatch.stop_host(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
             attempts = database.execute(
-                "SELECT attempt_ordinal FROM model_operation"
+                "SELECT attempt_ordinal FROM model_call"
             ).fetchone()
             assert attempts == (1,), attempts
         print(json.dumps({
@@ -609,7 +609,7 @@ def dead_reused_connection(root, endpoint):
         dispatch.stop_host(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
             assert database.execute(
-                "SELECT attempt_ordinal FROM model_operation "
+                "SELECT attempt_ordinal FROM model_call "
                 "WHERE session_ref=?", (session,)
             ).fetchone() == (2,)
         print(json.dumps({
@@ -712,11 +712,11 @@ def isolated_terminal_stream(root, endpoint, mode):
         dispatch.stop_host(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
             assert database.execute(
-                "SELECT attempt_ordinal FROM model_operation ORDER BY operation_id"
+                "SELECT attempt_ordinal FROM model_call ORDER BY operation_id"
             ).fetchall() == [(1,), (1,)]
             if mode == "cancel":
                 assert database.execute(
-                    "SELECT interrupted_by_command_key FROM model_operation WHERE session_ref=?", (sessions["target"],)
+                    "SELECT interrupted_by_command_key FROM model_call WHERE session_ref=?", (sessions["target"],)
                 ).fetchone() == ("cancel-interrupt",)
         print(json.dumps({"case": f"sibling_{mode}", "streams": 2, "connections": 1,
                           "target_resets": len(endpoint.resets), "sibling": "completed"}), flush=True)
@@ -762,7 +762,7 @@ def connection_failure(root, endpoint):
         dispatch.stop_host(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
             assert database.execute(
-                "SELECT attempt_ordinal FROM model_operation ORDER BY operation_id"
+                "SELECT attempt_ordinal FROM model_call ORDER BY operation_id"
             ).fetchall() == [(2,), (2,)]
         print(json.dumps({"case": "connection_failure", "streams": 4, "attempts_per_operation": 2}), flush=True)
     except BaseException:
@@ -803,7 +803,7 @@ def _retain_connection_failure(store, host, diagnostics, endpoint, observed, ses
         with sqlite3.connect(store / "rui.sqlite3") as database:
             operations = database.execute(
                 "SELECT operation_id,attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),retry_due_at_ms,"
-                "last_failure_code,resolution_code FROM model_operation ORDER BY operation_id"
+                "last_failure_code,resolution_code FROM model_call ORDER BY operation_id"
             ).fetchall()
         records = diagnostics.records if diagnostics else []
         return {
@@ -928,7 +928,7 @@ def negotiated_h2_early_error(root, endpoint):
         dispatch.stop_host(host)
     with sqlite3.connect(store / "rui.sqlite3") as database:
         attempts = database.execute(
-            "SELECT attempt_ordinal FROM model_operation"
+            "SELECT attempt_ordinal FROM model_call"
         ).fetchone()
         assert attempts == (4,), attempts
     print(json.dumps({"case": "negotiated_h2_early_error", "posts": len(endpoint.streams),

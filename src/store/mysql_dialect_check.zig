@@ -1078,7 +1078,7 @@ test "skills schema 56 wire 9 MySQL migration preserves ordinary rows and reache
     try std.testing.expectEqualStrings(before.written(), after.written());
     var provenance: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer provenance.deinit();
-    try writeResult("SELECT count(*) FROM conversation_entry WHERE source_catalog_position IS NULL AND turn_id IS NOT NULL", &provenance.writer);
+    try writeResult("SELECT count(*) FROM conversation_entry WHERE catalog_content_id IS NULL AND turn_id IS NOT NULL", &provenance.writer);
     try std.testing.expectEqualStrings("\n 1:3", provenance.written());
     try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
@@ -1150,7 +1150,7 @@ test "skills schema 58 wire 10 MySQL migration preserves archive refusal and ord
     try std.testing.expectEqualStrings(before_facts.written(), after_facts.written());
     var provenance: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer provenance.deinit();
-    try writeResult("SELECT count(*) FROM conversation_entry WHERE source_catalog_position IS NULL AND turn_id IS NOT NULL", &provenance.writer);
+    try writeResult("SELECT count(*) FROM conversation_entry WHERE catalog_content_id IS NULL AND turn_id IS NOT NULL", &provenance.writer);
     try std.testing.expectEqualStrings("\n 1:3", provenance.written());
     try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
@@ -1207,13 +1207,13 @@ test "frozen context window schema 69 MySQL migration pins legacy policy and pre
     try load(migrated_database_sql, "INSERT INTO store_meta(meta_key,meta_value) VALUES('format','68'),('wire_version','" ++ wire_version ++ "')", false);
     try load(migrated_database_sql, schema.mysqlMigrationFrom(68).?, false);
     try expectSameResults(&.{
-        "SELECT operation_id,context_window FROM model_operation ORDER BY operation_id",
-        "SELECT operation_id,tool_set_id FROM model_operation ORDER BY operation_id",
-        "SELECT reasoning_effort,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override FROM model_operation WHERE operation_id=4",
-        "SELECT operation_id,latency_ms,first_event_ms FROM model_operation ORDER BY operation_id",
-        "SELECT operation_id FROM model_operation WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at=1",
-        "SELECT operation_id FROM model_operation WHERE operation_id=4 AND resolution_code='context_overflow' AND history_floor=3 AND history_level=2 AND history_dropped=4 AND output_reservation=8",
-        "SELECT IS_NULLABLE,COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema='" ++ migrated_database_sql ++ "' AND table_name='model_operation' AND column_name='context_window'",
+        "SELECT operation_id,context_window FROM model_call ORDER BY operation_id",
+        "SELECT operation_id,tool_set_id FROM model_call ORDER BY operation_id",
+        "SELECT reasoning_effort,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override FROM model_call WHERE operation_id=4",
+        "SELECT operation_id,latency_ms,first_event_ms FROM model_call ORDER BY operation_id",
+        "SELECT operation_id FROM model_call WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at=1",
+        "SELECT operation_id FROM model_call WHERE operation_id=4 AND resolution_code='context_overflow' AND history_floor=3 AND history_level=2 AND history_dropped=4 AND output_reservation=8",
+        "SELECT IS_NULLABLE,COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema='" ++ migrated_database_sql ++ "' AND table_name='model_call' AND column_name='context_window'",
     }, &.{
         "SELECT 1,1050000 UNION ALL SELECT 2,128000 UNION ALL SELECT 3,1050000 UNION ALL SELECT 4,128000",
         "SELECT 1,4 UNION ALL SELECT 2,2 UNION ALL SELECT 3,2 UNION ALL SELECT 4,2",
@@ -1429,7 +1429,7 @@ test "schema 66 MySQL migration freezes actual effort emission and prior admitte
         }
         var rows: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer rows.deinit();
-        try writeResultNamed("SELECT operation_id,effort_source_revision,previous_reasoning_effort,effort_update FROM " ++ name ++ ".model_operation WHERE session_ref='d8mv7p' ORDER BY operation_id", &rows.writer);
+        try writeResultNamed("SELECT operation_id,effort_source_revision,previous_reasoning_effort,effort_update FROM " ++ name ++ ".model_call WHERE session_ref='d8mv7p' ORDER BY operation_id", &rows.writer);
         const source: u64 = if (choice == .retained) 2 else 3;
         const emitted = !legacy_codec and choice != .back_to_top;
         const expected = std.fmt.comptimePrint("\n 1:1 1:1 null 1:0\n 2:99 1:2 3:low 1:{d}\n 3:100 1:2 4:high 1:0\n 3:101 1:{d} 4:high 1:{d}", .{ @intFromBool(!legacy_codec), source, @intFromBool(emitted) });
@@ -1556,63 +1556,5 @@ test "schema 75 MySQL pin migration refuses absent and ambiguous kind checks bef
             "SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='" ++ migrated_database_sql ++ "' AND TABLE_NAME IN ('session_pin','session_pin_command')",
             "SELECT count(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA='" ++ migrated_database_sql ++ "' AND TABLE_NAME='core_command' AND CONSTRAINT_TYPE='CHECK'",
         }, &.{ "SELECT 0", if (ambiguous) "SELECT 3" else "SELECT 1" });
-    }
-}
-
-test "obligation projection MySQL row counts match SQLite for null changed unchanged missing and refused values" {
-    @setEvalBranchQuota(100_000);
-    const Projection = rsql.ObligationProjection(.{
-        .sql = "SELECT session_ref,obligation_since AS saved_since,?2 AS owed_since FROM session WHERE session_ref=?1 UNION ALL " ++
-            "SELECT session_ref,obligation_since AS saved_since,?3 AS owed_since FROM session WHERE session_ref=?1",
-        .Args = struct { session: []const u8, owed: ?u64, other: ?u64 },
-    });
-    const io = std.testing.io;
-    mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
-    _ = connection() orelse return if (state == .absent) error.SkipZigTest else error.MysqlUnavailable;
-    const name = "{[projection]s}";
-    try setupNamed("DROP DATABASE IF EXISTS " ++ name ++ ";CREATE DATABASE " ++ name ++ ";USE " ++ name);
-    defer restoreNamed("DROP DATABASE IF EXISTS " ++ name);
-    defer restoreNamed("USE " ++ database_sql);
-    const ddl_text = "CREATE TABLE session(session_ref VARCHAR(6) PRIMARY KEY,obligation_since BIGINT CHECK(obligation_since IS NULL OR obligation_since>0))";
-    try setup(ddl_text);
-    try setup("INSERT INTO session(session_ref,obligation_since) VALUES('aaaaaa',NULL),('bbbbbb',80)");
-    try setup(comptime statements(prepareQuery(Projection.mysql.prepared()))[0]);
-    defer restore("DEALLOCATE PREPARE rui_dialect_check");
-    try std.testing.expectEqualDeep(@as([]const rsql.Slot, &.{ .{ .argument = 1 }, .{ .argument = 0 }, .{ .argument = 2 }, .{ .argument = 0 } }), Projection.mysql.slots);
-
-    const Case = struct { saved: ?u64, owed: ?u64, other: ?u64 = null, missing: bool = false, rows: u64, expected: ?u64, refused: bool = false };
-    const cases = [_]Case{
-        .{ .saved = null, .owed = null, .rows = 0, .expected = null },
-        .{ .saved = null, .owed = 17, .rows = 1, .expected = 17 },
-        .{ .saved = 17, .owed = 17, .rows = 0, .expected = 17 },
-        .{ .saved = 17, .owed = 31, .other = 9, .rows = 1, .expected = 9 },
-        .{ .saved = null, .owed = null, .other = 17, .rows = 1, .expected = 17 },
-        .{ .saved = 9, .owed = null, .rows = 1, .expected = null },
-        .{ .saved = 17, .owed = 99, .missing = true, .rows = 0, .expected = 17 },
-        .{ .saved = 17, .owed = 0, .rows = 0, .expected = 17, .refused = true },
-    };
-    try store_testing.expectSqliteObligationProjection(Projection.sql, ddl_text, cases);
-    inline for (cases) |case| {
-        const saved = if (case.saved) |n| std.fmt.comptimePrint("{d}", .{n}) else "NULL";
-        const owed = if (case.owed) |n| std.fmt.comptimePrint("{d}", .{n}) else "NULL";
-        const other = if (case.other) |n| std.fmt.comptimePrint("{d}", .{n}) else "NULL";
-        const key = if (case.missing) "zzzzzz" else "aaaaaa";
-        try setup("UPDATE session SET obligation_since=" ++ saved ++ " WHERE session_ref='aaaaaa'");
-        try setup("SET @rui_projection_key='" ++ key ++ "',@rui_projection_owed=" ++ owed ++ ",@rui_projection_other=" ++ other);
-        if (case.refused) {
-            const refusal = (try run("EXECUTE rui_dialect_check USING @rui_projection_owed,@rui_projection_key,@rui_projection_other,@rui_projection_key")) orelse return error.MissingProjectionRefusal;
-            try std.testing.expectEqual(@as(u16, 3819), refusal.code);
-        } else {
-            var counted: std.Io.Writer.Allocating = .init(std.testing.allocator);
-            defer counted.deinit();
-            try writeResult("EXECUTE rui_dialect_check USING @rui_projection_owed,@rui_projection_key,@rui_projection_other,@rui_projection_key;SELECT ROW_COUNT()", &counted.writer);
-            try std.testing.expectEqualStrings(std.fmt.comptimePrint("\n 1:{d}", .{case.rows}), counted.written());
-        }
-        var retained: std.Io.Writer.Allocating = .init(std.testing.allocator);
-        defer retained.deinit();
-        try writeResult("SELECT session_ref,obligation_since FROM session ORDER BY session_ref", &retained.writer);
-        const expected = if (case.expected) |n| std.fmt.comptimePrint(" {d}:{d}", .{ std.fmt.comptimePrint("{d}", .{n}).len, n }) else " null";
-        try std.testing.expectEqualStrings("\n 6:aaaaaa" ++ expected ++ "\n 6:bbbbbb 2:80", retained.written());
     }
 }

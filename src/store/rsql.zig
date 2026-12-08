@@ -758,41 +758,13 @@ fn boundOf(comptime statement: Statement) []const BoundColumn {
     }
 }
 
-pub const ObligationProjectionSpec = struct { sql: []const u8, Args: type };
-pub fn ObligationProjection(comptime spec: ObligationProjectionSpec) type {
-    const R = Read(.{
-        .sql = spec.sql,
-        .Args = spec.Args,
-        .Row = struct { session_ref: @import("../bounded.zig").Bounded(change_ring.id_bytes), saved_since: ?Positive, owed_since: ?Positive },
-        .cardinality = .each,
-        .compound = true,
-    });
-    const projected = "SELECT session_ref,min(saved_since) AS saved_since,min(owed_since) AS owed_since FROM (" ++ spec.sql ++ ") obligation_values GROUP BY session_ref";
-    const text = "UPDATE session SET obligation_since=(SELECT owed_since FROM (" ++ projected ++ ") obligation_new WHERE obligation_new.session_ref=session.session_ref) " ++
-        "WHERE session_ref IN (SELECT session_ref FROM (" ++ projected ++ ") obligation_changed WHERE @distinct(owed_since,saved_since))";
-    const mysql_text = "UPDATE session JOIN (" ++ projected ++ ") obligation_new ON obligation_new.session_ref=session.session_ref " ++
-        "SET session.obligation_since=obligation_new.owed_since WHERE @distinct(obligation_new.owed_since,obligation_new.saved_since)";
-    return struct {
-        pub const kind: StatementKind = .write;
-        pub const made_from = spec;
-        pub const Args = spec.Args;
-        pub const expect: Expect = .{ .at_most = std.math.maxInt(u32) };
-        pub const guarded = true;
-        pub const bound_columns: []const BoundColumn = &.{};
-        pub const sql = statementText(renderStatement(text, fieldCount(Args)));
-        pub const mysql: Template = mysqlTemplate(mysql_text);
-        pub const uses_now = R.uses_now;
-        pub const session_fields: []const []const u8 = &.{};
-    };
-}
-
 pub fn isStatement(comptime S: type) bool {
     comptime {
         if (@typeInfo(S) != .@"struct" or !@hasDecl(S, "kind") or !@hasDecl(S, "made_from")) return false;
         if (@TypeOf(S.kind) != StatementKind) return false;
         return switch (S.kind) {
             .read => if (@TypeOf(S.made_from) == ReadSpec) S == Read(S.made_from) else @TypeOf(S.made_from) == PageSpec and S == Page(S.made_from),
-            .write => if (@TypeOf(S.made_from) == WriteSpec) S == Write(S.made_from) else @TypeOf(S.made_from) == ObligationProjectionSpec and S == ObligationProjection(S.made_from),
+            .write => @TypeOf(S.made_from) == WriteSpec and S == Write(S.made_from),
         };
     }
 }
@@ -3398,7 +3370,7 @@ test "fixture SQL meets the Store's own grammar, so MySQL takes what the build t
     try std.testing.expectEqualStrings("rsql: expected SELECT at 'VALUES'", comptime fixtureError("WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<2) SELECT value FROM sequence").?);
     try std.testing.expectEqualStrings("rsql: X'...' holds an even count of hex digits", comptime fixtureError("SELECT count(*) FROM content WHERE payload=X'ABC'").?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("INSERT INTO turn(turn_id) WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<2) SELECT value FROM sequence"));
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("INSERT INTO model_operation(operation_id,turn_id) SELECT 100+operation_id,turn_id FROM model_operation WHERE operation_id=?1"));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("INSERT INTO model_call(operation_id,turn_id) SELECT 100+operation_id,turn_id FROM model_call WHERE operation_id=?1"));
     try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("UPDATE session SET next_position=next_position+1; DELETE FROM action_operation"));
     try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id=1"));
     try std.testing.expectEqual(@as(?[]const u8, null), comptime fixtureError("SELECT count(*) FROM content WHERE payload=X'0A0b'"));
@@ -3505,7 +3477,7 @@ test "reserved names are refused once checked" {
 }
 
 test "statements are held to reserved names, rowid and comments" {
-    try std.testing.expectEqualStrings("rsql: 'call' is reserved on some engine; rename it", comptime portabilityError("SELECT call.x FROM model_tool_call call", reserved_names_checked).?);
+    try std.testing.expectEqualStrings("rsql: 'call' is reserved on some engine; rename it", comptime portabilityError("SELECT call.x FROM model_output_item call", reserved_names_checked).?);
     try std.testing.expectEqualStrings("rsql: 'groups' is reserved on some engine; rename it", comptime portabilityError("WITH groups AS (SELECT 1) SELECT * FROM groups", reserved_names_checked).?);
     try std.testing.expectEqualStrings("rsql: 'rowid' is SQLite's hidden key; name an explicit INTEGER key column", comptime portabilityError("SELECT max(rowid) FROM session", reserved_names_checked).?);
     try std.testing.expectEqualStrings("rsql: '--' comments hide text from this check; write the note as a Zig comment", comptime portabilityError("SELECT 1 -- call", reserved_names_checked).?);
@@ -3517,17 +3489,9 @@ test "only a type Read, Write or Page made counts as a typed statement" {
     try std.testing.expect(comptime isStatement(Real));
     try std.testing.expect(comptime isStatement(Written));
     try std.testing.expect(comptime isStatement(TestCalls));
-    const Projection = ObligationProjection(.{
-        .sql = "SELECT session_ref,obligation_since AS saved_since,obligation_since AS owed_since FROM session WHERE session_ref=?1 UNION SELECT session_ref,obligation_since AS saved_since,obligation_since AS owed_since FROM session WHERE session_ref=?1",
-        .Args = struct { session: []const u8 },
-    });
-    try std.testing.expect(comptime isStatement(Projection));
-    try std.testing.expect(std.mem.startsWith(u8, Projection.sql, "UPDATE session SET obligation_since="));
-    try std.testing.expect(std.mem.indexOf(u8, Projection.sql, "IS NOT") != null);
-    try std.testing.expectEqual(@as(usize, 0), Projection.session_fields.len);
     try std.testing.expect(!comptime isStatement(struct {
-        pub const kind = Projection.kind;
-        pub const made_from = Projection.made_from;
+        pub const kind = Written.kind;
+        pub const made_from = Written.made_from;
         pub const sql: [:0]const u8 = "UPDATE session SET parent_ref=NULL";
     }));
     try std.testing.expect(!comptime isStatement(struct {
@@ -3556,9 +3520,9 @@ test "a reserved word is a keyword only in its own place, and a name anywhere el
     @setEvalBranchQuota(20_000);
     const Case = struct { sql: []const u8, word: []const u8 };
     inline for ([_]Case{
-        .{ .sql = "SELECT o.x FROM model_operation offset", .word = "offset" },
+        .{ .sql = "SELECT o.x FROM model_call offset", .word = "offset" },
         .{ .sql = "SELECT 1 AS offset", .word = "offset" },
-        .{ .sql = "SELECT o.offset FROM model_operation o", .word = "offset" },
+        .{ .sql = "SELECT o.offset FROM model_call o", .word = "offset" },
         .{ .sql = "SELECT x FROM turn of", .word = "of" },
         .{ .sql = "SELECT x FROM turn order", .word = "order" },
         .{ .sql = "SELECT x FROM turn LIMIT x", .word = "LIMIT" },
@@ -3641,7 +3605,7 @@ test "a write names its Session with @session on its table's own session_ref" {
     try std.testing.expectEqualStrings(misplaced, comptime statementError(.write, "UPDATE turn SET outcome_at=1 WHERE turn_id=?1 OR session_ref=@session(?2)", Turn, void).?);
     try std.testing.expectEqualStrings(misplaced, comptime statementError(.write, "UPDATE turn SET outcome_at=1 WHERE turn_id=?1 AND NOT session_ref=@session(?2)", Turn, void).?);
     try std.testing.expectEqualStrings(misplaced, comptime statementError(.write, "UPDATE turn SET outcome_at=1 WHERE turn_id=?1 AND session_ref<>@session(?2)", Turn, void).?);
-    try std.testing.expectEqualStrings(misplaced, comptime statementError(.write, "UPDATE turn SET outcome_at=1 WHERE turn_id=?1 AND operation_id IN (SELECT operation_id FROM model_operation WHERE session_ref=@session(?2))", Turn, void).?);
+    try std.testing.expectEqualStrings(misplaced, comptime statementError(.write, "UPDATE turn SET outcome_at=1 WHERE turn_id=?1 AND operation_id IN (SELECT operation_id FROM model_call WHERE session_ref=@session(?2))", Turn, void).?);
     try std.testing.expectEqualStrings(misplaced, comptime statementError(.write, "UPDATE turn SET session_ref=@session(?2) WHERE turn_id=?1", Turn, void).?);
     try std.testing.expectEqualStrings(misplaced, comptime statementError(.write, "UPDATE turn SET session_ref='x' WHERE turn_id=?1 AND session_ref=@session(?2)", Turn, void).?);
     try std.testing.expectEqualStrings("rsql: @session(?k) binds the one SessionHead field of Args", comptime statementError(.write, "UPDATE turn SET outcome_at=1 WHERE session_ref=@session(?1) AND turn_id=?2", struct { turn_id: u64, session: SessionHead }, void).?);
@@ -3707,7 +3671,7 @@ test "a Message's write names its two Sessions, each on its own column" {
 test "a write to a table that carries no Sessions names no Session" {
     try std.testing.expectEqualStrings("rsql: content carries no Sessions; bind no SessionHead", comptime statementError(.write, "DELETE FROM content WHERE content_id=?1 AND ?2 IS NOT NULL", struct { id: u64, session: SessionHead }, void).?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO content(content_id) VALUES(?1)", struct { turn_id: u64 }, void));
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "DELETE FROM session_stop_owed WHERE child_ref=?1", struct { target: []const u8 }, void));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "DELETE FROM session_link WHERE child_ref=?1", struct { target: []const u8 }, void));
 }
 
 test "an INSERT of a row whose every Session column is null names no Session, and any other write to its table names one" {
@@ -3733,14 +3697,14 @@ fn oneRow(comptime sql: []const u8) bool {
 test "a read is keyed to one row only when keys pin every table it reads" {
     try std.testing.expect(comptime oneRow("SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3"));
     try std.testing.expect(comptime oneRow("SELECT s.session_ref FROM turn t JOIN session s ON s.session_ref=t.session_ref WHERE t.turn_id=?1 AND (?2 IS NULL OR t.operation_id=?2)"));
-    try std.testing.expect(comptime oneRow("SELECT o.turn_id FROM action_operation a JOIN model_operation o ON o.operation_id=a.parent_operation_id WHERE a.action_id=?1"));
+    try std.testing.expect(comptime oneRow("SELECT o.turn_id FROM action_operation a JOIN model_call o ON o.operation_id=a.parent_operation_id WHERE a.action_id=?1"));
     try std.testing.expect(comptime oneRow("SELECT a.action_id FROM action_operation a LEFT JOIN turn t ON t.turn_id=?2 WHERE (a.action_id=?1)"));
     try std.testing.expect(!comptime oneRow("SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2"));
     try std.testing.expect(!comptime oneRow("SELECT turn_id FROM turn WHERE turn_id<=?1"));
     try std.testing.expect(!comptime oneRow("SELECT turn_id FROM turn WHERE turn_id=?1 OR turn_id=?2"));
     try std.testing.expect(!comptime oneRow("SELECT turn_id FROM turn WHERE session_ref=?1 AND outcome_code IS NULL"));
-    try std.testing.expect(!comptime oneRow("SELECT o.turn_id FROM action_operation a JOIN model_operation o ON o.operation_id=a.parent_operation_id WHERE action_id=?1"));
-    try std.testing.expect(!comptime oneRow("SELECT a.action_id FROM model_operation o JOIN action_operation a ON a.parent_operation_id=o.operation_id WHERE o.operation_id=?1"));
+    try std.testing.expect(!comptime oneRow("SELECT o.turn_id FROM action_operation a JOIN model_call o ON o.operation_id=a.parent_operation_id WHERE action_id=?1"));
+    try std.testing.expect(!comptime oneRow("SELECT a.action_id FROM model_call o JOIN action_operation a ON a.parent_operation_id=o.operation_id WHERE o.operation_id=?1"));
     try std.testing.expect(comptime oneRow("SELECT turn_id FROM turn WHERE turn_id<=?1 ORDER BY turn_id LIMIT 1"));
     try std.testing.expect(!comptime oneRow("SELECT turn_id FROM turn WHERE turn_id<=?1 ORDER BY turn_id LIMIT 2"));
     try std.testing.expect(!comptime oneRow("SELECT turn_id FROM turn WHERE turn_id IN (SELECT turn_id FROM turn LIMIT 1)"));
@@ -3840,7 +3804,7 @@ test "@after is one comparison for one key column, and a row value for more" {
 }
 
 const TestCalls = Page(.{
-    .arms = &.{.{ .on = .{ .index = "model_tool_call_session_order" }, .alias = "tool_call", .columns = "tool_call.item_ordinal" }},
+    .arms = &.{.{ .on = .{ .index = "model_output_call_order" }, .alias = "tool_call", .columns = "tool_call.item_ordinal" }},
     .Row = struct { operation_id: Positive, call_ordinal: u64, item_ordinal: u64 },
     .take = 8,
 });
@@ -3848,14 +3812,14 @@ const TestCalls = Page(.{
 test "a Page derives its text, Args and next keyset from the index it walks" {
     try std.testing.expectEqualStrings(
         "SELECT tool_call.operation_id AS operation_id,tool_call.call_ordinal AS call_ordinal,tool_call.item_ordinal " ++
-            "FROM model_tool_call tool_call INDEXED BY model_tool_call_session_order " ++
-            "WHERE tool_call.session_ref=?1 AND (tool_call.operation_id,tool_call.call_ordinal)>(?2,?3) ORDER BY operation_id,call_ordinal LIMIT 9",
+            "FROM model_output_item tool_call INDEXED BY model_output_call_order " ++
+            "WHERE tool_call.session_ref=?1 AND tool_call.call_ordinal IS NOT NULL AND (tool_call.operation_id,tool_call.call_ordinal)>(?2,?3) ORDER BY operation_id,call_ordinal LIMIT 9",
         TestCalls.sql,
     );
     try std.testing.expectEqual(@as(u16, 9), TestCalls.limit);
     const Results = Page(.{
         .arms = &.{
-            .{ .on = .{ .index = "model_tool_call_session_results" }, .alias = "tool_call", .columns = "tool_call.call_ordinal" },
+            .{ .on = .{ .index = "model_output_call_results" }, .alias = "tool_call", .columns = "tool_call.call_ordinal" },
             .{ .on = .{ .index = "action_operation_session_results" }, .alias = "action", .columns = "action.call_ordinal" },
         },
         .Row = struct { operation_id: Positive, acceptance_position: Positive, call_ordinal: u64 },
@@ -3863,7 +3827,7 @@ test "a Page derives its text, Args and next keyset from the index it walks" {
     });
     try std.testing.expectEqualStrings(
         "SELECT tool_call.operation_id AS operation_id,tool_call.acceptance_position AS acceptance_position,tool_call.call_ordinal " ++
-            "FROM model_tool_call tool_call INDEXED BY model_tool_call_session_results " ++
+            "FROM model_output_item tool_call INDEXED BY model_output_call_results " ++
             "WHERE tool_call.session_ref=?1 AND tool_call.acceptance_position IS NOT NULL AND (tool_call.operation_id,tool_call.acceptance_position)>(?2,?3) " ++
             "UNION ALL SELECT action.parent_operation_id AS operation_id,action.acceptance_position AS acceptance_position,action.call_ordinal " ++
             "FROM action_operation action INDEXED BY action_operation_session_results " ++
@@ -3898,7 +3862,7 @@ test "a Page's next keyset is the row's key, and a row not after the last is ref
 
 test "a Page refuses a key or a join that would let a chunk read rows it does not take" {
     const CallKey = struct { operation_id: Positive, call_ordinal: u64 };
-    const calls: Ordered = .{ .index = "model_tool_call_session_order" };
+    const calls: Ordered = .{ .index = "model_output_call_order" };
     try std.testing.expectEqualStrings("rsql: a Page's joins are LEFT JOINs, so every row of its walked range is a row of the list", comptime pageSpecError(.{
         .arms = &.{.{ .on = calls, .alias = "tool_call", .columns = "", .joins = "CROSS JOIN content name_content ON name_content.content_id=tool_call.name_content_id" }},
         .Row = CallKey,
@@ -3990,8 +3954,8 @@ const session_cases = [_]SessionCase{
     .{
         .name = "12 a column of a table without Sessions in the slot",
         .rule = "slot",
-        .legal = messagesSelectJoin("m.session_ref", "session_stop_owed i ON i.child_ref=m.session_ref"),
-        .refused = messagesSelectJoin("i.child_ref", "session_stop_owed i ON i.child_ref=m.session_ref"),
+        .legal = messagesSelectJoin("m.session_ref", "session_link i ON i.child_ref=m.session_ref"),
+        .refused = messagesSelectJoin("i.child_ref", "session_link i ON i.child_ref=m.session_ref"),
         .Args = MessagesCopy,
         .expect = counted_copy,
         .message = copied_message,

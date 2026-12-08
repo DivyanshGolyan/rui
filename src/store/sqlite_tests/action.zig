@@ -317,8 +317,8 @@ test "local Action execution validates descriptors before runner binding" {
                 const binding = (try storage.admitActionAttempt(selected, 300_000, .{})).?.permit.binding;
                 switch (damage) {
                     .intact => {},
-                    .arguments => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_tool_call SET arguments_content_id=name_content_id"),
-                    .name => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_tool_call SET name_content_id=call_id_content_id"),
+                    .arguments => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET arguments_content_id=name_content_id"),
+                    .name => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET name_content_id=call_id_content_id"),
                 }
                 var input: ActionExecutionInput = undefined;
                 const requested: @TypeOf(selected.runner) = comptime if (wrong_runner) (if (runner == .bash) .read_image else .bash) else runner;
@@ -418,7 +418,7 @@ const OuterAction = rule_agreement.Relation("outer_action", &.{ "action_id", "se
 const OuterOperation = rule_agreement.Relation("outer_operation", &.{"turn_id"}, 1);
 /// A command row: a Session stop's selection, and the Action an accepted action_stop request selects.
 const SessionStop = rule_agreement.Relation("command", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff", "action_id", "kind", "accepted", "resolution_position" }, 1);
-const SessionStopOwed = rule_agreement.Relation("session_stop_owed", &.{ "child_ref", "settled" }, 1);
+const SessionStopOwed = rule_agreement.Relation("session_link", &.{ "child_ref", "settled" }, 1);
 const ActionStop = rule_agreement.Relation("action_stop", &.{"target_action_id"}, 1);
 const OuterMessage = rule_agreement.Relation("outer_message", &.{ "admission_id", "session_ref" }, 1);
 const OuterStop = rule_agreement.Relation("outer_stop", &.{ "session_ref", "action_cutoff", "selected_turn_id" }, 1);

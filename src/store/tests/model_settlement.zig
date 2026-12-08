@@ -68,7 +68,7 @@ test "a Bash call the Operation did not offer is rejected and keeps its descript
                 .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\"}" },
             };
             try settleCallsForTesting(&storage, &tmp, binding, "unoffered-metadata", &calls);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE call_ordinal=0 AND rejection_code='unknown_tool' AND label='Run'", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal=0 AND rejection_code='unknown_tool' AND call_label='Run'", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
         }
     }.run);
@@ -107,7 +107,7 @@ test "terminal call-result import and read failures preserve canonical authority
             try settleCallsForTesting(&read_store, &read_tmp, read_binding, "result-read-metadata", &rejected_call);
             const continuation = (try read_store.admitNextModelAttempt(.{})).?.permit.binding;
             // A rejection text a database team deleted reads as unavailable (#2371); a private one breaks the canonical read.
-            try store_testing.exec(&read_store, "UPDATE content SET private=1 WHERE content_id=(SELECT rejection_content_id FROM model_tool_call)", .{});
+            try store_testing.exec(&read_store, "UPDATE content SET private=1 WHERE content_id=(SELECT rejection_content_id FROM model_output_item WHERE call_ordinal IS NOT NULL)", .{});
             var view: TestingPage = undefined;
             view.open(&read_store, continuation);
             defer view.close();
@@ -160,7 +160,7 @@ test "call classification uses the proposing Operation frozen tool set" {
             }};
             try settleCallsForTesting(&storage, &tmp, binding, "frozen-call-metadata", &calls);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE rejection_code='unknown_tool'", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE rejection_code='unknown_tool'", .{}));
         }
     }.run);
 }
@@ -186,8 +186,8 @@ test "duplicate trustworthy call identity rolls back every imported consequence"
                 settleCallsForTesting(&storage, &tmp, binding, "duplicate-call-metadata", &calls),
             );
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
         }
     }.run);
@@ -220,7 +220,7 @@ test "a call id repeated in a later call batch fails the settlement" {
             }
             try std.testing.expectError(error.InvalidProviderEnvelope, settleCallsForTesting(&storage, &tmp, binding, "repeat-call", &calls));
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call", .{}));
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
         }
     }.run);
 }
@@ -401,8 +401,8 @@ const OversizedItem = struct {
                         @intFromBool(item == .failed_search),
                     }));
                     const target_digest = protocol.contentDigest(if (item == .find_in_page) "ziglang.org" else "zig");
-                    try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM hosted_target t JOIN content c ON c.content_id=t.content_id " ++
-                        "WHERE t.operation_id=?1 AND t.item_ordinal=?2 AND t.target_ordinal=0 AND c.private=0 AND c.digest=?3", .{ operation, ordinal, store_testing.Blob{ .bytes = &target_digest } }));
+                    try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part t JOIN content c ON c.content_id=t.extras_content_id " ++
+                        "WHERE t.part_array=3 AND t.operation_id=?1 AND t.item_ordinal=?2 AND t.part_ordinal=0 AND c.private=0 AND c.digest=?3", .{ operation, ordinal, store_testing.Blob{ .bytes = &target_digest } }));
                     const pattern_digest = protocol.contentDigest("Io");
                     try std.testing.expectEqual(@as(u64, if (item == .find_in_page) 1 else 0), try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.hosted_pattern_content_id " ++
                         "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND c.private=0 AND c.digest=?3", .{ operation, ordinal, store_testing.Blob{ .bytes = &pattern_digest } }));
@@ -429,7 +429,8 @@ const OversizedItem = struct {
                 },
             }
         }
-        try std.testing.expectEqual(part_rows, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part WHERE operation_id=?1", .{operation}));
+        // Array 3 holds a hosted call's targets, not the item's own parts (#2369), and each is counted beside its item.
+        try std.testing.expectEqual(part_rows, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part WHERE operation_id=?1 AND part_array<>3", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND " ++
             "session_position-item_ordinal=(SELECT min(session_position) FROM model_output_item WHERE operation_id=?1)", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1", .{operation}));
@@ -439,11 +440,11 @@ const OversizedItem = struct {
         var answer: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer answer.deinit();
         if (!output.empty_answer) try wholeText(output.items[output.answer], &answer.writer);
-        try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_operation o JOIN content c ON c.content_id=o.resolution_content_id " ++
+        try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_call o JOIN content c ON c.content_id=o.resolution_content_id " ++
             "WHERE o.operation_id=?1 AND o.output_item_count=?2 AND c.digest=?3 AND c.byte_length=?4", .{ operation, output.items.len, store_testing.Blob{ .bytes = &protocol.contentDigest(answer.written()) }, answer.written().len }));
         if (output.usage) {
-            try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND usage_uncached_tokens=300 AND usage_cache_read_tokens=100 AND usage_cache_write_tokens=0 AND usage_output_tokens=7", .{operation}));
-        } else try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND usage_output_tokens IS NULL", .{operation}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND usage_uncached_tokens=300 AND usage_cache_read_tokens=100 AND usage_cache_write_tokens=0 AND usage_output_tokens=7", .{operation}));
+        } else try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND usage_output_tokens IS NULL", .{operation}));
         try std.testing.expect(!storage.isFenced());
     }
 };
@@ -487,7 +488,7 @@ test "an item with more content than a batch holds saves each part's own text, a
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1", .{operation}));
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id AND i.item_ordinal=e.source_item_ordinal " ++
                 "WHERE e.source_operation_id=?1 AND e.source_item_ordinal=1 AND i.session_position=e.session_position", .{operation}));
-            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND resolution_code IS NOT NULL AND output_item_count=2", .{operation}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NOT NULL AND output_item_count=2", .{operation}));
             try std.testing.expectEqual(contents + 302, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
             try std.testing.expect(!storage.isFenced());
         }
@@ -513,8 +514,8 @@ test "an item with more content than a batch holds saves nothing when a part aft
             try std.testing.expect(storage.isFenced());
             try std.testing.expectEqual(contents, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part", .{}));
-            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
-            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=?1 AND resolution_code IS NULL", .{binding.operation_id}));
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL", .{binding.operation_id}));
         }
     }.run);
 }
@@ -657,7 +658,7 @@ test "model rejection diagnostic is atomic Attempt-bound provenance not Turn out
                     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
                     try std.testing.expectEqual(original_content, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_code IS NOT NULL OR resolution_content_id IS NOT NULL OR request_id IS NOT NULL", .{}));
+                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code IS NOT NULL OR resolution_content_id IS NOT NULL OR request_id IS NOT NULL", .{}));
                     try storage.settleModelAttemptFailure(binding, failure, .ordinary, .{});
                 }
                 {
@@ -680,8 +681,8 @@ test "model rejection diagnostic is atomic Attempt-bound provenance not Turn out
                     try std.testing.expectEqualStrings("unsupported_provider_output", resolution.get("code").?.string);
                     try std.testing.expectEqualStrings(detail, resolution.get("content").?.object.get("text").?.string);
                     try std.testing.expect(full.get("turns").?.array.items[0].object.get("outcome").?.object.get("content").? == .null);
-                    try std.testing.expectEqual(@as(u64, if (request_id.len == 0) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE request_id IS NOT NULL", .{}));
-                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+                    try std.testing.expectEqual(@as(u64, if (request_id.len == 0) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE request_id IS NOT NULL", .{}));
+                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
                     try expectActivityOutcome(&storage, session.slice(), binding, .failed, "unsupported_provider_output");
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_report_message=?1 AND outcome_content_id IS NULL", .{"provider words"}));
                 }
@@ -715,7 +716,7 @@ test "model rejection diagnostic cannot masquerade as assistant content" {
                 const position = try store_testing.queryU64(&storage, "SELECT next_position FROM session", .{});
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at) " ++
                     "SELECT o.session_ref,2,s.next_position,3,o.turn_id,o.operation_id,0,o.resolution_content_id,1 " ++
-                    "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref", .{});
+                    "FROM model_call o JOIN session s ON s.session_ref=o.session_ref", .{});
                 try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+1", .{});
                 const result: anyerror!void = switch (route) {
                     .activity => if (store_core.activityPageForTesting(&storage, .{ .session = session })) |_| {} else |err| err,
@@ -764,8 +765,8 @@ test "retryable stream rejections retain only the settling Attempt diagnostic th
                         .report = .ofMessage(if (ordinal == 4) "server_is_overloaded: Try again later." else "earlier words"),
                     } }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
                     if (ordinal < 4) {
-                        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE resolution_content_id IS NOT NULL OR request_id IS NOT NULL", .{}));
-                        try store_testing.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
+                        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_content_id IS NOT NULL OR request_id IS NOT NULL", .{}));
+                        try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
                         binding = (try admitRetryForTesting(&storage)).?.permit.binding;
                     }
                 }
@@ -807,7 +808,7 @@ test "retries that never reached the provider end the Turn with the last attempt
                     .report = .ofMessage(if (ordinal == 4) "connection refused" else "name not found"),
                 } }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
                 if (ordinal < 4) {
-                    try store_testing.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
+                    try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
                     binding = (try admitRetryForTesting(&storage)).?.permit.binding;
                 }
             }

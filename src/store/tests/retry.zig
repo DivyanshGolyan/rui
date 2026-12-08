@@ -41,7 +41,7 @@ test "retry settlement adds actual entropy after the provider deadline" {
                 .retry_after_ms = 7_000,
                 .retry_after_deadline_ms = 40_000,
             } }, .{});
-            try std.testing.expectEqual(@as(u64, 40_500), try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_operation", .{}));
+            try std.testing.expectEqual(@as(u64, 40_500), try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call", .{}));
             const rounds = storage.testing_content_work.rounds;
             try std.testing.expect((try storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, &scheduled)) == null);
             try std.testing.expectEqual(@as(?u64, 40_500), scheduled);

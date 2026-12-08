@@ -147,8 +147,8 @@ fn backgroundBranchSql(comptime index: []const u8) []const u8 {
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
         "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at," ++ content_domain.Field.columns("value", "latest.content_id") ++ "," ++ content_domain.Field.head("value", latest_head_bytes) ++ " AS latest_head " ++
         "FROM action_operation a @index(" ++ index ++ ") " ++
-        "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
-        "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
+        "JOIN model_call operation ON operation.operation_id=a.parent_operation_id " ++
+        "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
         reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         "LEFT JOIN action_value latest ON latest.action_id=a.action_id AND latest.ordinal=(SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=a.action_id) " ++
         content_domain.Field.join("value", "latest.content_id") ++
@@ -192,10 +192,10 @@ const unresolved_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.permission_revision,a.authorized,revision.permission_mode," ++ call_name_columns ++ "," ++
         content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++ content_domain.Field.textColumns("arguments", "tool_call.arguments_content_id") ++ "," ++
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ " FROM action_operation a " ++
-        "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
+        "JOIN model_call operation ON operation.operation_id=a.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id " ++
         "CROSS JOIN session_revision revision ON revision.session_ref=a.session_ref AND revision.revision=a.permission_revision " ++
-        "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
+        "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
         content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
         reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         "WHERE a.session_ref=?1 AND a.acceptance_position IS NULL AND " ++ rules.render(action_domain.unresolved("a")) ++ " ORDER BY a.action_id",
@@ -236,8 +236,8 @@ const publications_sql = "WITH publications AS (SELECT operation.operation_id," 
     "CASE WHEN count(*)=count(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") " ++
     "THEN max(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") END AS publication " ++
     "FROM turn active @index(turn_one_active_per_session) " ++
-    "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
-    "CROSS JOIN model_tool_call sibling ON sibling.operation_id=operation.operation_id " ++
+    "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
+    "CROSS JOIN model_output_item sibling ON sibling.operation_id=operation.operation_id AND sibling.item_kind=3 " ++
     "LEFT JOIN action_operation sibling_action ON sibling_action.parent_operation_id=sibling.operation_id AND sibling_action.call_ordinal=sibling.call_ordinal " ++
     "WHERE active.session_ref=?1 AND active.outcome_code IS NULL GROUP BY operation.operation_id) ";
 
@@ -245,9 +245,9 @@ const resolved_actions = rsql.Read(.{
     .sql = publications_sql ++ "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolution_code,a.acceptance_position," ++
         content_domain.Field.columns("result", "a.resolution_content_id") ++ "," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ reads_domain.outcome_columns ++ "," ++ rules.render(tool_fulfillment.resolutionPublication("a", rules.of("publications.publication", .{}))) ++ " AS publication " ++
         "FROM turn active @index(turn_one_active_per_session) " ++
-        "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
+        "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
         "CROSS JOIN action_operation a ON a.parent_operation_id=operation.operation_id " ++
-        "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
+        "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
         content_domain.Field.join("result", "a.resolution_content_id") ++
         reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         reads_domain.outcome_join ++ " LEFT JOIN publications ON publications.operation_id=operation.operation_id " ++
@@ -286,8 +286,8 @@ const rejected_calls = rsql.Read(.{
         content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++ content_domain.Field.textColumns("arguments", "tool_call.arguments_content_id") ++ "," ++
         "publications.publication " ++
         "FROM turn active @index(turn_one_active_per_session) " ++
-        "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
-        "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=operation.operation_id " ++
+        "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
+        "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=operation.operation_id " ++
         content_domain.Field.join("name", "tool_call.name_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++
         content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++
         "LEFT JOIN publications ON publications.operation_id=operation.operation_id " ++
@@ -322,7 +322,7 @@ const rejected_calls = rsql.Read(.{
 
 const actionable_permissions = rsql.Read(.{
     .sql = "SELECT action.action_id,action.permission_revision FROM action_operation action " ++
-        "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
         "WHERE action.session_ref=?1 AND " ++ rules.render(action_domain.externalDecisionEligible("action", "active")) ++ " AND NOT " ++ rules.render(action_domain.actionStopped("action", "operation")) ++ " ORDER BY action.action_id",
     .Args = struct { session: []const u8 },
     .Row = struct { action_id: rsql.Positive, permission_revision: rsql.Positive },

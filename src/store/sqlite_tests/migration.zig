@@ -308,12 +308,12 @@ test "schema 66 migration freezes actual effort emission and prior admitted fall
             var storage: Store = undefined;
             try opening.open(&storage, std.testing.io, path, root);
             defer storage.close() catch unreachable;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=1 AND reasoning_effort='low' AND previous_reasoning_effort IS NULL AND effort_source_revision=1 AND effort_update=0 AND previous_effort_override IS NULL", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=99 AND previous_effort_override IS NULL AND previous_reasoning_effort='low' AND effort_source_revision=2 AND effort_update=?1", .{@intFromBool(!legacy_codec)}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=100 AND previous_reasoning_effort='high' AND effort_source_revision=2 AND effort_update=0", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=1 AND reasoning_effort='low' AND previous_reasoning_effort IS NULL AND effort_source_revision=1 AND effort_update=0 AND previous_effort_override IS NULL", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=99 AND previous_effort_override IS NULL AND previous_reasoning_effort='low' AND effort_source_revision=2 AND effort_update=?1", .{@intFromBool(!legacy_codec)}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=100 AND previous_reasoning_effort='high' AND effort_source_revision=2 AND effort_update=0", .{}));
             const emitted = !legacy_codec and choice != .back_to_top;
             const source: u64 = if (choice == .retained) 2 else 3;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=101 AND previous_reasoning_effort='high' AND effort_source_revision=?1 AND effort_update=?2 AND resolution_code IS NULL", .{ source, @intFromBool(emitted) }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=101 AND previous_reasoning_effort='high' AND effort_source_revision=?1 AND effort_update=?2 AND resolution_code IS NULL", .{ source, @intFromBool(emitted) }));
             if (choice == .legacy_new_choice) {
                 try store_testing.exec(&storage, "UPDATE session_revision SET refused_operation_id=99,refused_position=30,refused_at=1793781802 WHERE session_ref='d8mv7p' AND revision=2 AND refused_operation_id IS NULL", .{});
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session s WHERE session_ref='d8mv7p' AND " ++ configuration_domain.reasoningEffortOverrideSql("s") ++ "='xhigh'", .{}));

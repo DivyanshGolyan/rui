@@ -57,7 +57,7 @@ Some facts are stored although derivable, because they key an index or because t
 
 - `turn.continuation_operation_id` keys the `turn_tool_continuation` partial index, so continuation selection walks only ready Turns; a missed write would leave the Turn waiting forever, hence the full check that fences.
 - An Action's `authorized` keys the admission index, which cannot see revisions or decisions; a denial is the `denied` Resolution, kept apart from `authorized` by a CHECK.
-- `model_operation.auth_refresh_claimed` exists because without it no rule could allow exactly one refresh per Operation after a refreshed 401 and an intervening transient failure.
+- `model_call.auth_refresh_claimed` exists because without it no rule could allow exactly one refresh per Operation after a refreshed 401 and an intervening transient failure.
 - Three partial indexes that are empty in a valid Store let activity revalidation prove that no row lacks its position without reading history.
 
 A retry allowance derives from `attempt_ordinal`, and an Operation's uncertainty from an absent Resolution with a zero `retry_due_at_ms`; neither has a column.

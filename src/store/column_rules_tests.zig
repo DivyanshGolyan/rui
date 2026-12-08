@@ -373,8 +373,8 @@ test "SH-179 a statement binding a value to a column the column refuses fails be
     try std.testing.expectError(error.ColumnRuleRefused, admit(Update, &update));
 
     const Owe = rsql.Write(.{
-        .sql = "INSERT INTO session_stop_owed(child_ref,cause_ref,cause_position,settled) SELECT child.session_ref,?1,?2,0 FROM session child " ++
-            "WHERE child.parent_ref=?1 AND NOT EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=child.session_ref AND owed.settled=0)",
+        .sql = "INSERT INTO session_link(link_id,target_ref,child_ref,kind,ordinal,cause_position,settled) SELECT 1,?1,child.session_ref,3,0,?2,0 FROM session child " ++
+            "WHERE child.parent_ref=?1 AND NOT EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=child.session_ref AND owed.settled=0)",
         .Args = struct { parent: []const u8, position: u64 },
         .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
     });
@@ -708,7 +708,7 @@ test "SH-184 a reference counts a missing parent, and not a present parent or a 
     }
     try std.testing.expect(composite > 5);
     try std.testing.expect(nullable_parts > 5);
-    try std.testing.expect(cases > 100);
+    try std.testing.expect(cases > 90);
 }
 
 test "SH-184 a column rule counts exactly the values the column refuses, for every column that holds only its own rules" {

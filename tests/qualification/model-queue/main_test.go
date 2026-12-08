@@ -146,8 +146,8 @@ func TestExecutionAuditQueryRejectsHiddenEntities(t *testing.T) {
 			fixture: `INSERT INTO session_admission VALUES(1,'e-msg-1','k7m2qx',1);
 INSERT INTO message_admission VALUES(1,'k7m2qx');
 INSERT INTO turn VALUES(1,'k7m2qx',2,'provider_http_422');
-INSERT INTO model_operation VALUES(1,1,'k7m2qx','provider_http_422');
-INSERT INTO model_operation VALUES(2,1,'k7m2qx','provider_http_422');`,
+INSERT INTO model_call VALUES(1,1,'k7m2qx','provider_http_422');
+INSERT INTO model_call VALUES(2,1,'k7m2qx','provider_http_422');`,
 			wantTurns: 1, wantOperations: 2,
 		},
 		{
@@ -156,7 +156,7 @@ INSERT INTO model_operation VALUES(2,1,'k7m2qx','provider_http_422');`,
 INSERT INTO message_admission VALUES(1,'k7m2qx');
 INSERT INTO turn VALUES(1,'k7m2qx',1,'provider_http_422');
 INSERT INTO turn VALUES(2,'k7m2qy',2,'provider_http_422');
-INSERT INTO model_operation VALUES(1,1,'k7m2qx','provider_http_422');`,
+INSERT INTO model_call VALUES(1,1,'k7m2qx','provider_http_422');`,
 			wantTurns: 2, wantOperations: 1,
 		},
 	}
@@ -167,7 +167,7 @@ INSERT INTO model_operation VALUES(1,1,'k7m2qx','provider_http_422');`,
 			_, err := sql(deadline, sqliteBinary, store, `CREATE TABLE session_admission(admission_id INTEGER PRIMARY KEY,command_key TEXT,session_ref TEXT,turn_id INTEGER);
 CREATE TABLE message_admission(admission_id INTEGER PRIMARY KEY,session_ref TEXT);
 CREATE TABLE turn(turn_id INTEGER PRIMARY KEY,session_ref TEXT,operation_id INTEGER,outcome_code TEXT);
-CREATE TABLE model_operation(operation_id INTEGER PRIMARY KEY,turn_id INTEGER,session_ref TEXT,resolution_code TEXT);
+CREATE TABLE model_call(operation_id INTEGER PRIMARY KEY,turn_id INTEGER,session_ref TEXT,resolution_code TEXT);
 CREATE TABLE core_command(command_key TEXT,kind INTEGER,target TEXT);
 INSERT INTO core_command VALUES('e-config-1',1,'k7m2qx'),('e-config-2',1,'k7m2qy');`+test.fixture)
 			if err != nil {
@@ -286,7 +286,7 @@ INSERT INTO core_command VALUES('template-configure',1,'k7m2qx',zeroblob(32),NUL
 CREATE TABLE session_admission(admission_id INTEGER PRIMARY KEY,session_ref TEXT,command_key TEXT,turn_id INTEGER,admitted_at INTEGER);
 CREATE TABLE message_admission(admission_id INTEGER PRIMARY KEY,session_ref TEXT,command_key TEXT,content_id INTEGER,admission_position INTEGER,turn_id INTEGER,admitted_at INTEGER,source_kind INTEGER NOT NULL CHECK(source_kind=1));
 CREATE TABLE turn(turn_id INTEGER PRIMARY KEY,session_ref TEXT,first_admission_id INTEGER,input_cutoff INTEGER,operation_id INTEGER,outcome_code TEXT,outcome_content_id INTEGER,outcome_position INTEGER,outcome_at INTEGER);
-CREATE TABLE model_operation(operation_id INTEGER PRIMARY KEY,turn_id INTEGER,session_ref TEXT,settings_revision INTEGER,input_cutoff INTEGER,admission_position INTEGER,attempt_ordinal INTEGER,retry_due_at_ms INTEGER,resolution_code TEXT,output_reservation INTEGER,resolved_at INTEGER,tool_set_id INTEGER NOT NULL REFERENCES tool_set(tool_set_id),context_window INTEGER NOT NULL CHECK(context_window BETWEEN 0 AND 4294967295));
+CREATE TABLE model_call(operation_id INTEGER PRIMARY KEY,turn_id INTEGER,session_ref TEXT,settings_revision INTEGER,input_cutoff INTEGER,admission_position INTEGER,attempt_ordinal INTEGER,retry_due_at_ms INTEGER,resolution_code TEXT,output_reservation INTEGER,resolved_at INTEGER,tool_set_id INTEGER NOT NULL REFERENCES tool_set(tool_set_id),context_window INTEGER NOT NULL CHECK(context_window BETWEEN 0 AND 4294967295));
 CREATE TABLE conversation_entry(session_ref TEXT,entry_ordinal INTEGER,session_position INTEGER,entry_kind INTEGER,turn_id INTEGER,source_admission_id INTEGER,source_revision INTEGER,source_operation_id INTEGER,content_id INTEGER,recorded_at INTEGER);
 CREATE TABLE session_stop(command_key TEXT,session_ref TEXT,selected_turn_id INTEGER,admission_cutoff INTEGER,position INTEGER,stopped_at INTEGER);
 `, test.loaded))
@@ -296,7 +296,7 @@ CREATE TABLE session_stop(command_key TEXT,session_ref TEXT,selected_turn_id INT
 			if err := populate(deadline, sqliteBinary, store, population{History: 2}); err != nil {
 				t.Fatal(err)
 			}
-			rows, err := sql(deadline, sqliteBinary, store, "SELECT tool_set_id,context_window FROM model_operation ORDER BY operation_id;")
+			rows, err := sql(deadline, sqliteBinary, store, "SELECT tool_set_id,context_window FROM model_call ORDER BY operation_id;")
 			if err != nil {
 				t.Fatal(err)
 			}

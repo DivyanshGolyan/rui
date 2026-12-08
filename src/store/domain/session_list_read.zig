@@ -226,7 +226,7 @@ const ListPage = struct {
 };
 
 const retry_crossings = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key FROM model_operation o @index(model_operation_retry_due) " ++
+    .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry_due) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_code IS NULL " ++
         "JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
@@ -237,7 +237,7 @@ const retry_crossings = rsql.Read(.{
 });
 
 const next_retry_crossing = rsql.Read(.{
-    .sql = "SELECT o.retry_due_at_ms FROM model_operation o @index(model_operation_retry_due) " ++
+    .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry_due) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_code IS NULL " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 " ++
@@ -591,14 +591,14 @@ fn readChangedSessions(a: *ReadAccess, request: *const session_list.ListSessions
 fn clockColumnsSql(comptime session: []const u8) []const u8 {
     const latest_turn = "(SELECT turn_id FROM turn WHERE session_ref=" ++ session ++ " ORDER BY turn_id DESC LIMIT 1)";
     return "(SELECT COALESCE((SELECT e.recorded_at FROM conversation_entry e WHERE e.source_admission_id=t.first_admission_id AND e.entry_kind=1)," ++
-        "CASE WHEN m.retry_turn_id IS NOT NULL OR (m.turn_id IS NULL AND (SELECT o.purpose FROM model_operation o WHERE o.turn_id=t.turn_id ORDER BY o.operation_id DESC LIMIT 1)=1) THEN m.admitted_at END) " ++
+        "CASE WHEN m.retry_turn_id IS NOT NULL OR (m.turn_id IS NULL AND (SELECT o.purpose FROM model_call o WHERE o.turn_id=t.turn_id ORDER BY o.operation_id DESC LIMIT 1)=1) THEN m.admitted_at END) " ++
         "FROM turn t JOIN admission m ON m.admission_id=t.first_admission_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ ") AS clock_started_at," ++
-        "(SELECT max(o.resolved_at) FROM model_operation o JOIN turn t ON t.turn_id=o.turn_id " ++
+        "(SELECT max(o.resolved_at) FROM model_call o JOIN turn t ON t.turn_id=o.turn_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ " " ++
         "AND EXISTS (SELECT 1 FROM action_operation a WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL)) AS clock_approval_entered_at," ++
         "(SELECT max((SELECT max(COALESCE(a.decided_at,a.resolved_at)) FROM action_operation a " ++
-        "WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL)) FROM model_operation o " ++
+        "WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL)) FROM model_call o " ++
         "WHERE o.turn_id=" ++ latest_turn ++ " " ++
         "AND NOT EXISTS (SELECT 1 FROM action_operation pending WHERE pending.parent_operation_id=o.operation_id " ++
         "AND pending.approval_position IS NOT NULL AND pending.authorized=0 AND pending.resolution_code IS NULL)) AS clock_approval_left_at";

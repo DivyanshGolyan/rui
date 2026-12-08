@@ -87,7 +87,7 @@ A codec is pinned per Session behind one value contract with no Host callbacks, 
 MCP image results follow the [MCP result contract](model-io.md#operations-and-frozen-requests).
 The shell keeps every rule across items and events; the codec answers each event with one value and keeps a small stream state the shell stores.
 Transport and tools cannot resend or relaunch an Operation behind core's retry accounting.
-An `app` call waits as an `app_call` row, holding no custody and no Active Capacity credit.
+An `app` call waits in its Action's `app_wait_*` columns, holding no custody and no Active Capacity credit.
 Its frozen record's `wait_ms` runs from when the call is ready: written authorized, or allowed later in ask mode.
 An app claims the oldest ready call in its lane whose frozen record digest it serves; the first claim wins and writes the call's Attempt with the claimant's handle as its sender, so only that claimant's answer settles it.
 A handle is the Host instance, the claimant line and the claim, so a closed line's claims, or every claim a Host start finds from another instance, end `indeterminate` as one range.

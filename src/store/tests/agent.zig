@@ -571,10 +571,10 @@ test "core call writes roll back on injected faults and save every bound skill" 
             var archive: protocol.SessionArchiveCommand = .{ .session = parent, .archived = true };
             try archive.key.set("faults-parent-archive");
             try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
-            try store_testing.exec(&storage, "UPDATE session_forward SET suppress_message=0 WHERE source_id=?1 AND kind=2", .{endings[1]});
+            try store_testing.exec(&storage, "UPDATE session_link SET suppress_message=0 WHERE source_id=?1 AND kind=2", .{endings[1]});
             try std.testing.expect(try storage.deliverChildEnding(endings[1], .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_forward WHERE source_id=?1 AND kind=2", .{endings[1]}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_link WHERE source_id=?1 AND kind=2", .{endings[1]}));
         }
     }.run);
 }
@@ -693,7 +693,7 @@ test "child ending forward is the single durable owed fact across recovery for e
                         try std.testing.expect(storage.stopOwedSession(&child_stop, .{}) == .accepted);
                     }
                 }
-                try std.testing.expectEqual(@as(u64, if (ending == .root) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE source_id=?1 AND kind=2 AND message_delivered=0 AND position IS NULL", .{model.turn_id}));
+                try std.testing.expectEqual(@as(u64, if (ending == .root) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE source_id=?1 AND kind=2 AND message_delivered=0 AND position IS NULL", .{model.turn_id}));
                 try storage.close();
                 opened = false;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
@@ -703,7 +703,7 @@ test "child ending forward is the single durable owed fact across recovery for e
                     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
                     continue;
                 }
-                const first = try store_testing.queryU64(&storage, "SELECT forward_id FROM session_forward WHERE source_id=?1 AND target_ref=?2", .{ model.turn_id, parent.slice() });
+                const first = try store_testing.queryU64(&storage, "SELECT link_id FROM session_link WHERE source_id=?1 AND target_ref=?2", .{ model.turn_id, parent.slice() });
                 try std.testing.expect(try storage.deliverSessionForward(first, .{}));
                 try std.testing.expectError(error.InjectedCommitFailure, storage.deliverChildEnding(model.turn_id, .{ .before_commit = true }));
                 try storage.close();
@@ -712,7 +712,7 @@ test "child ending forward is the single durable owed fact across recovery for e
                 opened = true;
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
                 try std.testing.expect(try storage.deliverChildEnding(model.turn_id, .{}));
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_forward WHERE forward_id=?1", .{first}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_link WHERE link_id=?1", .{first}));
                 try storage.close();
                 opened = false;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
@@ -722,8 +722,8 @@ test "child ending forward is the single durable owed fact across recovery for e
                 const hop = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
                 try std.testing.expect(try storage.deliverSessionForward(hop, .{}));
                 try std.testing.expect(!try storage.deliverSessionForward(hop, .{}));
-                try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE source_id=?1 AND position IS NOT NULL", .{model.turn_id}));
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE source_id=?1 AND message_delivered IS NOT NULL", .{model.turn_id}));
+                try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE source_id=?1 AND position IS NOT NULL", .{model.turn_id}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE source_id=?1 AND message_delivered IS NOT NULL", .{model.turn_id}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{ancestor.slice()}));
                 try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
             }
@@ -771,9 +771,9 @@ test "ending migration preserves unsettled and settled Messages exactly once wit
                         storage.close() catch unreachable;
                     };
                     const turns = [2]u64{ 1, 3 };
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_forward WHERE source_id=?1 AND message_delivered IS NOT NULL", .{turns[0]}));
-                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_forward WHERE source_id=?1 AND message_delivered IS NOT NULL", .{turns[1]}));
-                    try std.testing.expectEqual(@as(u64, @intFromBool(suppress_message)), try store_testing.queryU64(&storage, "SELECT suppress_message FROM session_forward WHERE source_id=?1 AND message_delivered=0", .{turns[1]}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_link WHERE source_id=?1 AND message_delivered IS NOT NULL", .{turns[0]}));
+                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_link WHERE source_id=?1 AND message_delivered IS NOT NULL", .{turns[1]}));
+                    try std.testing.expectEqual(@as(u64, @intFromBool(suppress_message)), try store_testing.queryU64(&storage, "SELECT suppress_message FROM session_link WHERE source_id=?1 AND message_delivered=0", .{turns[1]}));
                     try std.testing.expect(!try storage.deliverChildEnding(turns[0], .{}));
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{"parent"}));
                     try std.testing.expect(try storage.deliverChildEnding(turns[1], .{}));
@@ -1332,14 +1332,14 @@ const SubjectFixture = struct {
             .peer = peer,
             .model = model,
             .recovery_model = recovery_model,
-            .message_name = try store_testing.queryU64(storage, "SELECT name_content_id FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=0", .{model.operation_id}),
-            .transcript_name = try store_testing.queryU64(storage, "SELECT name_content_id FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=2", .{model.operation_id}),
+            .message_name = try store_testing.queryU64(storage, "SELECT name_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal=0", .{model.operation_id}),
+            .transcript_name = try store_testing.queryU64(storage, "SELECT name_content_id FROM model_output_item WHERE operation_id=?1 AND call_ordinal=2", .{model.operation_id}),
         };
     }
 
     fn recovered(self: *const SubjectFixture, storage: *Store, name: u64, subject: ?[]const u8) !void {
-        if (subject) |named| return store_testing.exec(storage, "UPDATE model_tool_call SET name_content_id=?1,label=NULL,subject=?2 WHERE operation_id=?3 AND call_ordinal=1", .{ name, named, self.recovery_model.operation_id });
-        try store_testing.exec(storage, "UPDATE model_tool_call SET name_content_id=?1,label=NULL,subject=NULL WHERE operation_id=?2 AND call_ordinal=1", .{ name, self.recovery_model.operation_id });
+        if (subject) |named| return store_testing.exec(storage, "UPDATE model_output_item SET name_content_id=?1,call_label=NULL,call_subject=?2 WHERE operation_id=?3 AND call_ordinal=1", .{ name, named, self.recovery_model.operation_id });
+        try store_testing.exec(storage, "UPDATE model_output_item SET name_content_id=?1,call_label=NULL,call_subject=NULL WHERE operation_id=?2 AND call_ordinal=1", .{ name, self.recovery_model.operation_id });
     }
 };
 
@@ -1383,8 +1383,8 @@ fn Damaged(comptime damage: CallDamage, comptime reader: CallReader) type {
             const operation = if (reader == .recovery) fixture.recovery_model.operation_id else fixture.model.operation_id;
             const call: u64 = if (reader == .recovery) 1 else 0;
             switch (damage) {
-                .subject => try store_testing.exec(&storage, "UPDATE model_tool_call SET name_content_id=?1,label=NULL,subject=?2 WHERE operation_id=?3 AND call_ordinal=?4", .{ fixture.message_name, "b\nd!!!", operation, call }),
-                .name => try store_testing.exec(&storage, "UPDATE model_tool_call SET name_content_id=?1 WHERE operation_id=?2 AND call_ordinal=?3", .{ long_name, operation, call }),
+                .subject => try store_testing.exec(&storage, "UPDATE model_output_item SET name_content_id=?1,call_label=NULL,call_subject=?2 WHERE operation_id=?3 AND call_ordinal=?4", .{ fixture.message_name, "b\nd!!!", operation, call }),
+                .name => try store_testing.exec(&storage, "UPDATE model_output_item SET name_content_id=?1 WHERE operation_id=?2 AND call_ordinal=?3", .{ long_name, operation, call }),
             }
             switch (reader) {
                 .activity => {

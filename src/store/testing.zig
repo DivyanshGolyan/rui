@@ -597,7 +597,7 @@ pub fn setLoadedToolsForTesting(storage: *Store, session: []const u8, source: []
 pub fn setLegacyNullEffortForTesting(storage: *Store, session: []const u8) !void {
     try exec(storage, "UPDATE session SET reasoning_effort=NULL WHERE session_ref=?1", .{session});
     try exec(storage, "UPDATE session_revision SET reasoning_effort=NULL WHERE session_ref=?1", .{session});
-    try exec(storage, "UPDATE model_operation SET previous_effort_override=NULL WHERE session_ref=?1", .{session});
+    try exec(storage, "UPDATE model_call SET previous_effort_override=NULL WHERE session_ref=?1", .{session});
 }
 
 pub fn setRevisionProviderForTesting(storage: *Store, session: []const u8, revision: u64, provider: []const u8) !void {
@@ -608,51 +608,6 @@ pub fn queryU64(storage: *Store, comptime sql: [:0]const u8, args: anytype) !u64
     _ = fixtureText(sql);
     if (storage.engine == .mysql) return mysql_testing.queryU64(storage, sql, args);
     return sqliteQueryU64(storage.sqliteDatabase(), sql, args);
-}
-
-pub fn expectSqliteObligationProjection(comptime sql: [:0]const u8, comptime ddl_text: [:0]const u8, comptime cases: anytype) !void {
-    var raw: ?*sqlite.c.sqlite3 = null;
-    if (sqlite.c.sqlite3_open(":memory:", &raw) != sqlite.c.SQLITE_OK) {
-        if (raw) |opened| _ = sqlite.c.sqlite3_close(opened);
-        return error.StoreOpenFailed;
-    }
-    const local = raw.?;
-    defer {
-        const closed = sqlite.c.sqlite3_close(local);
-        if (closed != sqlite.c.SQLITE_OK) std.log.err("obligation parity SQLite close failed: {d}", .{closed});
-    }
-    try sqlite.exec(local, ddl_text);
-    try sqlite.exec(local, "INSERT INTO session(session_ref,obligation_since) VALUES('aaaaaa',NULL),('bbbbbb',80)");
-    const statement = try sqlite.prepare(local, sql);
-    defer _ = sqlite.c.sqlite3_finalize(statement);
-    inline for (cases) |case| {
-        const saved = if (case.saved) |n| std.fmt.comptimePrint("{d}", .{n}) else "NULL";
-        const key = if (case.missing) "zzzzzz" else "aaaaaa";
-        try sqlite.exec(local, "UPDATE session SET obligation_since=" ++ saved ++ " WHERE session_ref='aaaaaa'");
-        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_reset(statement));
-        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_clear_bindings(statement));
-        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_bind_text(statement, 1, key.ptr, @intCast(key.len), null));
-        const bound = if (case.owed) |n| sqlite.c.sqlite3_bind_int64(statement, 2, @intCast(n)) else sqlite.c.sqlite3_bind_null(statement, 2);
-        try std.testing.expectEqual(sqlite.c.SQLITE_OK, bound);
-        const other_bound = if (case.other) |n| sqlite.c.sqlite3_bind_int64(statement, 3, @intCast(n)) else sqlite.c.sqlite3_bind_null(statement, 3);
-        try std.testing.expectEqual(sqlite.c.SQLITE_OK, other_bound);
-        const local_result = sqlite.c.sqlite3_step(statement);
-        if (case.refused) {
-            try std.testing.expectEqual(sqlite.c.SQLITE_CONSTRAINT, local_result & 0xff);
-        } else {
-            try std.testing.expectEqual(sqlite.c.SQLITE_DONE, local_result);
-            try std.testing.expectEqual(case.rows, @as(u64, @intCast(sqlite.c.sqlite3_changes64(local))));
-        }
-        const check = try sqlite.prepare(local, "SELECT obligation_since FROM session ORDER BY session_ref");
-        defer _ = sqlite.c.sqlite3_finalize(check);
-        try std.testing.expectEqual(sqlite.c.SQLITE_ROW, sqlite.c.sqlite3_step(check));
-        if (case.expected) |n| {
-            try std.testing.expectEqual(n, @as(u64, @intCast(sqlite.c.sqlite3_column_int64(check, 0))));
-        } else try std.testing.expectEqual(sqlite.c.SQLITE_NULL, sqlite.c.sqlite3_column_type(check, 0));
-        try std.testing.expectEqual(sqlite.c.SQLITE_ROW, sqlite.c.sqlite3_step(check));
-        try std.testing.expectEqual(@as(i64, 80), sqlite.c.sqlite3_column_int64(check, 0));
-        try std.testing.expectEqual(sqlite.c.SQLITE_DONE, sqlite.c.sqlite3_step(check));
-    }
 }
 
 pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
@@ -700,6 +655,13 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
     defer sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON") catch @panic("foreign keys stayed off");
     try exec(storage, sql, args);
 }
+
+/// The SET clause that leaves a kind-3 item proposing a call it never wrote. A call now sits on the item that proposes
+/// it and the Store's CHECK refuses one filed under another item kind, so this is the damage a test reaches for where it
+/// once moved a call away from its item (#2369).
+pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NULL,call_id_content_id=NULL," ++
+    "arguments_content_id=NULL,call_label=NULL,call_subject=NULL,field_metadata=NULL,rejection_code=NULL," ++
+    "rejection_content_id=NULL,acceptance_position=NULL,action_kind=NULL";
 
 pub const sqlite_only = struct {
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
@@ -841,7 +803,7 @@ fn sqliteField(statement: *sqlite.c.sqlite3_stmt, column: c_int, arena: std.mem.
     };
 }
 
-pub fn logicalDigest(storage: *Store, mask_forward_id: bool) ![32]u8 {
+pub fn logicalDigest(storage: *Store, mask_link_id: bool) ![32]u8 {
     const schema = @import("schema.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -859,7 +821,7 @@ pub fn logicalDigest(storage: *Store, mask_forward_id: bool) ![32]u8 {
         const table = try tableRows(storage, arena, object.name);
         const kept = comptime sqliteColumns(object.sql);
         var encoded: std.ArrayList([]const u8) = .empty;
-        for (table.rows) |row| try encoded.append(arena, try logicalRow(arena, &ordinals, &content_digests, object.name, table.names, row, kept, mask_forward_id));
+        for (table.rows) |row| try encoded.append(arena, try logicalRow(arena, &ordinals, &content_digests, object.name, table.names, row, kept, mask_link_id));
         std.mem.sort([]const u8, encoded.items, {}, lessBytes);
         hasher.update(object.name);
         hashLength(&hasher, encoded.items.len);
@@ -951,7 +913,7 @@ pub const ReplyDigest = struct {
                         self.put(&.{@intFromBool(field_value.len != 0)});
                         continue;
                     }
-                    if (comptime std.mem.eql(u8, field_name, "forward_id")) {
+                    if (comptime std.mem.eql(u8, field_name, "link_id")) {
                         self.writeForward(field_value);
                     } else if (comptime isClockField(field_name)) {
                         self.put(&.{@intFromBool(clockSet(field_value))});
@@ -1201,7 +1163,7 @@ fn canonicalText(arena: std.mem.Allocator, ordinals: *const Ordinals, bytes: []c
     return out.toOwnedSlice(arena);
 }
 
-fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, table: []const u8, names: []const []const u8, row: []const ?[]const u8, kept: []const []const u8, mask_forward_id: bool) ![]const u8 {
+fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, table: []const u8, names: []const []const u8, row: []const ?[]const u8, kept: []const []const u8, mask_link_id: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const is_content = std.mem.eql(u8, table, "content");
     for (names, row) |name, field| {
@@ -1212,14 +1174,14 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
         var value: ?[]const u8 = field;
         if (is_content and std.mem.eql(u8, name, "digest")) {
             value = try canonicalDigest(arena, content_digests, field);
-        } else if (std.mem.eql(u8, name, "field_metadata")) {
-            const copy = try arena.dupe(u8, field orelse return error.CorruptStore);
+        } else if (std.mem.eql(u8, name, "field_metadata") and field != null) {
+            const copy = try arena.dupe(u8, field.?);
             var at: usize = 0;
             while (at + 40 <= copy.len) : (at += 40) {
                 if (content_digests.get(copy[at + 8 ..][0..32].*)) |canonical| @memcpy(copy[at + 8 ..][0..32], &canonical);
             }
             value = copy;
-        } else if (masked(table, name, mask_forward_id)) {
+        } else if (masked(table, name, mask_link_id)) {
             value = if (field == null) null else "masked";
         } else if (field) |bytes| {
             value = try canonicalText(arena, ordinals, bytes);
@@ -1270,9 +1232,9 @@ const clock_columns = [_][]const u8{
     "stopped_at",  "obligation_since",
 };
 
-fn masked(table: []const u8, name: []const u8, mask_forward_id: bool) bool {
+fn masked(table: []const u8, name: []const u8, mask_link_id: bool) bool {
     if (std.mem.eql(u8, table, "command") and std.mem.eql(u8, name, "input_digest")) return true;
-    if (mask_forward_id and std.mem.eql(u8, table, "session_forward") and std.mem.eql(u8, name, "forward_id")) return true;
+    if (mask_link_id and std.mem.eql(u8, table, "session_link") and std.mem.eql(u8, name, "link_id")) return true;
     if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
     for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;
     // Each Store has its own identity, and only MySQL fences its owner.
@@ -1440,21 +1402,18 @@ pub fn submitTestMessageParts(storage: *Store, tmp: *std.testing.TmpDir, key: []
     return submitTestMessagePartsWithSkills(storage, tmp, key, session, parts, null);
 }
 
-pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, session: []const u8, parts: []const MessagePart, captured: ?*const @import("domain/skills.zig").MessageCapture) !void {
-    const Capture = @import("../InputCapture.zig");
-    const custody = @import("../content_custody.zig");
-    var used: std.atomic.Value(u64) = .init(0);
-    var capture: Capture = undefined;
-    {
-        const spool = try tmp.dir.createFile(std.testing.io, "test-message-spool", .{ .read = true });
-        errdefer spool.close(std.testing.io);
-        const index = try tmp.dir.createFile(std.testing.io, "test-message-index", .{ .read = true });
-        errdefer index.close(std.testing.io);
-        try tmp.dir.deleteFile(std.testing.io, "test-message-spool");
-        try tmp.dir.deleteFile(std.testing.io, "test-message-index");
-        capture.init(std.testing.io, spool, index, .{ .used = &used, .limit = 4 * 1024 * 1024 });
-    }
-    defer capture.close();
+/// The sealed input `parts` are, in an unlinked spool and index of `tmp`: the capture a live
+/// Message or tool result takes. The caller closes `capture` once the Store has read the loan, and
+/// `used` must outlive it, since the capture releases its charge there.
+pub fn captureTestParts(tmp: *std.testing.TmpDir, capture: *@import("../InputCapture.zig"), used: *std.atomic.Value(u64), parts: []const MessagePart) !@import("../InputCapture.zig").Loan {
+    const spool = try tmp.dir.createFile(std.testing.io, "test-parts-spool", .{ .read = true });
+    errdefer spool.close(std.testing.io);
+    const index = try tmp.dir.createFile(std.testing.io, "test-parts-index", .{ .read = true });
+    errdefer index.close(std.testing.io);
+    try tmp.dir.deleteFile(std.testing.io, "test-parts-spool");
+    try tmp.dir.deleteFile(std.testing.io, "test-parts-index");
+    capture.init(std.testing.io, spool, index, .{ .used = used, .limit = 4 * 1024 * 1024 });
+    errdefer capture.close();
     for (parts) |part| {
         try capture.begin(part.kind, part.bytes.len);
         var at: usize = 0;
@@ -1464,10 +1423,18 @@ pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDi
         }
         try capture.end();
     }
+    return capture.seal();
+}
+
+pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, session: []const u8, parts: []const MessagePart, captured: ?*const @import("domain/skills.zig").MessageCapture) !void {
+    const custody = @import("../content_custody.zig");
+    var used: std.atomic.Value(u64) = .init(0);
+    var capture: @import("../InputCapture.zig") = undefined;
+    const loan = try captureTestParts(tmp, &capture, &used, parts);
+    defer capture.close();
     var command: custody.MessageCommand = .{};
     try command.key.set(key);
     try command.session.set(session);
-    const loan = try capture.seal();
     const reply = if (captured) |skills|
         try storage.submitMessagePartsCapturedSkillsForTesting(&command, loan, null, skills)
     else
@@ -1476,29 +1443,11 @@ pub fn submitTestMessagePartsWithSkills(storage: *Store, tmp: *std.testing.TmpDi
 }
 
 pub fn settleTestActionParts(storage: *Store, tmp: *std.testing.TmpDir, binding: @import("domain/action.zig").ActionAttemptBinding, parts: []const MessagePart) !void {
-    const Capture = @import("../InputCapture.zig");
     var used: std.atomic.Value(u64) = .init(0);
-    var capture: Capture = undefined;
-    {
-        const spool = try tmp.dir.createFile(std.testing.io, "test-action-spool", .{ .read = true });
-        errdefer spool.close(std.testing.io);
-        const index = try tmp.dir.createFile(std.testing.io, "test-action-index", .{ .read = true });
-        errdefer index.close(std.testing.io);
-        try tmp.dir.deleteFile(std.testing.io, "test-action-spool");
-        try tmp.dir.deleteFile(std.testing.io, "test-action-index");
-        capture.init(std.testing.io, spool, index, .{ .used = &used, .limit = 4 * 1024 * 1024 });
-    }
+    var capture: @import("../InputCapture.zig") = undefined;
+    const loan = try captureTestParts(tmp, &capture, &used, parts);
     defer capture.close();
-    for (parts) |part| {
-        try capture.begin(part.kind, part.bytes.len);
-        var at: usize = 0;
-        while (at < part.bytes.len) {
-            var allowance = part.bytes.len - at;
-            at += try capture.append(part.bytes[at..], &allowance, false);
-        }
-        try capture.end();
-    }
-    const reply = (try storage.settleActionAttemptParts(binding, .succeeded, try capture.seal(), .{})).outcome;
+    const reply = (try storage.settleActionAttemptParts(binding, .succeeded, loan, .{})).outcome;
     try std.testing.expectEqual(@import("domain/action.zig").ActionSettlement.Outcome.effect, reply);
 }
 
@@ -1622,8 +1571,8 @@ fn settleAnswerForTesting(
 pub fn setHistoryFloorForTesting(storage: *Store, operation: u64, text: []const u8, level: u64) !void {
     if (!@import("builtin").is_test) @compileError("test-only Store fixture");
     const digest = protocol.contentDigest(text);
-    try exec(storage, "UPDATE model_operation SET history_floor=(SELECT e.session_position FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
-        "WHERE e.session_ref=model_operation.session_ref AND c.digest=?2 AND c.private=0),history_level=?3,history_dropped=0 WHERE operation_id=?1", .{ operation, Blob{ .bytes = &digest }, level });
+    try exec(storage, "UPDATE model_call SET history_floor=(SELECT e.session_position FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
+        "WHERE e.session_ref=model_call.session_ref AND c.digest=?2 AND c.private=0),history_level=?3,history_dropped=0 WHERE operation_id=?1", .{ operation, Blob{ .bytes = &digest }, level });
 }
 
 pub fn turnEndedForTesting(storage: *Store, turn: u64, outcome: []const u8) !bool {
