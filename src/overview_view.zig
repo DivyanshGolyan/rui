@@ -1000,15 +1000,12 @@ const Walk = struct {
     token: ?Token = null,
     /// Rows of the walk under way, staged until its answer commits them; at most `max_rows` active ones.
     pending: Vec(Row) = .{},
-    /// How many active chats in the band the walk under way has seen, held or not.
-    seen_active: u32 = 0,
-    /// Active chats the walk passed over because they rank above or below the band.
+    /// Active chats the walk passed over or let go past the cap, by the side they left from.
     seen_above: u32 = 0,
     seen_below: u32 = 0,
 
     fn clear(self: *Walk) void {
         self.pending.items.len = 0;
-        self.seen_active = 0;
         self.seen_above = 0;
         self.seen_below = 0;
     }
@@ -1034,8 +1031,9 @@ const Walk = struct {
         };
         self.pending.appendAssumeCapacity(row);
         if (!row.active()) return;
-        self.seen_active += 1;
-        _ = trimActive(&self.pending.items, window);
+        const dropped = trimActive(&self.pending.items, window);
+        self.seen_above += @intFromBool(dropped.above);
+        self.seen_below += @intFromBool(dropped.below);
     }
 
     fn apply(self: *Walk, event: WalkEvent) WalkEffect {
@@ -2915,9 +2913,8 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
     };
     const dropped = capListed(state);
     if (answer.delta == .full) {
-        const over = state.walk.seen_active > max_rows;
-        state.older = state.walk.seen_below != 0 or dropped.below or (state.band != .above and over);
-        state.newer = state.walk.seen_above != 0 or dropped.above or (state.band == .above and over);
+        state.older = state.walk.seen_below != 0 or dropped.below;
+        state.newer = state.walk.seen_above != 0 or dropped.above;
         if (state.band == .above and !state.newer) state.band = .head;
     } else {
         state.older = state.older or dropped.below;
@@ -3264,13 +3261,19 @@ const Window = struct {
         };
     }
 
-    /// Past the cap, a chat the window does not keep leaves before a kept one, and among equals
-    /// the one farthest from the band's anchor: the lowest ranked, or the highest when the band
-    /// reaches up from an edge. The open and selected chats never leave (`droppable`).
+    /// Past the cap, a chat the window does not keep leaves before a kept one; among equals one
+    /// outside the band leaves before one inside it, so the band the person scrolled to stays
+    /// held; then the one farthest from the band: inside it the lowest ranked, or the highest when
+    /// the band reaches up from an edge. The open and selected chats never leave (`droppable`).
     fn leavesFirst(self: Window, a: *const Row, b: *const Row) bool {
         const hold_a = self.kept.hold(a);
         const hold_b = self.kept.hold(b);
         if (hold_a != hold_b) return @backingInt(hold_a) < @backingInt(hold_b);
+        const out_a = self.side(a) != .inside;
+        if (out_a != (self.side(b) != .inside)) return out_a;
+        // Outside the band, the farthest from its edge leaves first: the highest above a band
+        // reaching down, the lowest below one reaching up.
+        if (out_a) return if (self.band == .above) Rank.of(a).below(Rank.of(b)) else Rank.of(b).below(Rank.of(a));
         return if (self.band == .above) Rank.of(b).below(Rank.of(a)) else Rank.of(a).below(Rank.of(b));
     }
 
@@ -3278,9 +3281,13 @@ const Window = struct {
         return row.active() and self.kept.hold(row) != .always;
     }
 
-    /// The side a chat dropped past the cap is on.
-    fn dropSide(self: Window) Side {
-        return if (self.band == .above) .above else .below;
+    /// The side of the held chats a chat dropped past the cap leaves from: its side of the band,
+    /// or for one inside it, the side away from the band's anchor.
+    fn dropSide(self: Window, row: *const Row) Side {
+        return switch (self.side(row)) {
+            .inside => if (self.band == .above) .above else .below,
+            else => |outside| outside,
+        };
     }
 };
 
@@ -3288,11 +3295,12 @@ fn windowOf(state: *const State) Window {
     return .{ .band = state.band, .kept = .{ .open = state.conversing, .selected = if (state.cursor.selected == .session) state.cursor.selected.session else null } };
 }
 
-/// Removes the active rows the window drops first until at most `max_rows` stay active. Returns whether any left.
-fn trimActive(rows: *[]Row, window: Window) bool {
+/// Removes the active rows the window drops first until at most `max_rows` stay active. Returns
+/// which sides they left from.
+fn trimActive(rows: *[]Row, window: Window) Dropped {
     var active: usize = 0;
     for (rows.*) |*row| active += @intFromBool(row.active());
-    var trimmed = false;
+    var dropped: Dropped = .{};
     while (active > max_rows) : (active -= 1) {
         var first: ?usize = null;
         for (rows.*, 0..) |*row, i| {
@@ -3300,15 +3308,26 @@ fn trimActive(rows: *[]Row, window: Window) bool {
             if (first == null or window.leavesFirst(row, &rows.*[first.?])) first = i;
         }
         const at = first orelse break;
+        dropped.add(window.dropSide(&rows.*[at]));
         std.mem.copyForwards(Row, rows.*[at..], rows.*[at + 1 ..]);
         rows.len -= 1;
-        trimmed = true;
     }
-    return trimmed;
+    return dropped;
 }
 
 /// Which sides held chats left from.
-const Dropped = struct { above: bool = false, below: bool = false };
+const Dropped = struct {
+    above: bool = false,
+    below: bool = false,
+
+    fn add(self: *Dropped, side: Window.Side) void {
+        switch (side) {
+            .above => self.above = true,
+            .below => self.below = true,
+            .inside => unreachable,
+        }
+    }
+};
 
 /// Unlists held chats outside the band and, past `max_rows`, those the window drops first, so
 /// `retainRows` lets them go.
@@ -3318,19 +3337,11 @@ fn capListed(state: *State) Dropped {
     var active: usize = 0;
     for (state.rows.items) |*row| {
         if (!row.listed or !row.active()) continue;
-        if (!window.kept.holds(row)) switch (window.side(row)) {
-            .above => {
-                row.listed = false;
-                dropped.above = true;
-                continue;
-            },
-            .below => {
-                row.listed = false;
-                dropped.below = true;
-                continue;
-            },
-            .inside => {},
-        };
+        if (!window.kept.holds(row) and window.side(row) != .inside) {
+            row.listed = false;
+            dropped.add(window.side(row));
+            continue;
+        }
         active += 1;
     }
     while (active > max_rows) : (active -= 1) {
@@ -3339,8 +3350,9 @@ fn capListed(state: *State) Dropped {
             if (!row.listed or !window.droppable(row)) continue;
             if (first == null or window.leavesFirst(row, first.?)) first = row;
         }
-        (first orelse break).listed = false;
-        if (window.dropSide() == .above) dropped.above = true else dropped.below = true;
+        const row = first orelse break;
+        row.listed = false;
+        dropped.add(window.dropSide(row));
     }
     return dropped;
 }
@@ -12768,6 +12780,41 @@ test "past the cap even chats at work leave, oldest first, but never the open on
     try std.testing.expect(state.find(refs[total - 1]) != null);
     for (total - 4..total - 1) |dropped| try std.testing.expect(state.find(refs[dropped]) == null);
     try std.testing.expect(state.find(refs[total - 5]) != null);
+}
+
+test "past the cap of chats at work, the band scrolled to stays held, and the open chat beside it" {
+    const total = max_rows + 40;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "k{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .working = ago(10 + i) }, .{});
+    var state = try opened(rows);
+    defer state.deinit();
+    try std.testing.expect(state.older and !state.newer);
+    try std.testing.expect(state.find(refs[total - 1]) == null);
+    state.conversing = refs[5];
+
+    const order = state.order.items;
+    state.cursor.selected = .{ .session = state.rows.items[order[order.len - 1]].reference };
+    const down = try step(&state, .{ .tick = state.now_ms });
+    try std.testing.expect(state.band == .below);
+    if (!hasEffect(down, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    _ = try respond(&state, .full, testToken(4), rows);
+    // The oldest chats at work are held now, the newest leave, except the open one.
+    try std.testing.expect(state.find(refs[total - 1]) != null);
+    try std.testing.expect(state.find(refs[0]) == null and state.find(refs[6]) == null);
+    try std.testing.expect(state.find(refs[5]) != null);
+    try std.testing.expect(state.newer and !state.older);
+
+    state.cursor.selected = .{ .session = state.rows.items[state.order.items[0]].reference };
+    const up = try step(&state, .{ .tick = state.now_ms });
+    try std.testing.expect(state.band == .above);
+    if (!hasEffect(up, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    _ = try respond(&state, .full, testToken(50), rows);
+    try std.testing.expect(state.find(refs[1]) != null);
+    try std.testing.expect(state.find(refs[total - 1]) == null);
+    try std.testing.expect(state.older);
 }
 
 test "scrolling past the held chats reads the older ones, and back up reads the newer ones" {
