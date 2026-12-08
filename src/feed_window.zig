@@ -302,6 +302,11 @@ pub const Window = struct {
         return self.tools.toolToggle(key);
     }
 
+    /// The tool rows the person opened, which a read renders with their detail.
+    pub fn openRows(self: *const Window) Opened {
+        return self.tools.openRows();
+    }
+
     /// Records the open state of a tool row and replaces its text when the row is resident; returns its index then.
     /// A row that is not resident records the state and returns null. A text that does not fit leaves the state unchanged.
     pub fn showTool(self: *Window, key: Key, open: bool, new_text: Text) Error!?usize {
