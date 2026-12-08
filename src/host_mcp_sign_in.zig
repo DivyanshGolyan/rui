@@ -8,7 +8,6 @@ const os = @import("os");
 const hs = @import("host_settings.zig");
 const host_start = @import("host_start.zig");
 const start_report = @import("start_report.zig");
-const credential_location = @import("credential_location.zig");
 const stderr = @import("stderr.zig");
 const auth_file = @import("mcp/auth_file.zig");
 const flow = @import("mcp/sign_in_flow.zig");
@@ -61,10 +60,10 @@ const Target = struct {
     }
 };
 
-pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, paste: loopback.Paste, cancelled: *const fn () bool) !void {
+pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, directory: []const u8, paste: loopback.Paste, cancelled: *const fn () bool) !void {
     var target: Target = .{};
     defer std.crypto.secureZero(u8, std.mem.asBytes(&target));
-    try find(init, .sign_in, store, name, &target);
+    try find(init, .sign_in, store, name, directory, &target);
     const rooms = try init.gpa.create(flow.Rooms);
     defer init.gpa.destroy(rooms);
     std.debug.print("Sign in to MCP server {s}.\n", .{name});
@@ -81,9 +80,9 @@ pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, paste
     try std.Io.File.stdout().writeStreamingAll(init.io, "Rui: Signed in. A running Host uses this sign-in from its next request to the server.\n");
 }
 
-pub fn signOut(init: std.process.Init, store: []const u8, name: []const u8) !void {
+pub fn signOut(init: std.process.Init, store: []const u8, name: []const u8, directory: []const u8) !void {
     var target: Target = .{};
-    try find(init, .sign_out, store, name, &target);
+    try find(init, .sign_out, store, name, directory, &target);
     const room = try init.gpa.create(flow.Room);
     defer init.gpa.destroy(room);
     const ended = flow.signOut(init.io, target.recordPath(), target.net(), room) catch |err| return failed(.sign_out, signOutFailure(err));
@@ -115,7 +114,7 @@ fn display(shown: flow.Shown) !void {
 }
 
 /// Finds the saved HTTP server `name` and where its sign-in is kept.
-fn find(init: std.process.Init, command: Command, store: []const u8, name: []const u8, target: *Target) !void {
+fn find(init: std.process.Init, command: Command, store: []const u8, name: []const u8, directory: []const u8, target: *Target) !void {
     const settings = try init.gpa.create(hs.Settings);
     defer init.gpa.destroy(settings);
     settings.* = .{};
@@ -157,11 +156,6 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
         target.ca_file_len = bytes.len;
     }
 
-    var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const directory = credential_location.mcpDirectory(init.environ_map, &directory_buffer) catch |err| switch (err) {
-        error.HomeRequired => return refuse(command, "HOME is not set, and sign-ins are kept in HOME/.config/rui/mcp unless " ++ credential_location.mcp_variable ++ " names a directory. Nothing was changed.", .{}),
-        else => return refuse(command, "{s} must name an absolute directory. Nothing was changed.", .{credential_location.mcp_variable}),
-    };
     var private = try std.Io.Dir.cwd().createDirPathOpen(init.io, directory, .{ .permissions = .fromMode(0o700) });
     private.close(init.io);
     target.path_len = (try auth_file.path(directory, url, &target.path)).len;
