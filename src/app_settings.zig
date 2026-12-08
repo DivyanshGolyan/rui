@@ -107,7 +107,6 @@ connection_editor: ?*ConnectionEditor = null,
 /// What the dialog asked of the Host and has not heard back.
 requests: settings_requests.Requests = .{},
 connection_toolbar: Panel = .{},
-drawn_connection_actions: []const EditorAction = &.{},
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
 values: preferences.Values = .{},
@@ -175,27 +174,15 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
 }
 
 const ConnectionKey = enum { check, up, down, restart, add, edit, remove };
-const EditorAction = enum {
-    add,
-    edit,
-    remove,
+const EditorAction = connections_cache.Action;
 
-    fn key(self: EditorAction) ConnectionKey {
-        return switch (self) {
-            .add => .add,
-            .edit => .edit,
-            .remove => .remove,
-        };
-    }
-
-    fn label(self: EditorAction) []const u8 {
-        return switch (self) {
-            .add => "a Add connection",
-            .edit => "e Edit",
-            .remove => "x Remove",
-        };
-    }
-};
+fn actionKey(action: EditorAction) ConnectionKey {
+    return switch (action) {
+        .add => .add,
+        .edit => .edit,
+        .remove => .remove,
+    };
+}
 
 /// The keys the open Connections reference acts on; the router must hand them to the page.
 fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
@@ -205,14 +192,9 @@ fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
     if (key.matches('d', .{})) return .down;
     if (key.matches('r', .{})) return .restart;
     for (self.connection_toolbar.targets) |target| {
-        if (target.index >= self.drawn_connection_actions.len) continue;
-        const action = self.drawn_connection_actions[target.index];
-        const shortcut: u21 = switch (action) {
-            .add => 'a',
-            .edit => 'e',
-            .remove => 'x',
-        };
-        if (key.matches(shortcut, .{})) return action.key();
+        if (target.index >= self.drawn.actions.len) continue;
+        const action = self.drawn.actions[target.index];
+        if (key.matches(action.shortcut(), .{})) return actionKey(action);
     }
     return null;
 }
@@ -360,7 +342,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     if (row == .keys or row == .connections) {
         self.fetched.facts = null;
         if (row == .connections) {
-            self.drawn_connection_actions = &.{};
+            self.drawn.actions = &.{};
             self.readConnections();
             self.refreshStep(.{ .opened = self.clock() });
         }
@@ -764,7 +746,7 @@ fn editorAction(self: *Self, action: EditorAction) void {
 
 fn clickEditorAction(raw: *anyopaque, _: *vxfw.EventContext, at: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.editorAction(self.drawn_connection_actions[at]);
+    self.editorAction(self.drawn.actions[at]);
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -889,14 +871,14 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const notice = if (self.requests.detail != null) "Reading saved connection..." else if (self.requests.connection_edit) "Saving to Host settings..." else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
     const toolbar_height: u16 = @min(size.height, 1 + @as(u16, @intFromBool(notice != null)));
     const content = try self.reference_list.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - toolbar_height }));
-    self.drawn_connection_actions = if (self.requests.detail != null or self.requests.connection_edit)
+    self.drawn.actions = if (self.requests.detail != null or self.requests.connection_edit)
         &.{}
     else if (self.reference_list.selected < list.len and list[self.reference_list.selected].saved != null and list[self.reference_list.selected].saved.?.credential != .sign_in)
         &.{ .add, .edit, .remove }
     else
         &.{.add};
-    const actions = try ctx.arena.alloc([]const u8, self.drawn_connection_actions.len);
-    for (self.drawn_connection_actions, actions) |action, *label| label.* = action.label();
+    const actions = try ctx.arena.alloc([]const u8, self.drawn.actions.len);
+    for (self.drawn.actions, actions) |action, *label| label.* = action.label();
     self.connection_toolbar.present(.{
         .title = notice orelse "",
         .show_title = notice != null,

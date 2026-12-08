@@ -20,10 +20,35 @@ pub const Fetched = struct {
     changed: bool = false,
 };
 
+/// A connection action the toolbar under the Connections reference offers.
+pub const Action = enum {
+    add,
+    edit,
+    remove,
+
+    pub fn label(self: Action) []const u8 {
+        return switch (self) {
+            .add => "a Add connection",
+            .edit => "e Edit",
+            .remove => "x Remove",
+        };
+    }
+
+    pub fn shortcut(self: Action) u21 {
+        return switch (self) {
+            .add => 'a',
+            .edit => 'e',
+            .remove => 'x',
+        };
+    }
+};
+
 /// What the last draw showed: the saved entry behind each row, each connection's note and the
-/// Host's restart line, so a tick redraws only when one of them moves.
+/// Host's restart line, so a tick redraws only when one of them moves, and the toolbar's actions.
 pub const Drawn = struct {
     saved: [connection_projection.max_rows]?host_settings.SavedConnection = @splat(null),
     notes: [connection.max_served]Note = @splat(.{}),
     restart: RestartView = .idle,
+    /// The toolbar's actions, in drawn order, so a click or shortcut names the action it hit.
+    actions: []const Action = &.{},
 };
