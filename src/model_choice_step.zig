@@ -1,10 +1,13 @@
-//! Replacement and filter policy of the Model choice picker as plain values. The widget reads its source, asks
-//! `settle` what the picker does, applies the answer and draws. No cells, widths or key codes cross this boundary.
+//! The Model choice picker as plain values: what the person opened, focused and was told (`State`), and the
+//! replacement and filter policy. The widget reads its source, asks `settle` what the picker does, sends what
+//! the person did and draws. No cells, widths or key codes cross this boundary.
 const std = @import("std");
 const connection = @import("connection.zig");
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const picker = @import("model_picker.zig");
+const app_input = @import("app_input.zig");
+const capability = @import("model_capability.zig");
 
 /// The filter text, provider and current model that decide which entries are rows.
 pub const Context = struct {
@@ -87,6 +90,106 @@ pub fn edit(focused: ?usize, entries: []const picker.Entry, context: Context) Ed
     const match = first orelse return if (context.accept_typed) .clear else .revert;
     return if (kept) .keep else .{ .select = match };
 }
+
+/// What the person has open in the picker: whether it is open, which row or the filter has focus, and the
+/// notes the last edit or pick left. The menu itself is fetched data the widget keeps beside it.
+pub const State = struct {
+    active: bool = false,
+    /// A startup picker also takes a typed model ID that no row lists.
+    accept_typed: bool = false,
+    provider: connection.Name = provider_route.nameOf(.codex),
+    current: []const u8 = "",
+    focus: app_input.ChoiceFocus = .{ .filter = null },
+    /// The last edit matched no row.
+    no_match: bool = false,
+    failure: ?[]const u8 = null,
+
+    /// Opens on `entries` with an empty filter, focused on the current model or else the first row.
+    pub fn opened(entries: []const picker.Entry, provider: connection.Name, current: []const u8, accept_typed: bool) State {
+        var state: State = .{ .provider = provider, .current = current };
+        for (entries, 0..) |entry, at| if (row(state.context(""), entry) != null) {
+            if (state.focus.selected() == null or std.mem.eql(u8, entry.id, current)) state.focus.select(at);
+        };
+        state.accept_typed = accept_typed;
+        state.active = accept_typed or state.focus.selected() != null;
+        return state;
+    }
+
+    pub fn context(self: *const State, query: []const u8) Context {
+        return .{ .query = query, .provider = self.provider, .current = self.current, .accept_typed = self.accept_typed };
+    }
+
+    pub fn cancel(self: *State) void {
+        self.active = false;
+    }
+
+    /// Takes the replacement menu `settle` chose to bind.
+    pub fn bind(self: *State, bound: Bound) void {
+        self.no_match = bound.no_match;
+        self.focus.select(bound.focus);
+    }
+
+    /// Moves the focus to the next row up or down. From the filter with nothing focused, it lands on the
+    /// first or last shown row (`hits`).
+    pub fn move(self: *State, entries: []const picker.Entry, query: []const u8, hits: []const usize, down: bool) void {
+        self.focus.browse();
+        var at = self.focus.selected() orelse {
+            if (!self.no_match and hits.len != 0) self.focus = .{ .row = if (down) hits[0] else hits[hits.len - 1] };
+            return;
+        };
+        while (if (down) at + 1 < entries.len else at > 0) {
+            at = if (down) at + 1 else at - 1;
+            if (row(self.context(query), entries[at]) != null) {
+                self.focus.select(at);
+                return;
+            }
+        }
+    }
+
+    /// Tab walks the filter and the shown rows; without a drawn filter it walks the rows alone.
+    pub fn tab(self: *State, hits: []const usize, filter_drawn: bool, reverse: bool) void {
+        if (filter_drawn) return self.focus.tab(hits, reverse);
+        const current = self.focus.selected() orelse return;
+        if (app_input.tabNextValue(usize, hits, current, reverse)) |next| self.focus = .{ .row = next };
+    }
+
+    /// The filter text changed to `query`: refocus on a match, or say none matched. Returns `.revert` when
+    /// the edit must be undone because a picker that takes no typed ID would match nothing.
+    pub fn typed(self: *State, entries: []const picker.Entry, query: []const u8) enum { kept, revert } {
+        switch (edit(self.focus.selected(), entries, self.context(query))) {
+            .revert => {
+                self.no_match = true;
+                return .revert;
+            },
+            .clear => {
+                self.no_match = true;
+                self.focus.select(null);
+            },
+            .keep => self.no_match = false,
+            .select => |at| {
+                self.no_match = false;
+                self.focus.select(at);
+            },
+        }
+        return .kept;
+    }
+
+    pub const Pick = union(enum) { none, refused, typed, entry: usize };
+
+    /// What Enter or a click picks: the typed ID when the startup filter has focus and holds text (or no row is
+    /// focused), else the focused row. A typed ID that is not a model ID is refused with a note.
+    pub fn pick(self: *State, query: []const u8, filter_drawn: bool) Pick {
+        const use_input = self.accept_typed and filter_drawn and self.focus == .filter and (query.len != 0 or self.focus.selected() == null);
+        if (use_input) {
+            if (!capability.validModelSyntax(query)) {
+                self.failure = " · enter a model ID";
+                return .refused;
+            }
+            return .typed;
+        }
+        return .{ .entry = self.focus.selected() orelse return .none };
+    }
+};
 
 const Fixture = struct {
     const provider = provider_route.nameOf(.codex);

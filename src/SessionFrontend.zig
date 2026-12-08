@@ -6747,7 +6747,7 @@ test "chat info opens from the chat line above the input at 140 and 46 columns a
         try held.keys("\x1b");
         try std.testing.expect(held.self.panel.open and !held.self.app_info.hasChoice());
         try held.keys("\x1b[B\x1b[B\x1b[B\r");
-        try std.testing.expect(held.self.app_info.model_choice.active);
+        try std.testing.expect(held.self.app_info.model_choice.state.active);
         try std.testing.expect((try rowWith(held, "gpt-5.5")) != null);
         try held.keys("\x1b");
         try held.keys("\x1b");
@@ -6894,7 +6894,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
                 try std.testing.expectEqualStrings("Beforerra", page.rename_editor.text());
             },
             .model => {
-                try std.testing.expect(page.model_choice.active);
+                try std.testing.expect(page.model_choice.state.active);
                 try std.testing.expectEqualStrings("rra", page.model_choice.editor.text());
             },
             .rows => try std.testing.expect(!page.hasChoice()),
@@ -11836,7 +11836,7 @@ test "chat info supplies the one bottom footer after the input and both dividers
         _ = try held.draw();
         if (choice) {
             try held.keys("\x1b[B\x1b[B\x1b[B\r");
-            try std.testing.expect(held.self.app_info.model_choice.active);
+            try std.testing.expect(held.self.app_info.model_choice.state.active);
         }
         const surface = try held.draw();
         const base = surface.children[0].surface;
@@ -12212,7 +12212,7 @@ test "chat footer navigation opens existing standalone choices and preserves dra
         try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
         try std.testing.expect(held.left == null);
         try held.keys("\t\t\r");
-        try std.testing.expect(!self.panel.open and self.app_info.standaloneOpen() and self.app_info.model_choice.active);
+        try std.testing.expect(!self.panel.open and self.app_info.standaloneOpen() and self.app_info.model_choice.state.active);
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         try held.keys("\x1b");
         try std.testing.expect(!self.app_info.standaloneOpen());
@@ -12252,7 +12252,7 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
         try std.testing.expect(self.pending.edit() == null);
         if (field == .model) {
-            try std.testing.expect(self.app_info.model_choice.active);
+            try std.testing.expect(self.app_info.model_choice.state.active);
             try held.keys("gpt-5.5\r");
             try std.testing.expectEqualStrings("gpt-5.5", self.pending.edit().?.model);
         } else {
@@ -12349,14 +12349,14 @@ test "a deferred footer choice opens when the footer settles it, and Escape canc
         try self.openFooterChoice(&ctx);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, .model), self.footer.pending);
         try std.testing.expect(self.panel.status.owed and !self.panel.open);
-        try std.testing.expect(!self.app_info.standaloneOpen() and !self.app_info.model_choice.active);
+        try std.testing.expect(!self.app_info.standaloneOpen() and !self.app_info.model_choice.state.active);
         if (cancel) try held.keys("\x1b");
         if (!read_first) try captureInfo(held, "Chat");
         source.ready = true;
         try self.openFooterChoice(&ctx);
         try std.testing.expect(held.left == null);
         try std.testing.expectEqual(!cancel, self.app_info.standaloneOpen());
-        try std.testing.expectEqual(!cancel, self.app_info.model_choice.active);
+        try std.testing.expectEqual(!cancel, self.app_info.model_choice.state.active);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, null), self.footer.pending);
         try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);

@@ -138,7 +138,7 @@ pub const edges: @import("Dialog.zig").Edges = .{ .title = "Settings", .leave = 
 
 /// The Connections reference adds its one key to the Settings box's bottom edge.
 fn startupModelOpen(self: *const Self) bool {
-    return self.model_choice.active and self.model_choice.accept_typed;
+    return self.model_choice.takesTyped();
 }
 
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
@@ -148,7 +148,7 @@ pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
 }
 
 pub fn hasChoice(self: *const Self) bool {
-    return self.panel.choosing() or self.model_choice.active;
+    return self.panel.choosing() or self.model_choice.isActive();
 }
 
 pub fn cancelChoice(self: *Self) void {
@@ -168,7 +168,7 @@ pub fn takesKey(self: *const Self, key: vaxis.Key) bool {
         if (self.reference_open and (name == .page_up or name == .page_down)) return true;
         if (@import("app_input.zig").keys.get(name) != null) return true;
     }
-    return (self.model_choice.active and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.connectionKey(key) != null;
+    return (self.model_choice.isActive() and ModelChoice.takesKey(key)) or Panel.takesKey(key) or self.connectionKey(key) != null;
 }
 
 const ConnectionKey = enum { check, up, down, restart, add, edit, remove };
@@ -215,7 +215,7 @@ fn connectionKey(self: *const Self, key: vaxis.Key) ?ConnectionKey {
 }
 
 pub fn takesPaste(self: *const Self) bool {
-    return self.model_choice.active or self.connection_editor != null;
+    return self.model_choice.isActive() or self.connection_editor != null;
 }
 
 pub fn upgradeTakesEscape(self: *const Self) bool {
@@ -299,7 +299,7 @@ fn tail(self: *Self, row: Row) ?[]const u8 {
 
 fn bind(self: *Self) void {
     _ = self.model_choice.validate();
-    const custom_choice = if (self.model_choice.active) self.model_choice.field(@backingInt(Row.model)) else null;
+    const custom_choice = if (self.model_choice.isActive()) self.model_choice.field(@backingInt(Row.model)) else null;
     const startup_choice = self.startupModelOpen();
     for (std.enums.values(Row)) |row| self.fields[@backingInt(row)] = .{
         .label = switch (row) {
@@ -403,7 +403,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
                 self.model_choice.openSource(.{ .context = backend.context, .read = models }, saved_provider, self.model())
             else
                 self.model_choice.open(null, saved_provider, self.model());
-            if (!self.model_choice.active) self.failures.set(.model, " · models unavailable");
+            if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
         .effort => {
             self.effort_choices[0] = setting_words.effort_default;
@@ -441,9 +441,9 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
 
 fn pickModel(raw: *anyopaque, ctx: *vxfw.EventContext, id: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.model_choice.accept_typed) {
+    if (self.model_choice.startup()) {
         const backend = self.backend.?;
-        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.provider, id);
+        return backend.pick_startup_model.?(backend.context, ctx, self.model_choice.provider(), id);
     }
     try self.save(ctx, .model, .{
         .provider = .{ .set = self.model_choice.providerName() },
@@ -767,7 +767,7 @@ fn clickEditorAction(raw: *anyopaque, _: *vxfw.EventContext, at: usize) !void {
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.model_choice.active and !self.model_choice.validate()) {
+    if (self.model_choice.isActive() and !self.model_choice.validate()) {
         ctx.consumeAndRedraw();
         return;
     }
@@ -820,7 +820,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return self.reference_list.widget().handleEvent(ctx, input);
     }
     self.bind();
-    if (!self.model_choice.active and input == .key_press) {
+    if (!self.model_choice.isActive() and input == .key_press) {
         if (@import("keypress.zig").named(input.key_press)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
             return self.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
         };
@@ -1060,7 +1060,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(page.hasChoice());
     try press(&page, &ctx, vaxis.Key.down);
-    const chosen_model = page.model_choice.menu.entries[page.model_choice.focus.selected().?].id;
+    const chosen_model = page.model_choice.menu.entries[page.model_choice.state.focus.selected().?].id;
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(!page.hasChoice());
     const model_edit = fixture.last_edit.?;
@@ -1455,7 +1455,7 @@ test "App settings Model shares the provider list at full width and preserves ma
     }
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'f', .text = "future" } });
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'z', .text = "zzzz" } });
-    try std.testing.expect(page.model_choice.no_match);
+    try std.testing.expect(page.model_choice.state.no_match);
     try std.testing.expectEqualStrings("future", page.model_choice.editor.text());
     for ([_]u16{ 99, 46 }) |width| {
         const drawn = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} });
@@ -1495,7 +1495,7 @@ test "App settings shared ASCII capability reaches the panel and model choice ta
             } else if (state >= 2) {
                 page.select(.model);
                 try press(&page, &ctx, vaxis.Key.enter);
-                page.model_choice.no_match = state == 3;
+                page.model_choice.state.no_match = state == 3;
             }
             fixture.status = .checking;
             page.failures.set(.notifications, " · couldn't save");
