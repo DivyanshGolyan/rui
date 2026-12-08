@@ -144,7 +144,7 @@ With the CLI, you can select a command with `--set tools.mcp.local.stdio.command
 An HTTP server that signs in with OAuth needs no `bearerToken`: run `rui host sign-in --server web` once, open the link it prints, and the Host uses that sign-in, renewing it as it expires. `rui host sign-out --server web` ends it. The sign-in is kept beside the Host in `~/.config/rui/mcp` (or `RUI_MCP_SIGN_IN_DIR`), not in the Store.
 Rui registers itself with the server's sign-in service. If that service only accepts a client you registered yourself, set the server's `oauthClient.id`, and `oauthClient.secret` (an `env` or `file` source) if it gave you a secret.
 
-The server must support `server/discover` for MCP `2026-07-28` over newline-delimited stdio. The Host shares one child per name across Sessions, starts a replacement when that child exits, and refreshes its tools after reconnecting. An interrupted call that might have reached the server can have an unknown outcome and is never replayed.
+A stdio server must support `server/discover` for MCP `2026-07-28` over newline-delimited stdio. The Host shares one child per name across Sessions, starts a replacement when that child exits, and refreshes its tools after reconnecting. An interrupted call that might have reached the server can have an unknown outcome and is never replayed.
 The API also accepts Session output schemas and connect-time presets.
 See the [client guide](../clients/ts/README.md), [Host settings and client options](../clients/ts/src/client.ts), [Session API](../clients/ts/src/sessions.ts), and [activity feed](../clients/ts/src/feed.ts) for those interfaces.
 
