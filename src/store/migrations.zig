@@ -1918,7 +1918,7 @@ pub const steps = [_]Step{
             "CREATE INDEX model_output_call_order ON model_output_item(model_output_call_order_lead,operation_id,call_ordinal)",
             "CREATE INDEX model_output_call_results ON model_output_item(model_output_call_results_lead,operation_id,acceptance_position)",
             "CREATE INDEX model_output_call_acceptance ON model_output_item(model_output_call_acceptance_lead,acceptance_position)",
-            "ALTER TABLE model_output_item ADD UNIQUE(operation_id,call_ordinal), ADD UNIQUE(operation_id,call_id_content_id), ADD UNIQUE(operation_id,call_ordinal,action_kind), ADD INDEX name_content_id(name_content_id), ADD INDEX call_id_content_id(call_id_content_id), ADD INDEX arguments_content_id(arguments_content_id), ADD INDEX rejection_content_id(rejection_content_id)",
+            "ALTER TABLE model_output_item ADD UNIQUE(operation_id,call_ordinal), ADD UNIQUE(operation_id,call_id_content_id), ADD UNIQUE(operation_id,call_ordinal,action_kind), ADD INDEX name_content_id(name_content_id), ADD INDEX call_id_content_id(call_id_content_id), ADD INDEX arguments_content_id(arguments_content_id), ADD INDEX rejection_content_id(rejection_content_id), ADD INDEX(operation_id,session_ref)",
             "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) SELECT operation_id,item_ordinal,target_ordinal,3,0,NULL,NULL,content_id FROM hosted_target",
             "DROP TABLE model_operation,model_tool_call,hosted_target,session_skill_catalog,session_change_report",
         },
