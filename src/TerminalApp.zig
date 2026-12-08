@@ -98,6 +98,11 @@ pub const Attention = struct {
         return try self.vx.transmitImage(gpa, self.out, bytes, width, height, .png);
     }
 
+    /// Whether the terminal places images at a known cell size: it answered the kitty graphics query and reports its size in pixels.
+    pub fn placesImages(self: *const Attention) bool {
+        return placesImagesOn(self.vx);
+    }
+
     /// Deletes an uploaded image from the terminal's store.
     pub fn forget(self: *Attention, id: u32) void {
         self.vx.freeImage(self.out, id);
@@ -312,4 +317,29 @@ test "TerminalApp Attention paints, queries and copies through the terminal's by
     try std.testing.expectEqualStrings("\x1b]11;rgb:1212/3434/5656\x1b\\", out.buffered());
     vx.caps.unicode = .unicode;
     try std.testing.expectEqual(vaxis.gwidth.Method.unicode, attention.widthMethod());
+}
+
+/// Whether `vx` places images at a known cell size: kitty graphics answered, and a nonzero cell size in pixels.
+pub fn placesImagesOn(vx: *const vaxis.Vaxis) bool {
+    if (!vx.caps.kitty_graphics) return false;
+    if (vx.screen.width == 0 or vx.screen.height == 0) return false;
+    return vx.screen.width_pix / vx.screen.width != 0 and vx.screen.height_pix / vx.screen.height != 0;
+}
+
+test "a terminal places images only with kitty graphics and a known cell size" {
+    var vx: vaxis.Vaxis = undefined;
+    vx.caps = .{};
+    vx.screen = .{};
+    vx.screen.width = 80;
+    vx.screen.height = 24;
+    vx.screen.width_pix = 800;
+    vx.screen.height_pix = 480;
+    try std.testing.expect(!placesImagesOn(&vx));
+    vx.caps.kitty_graphics = true;
+    try std.testing.expect(placesImagesOn(&vx));
+    vx.screen.width_pix = 79;
+    try std.testing.expect(!placesImagesOn(&vx));
+    vx.screen.width_pix = 800;
+    vx.screen.height = 0;
+    try std.testing.expect(!placesImagesOn(&vx));
 }

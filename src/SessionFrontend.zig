@@ -371,6 +371,8 @@ pub const Lender = struct {
     chat_reads: ?*const fn (*anyopaque) overview_view.ChatReads = null,
     /// The draft image store that history reads write shown images into; null leaves tiles off.
     image_store: ?*const fn (*anyopaque) ?draft_image_store.Store = null,
+    /// Whether the terminal places images at a known cell size; null reads as no, so history keeps its image labels.
+    places_images: ?*const fn (*anyopaque) bool = null,
     /// Takes the read host_link owes this chat, for the scan starting now to answer.
     take_chat_read: ?*const fn (*anyopaque) ?host_link.Ticket = null,
 
@@ -452,12 +454,11 @@ fn viewCaps(self: *const Self) Caps {
     return self.app_hooks.caps.*;
 }
 
-/// The terminal can place images when it answers kitty graphics and reports a cell size, the facts the composer's tiles need.
+/// Whether reads ask for history tiles: the terminal this chat draws on places images at a known cell size, which
+/// only its owner knows (this chat's own Vaxis is a drawing buffer, not the terminal).
 fn tilesAllowed(self: *const Self) bool {
-    const vx = &self.screen.vx;
-    if (!vx.caps.kitty_graphics) return false;
-    if (vx.screen.width == 0 or vx.screen.height == 0) return false;
-    return vx.screen.width_pix / vx.screen.width != 0 and vx.screen.height_pix / vx.screen.height != 0;
+    const places = self.lender.places_images orelse return false;
+    return places(self.lender.context);
 }
 
 /// Drops any pointer selection; true when one was dropped.
@@ -5035,22 +5036,21 @@ test "a read asks for history tiles only when the terminal places images at a kn
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
     self.submission = .{ .io = std.testing.io, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = &self.input, .environment = .empty };
 
-    screen.vx.screen.width = 80;
-    screen.vx.screen.height = 24;
-    screen.vx.screen.width_pix = 800;
-    screen.vx.screen.height_pix = 480;
-    screen.vx.caps.kitty_graphics = false;
+    const Terminal = struct {
+        var places = false;
+        fn answer(_: *anyopaque) bool {
+            return places;
+        }
+    };
     try std.testing.expect(!self.tilesAllowed());
-    screen.vx.caps.kitty_graphics = true;
+    self.lender = quiet_overview;
+    self.lender.places_images = Terminal.answer;
+    try std.testing.expect(!self.tilesAllowed());
+    try std.testing.expect(!self.freeze(.message).request.tiles);
+    self.job = .{};
+    Terminal.places = true;
     try std.testing.expect(self.tilesAllowed());
     try std.testing.expect(self.freeze(.message).request.tiles);
-    screen.vx.screen.width_pix = 0;
-    try std.testing.expect(!self.tilesAllowed());
-    screen.vx.screen.width_pix = 79;
-    try std.testing.expect(!self.tilesAllowed());
-    screen.vx.screen.width_pix = 800;
-    screen.vx.screen.height = 0;
-    try std.testing.expect(!self.tilesAllowed());
 }
 
 test "App Session draws with the width method its Overview currently reports, not the one it attached with" {
