@@ -200,12 +200,12 @@ test "Keys page headings and spacers are the only rows that are not selectable, 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var list = panel(.{});
-        list.selected = start;
+        list.at.selected = start;
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         const context: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 20 }, .cell_size = .{} };
         _ = try list.widget().draw(context);
         try list.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = codepoint } });
         _ = try list.widget().draw(context);
-        try std.testing.expect(fields[list.selected].selectable);
+        try std.testing.expect(fields[list.at.selected].selectable);
     };
 }
