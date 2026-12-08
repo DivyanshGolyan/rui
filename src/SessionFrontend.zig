@@ -1165,7 +1165,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .browsing = self.input.browsing(),
         .settled = self.settledView(),
         .clear_armed = clear_armed,
-        .menu_open = self.menu.onScreen(),
+        .menu_open = self.menu.listed() != null,
         .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
         .shown_row = accepted != null,
@@ -10755,7 +10755,7 @@ test "SessionFrontend End encodings return to end only when the editor delegates
     }
 }
 
-test "SessionFrontend close from browsed feed returns to end before saving the chat draft" {
+test "SessionFrontend Esc from browsed feed returns to end, Esc there asks before clearing, and Left at the draft's start leaves keeping it" {
     for ([_][]const u8{"\x1b"}) |close| {
         var drafts: session_drafts.Drafts = .{};
         defer drafts.deinit(std.testing.allocator);
@@ -10777,12 +10777,19 @@ test "SessionFrontend close from browsed feed returns to end before saving the c
             try std.testing.expectEqual(caret, held.self.input.composition().cursor);
             try std.testing.expect(drafts.take(std.testing.allocator, "aaaaaa") == null);
             try held.keys(close);
+            try std.testing.expect(held.left == null);
+            try std.testing.expect(held.self.clear_armed);
+            try std.testing.expectEqualStrings(text, held.self.input.composition().bytes);
+            try held.keys("\x1b[A\x01");
+            try std.testing.expectEqual(@as(usize, 0), held.self.input.composition().cursor);
+            try std.testing.expect(held.left == null);
+            try held.keys("\x1b[D");
             try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
         }
         const reopened = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
         defer reopened.destroy();
         try std.testing.expectEqualStrings(text, reopened.self.input.composition().bytes);
-        try std.testing.expectEqual(caret, reopened.self.input.composition().cursor);
+        try std.testing.expectEqual(@as(usize, 0), reopened.self.input.composition().cursor);
     }
 }
 
