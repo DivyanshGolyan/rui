@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Prepare the exact PR merge on current main, using a local bundle for a stale preview.
 
+A stacked PR (base is another open PR's branch) is merged onto main too, so it is checked with
+every layer below it, and a green stack can land in order without re-running.
+
 GitHub recomputes refs/pull/N/merge lazily, so a run triggered minutes after main moved can still
 check a merge on the old main (#2288 tested main before #2284). Asking for the PR makes GitHub
 rebuild the merge; wait until its first parent is main's current head.
@@ -69,13 +72,33 @@ def digest(path):
         return hashlib.file_digest(bundle, "sha256").hexdigest()
 
 
-def require_main(pr, repo):
-    if pr["state"] != "open" or pr["base"]["ref"] != "main" or pr["base"]["repo"]["full_name"] != repo:
-        raise Stale("The PR no longer targets this repository's main branch")
+STACK_DEPTH = 10
+
+
+def require_main(api, repo, pr):
+    """Accept a PR on main, or one stacked on open PRs whose chain reaches main.
+
+    A stacked branch contains every layer below it, so its merge onto main is the tree main
+    becomes once the stack lands in order.
+    """
+    for _ in range(STACK_DEPTH):
+        if pr["state"] != "open" or pr["base"]["repo"]["full_name"] != repo:
+            raise Stale("The PR is closed or no longer targets this repository")
+        if pr["base"]["ref"] == "main":
+            return
+        owner = repo.split("/")[0]
+        below = api("GET", f"repos/{repo}/pulls?state=open&head={owner}:{pr['base']['ref']}")
+        if len(below) != 1:
+            raise Stale(f"The PR targets {pr['base']['ref']}, which is neither main nor an open PR's branch")
+        compare = api("GET", f"repos/{repo}/compare/{pr['base']['sha']}...{pr['head']['sha']}")
+        if compare["behind_by"]:
+            raise Stale(f"The PR is behind {pr['base']['ref']}; merge its base branch into it")
+        pr = below[0]
+    raise Stale(f"The PR stack is deeper than {STACK_DEPTH} layers")
 
 
 def local_merge(api, repo, number, main, head, pr, bundle):
-    require_main(pr, repo)
+    require_main(api, repo, pr)
     if not all(isinstance(sha, str) and COMMIT.fullmatch(sha) for sha in (main, head)) or not number.isdecimal():
         raise Stale("Invalid source identity for the local candidate")
     candidate = local_merge_trees(main, {int(number): head}).get(int(number))
@@ -96,7 +119,7 @@ def local_merge(api, repo, number, main, head, pr, bundle):
     git("bundle", "create", str(bundle), CANDIDATE_REF + "/merge", "^" + main, "^" + head)
     bundle_sha = digest(bundle)
     preview, final_main, final_pr = snapshot(api, repo, number, head)
-    require_main(final_pr, repo)
+    require_main(api, repo, final_pr)
     if final_main != main:
         raise Stale("Main moved while preparing a local candidate; rerun the plan job")
     if preview:
