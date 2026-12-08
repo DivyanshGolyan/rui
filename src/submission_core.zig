@@ -113,6 +113,97 @@ pub fn Core(comptime Loan: type) type {
             return queue_lifecycle.view(self.queue, queue, self.held() != null, at_latest);
         }
 
+        pub const Event = union(enum) {
+            /// `/recover`, optionally naming the key it expects: arms a retry when the send may be retried.
+            recover: ?[]const u8,
+            observe: queue_lifecycle.Event,
+            /// What the Host said of a settled message, by key.
+            settle: struct { key: [36]u8, verdict: Verdict },
+            /// Drop the settled message's loan.
+            dispose,
+            /// Drop a send the Host rejected, or one never sent.
+            discard,
+            /// Stop arming retries; the shell also stops the worker.
+            quiesce,
+            /// The send is over: its intent and error go, and the shell closes its capture.
+            retire,
+        };
+
+        /// What the shell does after a step: give the draft loan back, close the capture, and what the queue saw.
+        pub const Effect = struct {
+            release: ?Loan = null,
+            retired: bool = false,
+            await_adoption: bool = false,
+            stopped: bool = false,
+            /// A `settle` named the settled message.
+            settled: bool = false,
+        };
+
+        /// Applies `event`; `running` says the send worker is out.
+        pub fn step(self: *Self, event: Event, running: bool) error{ OriginalBindingMismatch, SubmissionUnresolved }!Effect {
+            switch (event) {
+                .recover => |requested| {
+                    if (self.intent == null) return .{};
+                    if (requested) |key| if (!std.mem.eql(u8, key, &self.key)) return error.OriginalBindingMismatch;
+                    self.retry = if (self.facts(running).retryable) self.key else null;
+                    return .{};
+                },
+                .observe => |queue_event| return self.observe(queue_event),
+                .settle => |answer| {
+                    const settled = self.settled_message orelse return .{};
+                    if (!std.mem.eql(u8, &settled.key, &answer.key)) return .{};
+                    var effect: Effect = switch (answer.verdict) {
+                        .taken => self.observe(.{ .applied = answer.key }),
+                        .stopped => self.observe(.{ .excluded = answer.key }),
+                        .queued, .unverified, .elsewhere => .{},
+                    };
+                    effect.settled = true;
+                    return effect;
+                },
+                .dispose => {
+                    const settled = self.settled_message orelse return .{};
+                    self.settled_message = null;
+                    return .{ .release = settled.ticket };
+                },
+                .discard => {
+                    const intent = self.intent orelse return .{};
+                    if (!original_state.discardable(self.progress.state, running)) return error.SubmissionUnresolved;
+                    if (intent.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .discard = self.key }).state;
+                    var effect = self.retire();
+                    effect.release = intent.ticket();
+                    return effect;
+                },
+                .quiesce => {
+                    self.retry = null;
+                    return .{};
+                },
+                .retire => return self.retire(),
+            }
+        }
+
+        fn observe(self: *Self, event: queue_lifecycle.Event) Effect {
+            const message_key = self.facts(false).message_key;
+            const next = queue_lifecycle.step(self.queue, event);
+            self.queue = next.state;
+            var release: ?Loan = null;
+            if (next.accounted) if (self.settled_message) |settled| {
+                if (self.queue.message) |message| if (std.mem.eql(u8, &message.key, &settled.key)) {
+                    release = settled.ticket;
+                    self.settled_message = null;
+                };
+            };
+            const stopped = next.stopped and message_key != null and self.queue.message != null and std.mem.eql(u8, &message_key.?, &self.queue.message.?.key);
+            return .{ .release = release, .await_adoption = next.await_adoption, .stopped = stopped };
+        }
+
+        fn retire(self: *Self) Effect {
+            self.intent = null;
+            self.progress.update(.retired);
+            self.last_error = null;
+            self.retry = null;
+            return .{ .retired = true };
+        }
+
         fn held(self: *const Self) ?Loan {
             const loan = if (self.intent) |intent| intent.ticket() else null;
             return loan orelse if (self.settled_message) |settled| settled.ticket else null;
@@ -121,6 +212,8 @@ pub fn Core(comptime Loan: type) type {
 }
 
 pub const View = struct { kind: original_state.Kind, state: original_state.State, key: [36]u8, last_error: ?anyerror };
+/// What the Host said of a settled message it was asked about.
+pub const Verdict = enum { taken, queued, stopped, unverified, elsewhere };
 /// Where to look for a settled message the Host already accepted: its Store and key.
 pub const Probe = struct { store: protocol.Bounded(protocol.max_store_bytes), key: [36]u8 };
 
@@ -155,4 +248,31 @@ test "a send's facts follow its intent, progress and settled message" {
     try std.testing.expectEqualStrings("store", core.facts(false).probe.?.store.slice());
     core.destination = .{ .created = @splat('c') };
     try std.testing.expectEqual(@as(usize, 6), core.reference().len);
+}
+
+test "a send's steps arm retries by key, discard only what may go, and hand back the draft loan" {
+    var core: Core(u64) = .{ .destination = .prospective, .intent = .{ .message = 3 }, .key = @splat('K') };
+    core.progress.state = .unconfirmed;
+    try std.testing.expectError(error.OriginalBindingMismatch, core.step(.{ .recover = "other" }, false));
+    _ = try core.step(.{ .recover = null }, false);
+    try std.testing.expectEqual(@as(?[36]u8, core.key), core.retry);
+    _ = try core.step(.quiesce, false);
+    try std.testing.expectEqual(@as(?[36]u8, null), core.retry);
+    try std.testing.expectError(error.SubmissionUnresolved, core.step(.discard, false));
+    core.progress.state = .rejected;
+    _ = try core.step(.{ .recover = null }, false);
+    try std.testing.expectEqual(@as(?[36]u8, null), core.retry);
+    try std.testing.expectError(error.SubmissionUnresolved, core.step(.discard, true));
+    try std.testing.expect(core.intent != null);
+    const discarded = try core.step(.discard, false);
+    try std.testing.expectEqual(@as(?u64, 3), discarded.release);
+    try std.testing.expect(discarded.retired and core.intent == null and core.retry == null);
+    try std.testing.expectEqual(Core(u64).Effect{}, try core.step(.discard, false));
+
+    core.settled_message = .{ .ticket = 5, .key = @splat('S') };
+    try std.testing.expect(!(try core.step(.{ .settle = .{ .key = @splat('X'), .verdict = .taken } }, false)).settled);
+    try std.testing.expect((try core.step(.{ .settle = .{ .key = @splat('S'), .verdict = .queued } }, false)).settled);
+    try std.testing.expectEqual(@as(?u64, 5), (try core.step(.dispose, false)).release);
+    try std.testing.expect(core.settled_message == null);
+    try std.testing.expectEqual(@as(?u64, null), (try core.step(.dispose, false)).release);
 }

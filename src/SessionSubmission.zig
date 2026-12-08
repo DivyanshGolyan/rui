@@ -108,9 +108,22 @@ pub fn begin(self: *Self, intent: Intent, before: ?queue_lifecycle.Queue) !void 
 }
 
 pub fn requestRecovery(self: *Self, key: ?[]const u8) !void {
-    if (self.core.intent == null) return;
-    if (key) |requested| if (!std.mem.eql(u8, requested, &self.core.key)) return error.OriginalBindingMismatch;
-    self.core.retry = if (self.canRetry(self.core.key)) self.core.key else null;
+    try self.stepCore(.{ .recover = key });
+}
+
+/// Steps the core and carries out its effect on the draft and the capture.
+fn stepCore(self: *Self, event: Core.Event) !void {
+    _ = try self.stepped(event);
+}
+
+fn stepped(self: *Self, event: Core.Event) !Core.Effect {
+    const effect = try self.core.step(event, self.task.thread != null);
+    if (effect.release) |ticket| self.input.release(ticket) catch unreachable;
+    if (effect.retired) {
+        self.close();
+        self.creation_seal = null;
+    }
+    return effect;
 }
 
 pub fn advance(self: *Self) !End {
@@ -300,7 +313,7 @@ pub fn cancel(self: *Self) void {
 }
 
 pub fn quiesce(self: *Self) void {
-    self.core.retry = null;
+    self.stepCore(.quiesce) catch unreachable;
     self.cancel();
 }
 
@@ -387,13 +400,7 @@ pub fn holdAccepted(self: *Self, ticket: Input.Ticket, key: [36]u8, store: proto
     self.retire();
 }
 
-pub const Verdict = enum {
-    taken,
-    queued,
-    stopped,
-    unverified,
-    elsewhere,
-};
+pub const Verdict = submission_core.Verdict;
 
 pub const Probe = submission_core.Probe;
 
@@ -412,27 +419,12 @@ pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
 }
 
 pub fn settleAccepted(self: *Self, key: [36]u8, answer: Verdict) bool {
-    const held = self.core.settled_message orelse return false;
-    if (!std.mem.eql(u8, &held.key, &key)) return false;
-    switch (answer) {
-        .taken => _ = self.observe(.{ .applied = key }),
-        .stopped => _ = self.observe(.{ .excluded = key }),
-        .queued, .unverified, .elsewhere => {},
-    }
-    return true;
+    return (self.stepped(.{ .settle = .{ .key = key, .verdict = answer } }) catch unreachable).settled;
 }
 
 pub fn observe(self: *Self, event: queue_lifecycle.Event) struct { await_adoption: bool, stopped: bool } {
-    const held = self.messageKey();
-    const next = queue_lifecycle.step(self.core.queue, event);
-    self.core.queue = next.state;
-    if (next.accounted) if (self.core.settled_message) |settled| {
-        if (self.core.queue.message) |message| if (std.mem.eql(u8, &message.key, &settled.key)) {
-            self.input.release(settled.ticket) catch unreachable;
-            self.core.settled_message = null;
-        };
-    };
-    return .{ .await_adoption = next.await_adoption, .stopped = next.stopped and held != null and self.core.queue.message != null and std.mem.eql(u8, &held.?, &self.core.queue.message.?.key) };
+    const effect = self.stepped(.{ .observe = event }) catch unreachable;
+    return .{ .await_adoption = effect.await_adoption, .stopped = effect.stopped };
 }
 
 pub fn messageKey(self: *const Self) ?[36]u8 {
@@ -457,16 +449,11 @@ pub fn messageHeld(self: *const Self) bool {
 
 pub fn disposeMessage(self: *Self) void {
     std.debug.assert(self.task.thread == null);
-    const settled = self.core.settled_message orelse return;
-    self.input.release(settled.ticket) catch unreachable;
-    self.core.settled_message = null;
+    self.stepCore(.dispose) catch unreachable;
 }
 
 pub fn discardRejected(self: *Self) !void {
-    if (self.core.intent == null) return;
-    if (!original_state.discardable(self.core.progress.state, self.task.thread != null)) return error.SubmissionUnresolved;
-    if (self.core.intent.?.ticket() != null) self.core.queue = queue_lifecycle.step(self.core.queue, .{ .discard = self.core.key }).state;
-    self.release();
+    try self.stepCore(.discard);
 }
 
 fn release(self: *Self) void {
@@ -482,12 +469,7 @@ fn restoreFirst(self: *Self) void {
 }
 
 fn retire(self: *Self) void {
-    self.close();
-    self.creation_seal = null;
-    self.core.intent = null;
-    self.core.progress.update(.retired);
-    self.core.last_error = null;
-    self.core.retry = null;
+    self.stepCore(.retire) catch unreachable;
 }
 
 pub fn close(self: *Self) void {
