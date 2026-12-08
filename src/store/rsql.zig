@@ -3708,7 +3708,7 @@ test "a typed statement renders @now after its Args, @session as its parameter a
         .Args = struct { turn_id: u64, session: SessionHead },
         .expect = .{ .at_most = 1 },
     });
-    try std.testing.expectEqualStrings("UPDATE turn SET outcome_at=?3 WHERE turn_id=?1 AND session_ref=?2", W.sql);
+    try std.testing.expectEqualStrings("UPDATE turn SET updated_at=?3, outcome_at=?3 WHERE turn_id=?1 AND session_ref=?2", W.sql);
     try std.testing.expectEqualStrings("session", W.session_fields[0]);
 }
 

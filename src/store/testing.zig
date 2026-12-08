@@ -636,6 +636,7 @@ pub fn expectSqliteObligationProjection(comptime sql: [:0]const u8, comptime ddl
         try std.testing.expectEqual(sqlite.c.SQLITE_OK, bound);
         const other_bound = if (case.other) |n| sqlite.c.sqlite3_bind_int64(statement, 3, @intCast(n)) else sqlite.c.sqlite3_bind_null(statement, 3);
         try std.testing.expectEqual(sqlite.c.SQLITE_OK, other_bound);
+        try std.testing.expectEqual(sqlite.c.SQLITE_OK, sqlite.c.sqlite3_bind_int64(statement, 4, 1));
         const local_result = sqlite.c.sqlite3_step(statement);
         if (case.refused) {
             try std.testing.expectEqual(sqlite.c.SQLITE_CONSTRAINT, local_result & 0xff);

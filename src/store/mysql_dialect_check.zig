@@ -1574,12 +1574,12 @@ test "obligation projection MySQL row counts match SQLite for null changed uncha
     try setupNamed("DROP DATABASE IF EXISTS " ++ name ++ ";CREATE DATABASE " ++ name ++ ";USE " ++ name);
     defer restoreNamed("DROP DATABASE IF EXISTS " ++ name);
     defer restoreNamed("USE " ++ database_sql);
-    const ddl_text = "CREATE TABLE session(session_ref VARCHAR(6) PRIMARY KEY,obligation_since BIGINT CHECK(obligation_since IS NULL OR obligation_since>0))";
+    const ddl_text = "CREATE TABLE session(session_ref VARCHAR(6) PRIMARY KEY,obligation_since BIGINT CHECK(obligation_since IS NULL OR obligation_since>0),updated_at BIGINT NOT NULL DEFAULT 0)";
     try setup(ddl_text);
     try setup("INSERT INTO session(session_ref,obligation_since) VALUES('aaaaaa',NULL),('bbbbbb',80)");
     try setup(comptime statements(prepareQuery(Projection.mysql.prepared()))[0]);
     defer restore("DEALLOCATE PREPARE rui_dialect_check");
-    try std.testing.expectEqualDeep(@as([]const rsql.Slot, &.{ .{ .argument = 1 }, .{ .argument = 0 }, .{ .argument = 2 }, .{ .argument = 0 } }), Projection.mysql.slots);
+    try std.testing.expectEqualDeep(@as([]const rsql.Slot, &.{ .{ .argument = 1 }, .{ .argument = 0 }, .{ .argument = 2 }, .{ .argument = 0 }, .now }), Projection.mysql.slots);
 
     const Case = struct { saved: ?u64, owed: ?u64, other: ?u64 = null, missing: bool = false, rows: u64, expected: ?u64, refused: bool = false };
     const cases = [_]Case{
@@ -1599,14 +1599,14 @@ test "obligation projection MySQL row counts match SQLite for null changed uncha
         const other = if (case.other) |n| std.fmt.comptimePrint("{d}", .{n}) else "NULL";
         const key = if (case.missing) "zzzzzz" else "aaaaaa";
         try setup("UPDATE session SET obligation_since=" ++ saved ++ " WHERE session_ref='aaaaaa'");
-        try setup("SET @rui_projection_key='" ++ key ++ "',@rui_projection_owed=" ++ owed ++ ",@rui_projection_other=" ++ other);
+        try setup("SET @rui_projection_key='" ++ key ++ "',@rui_projection_owed=" ++ owed ++ ",@rui_projection_other=" ++ other ++ ",@rui_projection_now=1");
         if (case.refused) {
-            const refusal = (try run("EXECUTE rui_dialect_check USING @rui_projection_owed,@rui_projection_key,@rui_projection_other,@rui_projection_key")) orelse return error.MissingProjectionRefusal;
+            const refusal = (try run("EXECUTE rui_dialect_check USING @rui_projection_owed,@rui_projection_key,@rui_projection_other,@rui_projection_key,@rui_projection_now")) orelse return error.MissingProjectionRefusal;
             try std.testing.expectEqual(@as(u16, 3819), refusal.code);
         } else {
             var counted: std.Io.Writer.Allocating = .init(std.testing.allocator);
             defer counted.deinit();
-            try writeResult("EXECUTE rui_dialect_check USING @rui_projection_owed,@rui_projection_key,@rui_projection_other,@rui_projection_key;SELECT ROW_COUNT()", &counted.writer);
+            try writeResult("EXECUTE rui_dialect_check USING @rui_projection_owed,@rui_projection_key,@rui_projection_other,@rui_projection_key,@rui_projection_now;SELECT ROW_COUNT()", &counted.writer);
             try std.testing.expectEqualStrings(std.fmt.comptimePrint("\n 1:{d}", .{case.rows}), counted.written());
         }
         var retained: std.Io.Writer.Allocating = .init(std.testing.allocator);
