@@ -457,8 +457,8 @@ fn askCheck(self: *Self) void {
     const check = backend.check_connection orelse return;
     const snapshot = self.fetched.facts orelse return;
     const facts = snapshot.facts.slice();
-    if (self.reference_list.selected >= facts.len) return;
-    const name = connection.Name.parse(facts[self.reference_list.selected].name.slice()) orelse return;
+    if (self.reference_list.selected() >= facts.len) return;
+    const name = connection.Name.parse(facts[self.reference_list.selected()].name.slice()) orelse return;
     check(backend.context, name);
 }
 
@@ -492,8 +492,8 @@ fn askMove(self: *Self, direction: connection_order.Direction) void {
     const move = backend.move_connection orelse return;
     const snapshot = self.fetched.facts orelse return;
     const facts = snapshot.facts.slice();
-    if (self.reference_list.selected >= facts.len) return;
-    const name = connection.Name.parse(facts[self.reference_list.selected].name.slice()) orelse return;
+    if (self.reference_list.selected() >= facts.len) return;
+    const name = connection.Name.parse(facts[self.reference_list.selected()].name.slice()) orelse return;
     move(backend.context, name, direction);
 }
 
@@ -719,8 +719,8 @@ fn editorAction(self: *Self, action: EditorAction) void {
     const edit = backend.edit_connections orelse return;
     if (self.requests.connection_edit or self.requests.detail != null) return;
     if (action == .add) return self.openConnectionEditor(.add);
-    if (self.reference_list.selected >= self.drawn.saved.len) return;
-    const saved = self.drawn.saved[self.reference_list.selected] orelse return;
+    if (self.reference_list.selected() >= self.drawn.saved.len) return;
+    const saved = self.drawn.saved[self.reference_list.selected()] orelse return;
     if (saved.credential == .sign_in) return;
     const target: @import("connection_form.zig").Target = .{ .name = saved.name, .label = saved.label, .revision = saved.revision };
     if (action == .remove) return self.openConnectionEditor(.{ .remove = target });
@@ -863,7 +863,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const content = try self.reference_list.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - toolbar_height }));
     self.drawn.actions = if (self.requests.detail != null or self.requests.connection_edit)
         &.{}
-    else if (self.reference_list.selected < list.len and list[self.reference_list.selected].saved != null and list[self.reference_list.selected].saved.?.credential != .sign_in)
+    else if (self.reference_list.selected() < list.len and list[self.reference_list.selected()].saved != null and list[self.reference_list.selected()].saved.?.credential != .sign_in)
         &.{ .add, .edit, .remove }
     else
         &.{.add};
@@ -1726,7 +1726,7 @@ test "Keys scrolls every shortcut within the retained draft viewport" {
                 var line: std.Io.Writer.Allocating = .init(arena.allocator());
                 for (0..surface.size.width) |col| try line.writer.writeAll(surface.readCell(@intCast(col), @intCast(row)).char.grapheme);
                 for (0..columns) |column| {
-                    const index = (page.reference_list.row_offset + row) * columns + column;
+                    const index = (page.reference_list.at.row_offset + row) * columns + column;
                     if (index >= keymap.list.len) continue;
                     try std.testing.expect(std.mem.indexOf(u8, line.written(), keymap.list[index].key) != null);
                     try std.testing.expect(std.mem.indexOf(u8, line.written(), keymap.list[index].meaning) != null);
@@ -1735,24 +1735,24 @@ test "Keys scrolls every shortcut within the retained draft viewport" {
             }
             try std.testing.expectEqualStrings(draft, editor.text());
             try std.testing.expectEqual(draft.len, editor.cursor());
-            if (page.reference_list.row_offset == page.reference_list.total_rows -| page.reference_list.viewport_height) break;
+            if (page.reference_list.at.row_offset == page.reference_list.total_rows -| page.reference_list.viewport_height) break;
             try press(&page, &events, vaxis.Key.down);
             try std.testing.expect(events.consume_event);
         }
         for (seen) |visible| try std.testing.expect(visible);
-        const bottom = page.reference_list.row_offset;
+        const bottom = page.reference_list.at.row_offset;
         try press(&page, &events, vaxis.Key.down);
-        try std.testing.expectEqual(bottom, page.reference_list.row_offset);
+        try std.testing.expectEqual(bottom, page.reference_list.at.row_offset);
         try press(&page, &events, vaxis.Key.page_up);
-        try std.testing.expectEqual(bottom -| page.reference_list.viewport_height, page.reference_list.row_offset);
+        try std.testing.expectEqual(bottom -| page.reference_list.viewport_height, page.reference_list.at.row_offset);
         try press(&page, &events, vaxis.Key.page_down);
-        try std.testing.expectEqual(bottom, page.reference_list.row_offset);
+        try std.testing.expectEqual(bottom, page.reference_list.at.row_offset);
         try press(&page, &events, vaxis.Key.up);
-        try std.testing.expectEqual(bottom -| 1, page.reference_list.row_offset);
+        try std.testing.expectEqual(bottom -| 1, page.reference_list.at.row_offset);
         try press(&page, &events, vaxis.Key.page_up);
-        while (page.reference_list.row_offset != 0) try press(&page, &events, vaxis.Key.page_up);
+        while (page.reference_list.at.row_offset != 0) try press(&page, &events, vaxis.Key.page_up);
         try press(&page, &events, vaxis.Key.up);
-        try std.testing.expectEqual(@as(usize, 0), page.reference_list.row_offset);
+        try std.testing.expectEqual(@as(usize, 0), page.reference_list.at.row_offset);
         try std.testing.expectEqualStrings(draft, editor.text());
         try std.testing.expectEqual(draft.len, editor.cursor());
     };
@@ -1771,22 +1771,22 @@ test "Keys reclamps on resize and starts at the top when reopened" {
     const wide: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 4 }, .cell_size = .{} };
     const tall: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 20 }, .cell_size = .{} };
     _ = try page.widget().draw(narrow);
-    while (page.reference_list.row_offset < page.reference_list.total_rows -| page.reference_list.viewport_height) try press(&page, &events, vaxis.Key.page_down);
-    const narrow_bottom = page.reference_list.row_offset;
+    while (page.reference_list.at.row_offset < page.reference_list.total_rows -| page.reference_list.viewport_height) try press(&page, &events, vaxis.Key.page_down);
+    const narrow_bottom = page.reference_list.at.row_offset;
     try std.testing.expect(narrow_bottom > 0);
     _ = try page.widget().draw(wide);
     try std.testing.expect(page.reference_list.total_rows -| page.reference_list.viewport_height < narrow_bottom);
-    try std.testing.expectEqual(page.reference_list.total_rows -| page.reference_list.viewport_height, page.reference_list.row_offset);
+    try std.testing.expectEqual(page.reference_list.total_rows -| page.reference_list.viewport_height, page.reference_list.at.row_offset);
     _ = try page.widget().draw(tall);
-    try std.testing.expectEqual(@as(usize, 0), page.reference_list.row_offset);
+    try std.testing.expectEqual(@as(usize, 0), page.reference_list.at.row_offset);
     _ = try page.widget().draw(narrow);
     try press(&page, &events, vaxis.Key.down);
-    try std.testing.expectEqual(@as(usize, 1), page.reference_list.row_offset);
+    try std.testing.expectEqual(@as(usize, 1), page.reference_list.at.row_offset);
     page.shown = .{};
     page.select(.keys);
     try press(&page, &events, vaxis.Key.enter);
     try std.testing.expect(page.shown.referenceOpen());
-    try std.testing.expectEqual(@as(usize, 0), page.reference_list.row_offset);
+    try std.testing.expectEqual(@as(usize, 0), page.reference_list.at.row_offset);
 }
 
 test "SUI-193 an open Connections reference asks its owner for a newer reading once its own is five seconds old, and the other screens never do" {
