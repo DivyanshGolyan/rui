@@ -319,7 +319,6 @@ pub const Window = struct {
         return index;
     }
 
-
     pub fn trim(self: *Window, drop_front: usize, drop_back: usize) void {
         if (drop_front != 0 or drop_back != 0) self.revision +%= 1;
         std.debug.assert(drop_front + drop_back <= self.count);
