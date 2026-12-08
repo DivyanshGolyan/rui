@@ -483,7 +483,7 @@ test "production turn preserves skipped continuation preference through actual S
     }.run);
 }
 
-test "runnable discovery fences structurally incomplete current tool calls" {
+test "the dispatch work read fences structurally incomplete current tool calls" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { action, call }{ .action, .call };
@@ -512,7 +512,7 @@ test "runnable discovery fences structurally incomplete current tool calls" {
                 try settleCallsForTesting(&storage, &tmp, source, metadata[index], &calls);
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{});
                 if (corruption == .call) try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call", .{});
-                try std.testing.expectError(error.CorruptStore, storage.admitNextModelAttempt(.{}));
+                try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
                 try std.testing.expect(storage.isFenced());
             }
         }
