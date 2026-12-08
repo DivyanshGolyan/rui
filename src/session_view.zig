@@ -1685,12 +1685,14 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
         else => {},
     }
     if (projection.activity) |projected| {
+        // An opened result whose images draw as tiles starts its output with the tiles mark its band reads.
+        var tiled = false;
         if (projected.content) |body| switch (fold) {
             .closed => {},
             .open => |output| {
                 output.* = .{};
                 switch (body.*) {
-                    .value => |value| output.tiled = try content(reads, scratch, item, value, output, tiles),
+                    .value => |value| tiled = try content(reads, scratch, item, value, output, tiles),
                     // A tool result a database team deleted opens to say so (#2371).
                     .unavailable => try output.feed(unavailable_words),
                 }
@@ -1710,7 +1712,10 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             .tool => |presentation| {
                 if (projected.content == null) try sink.feed(tool_fold.row_marker);
                 try toolHeadingWith(presentation.*, sink, colour, projected.content != null and fold != .none);
-                if (projected.content != null and fold == .open) try fold.open.finish(sink);
+                if (projected.content != null and fold == .open) {
+                    if (tiled) try sink.feed(Text.tiles_on);
+                    try fold.open.finish(sink);
+                }
             },
             .received => |received| {
                 try peerLine(sink, received.origin.peer, received.admitted_at);
