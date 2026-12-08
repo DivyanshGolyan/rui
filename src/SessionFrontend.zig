@@ -1541,13 +1541,7 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     }
 }
 
-const SurfaceOrigin = FeedView.Origin;
-
-fn surfaceOrigin(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32) ?SurfaceOrigin {
-    if (surface.widget.eql(target)) return .{ .row = row, .col = col };
-    for (surface.children) |child| if (surfaceOrigin(child.surface, target, row + child.origin.row, col + child.origin.col)) |found| return found;
-    return null;
-}
+const surfaceOrigin = FeedView.originIn;
 
 fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
@@ -1678,7 +1672,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             surface = try self.app_screen.widget().draw(ctx);
         };
     }
-    if (screen.view == .feed) self.app_content.placeOnScreen(surfaceOrigin(surface, self.app_content.widget(), 0, 0) orelse .{});
+    if (screen.view == .feed) self.app_content.findOnScreen(surface);
     const size = if (self.app_consent.asking()) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
     screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.asking()) self.app_preview.first else self.app_document.first);
     self.observeFeed();
@@ -2917,7 +2911,7 @@ test "typing /reload-tools queues the conversation command that asks the Host fo
     defer held.destroy();
     const self = &held.self;
     self.inspection.update(.launched);
-    try sendKeys(self, "/reload-tools\r");
+    try held.keys("/reload-tools\r");
     try std.testing.expectEqualStrings("/reload-tools", self.pending.command().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     try std.testing.expectEqualDeep(slash_route.Command{ .inspection = .command }, slash_route.parse("/reload-tools"));
@@ -5408,16 +5402,6 @@ fn barShows(held: *HeldFrontend) ![]const u8 {
     return std.fmt.bufPrint(&bar_shown, "{s}{s}", .{ said.sign(), said.words });
 }
 
-/// Types keys into a test frontend's held rig. A test helper, not a method: it lives in its own
-/// namespace so production code never reaches the rig.
-const sendKeys = TestKeys.send;
-const TestKeys = struct {
-    fn send(frontend: *Self, bytes: []const u8) !void {
-        const held: *HeldFrontend = @fieldParentPtr("self", frontend);
-        try held.keys(bytes);
-    }
-};
-
 const RowWorkers = struct {
     var release: std.atomic.Value(bool) = .init(false);
     fn ok(_: *anyopaque, _: *Task) !void {}
@@ -5852,7 +5836,7 @@ test "Ctrl-R while an Action waits recovers nothing and keeps the draft" {
         defer held.destroy();
         held.self.live.work.actions.retry_offer = 31;
         held.self.live.work.turn = 7;
-        try sendKeys(&held.self, "kept");
+        try held.keys("kept");
         const file = try held.adopt(3);
         defer file.close(std.testing.io);
         try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
@@ -5883,14 +5867,14 @@ test "each source admits a slash command while another is active as it always di
     defer held.destroy();
     const self = &held.self;
     self.inspection.update(.launched);
-    try sendKeys(self, "/requests\r");
+    try held.keys("/requests\r");
     try std.testing.expectEqualStrings("/requests", self.pending.command().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     for ([_][]const u8{ "/discard", "/archive", "/requests" }) |text| {
         self.notice.update(.withdraw);
         self.notice.update(.dismiss);
-        try sendKeys(self, text);
-        try sendKeys(self, "\r");
+        try held.keys(text);
+        try held.keys("\r");
         try std.testing.expectEqualStrings(text, self.input.composition().bytes);
         try std.testing.expectEqualStrings("! Command still running.", try barShows(held));
         try std.testing.expect(self.presence == .here);
@@ -5903,7 +5887,7 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
-    try sendKeys(self, "draft\x1b");
+    try held.keys("draft\x1b");
     try std.testing.expect(self.presence == .here);
     try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", try barShows(held));
     try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
@@ -5919,7 +5903,7 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
         self.notice.update(.withdraw);
         self.notice.update(.dismiss);
         self.presence = .here;
-        try sendKeys(self, "\x1b");
+        try held.keys("\x1b");
         if (case[2]) |why| {
             try std.testing.expect(self.presence == .here);
             try std.testing.expectEqualStrings(why, try barShows(held));
@@ -5932,18 +5916,18 @@ test "Esc at the latest view returns to the overview unless unsent text or a cho
     self.submission.core.progress.state = .not_started;
     self.submission.core.progress.publication = .not_sent;
     self.inspection.update(.launched);
-    try sendKeys(self, "\x1b");
+    try held.keys("\x1b");
     try std.testing.expect(self.presence == .here);
     self.inspection.update(.ended);
     const file = try held.adopt(4);
     defer file.close(std.testing.io);
-    try sendKeys(self, "\x1b");
+    try held.keys("\x1b");
     try std.testing.expect(self.presence == .here);
     try std.testing.expectEqual(@as(?u64, 0xa), self.app_consent.request);
     self.live.work.first_action = null;
     try held.settle();
     try std.testing.expect(self.app_input.permission == null);
-    try sendKeys(self, "\x1b");
+    try held.keys("\x1b");
     try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
 }
 
@@ -6401,10 +6385,10 @@ test "End on an empty draft stays at latest and never leaves the conversation" {
     defer held.destroy();
     const self = &held.self;
     for ([_][]const u8{ "\x1b[F", "\x1bOF" }) |end| {
-        try sendKeys(self, end);
+        try held.keys(end);
         try std.testing.expect(self.presence == .here);
     }
-    try sendKeys(self, "\xff\x1b[27u");
+    try held.keys("\xff\x1b[27u");
     try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
 }
 
@@ -6463,7 +6447,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     self.store = root;
     self.session = "k7m2qx";
     self.line.read = .{ .revision = 1, .end = 0 };
-    try sendKeys(self, "draft retained");
+    try held.keys("draft retained");
     defer {
         self.reader.cancel();
         self.reader.join() catch |err| switch (err) {
@@ -6508,7 +6492,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try std.testing.expect(self.presence == .here);
     try std.testing.expect(self.live.work.first_action == null);
     try std.testing.expect(!held.self.app_consent.asking());
-    try sendKeys(self, "!");
+    try held.keys("!");
     try std.testing.expectEqualStrings("draft retained!", self.input.composition().bytes);
 }
 
@@ -6597,16 +6581,16 @@ test "Ctrl-X stops the open Session through the overview at once, asking nothing
     try held.self.line.model.set("gpt-6-sol");
     held.self.live.work.state = .{ .working = .{ .since = 1 } };
     held.self.live.work.actions.stop = true;
-    try sendKeys(&held.self, "x\x18");
+    try held.keys("x\x18");
     try std.testing.expectEqual(@as(usize, 1), overview.stops);
     try std.testing.expectEqualStrings("x", held.self.input.composition().bytes);
     try std.testing.expect(held.self.presence == .here);
     try std.testing.expect(!held.self.app_consent.asking());
-    try sendKeys(&held.self, "\x18");
+    try held.keys("\x18");
     try std.testing.expectEqual(@as(usize, 1), overview.stops);
     overview = .{};
     held.self.reading.opening.owed = true;
-    try sendKeys(&held.self, "\x18");
+    try held.keys("\x18");
     try std.testing.expectEqual(@as(usize, 0), overview.stops);
     try std.testing.expect(try rowWith(held, "Session is opening.") != null);
 }
@@ -7055,12 +7039,12 @@ test "app settings starts the overview's run and keeps the original submission; 
         try std.testing.expect(said.notice == null);
         _ = try overview_view.step(&overview.state, .start_upgrade);
         try std.testing.expect(overview.state.upgrade.run.? == .checking);
-        try sendKeys(self, "keep\x1b");
+        try held.keys("keep\x1b");
         try std.testing.expectEqual(@as(usize, 1), overview.cancels);
         overview.cancels = 0;
         try std.testing.expectEqualStrings("keep", self.input.composition().bytes);
         try std.testing.expect(self.presence == .here);
-        try sendKeys(self, "\x15");
+        try held.keys("\x15");
         _ = try overview_view.step(&overview.state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } } });
     }
     try std.testing.expectEqualStrings("original indeterminate model input", try self.input.message(original));
@@ -7082,7 +7066,7 @@ test "a run quiesces the conversation's Client work, and its end holds Host requ
     held.upgrade.stand(.{ .ended = .{ .how = .cancelled, .outcome = .unchanged } });
     held.upgrade.reobserved();
     try std.testing.expectEqual(session_upgrade.Phase.reobserving, self.upgradePhase());
-    try sendKeys(self, "not yet\r");
+    try held.keys("not yet\r");
     try std.testing.expect(self.submission.facts().view == null);
     try std.testing.expectEqualStrings("not yet", self.input.composition().bytes);
     try say_text.expect(session_upgrade.refusal(.reobserving), self.notice.current(self.nowMs()).?);
@@ -7155,8 +7139,8 @@ test "an Upgrade hold refuses commands without losing their drafts" {
         const self = &held.self;
         _ = try overview_view.step(&overview.state, .start_upgrade);
         try std.testing.expect(overview.state.upgrading());
-        try sendKeys(self, line);
-        try sendKeys(self, "\r");
+        try held.keys(line);
+        try held.keys("\r");
         try std.testing.expect(self.pending.command() == null);
         try std.testing.expectEqualStrings(line, self.input.composition().bytes);
         try std.testing.expectEqual(.waiting, (try self.update(.allow_margin)).phase);
@@ -7195,7 +7179,7 @@ test "upgrade quiescing reobservation and protocol holds refuse a fresh Message 
         const held = try HeldFrontend.create();
         defer held.destroy();
         held.upgrade = heldUpgrade(hold, .{ .reobserving, .blocked });
-        try sendKeys(&held.self, "never send before safe reattachment\r");
+        try held.keys("never send before safe reattachment\r");
         try std.testing.expect(held.self.submission.facts().view == null);
         try std.testing.expect(held.self.submission.task.thread == null);
         try std.testing.expectEqualStrings("never send before safe reattachment", held.self.input.composition().bytes);
@@ -7329,11 +7313,11 @@ test "Ctrl-X during opening forwards no intent and keeps the draft" {
         try overview.init();
         defer overview.deinit();
         held.self.lender = overview.lender();
-        try sendKeys(&held.self, "keep draft\x1b[D");
+        try held.keys("keep draft\x1b[D");
         const revision = held.self.input.revision;
         const cursor = held.self.input.composition().cursor;
         held.self.reading.opening.owed = true;
-        try sendKeys(&held.self, chord);
+        try held.keys(chord);
         try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
         try std.testing.expectEqual(@as(usize, 0), overview.archives);
         try std.testing.expectEqual(@as(usize, 0), overview.stops);
@@ -7368,9 +7352,9 @@ test "conversation slash archive archives a busy Session at once and consumes on
         const original = held.self.input.submitText("retained original");
         for (0..2) |attempt| {
             errdefer std.debug.print("slash archive completion={} attempt={d} draft={s} notice={s}\n", .{ completion, attempt, held.self.input.composition().bytes, if (held.self.notice.pending()) |said| said.words else "" });
-            try sendKeys(&held.self, if (completion) "/arch" else "/archive");
+            try held.keys(if (completion) "/arch" else "/archive");
             if (completion) try held.settle();
-            try sendKeys(&held.self, "\r");
+            try held.keys("\r");
             try std.testing.expectEqual(@as(usize, 1), overview.archives);
             try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
             try std.testing.expect(held.self.pending.command() == null);
@@ -7396,14 +7380,14 @@ test "conversation slash archive and restore share one pending or unknown ledger
         held.self.line.archive_state = if (restore) .archived else .active;
         held.self.command = UnusedArchiveCommand.command;
         UnusedArchiveCommand.calls = 0;
-        try sendKeys(&held.self, if (restore) "/unarchive\r" else "/archive\r");
+        try held.keys(if (restore) "/unarchive\r" else "/archive\r");
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
         try std.testing.expectEqual(!restore, overview.requested);
         try std.testing.expectEqualStrings("k7m2qx", &overview.archived.?);
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
         if (unknown) _ = try overview_view.step(&overview.state, .{ .archive = .{ .request = .{ .reference = "k7m2qx".*, .archived = !restore }, .outcome = .{ .unconfirmed = "saved-archive-handle" } } });
         held.self.line.archive_state = if (restore) .active else .archived;
-        try sendKeys(&held.self, if (restore) "/archive\r" else "/unarchive\r");
+        try held.keys(if (restore) "/archive\r" else "/unarchive\r");
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
         try std.testing.expectEqual(@as(usize, 1), overview.state.request_count);
         try std.testing.expect(held.self.pending.command() == null);
@@ -7430,11 +7414,11 @@ test "Ctrl-X stops at once beside a typed slash archive, and Enter then archives
         held.self.line.read = .{ .revision = 1, .end = 1 };
         held.self.live.work.state = .{ .working = .{ .since = 1 } };
         held.self.live.work.actions.stop = true;
-        try sendKeys(&held.self, "/archive\x18");
+        try held.keys("/archive\x18");
         try std.testing.expectEqual(@as(usize, 1), overview.stops);
         try std.testing.expectEqual(@as(usize, 0), overview.archives);
         try std.testing.expectEqualStrings("/archive", held.self.input.composition().bytes);
-        try sendKeys(&held.self, enter);
+        try held.keys(enter);
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
     }
@@ -7465,8 +7449,8 @@ test "SUI-25 archive slash verbs follow observed chat state and preserve command
             held.self.line.read = .{ .revision = 1, .end = 1 };
             held.self.line.archive_state = state;
         }
-        try sendKeys(&held.self, case.command);
-        try sendKeys(&held.self, "\r");
+        try held.keys(case.command);
+        try held.keys("\r");
         try std.testing.expectEqual(@as(usize, @intFromBool(case.accepted)), overview.archives);
         try std.testing.expectEqual(@as(usize, @intFromBool(case.accepted)), overview.host_inputs);
         if (case.accepted) try std.testing.expectEqual(std.mem.eql(u8, case.command, "/archive"), overview.requested);
@@ -7485,18 +7469,18 @@ test "SUI-25 archive slash verbs follow observed chat state and preserve command
         held.self.line.read = .{ .revision = 1, .end = 1 };
         held.self.line.archive_state = .active;
         const draft = if (path == .enter) "/archive" else "/arch";
-        try sendKeys(&held.self, draft);
+        try held.keys(draft);
         _ = try held.draw();
         const pick = held.self.menu.drawnPick().?;
         try std.testing.expectEqualStrings("/archive", held.self.menu.shown.?.list.entries[pick.index].shown);
         held.self.line.archive_state = .archived;
         switch (path) {
-            .tab => try sendKeys(&held.self, "\t"),
+            .tab => try held.keys("\t"),
             .click => {
                 var ctx = held.context();
                 try appSelectCommand(&held.self, &ctx, pick);
             },
-            .enter => try sendKeys(&held.self, "\r"),
+            .enter => try held.keys("\r"),
         }
         try std.testing.expectEqual(@as(usize, 0), overview.archives);
         try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
@@ -7521,7 +7505,7 @@ test "conversation slash archive errors propagate and consume only the submitted
         held.self.line.read = .{ .revision = 1, .end = 1 };
         held.self.line.archive_state = if (std.mem.startsWith(u8, command, "/unarchive")) .archived else .active;
         const original = held.self.input.submitText("original");
-        try std.testing.expectError(error.TestArchiveDispatchFailed, sendKeys(&held.self, command));
+        try std.testing.expectError(error.TestArchiveDispatchFailed, held.keys(command));
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
         try std.testing.expectEqualStrings("original", try held.self.input.message(original));
         try std.testing.expect(held.self.pending.command() == null);
@@ -7569,14 +7553,14 @@ test "upgrade holds refuse slash archive commands without consuming custody" {
         held.self.submission.core.intent = .{ .message = original };
         held.self.submission.core.progress.state = .unconfirmed;
         held.self.submission.core.key = @splat('H');
-        try sendKeys(&held.self, switch (path) {
+        try held.keys(switch (path) {
             .slash_archive => "/archive",
             .slash_unarchive => "/unarchive",
         });
         const before = held.self.input.composition();
         const revision = held.self.input.revision;
         overview.state.upgrade = heldUpgrade(hold, .{ .blocked, .reobserving });
-        try sendKeys(&held.self, "\r");
+        try held.keys("\r");
         try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
         try std.testing.expectEqual(@as(usize, 0), overview.archives);
         try std.testing.expectEqual(@as(usize, 0), overview.stops);
@@ -7604,10 +7588,10 @@ test "upgrade reobservation retains a refused archive command from the completio
         held.self.lender = overview.lender();
         held.self.line.read = .{ .revision = 1, .end = 1 };
         held.self.line.archive_state = if (std.mem.startsWith(u8, line, "/unar")) .archived else .active;
-        try sendKeys(&held.self, line);
+        try held.keys(line);
         try held.settle();
         overview.state.upgrade.after = .reobserving;
-        try sendKeys(&held.self, "\r");
+        try held.keys("\r");
         try std.testing.expectEqualStrings(if (std.mem.eql(u8, line, "/arch")) "/archive" else "/unarchive", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
         try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
@@ -8962,7 +8946,7 @@ test "SessionFrontend keeps refused environment diagnosis attached and repair de
     try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "details") != null);
     try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "ctrl+r") == null);
     try held.self.showSubmissionFailure();
-    for (0..4) |_| try sendKeys(&held.self, "\x1b[6~");
+    for (0..4) |_| try held.keys("\x1b[6~");
     try held.settle();
     try std.testing.expect((try rowWith(held, "BIG_TOKEN")) != null);
     try std.testing.expectEqualStrings(" Unset or shorten them in another shell, then run rui request recover there.", (try rowWith(held, "rui request recover")).?);
@@ -13154,9 +13138,9 @@ test "conversation slash pin and unpin share organization admission without mode
         UnusedArchiveCommand.calls = 0;
         const original = held.self.input.submitText("retained original");
         const line = if (pinned) (if (completion) "/pi" else "/pin") else (if (completion) "/unp" else "/unpin");
-        try sendKeys(&held.self, line);
+        try held.keys(line);
         if (completion) try held.settle();
-        try sendKeys(&held.self, "\r");
+        try held.keys("\r");
         try std.testing.expectEqual(@as(usize, 1), overview.pins);
         try std.testing.expectEqual(pinned, overview.pin_requested.?);
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
@@ -13165,7 +13149,7 @@ test "conversation slash pin and unpin share organization admission without mode
         try std.testing.expect(held.self.submission.facts().view == null);
         try std.testing.expectEqual(@as(usize, 0), UnusedArchiveCommand.calls);
         _ = try overview_view.step(&overview.state, .{ .pin = .{ .request = .{ .reference = "k7m2qx".*, .pinned = pinned }, .outcome = .{ .unconfirmed = "saved-pin-handle" } } });
-        try sendKeys(&held.self, if (pinned) "/unpin\r" else "/pin\r");
+        try held.keys(if (pinned) "/unpin\r" else "/pin\r");
         try std.testing.expectEqual(@as(usize, 1), overview.pins);
         try std.testing.expectEqual(@as(usize, 1), overview.state.request_count);
         var buffer: [1024]u8 = undefined;

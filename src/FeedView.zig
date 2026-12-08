@@ -113,9 +113,16 @@ const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
 
 pub const Origin = struct { row: i32 = 0, col: i32 = 0 };
 
-/// Records where the feed was drawn on the chat screen.
-pub fn placeOnScreen(self: *Self, origin: Origin) void {
-    self.screen_origin = origin;
+/// Finds where `target` was drawn in `surface`, in the surface's own cells.
+pub fn originIn(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32) ?Origin {
+    if (surface.widget.eql(target)) return .{ .row = row, .col = col };
+    for (surface.children) |child| if (originIn(child.surface, target, row + child.origin.row, col + child.origin.col)) |found| return found;
+    return null;
+}
+
+/// Finds the feed in the chat screen's drawn frame, so later mouse events land on feed cells.
+pub fn findOnScreen(self: *Self, frame: vxfw.Surface) void {
+    self.screen_origin = originIn(frame, self.widget(), 0, 0) orelse .{};
 }
 
 /// Takes a mouse event in screen cells and handles it in the feed's own cells.
