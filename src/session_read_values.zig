@@ -55,6 +55,13 @@ pub const RowImages = struct {
     pub fn slice(self: *const RowImages) []const RowImage {
         return self.shown[0..self.count];
     }
+
+    /// The images as the feed window keeps them: digest and media, and the total.
+    pub fn resident(self: *const RowImages) feed_window.Images {
+        var images: feed_window.Images = .{ .total = self.total };
+        for (self.slice()) |image| images.addPart(image.reference, image.media);
+        return images;
+    }
 };
 
 pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
