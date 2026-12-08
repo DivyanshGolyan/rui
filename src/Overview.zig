@@ -26,6 +26,7 @@ const host_restart_all = @import("host_restart_all.zig");
 const host_link = @import("host_link.zig");
 const line_client = @import("line_client.zig");
 const OverviewLines = @import("OverviewLines.zig");
+const SessionRows = @import("overview_rows.zig");
 const client = @import("client.zig");
 const process_memory = @import("process_memory.zig");
 const protocol = @import("protocol.zig");
@@ -399,7 +400,6 @@ restart_words: protocol.Bounded(64) = .{},
 /// What the last finished reorder came to; a queued or running one shows as moving instead.
 last_move: ?struct { name: @import("connection.zig").Name, what: @import("connections_panel.zig").Moved } = null,
 caps: Caps,
-animation_time_ms: ?*const u64 = null,
 attention: *TerminalApp.Attention = undefined,
 /// The open chat draft's image thumbnails in the terminal; none while no chat is open.
 thumbnails: @import("composer_thumbnails.zig") = .{},
@@ -420,7 +420,7 @@ session_drafts: @import("session_drafts.zig").Drafts = .{},
 prospect: ?Prospect = null,
 app_settings_line: OverviewLines.Settings = undefined,
 app_header: OverviewLines.Header = undefined,
-app_redraw_at: ?u64 = null,
+frames: @import("overview_frames.zig") = .{},
 app_host_hover: Hover = .{},
 session_screen: *SessionScreen = undefined,
 app_session: ?Left = null,
@@ -428,8 +428,6 @@ app_session: ?Left = null,
 reader_wake: vxfw.App.Wake = .{},
 follow: Follow = .{},
 retired: std.ArrayList(struct { left: Left, frame: u64 }) = .empty,
-/// Frames the root has drawn; a session retired before frame N is freed once N is drawn.
-frames_drawn: u64 = 0,
 interrupted: *client.Cancellation,
 worker: ClientTask = .{},
 upgrade_job: UpgradeJob = .{},
@@ -461,8 +459,6 @@ opening_notice: ?@import("marks.zig").Say = null,
 lent_failed: bool = false,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
-screen_fresh: bool = true,
-screen_ready: bool = false,
 
 pub fn launchIntent(options: Options) view.LaunchIntent {
     if (options.open != null) return .explicit_session;
@@ -514,7 +510,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
         self.caps.measuredAt(screen.vx.caps.unicode);
     };
     prepared catch |err| return self.failed(err, options.open);
-    defer if (self.screen_ready) screen.deinit();
+    defer screen.deinit();
     self.session_screen = screen;
     Signals.cancellation.stopped.store(false, .release);
     var app: TerminalApp = undefined;
@@ -567,7 +563,6 @@ fn stopApp(self: *Self) void {
 
 fn initScreen(self: *Self, screen: *SessionScreen) !void {
     try screen.init(self.init.io, self.init.environ_map, !self.caps.colourless());
-    self.screen_ready = true;
 }
 
 fn holdInitialPresentation(raw: *anyopaque, width: u16) bool {
@@ -636,7 +631,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 .focused = self.root.input.listFocused() and self.root.input.onMain(),
                 .click_clock_ms = if (self.root.input.inPaste()) null else self.animationMs(),
             } }));
-            while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames_drawn) {
+            while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames.count()) {
                 self.disposeSession(self.retired.orderedRemove(0).left);
             }
             const revision = self.state.revision();
@@ -989,7 +984,7 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
 
 fn frameDrawn(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.frames_drawn += 1;
+    self.frames.frameDrawn();
 }
 
 fn appListEntered(raw: *anyopaque) !void {
@@ -1194,12 +1189,7 @@ fn closeImageStore(self: *Self) void {
 
 fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Reference, creation: ?SessionFrontend.FirstCreation) !void {
     const screen = self.session_screen;
-    if (!self.screen_fresh) {
-        screen.deinit();
-        self.screen_ready = false;
-        try self.initScreen(screen);
-    }
-    self.screen_fresh = false;
+    try screen.lend(self.init.io, self.init.environ_map);
     var opened: [7]std.Io.File = undefined;
     var count: usize = 0;
     errdefer for (opened[0..count]) |file| file.close(self.init.io);
@@ -1245,7 +1235,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
         .ended => |ended| left.ended = ended,
         .overview => |recovery| {
             if (recovery != .none) _ = try self.event(.{ .unconfirmed = .{ .reference = left.session, .recovery = recovery } });
-            try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.frames_drawn });
+            try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.frames.count() });
             self.app_session = null;
             _ = try self.event(.{ .conversation = null });
             try self.root.closeSession(ctx);
@@ -1567,47 +1557,6 @@ fn restoreImages(self: *Self, names: []const []const u8) !@import("SessionInput.
     return Input.Images.of(read);
 }
 
-const SessionRows = struct {
-    state: *const view.State,
-    width: u16,
-    caps: Caps,
-    frame: u64,
-
-    fn find(raw: *const anyopaque, target: view.Click) ?u32 {
-        const self: *const SessionRows = @ptrCast(@alignCast(raw));
-        return switch (target) {
-            .open => |reference| if (view.lineOfReference(self.state, reference)) |line| @intCast(line) else null,
-            .search_result => |choice| if (view.Lines.searchTarget(self.state, choice)) |line| @intCast(line) else null,
-            else => null,
-        };
-    }
-
-    fn count(raw: *const anyopaque, first: u32) u32 {
-        const self: *const SessionRows = @ptrCast(@alignCast(raw));
-        return @intCast(view.Lines.sessionsFrom(self.state, first));
-    }
-
-    fn edge(raw: *const anyopaque, side: @import("widgets/List.zig").List(view.Target).Edge, range: @import("widgets/List.zig").List(view.Target).Range, counts: @import("widgets/List.zig").List(view.Target).Counts, arena: std.mem.Allocator) std.mem.Allocator.Error!?@import("widgets/List.zig").List(view.Target).Marker {
-        const self: *const SessionRows = @ptrCast(@alignCast(raw));
-        const question_count = view.edgeAttention(self.state, if (side == .above) .above else .below, range.first, range.end);
-        const more_count = if (side == .above) counts.above else counts.below;
-        if (question_count == 0 and more_count == 0) return null;
-        const arrow = if (self.caps.drawsUnicode()) if (side == .above) "↑" else "↓" else if (side == .above) "^" else "v";
-        if (question_count != 0) {
-            const text = try std.fmt.allocPrint(arena, "{s} {d} needs you", .{ arrow, question_count });
-            return .{ .line = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = .attention }) }}), .target = .next_question };
-        }
-        const text = try std.fmt.allocPrint(arena, "{s} {d} more", .{ arrow, more_count });
-        return .{ .line = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = .quiet }) }}) };
-    }
-
-    fn row(raw: *const anyopaque, index: usize, arena: std.mem.Allocator) std.mem.Allocator.Error!GroupedList.Row {
-        const self: *const SessionRows = @ptrCast(@alignCast(raw));
-        const built = (try view.Lines.at(arena, self.state, index, self.width, self.caps, self.frame)).?;
-        return .{ .segments = built.segments, .heading = built.heading, .target = built.target, .alternate_target = built.alternate };
-    }
-};
-
 fn rich(ctx: vxfw.DrawContext, caps: Caps, segments: []const view.Segment) !vxfw.Widget {
     const spans = try @import("widget_style.zig").segments(ctx.arena, caps, segments, null);
     const text = try ctx.arena.create(vxfw.RichText);
@@ -1621,13 +1570,11 @@ fn wantsFrame(self: *const Self) bool {
 
 fn wantsFrameAt(self: *const Self, awake_ms: u64) bool {
     if (!self.root.listVisible()) return false;
-    return if (self.app_redraw_at) |at| awake_ms >= at else false;
+    return self.frames.due(awake_ms);
 }
 
 fn animationMs(self: *const Self) u64 {
-    if (self.animation_time_ms) |time| return time.*;
-    const now = std.Io.Clock.awake.now(self.init.io).nanoseconds;
-    return @intCast(@divFloor(@max(now, 0), std.time.ns_per_ms));
+    return self.frames.nowMs(self.init.io);
 }
 
 fn bottomWidget(self: *Self) vxfw.Widget {
@@ -1748,11 +1695,11 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     self.app_screen.host = host;
     self.app_header.drawn = false;
     var surface = try self.app_screen.drawPart(ctx.withConstraints(.{}, .{ .width = inner.width, .height = inner.height }), .whole);
-    self.app_redraw_at = view.nextRedrawAt(&self.state, .{
+    self.frames.dueAt(view.nextRedrawAt(&self.state, .{
         .first = self.app_sessions.shown.first,
         .end = self.app_sessions.shown.end,
         .header = self.app_header.drawn,
-    }, self.caps, awake_ms);
+    }, self.caps, awake_ms));
     const owner = if (part == .list) self.listWidget() else self.widget();
     const edge = card orelse {
         surface.widget = owner;
@@ -3745,7 +3692,7 @@ test "overview state ages request one minute frame only while visible" {
     try std.testing.expect(try rig.settle() == null);
     var shown = try rig.shown(80, 24);
     shown.deinit();
-    const deadline = overview.app_redraw_at.?;
+    const deadline = overview.frames.due_at.?;
     try std.testing.expect(!overview.wantsFrameAt(deadline - 1));
     try std.testing.expect(overview.wantsFrameAt(deadline));
     overview.state.now_ms += 50_000;
@@ -3770,7 +3717,7 @@ test "SUI-110 quiet overview schedules tree hold release without a worker" {
     _ = try overview.event(.{ .input = .{ .key = .{ .action = .next }, .at_ms = start } });
     var shown = try rig.shown(80, 24);
     shown.deinit();
-    const deadline = overview.app_redraw_at.?;
+    const deadline = overview.frames.due_at.?;
     try std.testing.expect(!overview.wantsFrameAt(deadline - 1));
     try std.testing.expect(overview.wantsFrameAt(deadline));
     try std.testing.expect(overview.worker.thread == null);
@@ -3792,7 +3739,7 @@ test "the overview asks for frames only while a spinning mark is on screen" {
         fn after(from: *Rig, height: u16) !bool {
             var shown = try from.shown(80, height);
             defer shown.deinit();
-            const deadline = from.overview.app_redraw_at orelse return false;
+            const deadline = from.overview.frames.due_at orelse return false;
             if (deadline > from.overview.animationMs() + view.spin_interval_ms) return false;
             if (from.overview.wantsFrameAt(deadline - 1)) return error.TestUnexpectedResult;
             return from.overview.wantsFrameAt(deadline);
@@ -6694,7 +6641,7 @@ test "App overview schedules spinning rows only while Root shows the list" {
             try std.testing.expect(if (idle) |at| at > awake_ms + view.spin_interval_ms else true);
             overview.state.rows.items[0].state = row_state;
             for (0..2) |_| {
-                overview.app_redraw_at = if (spinning) awake_ms else deadline;
+                overview.frames.dueAt(if (spinning) awake_ms else deadline);
                 ctx.redraw = false;
                 try overview.root.widget().handleEvent(&ctx, .tick);
                 try std.testing.expectEqual(spinning and layout.visible, ctx.redraw);
@@ -10643,7 +10590,7 @@ test "overview redraw deadline includes quota header with failed row off screen"
         try std.testing.expect(!std.mem.eql(u8, &reference, &row.reference));
         try std.testing.expectEqual(view.Kind.working, std.meta.activeTag(row.state));
     }
-    const deadline = overview.app_redraw_at.?;
+    const deadline = overview.frames.due_at.?;
     try std.testing.expect(deadline >= before + 21_000 and deadline <= after + 21_000);
     try std.testing.expect(!overview.wantsFrameAt(deadline - 1));
     try std.testing.expect(overview.wantsFrameAt(deadline));
@@ -11074,7 +11021,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
     defer rig.close();
     const overview = rig.overview;
     var animation_time_ms: u64 = 0;
-    overview.animation_time_ms = &animation_time_ms;
+    overview.frames.hold(&animation_time_ms);
     overview.hooks.scratch = Frames.scratch;
     defer {
         if (overview.app_session) |left| {
