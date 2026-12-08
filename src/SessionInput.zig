@@ -516,10 +516,12 @@ pub fn release(self: *Self, ticket: Ticket) !void {
     self.attachments[submitted.bank].deinit();
 }
 
-/// Reclaim a submitted draft when its composer has held editing during admission.
+/// Reclaim a submitted draft when its composer has held editing during admission. A refused recalled message
+/// does not come back: the box already holds the typed draft it stood in for (see seal), and the message stays
+/// in the chat's sent history, where Up finds it again.
 pub fn restoreSubmitted(self: *Self, ticket: Ticket) !void {
     _ = try self.checked(ticket);
-    std.debug.assert(self.draftEmpty());
+    if (!self.draftEmpty()) return self.release(ticket);
     const submitted = try self.drafts.reclaim(ticket.serial);
     self.editors[submitted.bank].restore(self.banks[submitted.bank][0..submitted.length], submitted.cursor, null);
     self.changed();
@@ -688,7 +690,7 @@ test "sending a recalled message, or leaving while one shows, keeps the typed dr
     try file.writePositionalAll(io, "newest", 0);
     const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
     const image = try Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
-    for ([_]enum { send, leave, send_before_shown }{ .send, .leave, .send_before_shown }) |way| {
+    for ([_]enum { send, refused, leave, send_before_shown }{ .send, .refused, .leave, .send_before_shown }) |way| {
         const input = try std.testing.allocator.create(Self);
         defer std.testing.allocator.destroy(input);
         input.init();
@@ -713,6 +715,20 @@ test "sending a recalled message, or leaving while one shows, keeps the typed dr
                 try std.testing.expect(!input.stashed() and !input.recalled() and !input.browsing());
                 try input.release(ticket);
                 try std.testing.expectEqualStrings("abc", input.composition().bytes);
+                const held = input.heldImages();
+                try std.testing.expectEqual(1, held[0].len + held[1].len);
+                try std.testing.expectEqualStrings("abc", input.kept().snapshot.bytes);
+            },
+            .refused => {
+                const ticket = input.typed("\r").message;
+                try input.restoreSubmitted(ticket);
+                try std.testing.expect(!input.lent());
+                try std.testing.expectEqualStrings("abc", input.composition().bytes);
+                try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
+                try std.testing.expectEqual(1, input.images().len);
+                const held = input.heldImages();
+                try std.testing.expectEqual(1, held[0].len + held[1].len);
+                try std.testing.expectEqualStrings("abc", input.kept().snapshot.bytes);
             },
             .leave => {
                 const saved = input.kept();
