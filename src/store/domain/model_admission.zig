@@ -103,15 +103,18 @@ fn admitsSql(comptime session_ref: []const u8, comptime provider: []const u8) []
     return "@admits(" ++ provider ++ ") AND NOT " ++ history_import_domain.importingSql(session_ref);
 }
 
-fn runnableCandidateSql(comptime eligibility: []const u8) []const u8 {
-    return "SELECT m.session_ref," ++ batch_end ++ " AS batch_end FROM session_admission m @index(session_admission_pending) WHERE " ++
+/// `scope` is empty to read every Session's oldest message, or a "m.session_ref=?1 AND " filter for the Session the
+/// ready set picked.
+fn runnableCandidateSql(comptime eligibility: []const u8, comptime scope: []const u8) []const u8 {
+    const index = if (scope.len == 0) " @index(session_admission_pending)" else "";
+    return "SELECT m.session_ref," ++ batch_end ++ " AS batch_end FROM session_admission m" ++ index ++ " WHERE " ++ scope ++
         admitsSql("m.session_ref", "(SELECT provider FROM session WHERE session_ref=m.session_ref)") ++ " AND " ++ eligibility ++
         " ORDER BY m.admission_id LIMIT 1";
 }
 
-fn RunnableSelection(comptime eligibility: []const u8) type {
+fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
-        .sql = "WITH candidate AS (" ++ runnableCandidateSql(eligibility) ++ ") " ++
+        .sql = "WITH candidate AS (" ++ runnableCandidateSql(eligibility, scope) ++ ") " ++
             "SELECT " ++ rsql.session_head_columns ++ ",min(m.admission_id) AS first_admission,max(m.admission_id) AS cutoff,count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
             "coalesce(sum((SELECT count(*) FROM message_skill k WHERE k.admission_id=m.admission_id)),0) AS skills," ++
             "(SELECT active.turn_id FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id " ++
@@ -121,13 +124,19 @@ fn RunnableSelection(comptime eligibility: []const u8) type {
             "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end JOIN session s ON s.session_ref=m.session_ref " ++
             "WHERE " ++ runnable_eligibility_sql ++
             " GROUP BY m.session_ref",
-        .Args = struct {},
+        .Args = Args,
         .Row = Selection,
         .cardinality = .optional,
     });
 }
-const runnable_selection = RunnableSelection(runnable_eligibility_sql);
-const open_turn_selection = RunnableSelection(queued_input_sql ++ " AND " ++ open_turn_takes_input_sql);
+const open_turn_eligibility_sql = queued_input_sql ++ " AND " ++ open_turn_takes_input_sql;
+const picked_scope = "m.session_ref=?1 AND ";
+/// Every Session's oldest admissible message: the admission path while the ready set is not trusted.
+pub const runnable_selection = RunnableSelection(runnable_eligibility_sql, "", struct {});
+/// The same, among messages an open Turn takes, while Turns are paused.
+pub const open_turn_selection = RunnableSelection(open_turn_eligibility_sql, "", struct {});
+const runnable_selection_in = RunnableSelection(runnable_eligibility_sql, picked_scope, PickedSession);
+const open_turn_selection_in = RunnableSelection(open_turn_eligibility_sql, picked_scope, PickedSession);
 pub const runnable_selection_sql = runnable_selection.sql;
 
 /// The oldest message the Session `session` would admit, by any provider gate: its key in the ready set.
@@ -137,7 +146,7 @@ pub fn readyMessageSql(comptime session: []const u8) []const u8 {
 
 /// The same, among messages an open Turn takes, which admission may take while Turns are paused.
 pub fn openTurnMessageSql(comptime session: []const u8) []const u8 {
-    return oldestInputSql(session, queued_input_sql ++ " AND " ++ open_turn_takes_input_sql);
+    return oldestInputSql(session, open_turn_eligibility_sql);
 }
 
 fn oldestInputSql(comptime session: []const u8, comptime eligibility: []const u8) []const u8 {
@@ -672,9 +681,11 @@ fn SelectedContext(comptime candidate_sql: []const u8, comptime Args: type) type
         .cardinality = .optional,
     });
 }
-const selected_context = SelectedContext(runnableCandidateSql(runnable_eligibility_sql), struct {});
+const selected_context = SelectedContext(runnableCandidateSql(runnable_eligibility_sql, ""), struct {});
 pub const selected_context_sql = selected_context.sql;
-const open_turn_context = SelectedContext(runnableCandidateSql(queued_input_sql ++ " AND " ++ open_turn_takes_input_sql), struct {});
+const open_turn_context = SelectedContext(runnableCandidateSql(open_turn_eligibility_sql, ""), struct {});
+const selected_context_in = SelectedContext(runnableCandidateSql(runnable_eligibility_sql, picked_scope), PickedSession);
+const open_turn_context_in = SelectedContext(runnableCandidateSql(open_turn_eligibility_sql, picked_scope), PickedSession);
 const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql, struct {});
 const tool_continuation_context_in = SelectedContext(tool_continuation_selection_in.made_from.sql, PickedSession);
 
@@ -1257,8 +1268,14 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
 
 fn queueSelection(reader: anytype, kind: ModelAdmissionKind, picked: ?*const change_ring.Id, found: *runnable_selection.Result) void {
     switch (kind) {
-        .message => reader.read(runnable_selection, .{}, found),
-        .open_turn_message => reader.read(open_turn_selection, .{}, found),
+        .message => if (picked) |session|
+            reader.read(runnable_selection_in, .{ .session = session }, found)
+        else
+            reader.read(runnable_selection, .{}, found),
+        .open_turn_message => if (picked) |session|
+            reader.read(open_turn_selection_in, .{ .session = session }, found)
+        else
+            reader.read(open_turn_selection, .{}, found),
         .tool_continuation => if (picked) |session|
             reader.read(tool_continuation_selection_in, .{ .session = session }, found)
         else
@@ -1268,8 +1285,14 @@ fn queueSelection(reader: anytype, kind: ModelAdmissionKind, picked: ?*const cha
 
 fn queueSelectedContext(reader: anytype, kind: ModelAdmissionKind, picked: ?*const change_ring.Id, row: *SelectedRow, found: *store_access.Found) void {
     switch (kind) {
-        .message => reader.readInto(selected_context, .{}, row, found),
-        .open_turn_message => reader.readInto(open_turn_context, .{}, row, found),
+        .message => if (picked) |session|
+            reader.readInto(selected_context_in, .{ .session = session }, row, found)
+        else
+            reader.readInto(selected_context, .{}, row, found),
+        .open_turn_message => if (picked) |session|
+            reader.readInto(open_turn_context_in, .{ .session = session }, row, found)
+        else
+            reader.readInto(open_turn_context, .{}, row, found),
         .tool_continuation => if (picked) |session|
             reader.readInto(tool_continuation_context_in, .{ .session = session }, row, found)
         else
@@ -1361,6 +1384,8 @@ pub const AdmitModel = struct {
         .select = .{ .always, error.RunnableSelectionFailed, .{
             .{ selected_context, error.SessionReadFailed },
             .{ open_turn_context, error.SessionReadFailed },
+            .{ selected_context_in, error.SessionReadFailed },
+            .{ open_turn_context_in, error.SessionReadFailed },
             .{ tool_continuation_context, error.SessionReadFailed },
             .{ tool_continuation_context_in, error.SessionReadFailed },
         } },
@@ -1668,34 +1693,39 @@ pub const DispatchWork = struct {
     pub const unknown: DispatchWork = .{ .core = true, .mcp = true, .bash = true, .message = true, .tool_continuation = true, .retry = true, .retry_waiting = true };
 };
 
-/// What the ready set answers for a survey: whether a continuation is ready, whether an open Turn waits to retry
-/// its Operation, and whether one such retry is scheduled.
+/// What the ready set answers for a survey: whether a message is admissible (among those an open Turn takes while
+/// Turns are paused), whether a continuation is ready, whether an open Turn waits to retry its Operation, and
+/// whether one such retry is scheduled.
 pub const Kept = struct {
+    message: bool,
     continuation: bool,
     retry: bool,
     retry_waiting: bool,
+    /// The lane whose call is oldest among the lanes open now: a declined approval or a call whose arguments are
+    /// gone is the core lane's.
+    core_call: bool,
+    mcp: bool,
+    bash: bool,
 
     /// While the set is not trusted: admission then reads the Store.
-    pub const unknown: Kept = .{ .continuation = true, .retry = true, .retry_waiting = true };
+    pub const unknown: Kept = .{ .message = true, .continuation = true, .retry = true, .retry_waiting = true, .core_call = true, .mcp = true, .bash = true };
 };
 
 pub const DispatchSurvey = struct {
     actions: action_domain.WorkProbe = .{},
-    message: runnable_selection.Result = undefined,
     idle: IdleChecks = .{},
 
     pub const named = .{.{ blocked_operation, error.CallReadFailed }};
 
-    pub fn queue(survey: *DispatchSurvey, reader: anytype, paused: bool, capacity: action_domain.Capacity, scope: IdleScope) void {
-        survey.actions.queue(reader, capacity);
-        queueSelection(reader, if (paused) .open_turn_message else .message, null, &survey.message);
+    pub fn queue(survey: *DispatchSurvey, reader: anytype, scope: IdleScope) void {
+        survey.actions.queue(reader);
         survey.idle.queue(reader, scope);
     }
 
     /// `kept` is what the ready set answers; the survey reads none of it itself.
     fn unsettled(survey: *DispatchSurvey, kept: Kept) error{CorruptStore}!bool {
         try survey.idle.finish();
-        if (survey.message != null and kept.continuation) return false;
+        if (kept.message and kept.continuation) return false;
         return !try survey.idle.settled();
     }
 
@@ -1719,10 +1749,10 @@ pub const DispatchSurvey = struct {
 
     fn found(survey: *const DispatchSurvey, kept: Kept) DispatchWork {
         return .{
-            .core = survey.actions.core(),
-            .mcp = survey.actions.mcp(),
-            .bash = survey.actions.bash(),
-            .message = survey.message != null,
+            .core = survey.actions.linked() or kept.core_call,
+            .mcp = kept.mcp,
+            .bash = kept.bash,
+            .message = kept.message,
             .tool_continuation = kept.continuation,
             .retry = kept.retry,
             .retry_waiting = kept.retry and kept.retry_waiting,

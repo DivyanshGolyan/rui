@@ -438,52 +438,34 @@ pub fn owedStopKey(buffer: []u8, child: []const u8, cause: []const u8, position:
     return std.fmt.bufPrint(buffer, "rui.core/stop/{s}/{s}/{d}", .{ child, cause, position });
 }
 
-const CoreSelection = struct {
-    stop: owed_stop.Result = undefined,
-    ending: owed_ending.Result = undefined,
-    forward: forward_domain.next.Result = undefined,
+/// The core lane's work, oldest first: owed stops, endings and forwards, a Message's decline, then the oldest ready call.
+pub const CoreSelection = struct {
+    links: WorkProbe = .{},
     declined: message_declined_action.Result = undefined,
     ready: next_ready_action.Result = undefined,
 
-    fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity) void {
-        a.read(owed_stop, .{}, &selection.stop);
-        a.read(owed_ending, .{}, &selection.ending);
-        a.read(forward_domain.next, .{}, &selection.forward);
+    pub fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity) void {
+        selection.links.queue(a);
         a.read(message_declined_action, .{}, &selection.declined);
         queueNextReady(a, capacity, &selection.ready);
     }
-
-    /// The runner of the oldest ready call, or null when there is none or its arguments are gone, which the
-    /// core lane refuses for every runner.
-    fn readyRunner(selection: *const CoreSelection) ?tool_defs.Runner {
-        const ready = selection.ready orelse return null;
-        return if (ready.arguments_gone) null else ready.runner;
-    }
-
-    fn argumentsGone(selection: *const CoreSelection) bool {
-        return if (selection.ready) |ready| ready.arguments_gone else false;
-    }
 };
 
+/// Work whose writers touch other Sessions than the one it waits in (an owed stop, a child's ending, a forward),
+/// which the ready set does not hold, so the survey reads it.
 pub const WorkProbe = struct {
-    selection: CoreSelection = .{},
+    stop: owed_stop.Result = undefined,
+    ending: owed_ending.Result = undefined,
+    forward: forward_domain.next.Result = undefined,
 
-    pub fn queue(probe: *WorkProbe, a: anytype, capacity: Capacity) void {
-        probe.selection.queue(a, capacity);
+    pub fn queue(probe: *WorkProbe, a: anytype) void {
+        a.read(owed_stop, .{}, &probe.stop);
+        a.read(owed_ending, .{}, &probe.ending);
+        a.read(forward_domain.next, .{}, &probe.forward);
     }
 
-    pub fn core(probe: *const WorkProbe) bool {
-        const found = &probe.selection;
-        return found.stop != null or found.ending != null or found.forward != null or found.declined != null or found.readyRunner() == .core or found.argumentsGone();
-    }
-
-    pub fn mcp(probe: *const WorkProbe) bool {
-        const runner = probe.selection.readyRunner() orelse return false;
-        return runner != .core and runner != .bash;
-    }
-
-    pub fn bash(probe: *const WorkProbe) bool {
-        return probe.selection.readyRunner() == .bash;
+    pub fn linked(probe: *const WorkProbe) bool {
+        return probe.stop != null or probe.ending != null or probe.forward != null;
     }
 };
 
@@ -498,13 +480,13 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
     var selection: CoreSelection = .{};
     selection.queue(a, capacity);
     try a.run();
-    if (selection.stop) |owed| {
+    if (selection.links.stop) |owed| {
         var work: OwedStop = .{ .session = owed.child_ref, .key = .{} };
         var buffer: [idempotency_key.max_bytes]u8 = undefined;
         try work.key.set(try owedStopKey(&buffer, owed.child_ref.slice(), owed.cause_ref.slice(), owed.cause_position));
         return .{ .stop = work };
     }
-    if (selection.ending) |owed| {
+    if (selection.links.ending) |owed| {
         const outcome = try turn_domain.TurnOutcome.decode(owed.outcome_code.slice(), if (owed.outcome_content_id) |id| @intCast(id.get()) else null);
         return .{ .ending = .{
             .turn_id = owed.turn_id.get(),
@@ -518,7 +500,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
             .quiet = owed.quiet,
         } };
     }
-    if (selection.forward) |owed| return .{ .forward = owed.forward_id.get() };
+    if (selection.links.forward) |owed| return .{ .forward = owed.forward_id.get() };
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
     if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };
