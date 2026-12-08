@@ -722,13 +722,13 @@ const Fixture = struct {
     menu: ?*const @import("model_picker.zig").Menu = null,
 
     fn init(self: *Fixture) void {
-        status.sample(&self.read.session);
-        self.read.session.label.set("Fix retry deadline") catch unreachable;
-        self.read.session.effort_override = true;
-        self.read.session.tools = @import("command_input.zig").ToolsField.of(&.{ "bash", "skill", "web_search" }) catch unreachable;
-        self.read.session.model.set("gpt-6.1-sol") catch unreachable;
-        self.read.session.compaction_trigger = 244_800;
-        self.read.session.context_estimate = 18;
+        status.sample(&self.session);
+        self.session.label.set("Fix retry deadline") catch unreachable;
+        self.session.effort_override = true;
+        self.session.tools = @import("command_input.zig").ToolsField.of(&.{ "bash", "skill", "web_search" }) catch unreachable;
+        self.session.model.set("gpt-6.1-sol") catch unreachable;
+        self.session.compaction_trigger = 244_800;
+        self.session.context_estimate = 18;
     }
     fn backend(self: *Fixture) Backend {
         return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .models = models, .ask_models = askModels };
@@ -737,7 +737,7 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.read_calls += 1;
         if (self.fail_read) return error.AccessDenied;
-        out.* = self.read.session;
+        out.* = self.session;
     }
     fn configure(raw: *anyopaque, edit: Edit) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
