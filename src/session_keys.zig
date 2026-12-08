@@ -201,7 +201,7 @@ pub const Facts = struct {
         shown: usize = 0,
         /// The selected tile, when it is among those shown (null: none).
         selected: ?usize = null,
-        /// The caret is on the draft's first line, where a plain ↑ selects the last tile shown.
+        /// The caret is on the draft's first line, where a plain ↑ selects the last tile shown; read only while tiles show.
         first_line: bool = false,
         /// The slash menu has a pick to accept, so the menu keeps the keys the tiles would take.
         menu_pick: bool = false,

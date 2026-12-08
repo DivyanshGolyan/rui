@@ -218,7 +218,7 @@ pub fn expectDenseSessionPositions(storage: *Store, session: []const u8) !void {
         "WHERE op.session_ref=?1 AND tool_call.acceptance_position IS NOT NULL), " ++
         "settled(position) AS (SELECT acceptance_position FROM action_operation WHERE session_ref=?1 AND acceptance_position IS NOT NULL " ++
         "UNION ALL SELECT outcome_position FROM turn WHERE session_ref=?1 AND outcome_position IS NOT NULL " ++
-        "UNION ALL SELECT position FROM session_stop WHERE session_ref=?1 " ++
+        "UNION ALL SELECT stop_position FROM command WHERE session_ref=?1 " ++
         "UNION ALL SELECT position FROM session_forward WHERE target_ref=?1 AND position IS NOT NULL), " ++
         "claimed(position) AS (SELECT position FROM messages UNION ALL SELECT position FROM model UNION ALL SELECT position FROM settled) " ++
         "SELECT count(*),count(DISTINCT position),coalesce(min(position),1),coalesce(max(position),0)," ++

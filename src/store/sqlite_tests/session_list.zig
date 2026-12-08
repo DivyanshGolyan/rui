@@ -766,7 +766,7 @@ fn damaged(storage: *Store, tmp: *std.testing.TmpDir, damage: anytype) !protocol
         },
         .excluded_without_position => {
             const session = try TestingWorkShape.stopped.make(storage, tmp, "sl7-excluded");
-            try store_testing.sqlite_only.exec(storage, "UPDATE session_stop SET position=NULL WHERE session_ref=?1", .{session.slice()});
+            try store_testing.sqlite_only.exec(storage, "UPDATE command SET stop_position=NULL WHERE session_ref=?1", .{session.slice()});
             return session;
         },
         .queued_with_zero_admission_time => {

@@ -40,12 +40,12 @@ class SchemaRulesTest(unittest.TestCase):
         self.assertEqual(side_table_violations({7: step(7, rebuild, [])}), [])
 
     def test_a_mysql_table_built_aside_and_renamed_over_a_busy_table_is_refused(self):
-        mysql = ["CREATE TABLE core_command_new(a BIGINT)", "RENAME TABLE core_command TO core_command_old"]
-        self.assertEqual(side_table_violations({7: step(7, ["SELECT 1"], mysql)}), [(7, "mysql", "core_command")])
+        mysql = ["CREATE TABLE command_new(a BIGINT)", "RENAME TABLE command TO command_old"]
+        self.assertEqual(side_table_violations({7: step(7, ["SELECT 1"], mysql)}), [(7, "mysql", "command")])
 
     def test_a_side_table_or_another_table_passes(self):
-        steps = {7: step(7, ["CREATE TABLE core_command_note(id BIGINT)", "ALTER TABLE session ADD COLUMN x BIGINT",
-                             "ALTER TABLE core_command ADD INDEX i(a)"], ["ALTER TABLE core_command DROP COLUMN a"])}
+        steps = {7: step(7, ["CREATE TABLE command_note(id BIGINT)", "ALTER TABLE session ADD COLUMN x BIGINT",
+                             "ALTER TABLE command ADD INDEX i(a)"], ["ALTER TABLE command DROP COLUMN a"])}
         self.assertEqual(side_table_violations(steps), [])
 
     def test_only_what_this_branch_wrote_is_checked(self):

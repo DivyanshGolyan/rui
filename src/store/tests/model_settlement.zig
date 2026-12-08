@@ -92,7 +92,7 @@ test "terminal call-result import and read failures preserve canonical authority
             try deny.session.set(allocated_session_0.slice());
             try std.testing.expectEqual(PermissionDecisionReply.infrastructure_failure, import_store.decidePermission(&deny, .{ .content_import = true }));
             try std.testing.expect(import_store.isFenced());
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&import_store, "SELECT count(*) FROM core_command WHERE command_key='result-import-deny'", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&import_store, "SELECT count(*) FROM command WHERE command_key='result-import-deny'", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&import_store, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL", .{}));
 
             var read_tmp = std.testing.tmpDir(.{});

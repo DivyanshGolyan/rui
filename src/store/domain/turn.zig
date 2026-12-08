@@ -122,7 +122,7 @@ pub const SavedReport = struct {
 pub const stopped_turn = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position FROM turn t JOIN session s ON s.session_ref=t.session_ref " ++
         "WHERE t.turn_id=?1 AND t.outcome_code IS NULL " ++
-        "AND EXISTS(SELECT 1 FROM session_stop stop WHERE stop.selected_turn_id=t.turn_id) " ++
+        "AND EXISTS(SELECT 1 FROM command stop WHERE stop.selected_turn_id=t.turn_id) " ++
         "AND NOT EXISTS(SELECT 1 FROM action_operation action " ++
         "WHERE action.parent_operation_id=t.operation_id AND action.resolution_code IS NULL AND action.action_id<>?2)",
     .Args = struct { turn_id: u64, resolving_action_id: u64 },

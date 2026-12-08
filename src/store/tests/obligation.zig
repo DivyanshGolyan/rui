@@ -602,7 +602,7 @@ test "a stop that selected no Turn decides work only through the input it exclud
             try submitTestMessage(&storage, &tmp, "no-turn-stop-file", "no-turn-stop-queued", session.slice(), "queued");
             var effective = try completeSessionStop("no-turn-stop-effective", session.slice());
             try std.testing.expect(storage.stopSession(&effective, .{}) == .accepted);
-            const stopped_at = try store_testing.queryU64(&storage, "SELECT stopped_at FROM session_stop WHERE command_key='no-turn-stop-effective'", .{});
+            const stopped_at = try store_testing.queryU64(&storage, "SELECT stopped_at FROM command WHERE command_key='no-turn-stop-effective'", .{});
             try std.testing.expectEqual(stopped_at, try expectOneWork(&storage, &tmp, session.slice(), "stopped"));
             var later = try completeSessionStop("no-turn-stop-later", session.slice());
             try std.testing.expect(storage.stopSession(&later, .{}) == .accepted);
