@@ -389,7 +389,7 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
 fn appendControls(self: *Mysql) Failure!void {
     const s = self.state;
     if (s.begin == .pending) {
-        s.connection.batch().print("START TRANSACTION;UPDATE store_owner SET commit_seq=commit_seq+1 WHERE owner_key=1 AND epoch={d} AND commit_seq={d};" ++ guard_text ++ "ROW_COUNT()<>1);", .{ s.epoch, s.commit_seq }) catch return error.BindFailed;
+        s.connection.batch().print("START TRANSACTION;UPDATE store SET commit_seq=commit_seq+1 WHERE slot=1 AND epoch={d} AND commit_seq={d};" ++ guard_text ++ "ROW_COUNT()<>1);", .{ s.epoch, s.commit_seq }) catch return error.BindFailed;
         s.prefix_results += 3;
         s.fence_result = 2;
         s.begin = .buffered;

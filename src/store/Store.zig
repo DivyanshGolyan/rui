@@ -1473,7 +1473,7 @@ pub const Store = struct {
         const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
         const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation);
         if (preparation.phase == .weighing) return null;
-        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, if (preparation.pending()) outcome else idleUnlessAdmitted(&entry, outcome)) catch |err| {
+        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
                 mapped.value.deinit();
@@ -1534,13 +1534,6 @@ pub const Store = struct {
             return err;
         };
         ready.settle(queued, store.servedSet());
-    }
-
-    noinline fn idleUnlessAdmitted(entry: *const Entry, outcome: anytype) !?AttemptAdmission {
-        if (try outcome) |selected| return selected;
-        var checks: model_admission_domain.CheckIdle = .{};
-        try transition.run(entry, model_admission_domain.CheckIdle, &checks, .{});
-        return null;
     }
 
     noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
@@ -1791,8 +1784,8 @@ pub const Store = struct {
         return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
-    /// Resolve the imported call `call_id` with what the source recorded for it, as the next item
-    /// of import `step.import_id`; see `import_result.ResolveImported`.
+    /// Resolve the imported call `call_id` with what the source recorded for it, as part of the
+    /// next item of import `step.import_id`; see `import_result.ResolveImported`.
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
         return self.queue().write(resolveImportedCallHeld, .{ self, session, step, call_id, recorded, faults });
     }
@@ -2410,7 +2403,7 @@ pub const Store = struct {
     }
 
     /// Settle the Operation `openImportedOperation` opened for an imported assistant item, from
-    /// `output` the Host framed from the item, and count the item as landed.
+    /// `output` the Host framed from the item; an item without calls counts as landed here.
     pub fn settleImportedOperation(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, item: model_settlement_domain.ImportedItem, faults: Faults) !void {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
         return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, item), faults });
@@ -2884,11 +2877,13 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (surveyed) survey.queue(&reads, self.idleScope(&through));
     const ready = &self.identities().ready;
     const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
+    // The oracle's full reads would crowd a batching engine's tail, which must stay the size production sends.
+    const checked = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();
-    if (@import("builtin").is_test) if (surveyed and ready.trusted()) oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
+    if (@import("builtin").is_test) if (checked) oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
+    // A tail with no room is dropped: the set keeps `through`, and the next survey catches up from the ring.
     if (reads.failure != null) {
-        ready.distrust();
         self.engine.dropTail();
         return writer.passCommit(null);
     }
@@ -2903,7 +2898,7 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (!surveyed) return;
     if (ready.trusted()) ready.settle(queued, self.servedSet());
     const answered = self.readyKept(kept.asked == .paused, kept.capacity);
-    if (ready.trusted()) {
+    if (checked and ready.trusted()) {
         if (@import("builtin").is_test)
             oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
     }
@@ -3079,9 +3074,9 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
 pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, forward_id };
 comptime {
     const values = std.enums.values(Identity);
-    if (values.len != store_schema.issued_identities.len) @compileError("Identity and identity_mark's columns differ: a new identity is a Store format step");
+    if (values.len != store_schema.issued_identities.len) @compileError("Identity and the store row's marks differ: a new identity is a Store format step");
     for (values, store_schema.issued_identities) |column, issued| if (!std.mem.eql(u8, @tagName(column), issued.column))
-        @compileError("Identity and identity_mark's columns differ: a new identity is a Store format step");
+        @compileError("Identity and the store row's marks differ: a new identity is a Store format step");
 }
 
 pub const SavedHostToolSet = struct {
@@ -3173,9 +3168,9 @@ pub fn reloadIdentitiesForTesting(self: *Store) !void {
 /// Reads a column's highest row and its mark, the highest identity a committed transaction issued.
 fn IdentityCeiling(comptime column: Identity) type {
     const name = @tagName(column);
+    const issued = store_schema.issued_identities[@backingInt(column)];
     return rsql.Read(.{
-        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT m." ++ name ++ " FROM identity_mark m WHERE m.slot=1) AS mark FROM " ++
-            store_schema.issued_identities[@backingInt(column)].table,
+        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT m." ++ issued.mark() ++ " FROM store m WHERE m.slot=1) AS mark FROM " ++ issued.table,
         .Args = struct {},
         .Row = struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
@@ -3187,8 +3182,8 @@ fn IdentityCeiling(comptime column: Identity) type {
 /// another row's, so a reload starts past the mark as well as past the table.
 pub const IdentityMarks = rsql.Write(.{
     .sql = blk: {
-        var sql: []const u8 = "UPDATE identity_mark SET ";
-        for (std.enums.values(Identity), 1..) |column, slot| sql = sql ++ (if (slot == 1) "" else ",") ++ @tagName(column) ++ std.fmt.comptimePrint("=?{d}", .{slot});
+        var sql: []const u8 = "UPDATE store SET ";
+        for (store_schema.issued_identities, 1..) |issued, slot| sql = sql ++ (if (slot == 1) "" else ",") ++ issued.mark() ++ std.fmt.comptimePrint("=?{d}", .{slot});
         break :blk sql ++ " WHERE slot=1";
     },
     .Args = blk: {

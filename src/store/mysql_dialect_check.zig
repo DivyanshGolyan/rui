@@ -591,10 +591,21 @@ fn rowQueries(comptime name: []const u8) []const []const u8 {
     for (schema.tables) |table| if (table.engines.on(.mysql)) {
         var order: []const u8 = "";
         for (table.primary_key, 0..) |column, position| order = order ++ (if (position == 0) "" else ",") ++ column;
-        queries = queries ++ .{"SELECT * FROM " ++ name ++ "." ++ table.name ++ " ORDER BY " ++ order};
+        // Each Store draws its own id.
+        var selected: []const u8 = "*";
+        if (std.mem.eql(u8, table.name, "store")) {
+            selected = "";
+            for (table.columns) |column| if (!std.mem.eql(u8, column.name, "store_id")) {
+                selected = selected ++ (if (selected.len == 0) "" else ",") ++ column.name;
+            };
+        }
+        queries = queries ++ .{"SELECT " ++ selected ++ " FROM " ++ name ++ "." ++ table.name ++ " ORDER BY " ++ order};
     };
     return queries;
 }
+
+/// A fresh Store's id in fixtures that compare it with a migrated one, which compare every other store column.
+const fresh_store_id = "0123456789abcdef0123456789abcdef".*;
 
 fn expectCatalog(comptime name: []const u8, comptime form: schema.Form) !void {
     var lines: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -759,7 +770,13 @@ fn cloneInto(template: []const u8, target: []const u8, selector: ?[]const u8) !v
         try loadIn(target, try std.fmt.allocPrint(arena, "INSERT INTO `{s}` ({s}) SELECT {s} FROM `{s}`.`{s}`", .{ table, list.written(), list.written(), template, table }), true);
     }
     if (selector) |value| {
-        try loadIn(target, try std.fmt.allocPrint(arena, "UPDATE store_meta SET meta_value='{s}' WHERE meta_key='store_selector'", .{value}), false);
+        const row = for (tables) |table| {
+            if (std.mem.eql(u8, table, "store")) break true;
+        } else false;
+        try loadIn(target, if (row)
+            try std.fmt.allocPrint(arena, "UPDATE store SET store_selector='{s}'", .{value})
+        else
+            try std.fmt.allocPrint(arena, "UPDATE store_meta SET meta_value='{s}' WHERE meta_key='store_selector'", .{value}), false);
     }
 }
 
@@ -796,7 +813,14 @@ pub fn historyFormat() !u32 {
     _ = connection() orelse return error.MysqlUnavailable;
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try writeResultNamed("SELECT meta_value FROM " ++ history_sql ++ ".store_meta WHERE meta_key='format'", &out.writer);
+    var exists: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer exists.deinit();
+    try writeResultNamed("SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='" ++ history_sql ++ "' AND TABLE_NAME='store'", &exists.writer);
+    const row = std.mem.endsWith(u8, exists.written(), ":1");
+    if (row)
+        try writeResultNamed("SELECT format FROM " ++ history_sql ++ ".store", &out.writer)
+    else
+        try writeResultNamed("SELECT meta_value FROM " ++ history_sql ++ ".store_meta WHERE meta_key='format'", &out.writer);
     const text = out.written();
     const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.MysqlFormatUnreadable;
     return std.fmt.parseInt(u32, text[colon + 1 ..], 10);
@@ -810,9 +834,10 @@ pub fn historyExpectUpgraded(selector: []const u8, compare_rows: bool) !void {
     try setupNamed("DROP DATABASE IF EXISTS " ++ history_fresh_sql ++ ";CREATE DATABASE " ++ history_fresh_sql);
     try load(history_fresh_sql, schema.ddl(.mysql), false);
     try load(history_fresh_sql, store_testing.expected_mysql_rows, true);
-    const meta = try std.fmt.allocPrint(std.testing.allocator, "INSERT INTO store_meta(meta_key,meta_value) VALUES('format','{d}'),('store_selector','{s}')", .{ schema.schema_version, selector });
-    defer std.testing.allocator.free(meta);
-    try load(history_fresh_sql, meta, false);
+    var row: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer row.deinit();
+    try schema.writeStoreRow(&row.writer, &fresh_store_id, selector);
+    try load(history_fresh_sql, row.written(), false);
     try expectPlainOfStrict(history_sql, history_fresh_sql);
     if (compare_rows) try expectSameResults(comptime rowQueries(history_sql), comptime rowQueries(history_fresh_sql));
 }
@@ -835,10 +860,10 @@ test "a MySQL Store at the migration baseline with its rows takes every migratio
     try load(migrated_database_sql, schema.mysqlMigrationFrom(schema.migration_baseline).?, false);
     try load(fresh_database_sql, schema.ddl(.mysql), false);
     try load(fresh_database_sql, store_testing.expected_mysql_rows, true);
-    try load(fresh_database_sql, std.fmt.comptimePrint(
-        "INSERT INTO store_meta(meta_key,meta_value) VALUES('format','{d}'),('store_selector','{s}')",
-        .{ schema.schema_version, selector },
-    ), false);
+    var row: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer row.deinit();
+    try schema.writeStoreRow(&row.writer, &fresh_store_id, selector);
+    try load(fresh_database_sql, row.written(), false);
     try expectPlainOfStrict(migrated_database_sql, fresh_database_sql);
     try expectSameResults(comptime rowQueries(migrated_database_sql), comptime rowQueries(fresh_database_sql));
     try setupNamed("DROP DATABASE " ++ fresh_database_sql ++ ";CREATE DATABASE " ++ fresh_database_sql);
@@ -999,7 +1024,7 @@ test "schema 55 migrates recovery index and wire 8 together to the current schem
     try load(migrated_database_sql, schema.mysqlMigrationFrom(55).?, false);
     var result: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer result.deinit();
-    try writeResult("SELECT meta_value FROM store_meta WHERE meta_key='wire_version'", &result.writer);
+    try writeResult("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='store_meta'", &result.writer);
     try std.testing.expectEqualStrings("", result.written());
     try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
@@ -1045,7 +1070,7 @@ test "skills schema 56 wire 9 MySQL migration preserves ordinary rows and reache
     try load(migrated_database_sql, schema.mysqlMigrationFrom(56).?, false);
     var result: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer result.deinit();
-    try writeResult("SELECT meta_value FROM store_meta WHERE meta_key='wire_version'", &result.writer);
+    try writeResult("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='store_meta'", &result.writer);
     try std.testing.expectEqualStrings("", result.written());
     var after: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer after.deinit();
@@ -1113,7 +1138,7 @@ test "skills schema 58 wire 10 MySQL migration preserves archive refusal and ord
     try load(migrated_database_sql, schema.mysqlMigrationFrom(58).?, false);
     var result: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer result.deinit();
-    try writeResult("SELECT meta_value FROM store_meta WHERE meta_key='wire_version'", &result.writer);
+    try writeResult("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='store_meta'", &result.writer);
     try std.testing.expectEqualStrings("", result.written());
     var after: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer after.deinit();
@@ -1151,29 +1176,14 @@ test "fixture and typed statement PREPARE text retains MySQL index hints" {
     );
 }
 
-test "metadata seed MySQL missing masks retain canonical selector and id" {
+test "a MySQL Store's written store row keeps the canonical selector and id" {
     const id = "0123456789abcdef0123456789abcdef".*;
-    const selector = "/canonical/'\\é";
-    const expected = [_][]const u8{
-        "INSERT INTO store_meta(meta_key,meta_value) VALUES('store_selector',_utf8mb4 X'2f63616e6f6e6963616c2f275cc3a9' COLLATE utf8mb4_0900_bin);",
-        "INSERT INTO store_meta(meta_key,meta_value) VALUES('format','" ++ std.fmt.comptimePrint("{d}", .{schema.schema_version}) ++ "');",
-        "INSERT INTO store_meta(meta_key,meta_value) VALUES('store_id','0123456789abcdef0123456789abcdef');",
-    };
-    const repaired = [_]schema.MetaKey{ .store_selector, .format, .store_id };
-    for (0..8) |mask| {
-        var seen: schema.MetaPresence = .empty;
-        var wanted: std.Io.Writer.Allocating = .init(std.testing.allocator);
-        defer wanted.deinit();
-        for (repaired, expected, 0..) |key, sql, bit| {
-            if (mask & (@as(usize, 1) << @intCast(bit)) != 0) {
-                seen.insert(key);
-            } else try wanted.writer.writeAll(sql);
-        }
-        var actual: std.Io.Writer.Allocating = .init(std.testing.allocator);
-        defer actual.deinit();
-        try schema.writeMissingMeta(&actual.writer, seen, &id, selector);
-        try std.testing.expectEqualStrings(wanted.written(), actual.written());
-    }
+    var actual: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer actual.deinit();
+    try schema.writeStoreRow(&actual.writer, &id, "/canonical/'\\é");
+    try std.testing.expect(std.mem.startsWith(u8, actual.written(), "INSERT INTO store(slot,format,store_id,store_selector,epoch,commit_seq,turn_id_mark,"));
+    try std.testing.expect(std.mem.indexOf(u8, actual.written(), " SELECT 1," ++ std.fmt.comptimePrint("{d}", .{schema.schema_version}) ++
+        ",'0123456789abcdef0123456789abcdef',_utf8mb4 X'2f63616e6f6e6963616c2f275cc3a9' COLLATE utf8mb4_0900_bin,0,0,(SELECT coalesce(max(turn_id),0) FROM turn),") != null);
     const first = schema.drawStoreId(std.testing.io);
     const second = schema.drawStoreId(std.testing.io);
     try std.testing.expect(validStoreId(&first));
@@ -1254,7 +1264,7 @@ test "schema 74 MySQL migration deletes the saved wire label, and the Store open
     var found: u32 = 0;
     _ = try @import("engine/mysql_open.zig").open(probe, io, .{ .database = names.migrated, .found_schema_version = &found }, selector);
     try std.testing.expectEqual(schema.schema_version, found);
-    try expectSameResults(&.{"SELECT count(*) FROM " ++ migrated_database_sql ++ ".store_meta WHERE meta_key='wire_version'"}, &.{"SELECT 0"});
+    try expectSameResults(&.{"SELECT count(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='" ++ migrated_database_sql ++ "' AND TABLE_NAME='store_meta'"}, &.{"SELECT 0"});
     done.migrations += 1;
     writeRecord();
 }

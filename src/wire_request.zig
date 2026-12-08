@@ -259,6 +259,10 @@ pub const Ingress = struct {
                 self.take(&command.text);
                 moved += 1;
             },
+            .history_import_item => |*command| {
+                self.take(&command.item);
+                moved += 1;
+            },
             .message => |*command| {
                 if (command.configuration) |*configuration| moved += self.takeConfiguration(configuration);
                 if (command.text.state == .value) {
