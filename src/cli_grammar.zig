@@ -1,7 +1,7 @@
 const std = @import("std");
 const caller_error = @import("caller_error.zig");
 const session_id = @import("session_id.zig");
-pub const Resource = enum { session, request, action, host, defaults, auth, store };
+pub const Resource = enum { session, request, action, host, mcp, defaults, auth, store };
 
 pub const Refusal = struct {
     code: caller_error.Code,

@@ -9292,7 +9292,7 @@ test "Ctrl-N starts a new chat from the list and from an open chat, as the New b
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
     try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
-    try std.testing.expect(overview.app_session.?.frontend.?.submission.intent == null);
+    try std.testing.expect(overview.app_session.?.frontend.?.submission.facts().view == null);
 }
 
 const EmptySessionOwner = struct {
