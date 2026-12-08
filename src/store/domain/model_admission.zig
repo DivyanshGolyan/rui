@@ -512,7 +512,7 @@ const base_revision_join_sql = " LEFT JOIN session_revision base_revision ON bas
 pub const context_changed = rsql.Read(.{
     .sql = "WITH context_session AS (SELECT ?1 AS session_ref,?2 AS boundary)," ++ baseCteSql("context.session_ref", "context.boundary") ++ ",since AS (SELECT " ++ changedSinceBaseSql("context.session_ref", "context.boundary") ++ " AS changed FROM context_session context) SELECT since.changed," ++ base_columns_sql ++
         "," ++ replay_wire.operationBindingSql("request_revision") ++ "," ++
-        compaction_writer.instructionsSql("request_operation.session_ref", "request_operation.settings_revision") ++ " IS NOT NULL AS host_compacts" ++
+        compaction_writer.hostWritesSql("request_operation.session_ref", "request_operation.settings_revision") ++ " AS host_compacts" ++
         " FROM since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
         " LEFT JOIN model_operation request_operation ON request_operation.session_ref=?1 AND request_operation.admission_position=?2" ++
         " LEFT JOIN session_revision request_revision ON request_revision.session_ref=request_operation.session_ref AND request_revision.revision=request_operation.settings_revision",
@@ -602,7 +602,7 @@ fn pendingInstructionsSql(comptime session: []const u8, comptime revision: []con
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
     return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
-        compaction_writer.instructionsSql("s.session_ref", "s.revision") ++ " IS NOT NULL AS host_compacts," ++
+        compaction_writer.hostWritesSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
         "s.tool_set_id,s.loaded_tool_set_id," ++ tool_offer.laneAppSetSql("s") ++ " AS app_tool_set_id," ++ tool_offer.stale_sql ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
@@ -1143,7 +1143,7 @@ const insert_operation = rsql.Write(.{
 pub const imported_opening = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
         "(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.compaction_trigger,s.output_reservation," ++
-        compaction_writer.instructionsSql("s.session_ref", "s.revision") ++ " IS NOT NULL AS host_compacts," ++
+        compaction_writer.hostWritesSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
         "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
