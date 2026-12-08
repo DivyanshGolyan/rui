@@ -6890,7 +6890,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
         }
         switch (mode) {
             .rename => {
-                try std.testing.expect(page.renaming);
+                try std.testing.expect(page.editing.isRenaming());
                 try std.testing.expectEqualStrings("Beforerra", page.rename_editor.text());
             },
             .model => {
@@ -11103,7 +11103,7 @@ test "chat info archive admission refuses full and unresolved ledgers without tr
         if (refused) {
             held.self.app_info.panel.cursor.selected = 7;
             try held.keys("\r");
-            try std.testing.expect(held.self.app_info.renaming);
+            try std.testing.expect(held.self.app_info.editing.isRenaming());
             try held.keys("\x1b");
             overview.state.request_count = 0;
             held.self.app_info.panel.cursor.selected = 8;

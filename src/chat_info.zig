@@ -36,6 +36,7 @@ const archive_row = @backingInt(focus.Focus.archive);
 const copy_row = @backingInt(focus.Focus.copy);
 const context_row = account_row + 1;
 const info_rows = @import("chat_info_rows.zig");
+const chat_edit = @import("chat_info_edit.zig");
 const row_count = info_rows.row_count;
 
 pub const SaveState = @import("chat_info_save.zig").SaveState;
@@ -106,13 +107,11 @@ fields: [rename_row]Panel.Field = undefined,
 actions: [3][]const u8 = undefined,
 effort_labels: [std.enums.values(catalog.ReasoningEffort).len + 1][]const u8 = undefined,
 effort_count: usize = 0,
-tool_draft: ?tools.Selection = null,
-tool_checked: [std.enums.values(tools.BuiltInTool).len]bool = @splat(false),
+editing: chat_edit.Editing = .none,
 model_choice: ModelChoice = .{},
 draft_connection: connection.Name = undefined,
 account_choices: connection_names.NameSet = .{},
 account_labels: [connection.max_served][]const u8 = undefined,
-renaming: bool = false,
 rename_bytes: [status.max_label_bytes]u8 = undefined,
 rename_editor: Editor = .initLocked(&.{}, .line_refusals_release),
 pasting: bool = false,
@@ -185,7 +184,7 @@ fn drawStandalone(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
 }
 
 pub fn hasChoice(self: *const Self) bool {
-    return self.renaming or self.panel.choosing() or self.model_choice.active;
+    return self.editing.isRenaming() or self.panel.choosing() or self.model_choice.active;
 }
 
 pub fn cancelChoice(self: *Self) void {
@@ -193,23 +192,22 @@ pub fn cancelChoice(self: *Self) void {
         self.closeStandaloneChoice();
         return;
     }
-    if (self.renaming) {
+    if (self.editing.isRenaming()) {
         _ = self.rename_editor.blur();
-        self.renaming = false;
+        self.editing = .none;
     } else if (self.model_choice.active) {
         self.model_choice.cancel();
     } else {
         self.panel.closeChoice();
-        self.tool_draft = null;
+        self.editing.listClosed();
     }
 }
 
 fn cancelEdit(self: *Self) void {
-    if (self.renaming) _ = self.rename_editor.blur();
-    self.renaming = false;
+    if (self.editing.isRenaming()) _ = self.rename_editor.blur();
+    self.editing = .none;
     self.panel.closeChoice();
     self.model_choice.cancel();
-    self.tool_draft = null;
     self.pasting = false;
 }
 
@@ -320,16 +318,15 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
         },
         1 => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.session.permission)),
         2 => {
-            self.tool_draft = self.session.builtInTools();
-            self.updateTools();
-            self.panel.openChecklist(&tool_labels, &self.tool_checked);
+            self.editing = .openTools(self.session.builtInTools());
+            self.panel.openChecklist(&tool_labels, self.editing.ticks().?);
         },
         model_row => self.openModel(draft),
         account_row => if (draft) |choice| self.openConnections(choice),
         rename_row => {
             self.rename_editor = .initLocked(&self.rename_bytes, .line_refusals_release);
             _ = self.rename_editor.append(self.session.label.slice());
-            self.renaming = true;
+            self.editing = .renaming;
         },
         archive_row, copy_row => {
             if (row == archive_row) {
@@ -381,10 +378,6 @@ const tool_labels: [std.enums.values(tools.BuiltInTool).len][]const u8 = labels:
     break :labels names;
 };
 
-fn updateTools(self: *Self) void {
-    for (std.enums.values(tools.BuiltInTool), 0..) |tool, at| self.tool_checked[at] = self.tool_draft.?.contains(tool);
-}
-
 fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (row) {
@@ -392,9 +385,8 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !vo
         1 => try self.save(ctx, row, .{ .permission = setting_words.permissionAt(choice) }),
         account_row => self.saveDraft(ctx, row, .{ .connection = self.account_choices.slice()[choice] }),
         2 => {
-            self.tool_draft.?.toggle(std.enums.values(tools.BuiltInTool)[choice]);
-            self.updateTools();
-            self.panel.openChecklist(&tool_labels, &self.tool_checked);
+            self.editing.toggle(choice);
+            self.panel.openChecklist(&tool_labels, self.editing.ticks().?);
             self.panel.selectChoice(choice);
         },
         else => unreachable,
@@ -464,22 +456,22 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.consumeAndRedraw();
         return;
     }
-    if (self.pasting and !self.renaming and !self.model_choice.active) {
+    if (self.pasting and !self.editing.isRenaming() and !self.model_choice.active) {
         ctx.consume_event = true;
         return;
     }
-    if (self.renaming) {
+    if (self.editing.isRenaming()) {
         var refused = info_rows.note(self.rows, rename_row);
         const outcome = panel_editor.event(&self.rename_editor, input, self.pasting, &refused);
         self.note(rename_row, refused);
         switch (outcome) {
             .submit => {
-                const text = self.rename_editor.text();
-                if (std.mem.indexOfAny(u8, text, "\r\n\t") != null) {
-                    self.note(rename_row, " · name must be one line");
-                } else {
-                    try self.save(ctx, rename_row, .{ .label = text });
-                    if (self.rows.saving != null or info_rows.note(self.rows, rename_row) == null) self.renaming = false;
+                switch (chat_edit.submitName(self.rename_editor.text())) {
+                    .refused => |words| self.note(rename_row, words),
+                    .save => |text| {
+                        try self.save(ctx, rename_row, .{ .label = text });
+                        if (chat_edit.renameEnds(self.rows.saving != null, info_rows.note(self.rows, rename_row) != null)) self.editing = .none;
+                    },
                 }
             },
             else => {},
@@ -487,18 +479,15 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.consumeAndRedraw();
         return;
     }
-    // A tools draft lives only while its checklist is open; a click elsewhere closes the list.
-    if (self.tool_draft != null and self.panel.listCursor(tools_row) == null) self.tool_draft = null;
-    if (self.tool_draft) |*draft| {
+    // A click elsewhere closes the tools checklist, and its draft goes with it.
+    if (self.panel.listCursor(tools_row) == null) self.editing.listClosed();
+    if (self.editing.chosen()) |selected| {
         if (input == .key_press and input.key_press.matches(' ', .{})) {
-            const tool = std.enums.values(tools.BuiltInTool)[self.panel.listCursor(tools_row).?];
-            draft.toggle(tool);
-            self.updateTools();
+            self.editing.toggle(self.panel.listCursor(tools_row).?);
             ctx.consumeAndRedraw();
             return;
         }
         if (input == .key_press and input.key_press.matches(vaxis.Key.enter, .{})) {
-            const selected = draft.*;
             self.cancelChoice();
             var edit: @import("configuration_admission.zig").ToolEdit = .{};
             edit.replaceBuiltIns(&self.session.tools, &self.session.loaded_tools, selected) catch |err| {
@@ -623,7 +612,7 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     const name = try safe(ctx.arena, self.title());
     var panel_props = self.panel.props;
     panel_props.title = if (show_title) name else "";
-    panel_props.show_title = show_title or self.renaming or info_rows.tail(self.rows, rename_row) != null;
+    panel_props.show_title = show_title or self.editing.isRenaming() or info_rows.tail(self.rows, rename_row) != null;
     var tool_text: std.Io.Writer.Allocating = .init(ctx.arena);
     if (self.ready) {
         var selected = self.session.tools.iterator();
@@ -702,9 +691,9 @@ fn drawTitle(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const failure = try Panel.displayText(ctx.arena, info_rows.tail(self.rows, rename_row) orelse "", self.panel.props.unicode);
     const tail_width: u16 = @intCast(@min(ctx.stringWidth(failure), size.width));
     const edit_width = size.width - tail_width;
-    const original = if (self.renaming) self.rename_editor.text() else self.panel.props.title;
+    const original = if (self.editing.isRenaming()) self.rename_editor.text() else self.panel.props.title;
     const bytes = try Panel.displayText(ctx.arena, original, self.panel.props.unicode);
-    const cursor = if (self.renaming) (try Panel.displayText(ctx.arena, original[0..self.rename_editor.cursor()], self.panel.props.unicode)).len else 0;
+    const cursor = if (self.editing.isRenaming()) (try Panel.displayText(ctx.arena, original[0..self.rename_editor.cursor()], self.panel.props.unicode)).len else 0;
     const edit = cell_line.viewport(ctx, bytes, cursor, edit_width, .grapheme);
     const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
     const text: vxfw.Text = .{ .text = edit.text, .style = self.panel.style().title, .softwrap = false, .width_basis = .parent };
@@ -714,7 +703,7 @@ fn drawTitle(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     children[1] = .{ .origin = .{ .row = 0, .col = edit_width }, .surface = try tail.widget().draw(ctx.withConstraints(.{}, .{ .width = tail_width, .height = 1 })) };
     children[1].surface.widget = self.widget();
     surface.children = children;
-    if (self.renaming and edit_width > 0) surface.cursor = .{ .row = 0, .col = edit.caret };
+    if (self.editing.isRenaming() and edit_width > 0) surface.cursor = .{ .row = 0, .col = edit.caret };
     return surface;
 }
 
@@ -901,7 +890,7 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
     for (page.panel.cursor.choice.?.list.labels) |label| offers_web_search = offers_web_search or std.mem.indexOf(u8, label, "web search") != null;
     try std.testing.expect(offers_web_search);
     try press(&page, &ctx, ' ');
-    try std.testing.expect(!page.tool_draft.?.contains(.bash));
+    try std.testing.expect(!page.editing.chosen().?.contains(.bash));
     try std.testing.expect(page.session.tools.contains("bash"));
     try press(&page, &ctx, vaxis.Key.escape);
     try std.testing.expect(page.session.tools.contains("bash"));
@@ -961,7 +950,7 @@ test "Chat info Allowed tools marks checked tools in the column Effort uses and 
     }
     const find_row = labelRow(drawn.children[0].surface, tools.shown(.find_tools)) orelse return error.TestUnexpectedResult;
     try @import("testing/app_events.zig").mouse(&ctx, drawn, .{ .col = 7, .row = @intCast(find_row), .button = .left, .type = .press, .mods = .{} });
-    try std.testing.expect(page.tool_draft.?.contains(.find_tools));
+    try std.testing.expect(page.editing.chosen().?.contains(.find_tools));
     try std.testing.expectEqual(@as(usize, 1), page.panel.cursor.choice.?.selected);
     const picked = try page.widget().draw(draw_ctx);
     for (std.enums.values(tools.BuiltInTool)) |tool| {
@@ -1012,19 +1001,19 @@ test "Chat info rename edits title saves label and Escape cancels only edit" {
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     page.panel.cursor.selected = 7;
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expect(page.renaming);
+    try std.testing.expect(page.editing.isRenaming());
     try typeText(&page, &ctx, " revised");
     try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), 46, 12), " Fix retry deadline revised\n") != null);
     try press(&page, &ctx, vaxis.Key.escape);
     try std.testing.expect(ctx.consume_event);
-    try std.testing.expect(!page.renaming);
+    try std.testing.expect(!page.editing.isRenaming());
     try std.testing.expectEqual(@as(?Edit, null), fixture.edit);
     try std.testing.expectEqualStrings("Fix retry deadline", page.title());
     try press(&page, &ctx, vaxis.Key.enter);
     try typeText(&page, &ctx, " revised");
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings("Fix retry deadline revised", fixture.edit.?.label);
-    try std.testing.expect(!page.renaming);
+    try std.testing.expect(!page.editing.isRenaming());
     try std.testing.expectEqualStrings("Fix retry deadline", page.title());
     try fixture.session.label.set(fixture.edit.?.label);
     fixture.state_value = .saved;
@@ -1204,7 +1193,7 @@ test "Chat info pasted keys never approve a field choice" {
         try page.widget().handleEvent(&ctx, .paste_end);
         try std.testing.expectEqual(@as(?Edit, null), fixture.edit);
         try std.testing.expect(page.hasChoice());
-        if (row == 2) try std.testing.expect(page.tool_draft.?.eql(page.session.builtInTools()));
+        if (row == 2) try std.testing.expect(page.editing.chosen().?.eql(page.session.builtInTools()));
         page.cancelChoice();
     }
 }
@@ -1232,7 +1221,7 @@ test "Chat info rename failure words remain visible beside long editable names" 
             else => unreachable,
         }
         try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expect(page.renaming);
+        try std.testing.expect(page.editing.isRenaming());
         const words = switch (failure) {
             0 => "couldn't save",
             1 => "text couldn't be entered",
@@ -1244,7 +1233,7 @@ test "Chat info rename failure words remain visible beside long editable names" 
             try std.testing.expect(std.mem.indexOf(u8, text, words) != null);
         }
         try press(&page, &ctx, vaxis.Key.escape);
-        try std.testing.expect(!page.renaming);
+        try std.testing.expect(!page.editing.isRenaming());
         fixture.fail_submit = false;
         try press(&page, &ctx, vaxis.Key.enter);
         try press(&page, &ctx, vaxis.Key.enter);
@@ -1294,13 +1283,13 @@ test "Chat info static title keeps late and cancelled rename failures visible fo
         if (outcome == 2) {
             try press(&page, &ctx, vaxis.Key.escape);
         } else {
-            try std.testing.expect(!page.renaming);
+            try std.testing.expect(!page.editing.isRenaming());
             for ([_]u16{ 99, 46 }) |width| try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 12), "saving") != null);
             fixture.fail_read = outcome == 1;
             fixture.state_value = if (outcome == 1) .saved else .failed;
             try tick(&page, &fixture, &ctx);
         }
-        try std.testing.expect(!page.renaming);
+        try std.testing.expect(!page.editing.isRenaming());
         for ([_]u16{ 99, 46 }) |width| {
             const text = try dump(&page, arena.allocator(), width, 12);
             try std.testing.expect(std.mem.indexOf(u8, text, if (outcome == 1) "couldn't read chat" else "couldn't save") != null);
@@ -1386,11 +1375,11 @@ test "Chat info hosted idle has no title row but rename and errors retain one" {
         try std.testing.expectEqual(idle_height + 1, failed.size.height);
         try std.testing.expectEqual(@as(?u16, 1), page.panel.fieldRow(0));
         page.rows.notes[rename_row] = null;
-        page.renaming = true;
+        page.editing = .renaming;
         const editing = try page.bodyWidget().draw(ctx);
         try std.testing.expectEqual(idle_height + 1, editing.size.height);
         try std.testing.expectEqual(@as(?u16, 1), page.panel.fieldRow(0));
-        page.renaming = false;
+        page.editing = .none;
     }
 }
 
@@ -1703,7 +1692,7 @@ test "Chat info Rename recovers refused input without reopening its field" {
         const retained = try arena.allocator().dupe(u8, page.rename_editor.text());
         const caret = page.rename_editor.cursor();
         if (page.rename_editor.rejected != null) try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expect(page.renaming);
+        try std.testing.expect(page.editing.isRenaming());
         try std.testing.expectEqual(@as(?Edit, null), fixture.edit);
         try std.testing.expectEqualStrings(retained, page.rename_editor.text());
         try std.testing.expectEqual(caret, page.rename_editor.cursor());
@@ -1719,7 +1708,7 @@ test "Chat info Rename recovers refused input without reopening its field" {
         try typeText(&page, &ctx, "X");
         const corrected = try arena.allocator().dupe(u8, page.rename_editor.text());
         try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expect(!page.renaming);
+        try std.testing.expect(!page.editing.isRenaming());
         try std.testing.expectEqualStrings(corrected, fixture.edit.?.label);
         try std.testing.expectEqual(@as(?[]const u8, null), page.rows.notes[rename_row]);
     }
@@ -1800,14 +1789,14 @@ test "Chat info drops the tools draft when a click closes the tools checklist" {
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     page.panel.cursor.selected = tools_row;
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expect(page.tool_draft != null and page.panel.listCursor(tools_row) != null);
+    try std.testing.expect(page.editing.chosen() != null and page.panel.listCursor(tools_row) != null);
     _ = try page.widget().draw(draw_ctx);
     // The Effort row, above the open checklist.
     try page.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 98, .row = 1, .button = .left, .type = .press, .mods = .{} } });
     try std.testing.expect(page.panel.listCursor(tools_row) == null);
     const tools_before = page.session.tools;
     try press(&page, &ctx, ' ');
-    try std.testing.expect(page.tool_draft == null);
+    try std.testing.expect(page.editing.chosen() == null);
     try press(&page, &ctx, vaxis.Key.escape);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(std.meta.eql(tools_before, page.session.tools));
@@ -2451,7 +2440,7 @@ test "SUI-4 Chat info tools rejection reopens saved intent and accepts retry at 
         try std.testing.expectEqualStrings(case.saved_loaded, page.session.loaded_tools.names.slice());
         const saved_selection = fixture.session.builtInTools();
         for (std.enums.values(tools.BuiltInTool)) |tool| {
-            try std.testing.expectEqual(saved_selection.contains(tool), page.tool_draft.?.contains(tool));
+            try std.testing.expectEqual(saved_selection.contains(tool), page.editing.chosen().?.contains(tool));
         }
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(@as(usize, 2), fixture.save_calls);
