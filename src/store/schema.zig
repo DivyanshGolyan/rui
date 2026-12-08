@@ -193,7 +193,6 @@ const session_ownership = blk: {
 pub const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref" };
 
 fn tableCarriesSessions(comptime table: Table) bool {
-    if (std.mem.eql(u8, table.name, "model_interruption_command")) return false;
     for (table.columns) |column| if (contains(&session_column_names, column.name)) return true;
     return false;
 }
@@ -1532,12 +1531,12 @@ test "each engine's DDL holds only its own tables and columns" {
 
 test "a leading index's MySQL table computes its first column" {
     const mysql_ddl = comptime ddl(.mysql);
-    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, " session_stop_unpositioned_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN position IS NULL THEN session_ref END) STORED,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX session_stop_unpositioned ON session_stop(session_stop_unpositioned_lead);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, " command_stop_unpositioned_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN session_ref IS NOT NULL AND stop_position IS NULL THEN session_ref END) STORED,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX command_stop_unpositioned ON command(command_stop_unpositioned_lead);") != null);
     try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, " action_operation_indeterminate_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN resolution_code='indeterminate' THEN session_ref END) STORED,") != null);
     try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX action_operation_indeterminate ON action_operation(action_operation_indeterminate_lead,parent_operation_id,call_ordinal);") != null);
     try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX action_operation_indeterminate ON action_operation(session_ref,parent_operation_id,call_ordinal) WHERE resolution_code='indeterminate';") != null);
-    try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX session_stop_unpositioned ON session_stop(session_ref) WHERE position IS NULL;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX command_stop_unpositioned ON command(session_ref) WHERE session_ref IS NOT NULL AND stop_position IS NULL;") != null);
 }
 
 const mysql_plain_slot: Table = .{
@@ -1691,15 +1690,15 @@ test "MySQL sessions read literals as rsql copies them, and strictly" {
     }
 }
 
-/// Formats 75 and 76 retained the baseline command table and extended only its kind range.
-fn historicalCoreCommand(comptime max_kind: []const u8) []const u8 {
-    const baseline = @embedFile("migration_baseline.sqlite.sql");
-    @setEvalBranchQuota(10 * baseline.len + 1000);
-    const create = "CREATE TABLE core_command(";
-    const body = std.mem.cut(u8, baseline, create).?[1];
-    const statement = std.mem.cutScalar(u8, body, ';').?[0];
-    const before, const after = std.mem.cut(u8, statement, "kind BETWEEN 1 AND 5").?;
-    return create ++ before ++ "kind BETWEEN 1 AND " ++ max_kind ++ after;
+/// Whether a historical step's statement creates or references a table the command fold (#2369) retired, so the
+/// current catalog no longer holds its text.
+fn retiredByCommandFold(statement: []const u8) bool {
+    const retired = [_][]const u8{
+        "core_command",        "session_stop(",               "session_pin_command",        "action_control_command",
+        "action_stop_command", "permission_decision_command", "model_interruption_command", "session_archive_command",
+    };
+    for (retired) |name| if (std.mem.indexOf(u8, statement, name) != null) return true;
+    return false;
 }
 
 test "schema 76 migration creates canonical promotion objects on SQLite and MySQL" {
@@ -1711,12 +1710,12 @@ test "schema 76 migration creates canonical promotion objects on SQLite and MySQ
         var matched: usize = 0;
         for (statements) |statement| {
             if (!std.mem.startsWith(u8, statement, "CREATE ")) continue;
+            if (retiredByCommandFold(statement)) {
+                matched += 1;
+                continue;
+            }
             for (expected) |object| {
-                const sql = if (dialect == .sqlite and std.mem.eql(u8, object.name, "core_command"))
-                    comptime historicalCoreCommand("8")
-                else
-                    object.sql;
-                if (std.mem.eql(u8, sql, statement)) {
+                if (std.mem.eql(u8, object.sql, statement)) {
                     matched += 1;
                     break;
                 }
@@ -1740,12 +1739,12 @@ test "schema 75 migration creates canonical pin objects on SQLite and MySQL" {
         var matched: usize = 0;
         for (statements) |statement| {
             if (!std.mem.startsWith(u8, statement, "CREATE ")) continue;
+            if (retiredByCommandFold(statement)) {
+                matched += 1;
+                continue;
+            }
             for (expected) |object| {
-                const sql = if (dialect == .sqlite and std.mem.eql(u8, object.name, "core_command"))
-                    comptime historicalCoreCommand("7")
-                else
-                    object.sql;
-                if (std.mem.eql(u8, sql, statement)) {
+                if (std.mem.eql(u8, object.sql, statement)) {
                     matched += 1;
                     break;
                 }
@@ -1783,19 +1782,18 @@ test "schema 75 preserves Commands and references while adding empty pin organiz
     try sqlite.expectDone(meta);
     try openExisting(std.testing.io, database, root, null, null);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_commands EXCEPT SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM core_command)"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM core_command EXCEPT SELECT * FROM original_commands)"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_stops EXCEPT SELECT command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at,parent_caused FROM session_stop)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_commands EXCEPT SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM command)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM command EXCEPT SELECT * FROM original_commands)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_stops EXCEPT SELECT command_key,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at,parent_caused FROM command WHERE session_ref IS NOT NULL)"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_pin"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_pin_command"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE pinned IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
-    try sqlite.exec(database, "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES('pin-migration',7,'d8mv7p',zeroblob(32),1,'',0,0,100)");
-    try sqlite.exec(database, "INSERT INTO session_pin_command(command_key,pinned) VALUES('pin-migration',1)");
+    try sqlite.exec(database, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,pinned) VALUES('pin-migration',7,'d8mv7p',zeroblob(32),1,'',0,0,100,1)");
     try sqlite.exec(database, "INSERT INTO session_pin(session_ref,command_key) VALUES('d8mv7p','pin-migration')");
     try sqlite.exec(database, "UPDATE session_pin SET command_key=NULL WHERE session_ref='d8mv7p'");
     try openExisting(std.testing.io, database, root, null, null);
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_pin WHERE command_key IS NULL"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT pinned FROM session_pin_command WHERE command_key='pin-migration'"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT pinned FROM command WHERE command_key='pin-migration'"));
 }
 
 test "schema 74 migration only deletes the saved wire label on SQLite and MySQL" {
@@ -1881,6 +1879,8 @@ test "schema 57 migration creates the canonical archive objects on SQLite and My
                         matched += 1;
                         break;
                     }
+                } else if (retiredByCommandFold(statement)) {
+                    matched += 1;
                 } else return error.NoncanonicalMigrationObject;
             }
         }
@@ -1977,36 +1977,34 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try std.testing.expect(!reopened.ended);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "SELECT format FROM store"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_commands EXCEPT SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM core_command)"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM core_command EXCEPT SELECT * FROM original_commands)"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_stops EXCEPT SELECT command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at FROM session_stop)"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at FROM session_stop EXCEPT SELECT * FROM original_stops)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_commands EXCEPT SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM command)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM command EXCEPT SELECT * FROM original_commands)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_stops EXCEPT SELECT command_key,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at FROM command WHERE session_ref IS NOT NULL)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT command_key,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at FROM command WHERE session_ref IS NOT NULL EXCEPT SELECT * FROM original_stops)"));
     for (legacy_stops) |each| {
-        const provenance = try sqlite.prepare(database, "SELECT parent_caused FROM session_stop WHERE command_key=?1");
+        const provenance = try sqlite.prepare(database, "SELECT parent_caused FROM command WHERE command_key=?1");
         defer _ = c.sqlite3_finalize(provenance);
         try sqlite.bindText(provenance, 1, each.key);
         try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(provenance));
         try std.testing.expectEqual(@as(c_int, @intFromBool(each.parent_caused)), c.sqlite3_column_int(provenance, 0));
     }
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM session_stop WHERE command_key='fixture-stop'"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM command WHERE command_key='fixture-stop'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_endings EXCEPT SELECT source_id,message_delivered FROM session_forward WHERE message_delivered IS NOT NULL)"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT source_id,message_delivered FROM session_forward WHERE message_delivered IS NOT NULL EXCEPT SELECT * FROM original_endings)"));
     try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_forward WHERE suppress_message=0"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_forward_message' AND sql='CREATE INDEX session_forward_message ON session_forward(message_delivered,source_id)'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE archive_seq IS NOT NULL"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_archive_command"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE archived IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='core_command_target_order' AND sql='CREATE INDEX core_command_target_order ON core_command(target,kind,command_seq)'"));
-    try sqlite.exec(database, "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) VALUES('archive-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,10),('restore-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,11)");
-    try sqlite.exec(database, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at) VALUES('archive-request','rhvzwc',NULL,NULL,0,1)");
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM session_stop WHERE command_key='archive-request'"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='command_target_order' AND sql='CREATE INDEX command_target_order ON command(target,kind,command_seq)'"));
+    try sqlite.exec(database, "INSERT INTO command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,archived,session_ref,selected_turn_id,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++
+        "VALUES('archive-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,10,1,'rhvzwc',NULL,NULL,0,0,1,0),('restore-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,11,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL)");
     try sqlite.exec(database, "UPDATE session SET archive_seq=10 WHERE session_ref='rhvzwc'");
-    try sqlite.exec(database, "INSERT INTO session_archive_command(command_key,archived) VALUES('archive-request',1),('restore-request',0)");
     try sqlite.exec(database, "UPDATE session_forward SET suppress_message=1 WHERE source_id=1");
     try sqlite.exec(database, "UPDATE session SET archive_seq=NULL WHERE session_ref='rhvzwc'");
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND archive_seq IS NULL"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT archived FROM session_archive_command WHERE command_key='archive-request'"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT archived FROM session_archive_command WHERE command_key='restore-request'"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='archive-request'"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='restore-request'"));
     try openExisting(std.testing.io, database, root, null, null);
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT suppress_message FROM session_forward WHERE source_id=1"));
 }
@@ -2319,14 +2317,6 @@ test "schema 81 preserves model stop sources and adds exclusive command sources"
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE action_stop SET source_action_id=NULL"));
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE action_stop SET source_command_key=(SELECT command_key FROM core_command LIMIT 1)"));
-    inline for (.{ .sqlite, .mysql }) |dialect| {
-        inline for (comptime objects(dialect)) |object| {
-            if (comptime !std.mem.eql(u8, object.name, "action_stop") and !std.mem.eql(u8, object.name, "action_stop_command")) continue;
-            var found = false;
-            for (if (dialect == .sqlite) migrations[80 - migration_baseline].sqlite else migrations[80 - migration_baseline].mysql) |statement| found = found or std.mem.eql(u8, object.sql, statement);
-            try std.testing.expect(found);
-        }
-    }
 }
 
 test "schema 82 backfills input sources and preserves admissions" {
@@ -2445,6 +2435,28 @@ pub const unfold_store_row_for_testing = blk: {
         "DROP TABLE store;";
 };
 
+/// Turns a current Store's command rows back into format 117's command tables, for tests that start before the fold.
+/// It leaves out a command-sourced Action stop, which a current action_stop cannot hold without its rebuild.
+pub const unfold_command_for_testing =
+    "CREATE TABLE core_command(command_key TEXT NOT NULL UNIQUE, kind INTEGER NOT NULL, target TEXT NOT NULL, input_digest BLOB NOT NULL, primary_content_id INTEGER, secondary_content_id INTEGER, accepted INTEGER NOT NULL, code TEXT NOT NULL, revision INTEGER NOT NULL, created INTEGER NOT NULL, command_seq INTEGER PRIMARY KEY NOT NULL, missing_settings INTEGER) STRICT;" ++
+    "INSERT INTO core_command SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,missing_settings FROM command;" ++
+    "CREATE TABLE session_stop(command_key TEXT PRIMARY KEY NOT NULL, session_ref TEXT NOT NULL, selected_turn_id INTEGER, position INTEGER, admission_cutoff INTEGER NOT NULL, stopped_at INTEGER NOT NULL, parent_caused INTEGER NOT NULL, action_cutoff INTEGER NOT NULL) STRICT;" ++
+    "INSERT INTO session_stop SELECT command_key,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at,parent_caused,action_cutoff FROM command WHERE session_ref IS NOT NULL;" ++
+    "CREATE TABLE action_control_command(command_key TEXT PRIMARY KEY NOT NULL, action_id TEXT NOT NULL, selected_action_id INTEGER, selection TEXT, selection_position INTEGER) STRICT;" ++
+    "INSERT INTO action_control_command SELECT command_key,CAST(action_id AS TEXT),CASE WHEN selection IS NOT NULL THEN action_id END,selection,selection_position FROM command WHERE kind=8;" ++
+    "CREATE TABLE action_stop_command(command_key TEXT PRIMARY KEY NOT NULL, action_id TEXT NOT NULL, resolution_position INTEGER) STRICT;" ++
+    "INSERT INTO action_stop_command SELECT command_key,CAST(action_id AS TEXT),resolution_position FROM command WHERE kind=9;" ++
+    "CREATE TABLE permission_decision_command(command_key TEXT PRIMARY KEY NOT NULL, action_id TEXT NOT NULL, decision TEXT NOT NULL) STRICT;" ++
+    "INSERT INTO permission_decision_command SELECT command_key,CAST(action_id AS TEXT),decision FROM command WHERE kind=5;" ++
+    "CREATE TABLE model_interruption_command(command_key TEXT PRIMARY KEY NOT NULL, session_ref TEXT NOT NULL, turn_id TEXT NOT NULL, operation_id TEXT NOT NULL) STRICT;" ++
+    "INSERT INTO model_interruption_command SELECT command_key,target,CAST(turn_id AS TEXT),CAST(operation_id AS TEXT) FROM command WHERE kind=4;" ++
+    "CREATE TABLE session_archive_command(command_key TEXT PRIMARY KEY NOT NULL, archived INTEGER NOT NULL) STRICT;" ++
+    "INSERT INTO session_archive_command SELECT command_key,archived FROM command WHERE archived IS NOT NULL;" ++
+    "CREATE TABLE session_pin_command(command_key TEXT PRIMARY KEY NOT NULL, pinned INTEGER NOT NULL) STRICT;" ++
+    "INSERT INTO session_pin_command SELECT command_key,pinned FROM command WHERE pinned IS NOT NULL;" ++
+    "ALTER TABLE action_stop ADD COLUMN source_command_key TEXT;" ++
+    "DROP TABLE command;";
+
 test "schema 107 migration preserves the SQLite Store's CHECK form" {
     inline for (.{ Form.strict, Form.plain }) |form| {
         var tmp = std.testing.tmpDir(.{});
@@ -2460,7 +2472,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2483,7 +2495,8 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++ std.fmt.comptimePrint("PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ schema_version - 5, schema_version - 5 }));
+            unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_record WHERE tool_record_id=7 AND owner='app' AND replay='safe' AND restart_limit=2 AND wait_ms=60000"));

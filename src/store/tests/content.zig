@@ -163,7 +163,7 @@ test "content verification failure rolls back new imports and deduplicated input
                         session = configured.accepted.session;
                     }
                     const content_count = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
-                    const command_count = try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command", .{});
+                    const command_count = try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{});
                     const revision_count = try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{});
 
                     var command = try completeConfiguration("invalid", session.slice(), workspace, "model-a");
@@ -184,7 +184,7 @@ test "content verification failure rolls back new imports and deduplicated input
                     try std.testing.expect(try storage.configure(&command, .{ .content_read = case == .read_failure }) == .infrastructure_failure);
                     try std.testing.expectError(error.StoreFenced, store_testing.observeCommandForTesting(&storage, "invalid"));
                     try std.testing.expectEqual(content_count, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-                    try std.testing.expectEqual(command_count, try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command", .{}));
+                    try std.testing.expectEqual(command_count, try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{}));
                     try std.testing.expectEqual(revision_count, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{}));
                     try std.testing.expectEqual(@as(u64, if (deduplicated) 1 else 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
                 }
@@ -245,7 +245,7 @@ test "content import reads once and rolls back sources that change during readin
                     try std.testing.expect(try storage.configure(&command, .{}) == .infrastructure_failure);
                     try std.testing.expectError(error.StoreFenced, store_testing.observeCommandForTesting(&storage, "read-probe"));
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id NOT IN (SELECT description_content_id FROM tool_record) AND content_id NOT IN (SELECT input_schema_content_id FROM tool_record)", .{}));
-                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command", .{}));
+                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command", .{}));
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
                 }
             }

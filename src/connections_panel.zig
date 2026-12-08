@@ -492,7 +492,7 @@ test "SUI-183 an account row shows the whole email when it fits the narrowest di
 
 test "SUI-209 a Connections name is drawn whole and its sign-in label fits what the name leaves, for every name and label length at the narrowest and a wide dialog" {
     const now: u64 = 1_800_000_000;
-    for ([_]u16{ 40, 100 }) |width| {
+    for ([_]u16{ 40, 100 }) |room| {
         for (1..connection.max_name_bytes + 1) |name_len| {
             for (1..connection.max_label_bytes + 1) |label_len| {
                 var name_bytes: [connection.max_name_bytes]u8 = undefined;
@@ -508,8 +508,11 @@ test "SUI-209 a Connections name is drawn whole and its sign-in label fits what 
 
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena.deinit();
-                const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 2 }, .cell_size = .{} };
+                const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = room, .height = 2 }, .cell_size = .{} };
                 const surface = try list.widget().draw(ctx);
+                // The list is only as wide as its row, so the label sits against the row's own right end.
+                const width = surface.size.width;
+                try std.testing.expect(width <= room);
 
                 for (name, 0..) |byte, index| {
                     const cell = surface.readCell(@intCast(1 + index), 0);

@@ -5161,7 +5161,7 @@ test "SH-65 Host wire admits image bytes in order and preserves refusal identity
     try Exercise.run(&host, refused, "\"replayed\":true");
     try Exercise.run(&host, try Template.body(a, "wire-refused", "000000", &encoded, "changed", false), "idempotency_key_conflict");
     for ([_][]const u8{ "wire-parts", "wire-refused" }) |key| {
-        const id = try store_module.testing.queryU64(&storage, "SELECT primary_content_id FROM core_command WHERE command_key=?1", .{key});
+        const id = try store_module.testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key=?1", .{key});
         for ([_][]const u8{ "before", jpeg }, 0..) |bytes, ordinal| {
             try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM content_part p JOIN content c ON c.content_id=p.part_content_id WHERE p.content_id=?1 AND p.ordinal=?2 AND c.byte_length=?3 AND c.digest=?4", .{ id, ordinal, bytes.len, store_module.testing.Blob{ .bytes = &protocol.contentDigest(bytes) } }));
         }

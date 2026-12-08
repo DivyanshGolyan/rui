@@ -71,7 +71,7 @@ test "a configure whose instructions and output schema are the same new bytes im
             forged.configuration.output_schema.digest = forged.configuration.instructions.digest;
             defer forged.removeTemporaryContent(std.testing.io) catch unreachable;
             try std.testing.expect(try storage.configure(&forged, .{}) != .accepted);
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key='same-forged'", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key='same-forged'", .{}));
             try std.testing.expectEqual(before_create + 2, try store_testing.queryU64(&storage, rows, .{}));
         }
     }.run);
@@ -1177,11 +1177,11 @@ test "historical model immutability rejections replay while fresh model switches
             message.text = try testingBytesContent(&tmp, "historical-model-body", "a previously refused Message");
             defer message.removeTemporaryContent(std.testing.io) catch unreachable;
 
-            const sequence = try store_testing.queryU64(&storage, "SELECT coalesce(max(command_seq),0)+1 FROM core_command", .{});
+            const sequence = try store_testing.queryU64(&storage, "SELECT coalesce(max(command_seq),0)+1 FROM command", .{});
             const configure_digest = update.semanticDigest();
             const message_digest = message.semanticDigest();
-            try store_testing.exec(&storage, "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,1,?2,?3,0,'model_is_immutable',0,0,?4)", .{ update.key.slice(), session.slice(), store_testing.Blob{ .bytes = &configure_digest }, sequence });
-            try store_testing.exec(&storage, "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,0,'model_is_immutable',0,0,?4)", .{ message.key.slice(), session.slice(), store_testing.Blob{ .bytes = &message_digest }, sequence + 1 });
+            try store_testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,1,?2,?3,0,'model_is_immutable',0,0,?4)", .{ update.key.slice(), session.slice(), store_testing.Blob{ .bytes = &configure_digest }, sequence });
+            try store_testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,0,'model_is_immutable',0,0,?4)", .{ message.key.slice(), session.slice(), store_testing.Blob{ .bytes = &message_digest }, sequence + 1 });
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
 
@@ -1209,7 +1209,7 @@ test "historical model immutability rejections replay while fresh model switches
             try std.testing.expectEqual(accepted.accepted.revision, changed.revision);
             try std.testing.expectEqualStrings("model-b", changed.model.slice());
             try std.testing.expectEqual(@as(u64, 0), changed.pending_messages);
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE accepted=0 AND code='model_is_immutable'", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE accepted=0 AND code='model_is_immutable'", .{}));
         }
     }.run);
 }
@@ -1687,8 +1687,8 @@ test "definite rejections retain decisions without retaining payloads for config
             try std.testing.expectEqual(protocol.ConfigurationRejection.revision_exhausted, exhausted_reply.rejected.code);
 
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, store_testing.content_beside_tools, .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command cmd JOIN content c ON c.content_id=cmd.primary_content_id WHERE cmd.command_key=?1 AND cmd.kind=2 AND cmd.accepted=0 AND cmd.secondary_content_id IS NULL AND c.byte_length=?2 AND c.digest=?3 AND c.form=0", .{ unknown_message.key.slice(), unknown_message.text.length, store_testing.Blob{ .bytes = &unknown_message.text.digest } }));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE accepted=0 AND kind<>2 AND (primary_content_id IS NOT NULL OR secondary_content_id IS NOT NULL)", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command cmd JOIN content c ON c.content_id=cmd.primary_content_id WHERE cmd.command_key=?1 AND cmd.kind=2 AND cmd.accepted=0 AND cmd.secondary_content_id IS NULL AND c.byte_length=?2 AND c.digest=?3 AND c.form=0", .{ unknown_message.key.slice(), unknown_message.text.length, store_testing.Blob{ .bytes = &unknown_message.text.digest } }));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE accepted=0 AND kind<>2 AND (primary_content_id IS NOT NULL OR secondary_content_id IS NOT NULL)", .{}));
 
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);

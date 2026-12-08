@@ -133,13 +133,17 @@ def opening_and_views():
             assert all(stale not in panel for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice")), panel
             # The dialog clears the screen: the list is not shown, but clicking where its row was must still do nothing.
             assert "alpha" not in panel and "bravo" not in panel, panel
-            under = panel.split("\n")[alpha_row - 1]
+            # The box is as tall as the keys, so it may end above or below where the row was: then that line is the cleared
+            # screen, and a line of the box is clicked instead.
+            lines = panel.split("\n")
+            boxed = [at for at, line in enumerate(lines) if len([char for char in line if char in "\u2502|"]) == 2 and line.strip("\u2502| ")]
+            assert boxed, panel
+            line_at = alpha_row - 1 if alpha_row - 1 in boxed else boxed[0]
+            under = lines[line_at]
             edges = [col for col, char in enumerate(under) if char in "\u2502|"]
-            assert len(edges) == 2, (under, panel)
             inside = under[edges[0] + 1:edges[1]]
-            assert inside.strip(), (under, panel)
             screen.click(listed.split("\n")[alpha_row - 1].index("alpha") + 1, alpha_row)
-            screen.click(edges[0] + 1 + len(inside) - len(inside.lstrip()) + 1, alpha_row)
+            screen.click(edges[0] + 1 + len(inside) - len(inside.lstrip()) + 1, line_at + 1)
             screen.keys(b"\x1b")
             settings = screen.wait(lambda frame: "Notifications" in frame and "Version" in frame, "Esc closes only Keys after inert clicks")
             assert "ctrl+n   new chat" not in settings, settings
