@@ -1013,11 +1013,15 @@ const Walk = struct {
         self.seen_below = 0;
     }
 
-    /// Stages a listed row, keeping the walk within `max_rows` active chats of the band: a chat
-    /// outside the band is passed over unless kept, and past the cap the chat farthest from the
-    /// band's anchor leaves (`Window.leavesFirst`).
+    /// Stages a listed row, keeping the walk within `max_rows` active chats of the band: on a full
+    /// read a chat outside the band is passed over unless kept, and past the cap the chat farthest
+    /// from the band's anchor leaves (`Window.leavesFirst`).
     fn stage(self: *Walk, row: Row, window: Window) void {
-        if (row.active() and !window.kept.holds(&row)) switch (window.side(&row)) {
+        // A full read passes over chats outside the band so it never holds more than the cap; a
+        // changes-only read stages every row, so a held chat that moved across an edge is updated
+        // and `capListed` lets it go by its new rank.
+        const full = !self.phase.walking.since;
+        if (full and row.active() and !window.kept.holds(&row)) switch (window.side(&row)) {
             .above => {
                 self.seen_above += 1;
                 return;
@@ -3192,20 +3196,21 @@ fn settleRow(state: *State, row: *Row, read: session_list.Snapshot) void {
 /// The overview holds at most this many active chats; the Host keeps the rest (#2442).
 pub const max_rows = 1024;
 
-/// Display order as data: a greater rank shows earlier. Pins first, then the latest change in the
-/// chat's tree, then the older chat, then the reference.
+/// The order `arrange` gives top-level chats, as data: a greater rank shows earlier. Pins first,
+/// then the latest change in the chat's tree, then the reference (arrange's tie-break). A child
+/// ranks by its own tree, which is never newer than its parent's, so a child whose parent falls
+/// in the other band shows at top level in its own.
 pub const Rank = struct {
     pin: u64,
     at: u64,
-    created: u64,
     reference: u64,
 
     fn of(row: *const Row) Rank {
-        return .{ .pin = if (row.pin_order) |order| order +| 1 else 0, .at = row.subtree_state_change_at, .created = std.math.maxInt(u64) - row.created_at, .reference = referenceKey(row.reference) };
+        return .{ .pin = if (row.pin_order) |order| order +| 1 else 0, .at = row.subtree_state_change_at, .reference = std.math.maxInt(u64) - referenceKey(row.reference) };
     }
 
     fn below(self: Rank, other: Rank) bool {
-        inline for (.{ "pin", "at", "created", "reference" }) |field| {
+        inline for (.{ "pin", "at", "reference" }) |field| {
             if (@field(self, field) != @field(other, field)) return @field(self, field) < @field(other, field);
         }
         return false;
@@ -3343,18 +3348,19 @@ fn rosterPages(state: *State, effects: *Effects) void {
     else
         return;
     state.band = next;
+    state.presentation_revision +%= 1;
     state.walk.token = null;
     state.listSoon(effects);
 }
 
-/// The rank of the first unpinned shown chat from `at` in `direction`: pinned chats are always
-/// held, so they cannot mark an edge.
+/// The rank of the first unpinned top-level chat shown from `at` in `direction`: pinned chats are
+/// always held, and a child sits inside its parent's tree, so neither can mark an edge.
 fn edgeRank(state: *const State, at: usize, direction: enum { up, down }) ?Rank {
     const order = state.order.items;
     var index = at;
     while (index < order.len) {
         const row = &state.rows.items[order[index]];
-        if (row.pin_order == null and row.active()) return Rank.of(row);
+        if (row.pin_order == null and row.active() and state.nodes.items[order[index]].parent == null) return Rank.of(row);
         if (direction == .down) index += 1 else index = std.math.sub(usize, index, 1) catch return null;
     }
     return null;
@@ -12757,19 +12763,31 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     try std.testing.expect(state.find(refs[0]) == null);
     try std.testing.expect(state.newer and !state.older);
 
+    // A changes-only read: a held chat that finished just now ranks above the edge and leaves the
+    // band; one that started working is kept where it is.
+    const finished = total - 2;
+    const working = total - 3;
+    try std.testing.expect(state.find(refs[finished]) != null and state.find(refs[working]) != null);
+    _ = try refresh(&state, .changed, testToken(40), &.{
+        session(&refs[finished], .{ .finished = ago(1) }, .{}),
+        session(&refs[working], .{ .working = ago(1) }, .{}),
+    });
+    try std.testing.expect(state.find(refs[finished]) == null);
+    try std.testing.expect(state.find(refs[working]).?.state == .working);
+
     state.cursor.selected = .{ .session = state.rows.items[state.order.items[0]].reference };
     const up = try step(&state, .{ .tick = state.now_ms });
     try std.testing.expect(state.band == .above);
     if (!hasEffect(up, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
-    _ = try respond(&state, .full, testToken(5), rows);
+    _ = try respond(&state, .full, testToken(50), rows);
     // The 1,024 chats nearest above the edge: the newest one is still beyond them.
     try std.testing.expect(state.find(refs[1]) != null);
     try std.testing.expect(state.find(refs[0]) == null);
     try std.testing.expect(state.newer and state.older);
 
     // Paging up again reaches the head: fewer than 1,024 chats rank above the edge.
-    var token: u64 = 6;
-    while (state.band != .head and token < 10) : (token += 1) {
+    var token: u64 = 60;
+    while (state.band != .head and token < 64) : (token += 1) {
         if (state.walk.phase == .idle) {
             state.cursor.selected = .{ .session = state.rows.items[state.order.items[0]].reference };
             if (!hasEffect(try step(&state, .{ .tick = state.now_ms }), .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
