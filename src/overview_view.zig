@@ -998,8 +998,45 @@ const Walk = struct {
     /// The last walk failed or was refused after the Host stopped being trusted, so what the rows show may be out of date.
     stale: bool = false,
     token: ?Token = null,
-    /// Rows of the walk under way, staged until its answer commits them.
+    /// Rows of the walk under way, staged until its answer commits them; at most `max_rows` active ones.
     pending: Vec(Row) = .{},
+    /// How many active chats in the band the walk under way has seen, held or not.
+    seen_active: u32 = 0,
+    /// Active chats the walk passed over because they rank above or below the band.
+    seen_above: u32 = 0,
+    seen_below: u32 = 0,
+
+    fn clear(self: *Walk) void {
+        self.pending.items.len = 0;
+        self.seen_active = 0;
+        self.seen_above = 0;
+        self.seen_below = 0;
+    }
+
+    /// Stages a listed row, keeping the walk within `max_rows` active chats of the band: on a full
+    /// read a chat outside the band is passed over unless kept, and past the cap the chat farthest
+    /// from the band's anchor leaves (`Window.leavesFirst`).
+    fn stage(self: *Walk, row: Row, window: Window) void {
+        // A full read passes over chats outside the band so it never holds more than the cap; a
+        // changes-only read stages every row, so a held chat that moved across an edge is updated
+        // and `capListed` lets it go by its new rank.
+        const full = !self.phase.walking.since;
+        if (full and row.active() and !window.kept.holds(&row)) switch (window.side(&row)) {
+            .above => {
+                self.seen_above += 1;
+                return;
+            },
+            .below => {
+                self.seen_below += 1;
+                return;
+            },
+            .inside => {},
+        };
+        self.pending.appendAssumeCapacity(row);
+        if (!row.active()) return;
+        self.seen_active += 1;
+        _ = trimActive(&self.pending.items, window);
+    }
 
     fn apply(self: *Walk, event: WalkEvent) WalkEffect {
         const effect: WalkEffect = switch (event) {
@@ -1010,7 +1047,7 @@ const Walk = struct {
                 break :blk .{ .start = .{ .since = self.token, .archive = .active } };
             },
             .page_rejected => |page| blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.token = null;
                 if (!page.answered) {
                     self.phase.walking.wanted = false;
@@ -1021,26 +1058,26 @@ const Walk = struct {
                 break :blk effect;
             },
             .failed => blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 var effect = self.goStale();
                 effect.ended = self.ended(false);
                 break :blk effect;
             },
             // A dropped answer still owes host_link a read, so it ends as failed and is read again.
             .answered => |since| if (!self.phase.walking.wanted) .{ .ended = self.ended(false) } else blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.token = since;
                 self.listed = true;
                 self.stale = false;
                 break :blk .{ .ended = self.ended(true) };
             },
             .restart => blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.phase.walking.since = false;
                 break :blk .{ .start = .{ .since = null, .archive = .active } };
             },
             .host_changed => blk: {
-                self.pending.items.len = 0;
+                self.clear();
                 self.token = null;
                 if (self.phase == .walking) self.phase.walking.wanted = false;
                 break :blk .{};
@@ -1479,6 +1516,11 @@ pub const Row = struct {
         if (std.mem.eql(u8, &self.reference, &reference) and std.mem.eql(u8, &read.instance, &version.instance) and read.generation < version.generation) self.membership_superseded = true;
     }
 
+    /// A listed member of the active list, the rows the cap counts.
+    fn active(self: *const Row) bool {
+        return self.hasMembership() and self.archive_state != .archived;
+    }
+
     fn hasMembership(self: *const Row) bool {
         return !self.membership_superseded;
     }
@@ -1514,6 +1556,12 @@ pub const State = struct {
     cursor: Cursor = .{},
 
     conversing: ?Reference = null,
+    /// Which slice of the active chats, in display order, the overview holds; the person moves it by scrolling past an edge.
+    band: Slice = .head,
+    /// The Host has active chats ranked below the held ones.
+    older: bool = false,
+    /// The Host has active chats ranked above the held ones (only away from the head).
+    newer: bool = false,
     /// The read host_link owes a chat it watches, until a scan of it starts; only the chat it was
     /// issued for may take it.
     chat_owed: ?struct { chat: Reference, ticket: host_link.Ticket } = null,
@@ -2636,6 +2684,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .start_upgrade => startUpgrade(state),
     }
     try archivedReads(state, &effects);
+    rosterPages(state, &effects);
     for (effects.slice()) |effect| switch (effect) {
         .open => |reference| {
             if (state.entryOf(reference)) |entry| state.want(entry, attention.Status.opened(entry.status), false);
@@ -2750,14 +2799,14 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
         rejectPage(state, page, effects);
         return;
     };
-    if (page.restarts) state.walk.pending.items.len = 0;
+    if (page.restarts) state.walk.clear();
     try state.walk.pending.ensure(state.gpa, state.walk.pending.items.len + page.rows.len);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
             rejectPage(state, page, effects);
             return;
         }
-        state.walk.pending.appendAssumeCapacity(try pendingRow(state, listed));
+        state.walk.stage(try pendingRow(state, listed), windowOf(state));
     }
     const answer = page.answer orelse return;
     if (answer.delta == .full and state.walk.asksChangesOnly()) {
@@ -2864,6 +2913,16 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         const after = RowPresentation.of(state, row);
         if (was_visible and classOf(state, row).visible and !before.eql(&after)) state.presentation_revision +%= 1;
     };
+    const dropped = capListed(state);
+    if (answer.delta == .full) {
+        const over = state.walk.seen_active > max_rows;
+        state.older = state.walk.seen_below != 0 or dropped.below or (state.band != .above and over);
+        state.newer = state.walk.seen_above != 0 or dropped.above or (state.band == .above and over);
+        if (state.band == .above and !state.newer) state.band = .head;
+    } else {
+        state.older = state.older or dropped.below;
+        state.newer = state.newer or dropped.above;
+    }
     for (state.rows.items) |row| if (!row.listed) {
         if (state.entryOf(row.reference)) |entry| {
             state.want(entry, null, false);
@@ -3072,7 +3131,8 @@ fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCur
 }
 
 fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
-    if (state.archive != .archived) return null;
+    // Windowed lists page by what is on screen: the archived tab always, the active list once it holds a band.
+    if (state.archive != .archived and !(state.older or state.newer)) return null;
     var first: ?usize = null;
     var last: usize = 0;
     var line = span.first;
@@ -3131,6 +3191,179 @@ fn settleRow(state: *State, row: *Row, read: session_list.Snapshot) void {
     row.operation = read.work.operation;
     row.first_action = read.work.first_action;
     row.actions = read.work.actions;
+}
+
+/// The overview holds at most this many active chats; the Host keeps the rest (#2442).
+pub const max_rows = 1024;
+
+/// The order `arrange` gives top-level chats, as data: a greater rank shows earlier. Pins first,
+/// then the latest change in the chat's tree, then the reference (arrange's tie-break). A child
+/// ranks by its own tree, which is never newer than its parent's, so a child whose parent falls
+/// in the other band shows at top level in its own.
+pub const Rank = struct {
+    pin: u64,
+    at: u64,
+    reference: u64,
+
+    fn of(row: *const Row) Rank {
+        return .{ .pin = if (row.pin_order) |order| order +| 1 else 0, .at = row.subtree_state_change_at, .reference = std.math.maxInt(u64) - referenceKey(row.reference) };
+    }
+
+    fn below(self: Rank, other: Rank) bool {
+        inline for (.{ "pin", "at", "reference" }) |field| {
+            if (@field(self, field) != @field(other, field)) return @field(self, field) < @field(other, field);
+        }
+        return false;
+    }
+};
+
+/// Chats the cap never drops: pinned, needing the person, at work or queued, open, or selected.
+const Kept = struct {
+    open: ?Reference,
+    selected: ?Reference,
+
+    fn holds(self: Kept, row: *const Row) bool {
+        if (row.pin_order != null or row.list_needs_you or row.descendant_needs_you_count != 0) return true;
+        switch (session_work.standing(row.state, row.actions.decide != null)) {
+            .needs_you, .working, .queued => return true,
+            .failed, .done => {},
+        }
+        for ([_]?Reference{ self.open, self.selected }) |held| if (held) |reference| if (std.mem.eql(u8, &reference, &row.reference)) return true;
+        return false;
+    }
+};
+
+/// A slice of the active chats in display order: the newest (`head`), those ranked below an
+/// edge, or those ranked above one.
+pub const Slice = union(enum) {
+    head,
+    below: Rank,
+    above: Rank,
+};
+
+/// What the cap judges with: the band the person scrolled to and the chats it never drops.
+const Window = struct {
+    band: Slice,
+    kept: Kept,
+
+    const Side = enum { above, inside, below };
+
+    fn side(self: Window, row: *const Row) Side {
+        const rank = Rank.of(row);
+        return switch (self.band) {
+            .head => .inside,
+            .below => |edge| if (rank.below(edge)) .inside else .above,
+            .above => |edge| if (edge.below(rank)) .inside else .below,
+        };
+    }
+
+    /// Past the cap, the chat farthest from the band's anchor leaves first: the lowest ranked one,
+    /// or the highest when the band reaches up from an edge.
+    fn leavesFirst(self: Window, a: *const Row, b: *const Row) bool {
+        return if (self.band == .above) Rank.of(b).below(Rank.of(a)) else Rank.of(a).below(Rank.of(b));
+    }
+
+    /// The side a chat dropped past the cap is on.
+    fn dropSide(self: Window) Side {
+        return if (self.band == .above) .above else .below;
+    }
+};
+
+fn windowOf(state: *const State) Window {
+    return .{ .band = state.band, .kept = .{ .open = state.conversing, .selected = if (state.cursor.selected == .session) state.cursor.selected.session else null } };
+}
+
+/// Removes the active rows the window drops first, among those it does not keep, until at most
+/// `max_rows` stay active. Returns whether any left.
+fn trimActive(rows: *[]Row, window: Window) bool {
+    var active: usize = 0;
+    for (rows.*) |*row| active += @intFromBool(row.active());
+    var trimmed = false;
+    while (active > max_rows) : (active -= 1) {
+        var first: ?usize = null;
+        for (rows.*, 0..) |*row, i| {
+            if (!row.active() or window.kept.holds(row)) continue;
+            if (first == null or window.leavesFirst(row, &rows.*[first.?])) first = i;
+        }
+        const at = first orelse break;
+        std.mem.copyForwards(Row, rows.*[at..], rows.*[at + 1 ..]);
+        rows.len -= 1;
+        trimmed = true;
+    }
+    return trimmed;
+}
+
+/// Which sides held chats left from.
+const Dropped = struct { above: bool = false, below: bool = false };
+
+/// Unlists held chats outside the band and, past `max_rows`, those the window drops first, so
+/// `retainRows` lets them go.
+fn capListed(state: *State) Dropped {
+    const window = windowOf(state);
+    var dropped: Dropped = .{};
+    var active: usize = 0;
+    for (state.rows.items) |*row| {
+        if (!row.listed or !row.active()) continue;
+        if (!window.kept.holds(row)) switch (window.side(row)) {
+            .above => {
+                row.listed = false;
+                dropped.above = true;
+                continue;
+            },
+            .below => {
+                row.listed = false;
+                dropped.below = true;
+                continue;
+            },
+            .inside => {},
+        };
+        active += 1;
+    }
+    while (active > max_rows) : (active -= 1) {
+        var first: ?*Row = null;
+        for (state.rows.items) |*row| {
+            if (!row.listed or !row.active() or window.kept.holds(row)) continue;
+            if (first == null or window.leavesFirst(row, first.?)) first = row;
+        }
+        (first orelse break).listed = false;
+        if (window.dropSide() == .above) dropped.above = true else dropped.below = true;
+    }
+    return dropped;
+}
+
+/// Moves the band when the person nears an edge of the held chats with more beyond it, and
+/// reads the roster again for the new band. The new edge sits half the cap away from where the
+/// person is, so they land in the middle of the new band, away from both of its edges.
+fn rosterPages(state: *State, effects: *Effects) void {
+    if (state.archive != .active or state.walk.phase != .idle or !(state.older or state.newer)) return;
+    const order = state.order.items;
+    if (order.len == 0) return;
+    const screen = @max(@as(usize, state.size.height), 1);
+    const focus = archivedFocus(state);
+    const half = max_rows / 2;
+    const next: Slice = if (state.older and order.len -| focus.end <= screen)
+        .{ .below = edgeRank(state, focus.first -| half, .down) orelse return }
+    else if (state.newer and focus.first < screen)
+        .{ .above = edgeRank(state, @min(focus.end + half, order.len - 1), .up) orelse return }
+    else
+        return;
+    state.band = next;
+    state.presentation_revision +%= 1;
+    state.walk.token = null;
+    state.listSoon(effects);
+}
+
+/// The rank of the first unpinned top-level chat shown from `at` in `direction`: pinned chats are
+/// always held, and a child sits inside its parent's tree, so neither can mark an edge.
+fn edgeRank(state: *const State, at: usize, direction: enum { up, down }) ?Rank {
+    const order = state.order.items;
+    var index = at;
+    while (index < order.len) {
+        const row = &state.rows.items[order[index]];
+        if (row.pin_order == null and row.active() and state.nodes.items[order[index]].parent == null) return Rank.of(row);
+        if (direction == .down) index += 1 else index = std.math.sub(usize, index, 1) catch return null;
+    }
+    return null;
 }
 
 fn retainRows(state: *State) error{OutOfMemory}!void {
@@ -4274,7 +4507,12 @@ fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize 
 }
 
 pub const Lines = struct {
-    const Entry = union(enum) { gap, row: usize, empty };
+    const Entry = union(enum) { gap, row: usize, empty, loading_older };
+
+    /// Older chats are being read for the band the person scrolled down to.
+    fn loadingOlder(state: *const State) bool {
+        return state.band == .below and state.walk.phase == .walking and state.walk.token == null;
+    }
 
     fn gapAt(state: *const State) ?usize {
         return if (state.pin_end != 0 and state.pin_end < state.order.items.len) state.pin_end else null;
@@ -4282,7 +4520,7 @@ pub const Lines = struct {
 
     pub fn count(state: *const State) usize {
         if (searchPresentation(state)) |search| return @max(1, search.rows.len * 2 + searchNoticeLines(search));
-        return @max(1, state.order.items.len + @intFromBool(gapAt(state) != null));
+        return @max(1, state.order.items.len + @intFromBool(gapAt(state) != null) + @intFromBool(loadingOlder(state)));
     }
 
     fn lineOf(state: *const State, row: usize) usize {
@@ -4327,6 +4565,7 @@ pub const Lines = struct {
 
     fn kind(state: *const State, line: usize) ?Entry {
         if (line >= count(state)) return null;
+        if (loadingOlder(state) and line + 1 == count(state)) return .loading_older;
         if (state.order.items.len == 0) return .empty;
         const row = if (gapAt(state)) |gap| blk: {
             if (line == gap) return .gap;
@@ -4355,6 +4594,10 @@ pub const Lines = struct {
         }
         var built: Spans = .of(arena, caps, width);
         built.begin();
+        if (entry == .loading_older) {
+            _ = try built.put(1, "Loading older chats…", width -| 2, .{ .colour = .quiet });
+            return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
+        }
         const spans = if (entry == .empty) try emptyLine(&built, state) else &.{};
         return .{ .segments = try segmentsOf(arena, spans, width, .{}), .heading = entry == .empty };
     }
@@ -12459,4 +12702,114 @@ test "a new chat opens on the given defaults, else the first served connection, 
     try std.testing.expect(first.provider.eql(codex) and first.needsModel());
     const given = Default.of("openai", "gpt").?;
     try std.testing.expect(std.meta.eql(given, Default.orFirstServed(given, &served).?));
+}
+
+test "the overview holds the newest 1,024 chats and never drops one that needs the person" {
+    const total = max_rows + 6;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total + 1][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "c{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
+    rows[total - 1] = session(&refs[total - 1], .{ .approval = ago(10 + total) }, .{});
+    rows[total - 2] = session(&refs[total - 2], .{ .finished = ago(10 + total) }, .{ .pin_order = 1 });
+    var state = try opened(rows);
+    defer state.deinit();
+    var active: usize = 0;
+    for (state.rows.items) |*row| active += @intFromBool(row.active());
+    try std.testing.expectEqual(@as(usize, max_rows), active);
+    try std.testing.expect(state.older);
+    try std.testing.expect(state.find(refs[total - 1]) != null);
+    try std.testing.expect(state.find(refs[total - 2]) != null);
+    for (total - 8..total - 2) |dropped| try std.testing.expect(state.find(refs[dropped]) == null);
+    try std.testing.expect(state.find(refs[total - 9]) != null);
+
+    _ = try refresh(&state, .changed, testToken(2), &.{session(&refs[total], .{ .working = ago(1) }, .{})});
+    try std.testing.expect(state.find(refs[total]) != null);
+    try std.testing.expect(state.find(refs[total - 9]) == null);
+    try std.testing.expect(state.older);
+
+    _ = try refresh(&state, .full, testToken(3), rows[0..3]);
+    try std.testing.expect(!state.older);
+}
+
+test "scrolling past the held chats reads the older ones, and back up reads the newer ones" {
+    const total = max_rows + 40;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "p{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
+    var state = try opened(rows);
+    defer state.deinit();
+    try std.testing.expect(state.older and !state.newer);
+    try std.testing.expect(state.find(refs[total - 1]) == null);
+
+    const order = state.order.items;
+    state.cursor.selected = .{ .session = state.rows.items[order[order.len - 1]].reference };
+    const down = try step(&state, .{ .tick = state.now_ms });
+    try std.testing.expect(state.band == .below);
+    if (!hasEffect(down, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const last = (try Lines.at(arena.allocator(), &state, Lines.count(&state) - 1, 80, .{}, 0)).?;
+        var found = false;
+        for (last.segments) |segment| found = found or std.mem.indexOf(u8, segment.text, "Loading older chats") != null;
+        try std.testing.expect(found);
+    }
+    _ = try respond(&state, .full, testToken(4), rows);
+    try std.testing.expect(state.find(refs[total - 1]) != null);
+    try std.testing.expect(state.find(refs[0]) == null);
+    try std.testing.expect(state.newer and !state.older);
+
+    // A changes-only read: a held chat that finished just now ranks above the edge and leaves the
+    // band; one that started working is kept where it is.
+    const finished = total - 2;
+    const working = total - 3;
+    try std.testing.expect(state.find(refs[finished]) != null and state.find(refs[working]) != null);
+    _ = try refresh(&state, .changed, testToken(40), &.{
+        session(&refs[finished], .{ .finished = ago(1) }, .{}),
+        session(&refs[working], .{ .working = ago(1) }, .{}),
+    });
+    try std.testing.expect(state.find(refs[finished]) == null);
+    try std.testing.expect(state.find(refs[working]).?.state == .working);
+
+    state.cursor.selected = .{ .session = state.rows.items[state.order.items[0]].reference };
+    const up = try step(&state, .{ .tick = state.now_ms });
+    try std.testing.expect(state.band == .above);
+    if (!hasEffect(up, .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    _ = try respond(&state, .full, testToken(50), rows);
+    // The 1,024 chats nearest above the edge: the newest one is still beyond them.
+    try std.testing.expect(state.find(refs[1]) != null);
+    try std.testing.expect(state.find(refs[0]) == null);
+    try std.testing.expect(state.newer and state.older);
+
+    // Paging up again reaches the head: fewer than 1,024 chats rank above the edge.
+    var token: u64 = 60;
+    while (state.band != .head and token < 64) : (token += 1) {
+        if (state.walk.phase == .idle) {
+            state.cursor.selected = .{ .session = state.rows.items[state.order.items[0]].reference };
+            if (!hasEffect(try step(&state, .{ .tick = state.now_ms }), .list)) _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+        }
+        _ = try respond(&state, .full, testToken(token), rows);
+    }
+    try std.testing.expect(state.band == .head);
+    try std.testing.expect(state.find(refs[0]) != null);
+    try std.testing.expect(!state.newer and state.older);
+}
+
+test "scrolling the mouse to the end of the held chats pages too" {
+    const total = max_rows + 8;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "m{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .finished = ago(10 + i) }, .{});
+    var state = try opened(rows);
+    defer state.deinit();
+    state.cursor.selected = .{ .session = refs[0] };
+    const lines = Lines.count(&state);
+    _ = try step(&state, .{ .viewport = .{ .first = lines - 10, .end = lines } });
+    try std.testing.expect(state.band == .below);
 }

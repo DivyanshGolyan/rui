@@ -727,7 +727,11 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             merge_ns[run] = try listAll(&state, rows, 2);
             listing_ns[run] = nanosecondsNow() - listing_start;
             merge_allocations = @max(merge_allocations, counting.count);
-            try std.testing.expectEqual(@as(usize, total), state.rows.items.len);
+            if (total <= overview_view.max_rows) {
+                try std.testing.expectEqual(@as(usize, total), state.rows.items.len);
+            } else {
+                try std.testing.expect(state.rows.items.len >= overview_view.max_rows and state.rows.items.len <= total);
+            }
 
             _ = try overview_view.step(&state, .{ .layout = .{ .size = .{ .width = 200, .height = 60 } } });
             counting.count = 0;
