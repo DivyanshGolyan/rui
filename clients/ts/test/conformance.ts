@@ -1,15 +1,16 @@
 /**
  * The conformance suite every history importer passes, so a new source harness needs only its own
  * spoke (#3117). The suite owns the tricky histories and the checks. A spoke owns two things: it
- * writes one `Script` as the records its own harness would hold (`build`), and it imports those
- * records the way its own entry point does (`importInto`). Nothing here names a harness, a storage,
- * a package or a reason: a case is a script, and every expectation is derived from that script.
+ * writes one `Script` as the records its own harness holds, through that harness's own code
+ * (`build`), and it imports those records the way its own entry point does (`importInto`). Nothing
+ * here names a harness, a storage, a package or a reason: a case is a script, and every expectation
+ * is derived from that script.
  *
  * The checks run against a real Host (`RUI_BINARY`), because what they check is the Host's: the
  * records the Session reads back, the context its next model call carries, and the counts the
  * import reported. The Host's own refusals are part of the expectation: it has no Store door yet for
- * a context `head`, an `instructions` item or an image part (`src/server_import.zig`), so the suite
- * expects a note to land nothing and an image to be counted, not carried.
+ * a context `head` or an image part (`src/server_import.zig`), so the suite expects a note to land
+ * nothing and an image to be counted, not carried.
  *
  * The one check that cannot pass yet, that the model's context starts at the newest compaction
  * summary, is here as a `todo` case rather than left out, so the suite names the behavior the Store
@@ -123,11 +124,12 @@ export interface SpokeImport {
 
 /** One history importer under test. */
 export interface ConformanceSpoke<History extends SourceHistory> {
-	/** The source harness it imports, as `ImportSource.system` names it. */
-	readonly system: string;
-	/** Writes `script` as its own harness's records. `run` names this run, so the two runs of one
-	 * case are two sources in two Sessions. */
-	build(script: Script, run: string): History;
+	/** The importer, as every test of it is named: a spoke that runs once per release of its source
+	 * harness names the release, so each release's run is its own named test. */
+	readonly name: string;
+	/** Writes `script` as its own harness's records, through that harness's own code. `run` names
+	 * this run, so the two runs of one case are two sources in two Sessions. */
+	build(script: Script, run: string): Promise<History>;
 	/** Imports `history` into a Session of `host`, through the spoke's own entry point. It rejects
 	 * when the read stopped, which is what a crashed reader leaves for the next run. */
 	importInto(host: ConformanceHost, history: History): Promise<SpokeImport>;
@@ -228,9 +230,9 @@ const CASES: readonly ConformanceCase[] = [
 /** Registers every case against `spoke`, plus the pending case the Store doors will bring. */
 export function runConformance<History extends SourceHistory>(spoke: ConformanceSpoke<History>): void {
 	for (const { id, title, script } of CASES) {
-		test(`${id} ${spoke.system}: ${title}`, { skip, timeout: 240_000 }, async (t) => {
+		test(`${id} ${spoke.name}: ${title}`, { skip, timeout: 240_000 }, async (t) => {
 			await withHost(t, async (host, provider) => {
-				const single = spoke.build(script, `${id}-single`);
+				const single = await spoke.build(script, `${id}-single`);
 				const imported = await spoke.importInto(host, single);
 
 				assert.equal(imported.sealed, true, "a whole read seals its import");
@@ -246,7 +248,7 @@ export function runConformance<History extends SourceHistory>(spoke: Conformance
 
 				// The same source, read a second time by a reader that stops partway, as a crash
 				// leaves it: the resumed run must leave the Session in the state one run leaves.
-				const crashed = spoke.build(script, `${id}-resumed`);
+				const crashed = await spoke.build(script, `${id}-resumed`);
 				crashed.stopOnce();
 				await assert.rejects(spoke.importInto(host, crashed), "a read that stopped must reject, so a later run resumes it");
 				const resumed = await spoke.importInto(host, crashed);
@@ -260,7 +262,7 @@ export function runConformance<History extends SourceHistory>(spoke: Conformance
 		});
 	}
 
-	test(`CFM-7 ${spoke.system}: the model's context starts at the newest compaction summary`, {
+	test(`CFM-7 ${spoke.name}: the model's context starts at the newest compaction summary`, {
 		skip,
 		// The hub says a context `head`, and `src/server_import.zig` refuses one with
 		// `head_unsupported` until the Store has a door for it (#2081), so the newest summary never
@@ -269,7 +271,7 @@ export function runConformance<History extends SourceHistory>(spoke: Conformance
 		timeout: 240_000,
 	}, async (t) => {
 		await withHost(t, async (host, provider) => {
-			const imported = await spoke.importInto(host, spoke.build(NOTES, "CFM-7"));
+			const imported = await spoke.importInto(host, await spoke.build(NOTES, "CFM-7"));
 			const context = rowsOfContext(await firstModelCall(host, provider, imported.session, t), lostOf(NOTES));
 			const kept = fromNewestNote(NOTES);
 			assert.deepEqual(context.slice(0, kept.length), kept);

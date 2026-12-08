@@ -64,6 +64,12 @@ on:
       # Promote passes it so promotion can route to rui-mac; without it routing stays hosted.
       MAC_RUNNER_STATUS_TOKEN:
         required: false
+      R2_ACCOUNT_ID:
+        required: false
+      R2_READ_ACCESS_KEY_ID:
+        required: false
+      R2_READ_SECRET_ACCESS_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -71,6 +77,12 @@ permissions:
   actions: read
   # Aggregates read GitHub's annotations to name a lost or never-acquired runner.
   checks: read
+
+# Read-only: R2, unlike Actions cache, cannot keep a PR's writes away from main.
+env:
+  R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_READ_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_SECRET_ACCESS_KEY }}
 
 concurrency:
   group: selected-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}${{ inputs.promotion && format('-promotion-{0}', github.workflow) || '' }}${{ inputs.compile_only && '-compile' || '' }}

@@ -33,9 +33,10 @@ export type TranscriptReply =
  * to the harness it came from. The hub `src/import_transcript.zig` owns every rule an item holds.
  * Each member keeps the hub's own name, because an item is the JSON line a reader writes.
  *
- * A `head` says where the model's context starts. The model saw `summary`, if any, and then the
- * items from ordinal `first_kept` on. The Host refuses `instructions` and `head` until each has a
- * Store door of its own.
+ * An `instructions` item is the Session's next instructions revision, so the last one landed is
+ * the system prompt it holds. A `head` says where the model's context starts: the model saw
+ * `summary`, if any, and then the items from ordinal `first_kept` on. The Host refuses a `head`
+ * until it has a Store door of its own.
  */
 export type TranscriptItem =
 	| { kind: "user"; parts: readonly TranscriptPart[] }

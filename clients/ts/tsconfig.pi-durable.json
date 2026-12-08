@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "skipLibCheck": true
+  },
+  "include": ["test/pi-durable-kit.ts", "test/conformance-pi-durable-host.test.ts", "test/pi-durable-drift.test.ts"],
+  "exclude": []
+}

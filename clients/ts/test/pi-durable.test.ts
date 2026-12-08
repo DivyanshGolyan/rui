@@ -231,7 +231,7 @@ for (const { name, entries, items, skipped } of KINDS) {
 	});
 }
 
-test("PID-2 the items a Host has no door for are left out of an import and counted under its own refusal", () => {
+test("PID-2 an item the Host has a door for goes whole, and what it has none for is left out and counted", () => {
 	const skipped = noneSkipped();
 	const kept = [
 		{ kind: "instructions", text: "be brief" },
@@ -246,7 +246,8 @@ test("PID-2 the items a Host has no door for are left out of an import and count
 	const landed = kept.map((item) => landable(item, skipped));
 
 	assert.deepEqual(landed, [
-		undefined,
+		// A system prompt has a door of its own, so it goes as it stands.
+		{ kind: "instructions", text: "be brief" },
 		undefined,
 		{ kind: "user", parts: [{ kind: "text", text: "see this" }] },
 		undefined,
@@ -255,7 +256,7 @@ test("PID-2 the items a Host has no door for are left out of an import and count
 			replies: [{ kind: "call", call_id: "c1", name: "read_file", arguments: "{}", result: { outcome: "succeeded", parts: [{ kind: "text", text: "a page" }] } }],
 		},
 	]);
-	assert.deepEqual(fired(skipped), { instructions: 1, head: 1, imagePart: 3 });
+	assert.deepEqual(fired(skipped), { head: 1, imagePart: 3 });
 });
 
 const OPTIONS: PiImportOptions = {
@@ -327,19 +328,19 @@ test("PID-8 --help prints the usage and runs nothing", async () => {
 test("PID-9 the run's report names each conversation, each failure and every reason", () => {
 	const run: PiImportAll = {
 		conversations: [
-			{ conversationId: 1, namespace: "maps", session: "s1", importId: "7", sealed: true, sent: 3, landed: 3, droppedReasoning: 1, skipped: { ...noneSkipped(), instructions: 1, customKind: 2 } },
+			{ conversationId: 1, namespace: "maps", session: "s1", importId: "7", sealed: true, sent: 3, landed: 3, droppedReasoning: 1, skipped: { ...noneSkipped(), head: 1, customKind: 2 } },
 			{ conversationId: 2, namespace: "maps", session: "s2", importId: "8", sealed: true, sent: 0, landed: 2, droppedReasoning: 0, skipped: noneSkipped() },
 			{ conversationId: 3, namespace: "maps", session: "s3", importId: "9", sealed: false, sent: 1, landed: 1, droppedReasoning: 0, skipped: noneSkipped() },
 		],
 		failed: [{ conversationId: 4, error: new Error("the storage stopped") }],
-		skipped: { ...noneSkipped(), instructions: 1, customKind: 2 },
+		skipped: { ...noneSkipped(), head: 1, customKind: 2 },
 	};
 
 	assert.deepEqual(report(run), [
-		"conversation 1 -> session s1: imported 3 items, skipped customKind=2 instructions=1",
+		"conversation 1 -> session s1: imported 3 items, skipped customKind=2 head=1",
 		"conversation 2 -> session s2: already imported",
 		"conversation 3 -> session s3: open at 1 items",
 		"conversation 4: not imported: the storage stopped",
-		"2 sealed, 1 still open, 1 failed, skipped customKind=2 instructions=1",
+		"2 sealed, 1 still open, 1 failed, skipped customKind=2 head=1",
 	]);
 });

@@ -160,7 +160,7 @@ pub fn validate(self: *Self) bool {
 }
 
 pub fn takesKey(key: vaxis.Key) bool {
-    if (keypress.named(key)) |name| if (@import("app_input.zig").keys.get(name) != null) return true;
+    if (keypress.named(key)) |name| if (@import("tui_keys.zig").focus.get(name) != null) return true;
     return keypress.named(key) == null or key.matches(vaxis.Key.up, .{}) or key.matches(vaxis.Key.down, .{}) or key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.right, .{});
 }
 
@@ -272,7 +272,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
     if (input == .key_press and !self.pasting) {
         const key = input.key_press;
-        if (@import("keypress.zig").named(key)) |name| if (@import("app_input.zig").keys.get(name)) |direction| {
+        if (@import("keypress.zig").named(key)) |name| if (@import("tui_keys.zig").focus.get(name)) |direction| {
             _ = self.state.update(.{ .tab = .{ .hits = self.hits, .filter_drawn = self.filter_drawn, .reverse = direction == .previous } });
             ctx.consumeAndRedraw();
             return;
