@@ -462,10 +462,11 @@ def compaction_cases(state, processes, endpoints, releases):
         host = start_host(store, url)
         processes.append(host)
         message(state, store, f"{route}-corrupt-input", session, "do not dispatch incomplete history")
-        wait_for(lambda: host.poll() is not None, "missing suffix fences Host")
-        assert host.returncode == 1, host.returncode
-        failure = host.stderr.read()
-        assert b"dispatch fenced" in failure and b"CorruptStore" in failure, failure
+        # Damaged history fails only this Turn and leaves the Host serving (#3344).
+        result = wait_for(lambda: (value := observe(store, f"{route}-corrupt-input")).get("result") and value,
+                          "missing suffix fails the Turn")
+        assert result["result"] == {"status": "failed", "code": "session_damaged"}, result
+        assert host.poll() is None, host.returncode
         assert len(endpoint.requests) == 4, endpoint.requests
         stop_host(host)
         processes.remove(host)
@@ -5514,18 +5515,16 @@ def main(mode="all", correlation_case="all"):
             capture_output=True,
             timeout=10,
         )
-        assert canonical_read.returncode != 0
+        assert canonical_read.returncode != 0 and '"code":"SessionDamaged"' in canonical_read.stdout, canonical_read
+        # The damaged Session answers its own read; the paused handoff of another Session still reaches the provider (#3338).
         race_handoff.release()
-        wait_for(lambda: host.poll() is not None, "effect-aware Host shutdown", timeout=5)
-        assert host.returncode != 0
+        wait_for(lambda: len(endpoint.requests) == 1, "handoff beside a damaged Session")
+        assert host.poll() is None, host.returncode
         stop_host(host)
         processes.remove(host)
         race_handoff.close()
-        assert endpoint.requests == []
+        endpoint.requests.clear()
         database = sqlite3.connect(race_store / "rui.sqlite3")
-        uncertain = database.execute(
-            "SELECT attempt_ordinal,(resolution_code IS NULL AND retry_due_at_ms IS 0),resolution_code FROM model_operation"
-        ).fetchone()
         database.execute("PRAGMA foreign_keys=OFF")
         database.execute(
             "UPDATE session SET instructions_content_id=? WHERE session_ref=?",
@@ -5533,7 +5532,6 @@ def main(mode="all", correlation_case="all"):
         )
         database.commit()
         database.close()
-        assert uncertain == (1, 1, None), uncertain
         repaired = start_host(race_store, None)
         processes.append(repaired)
         stop_host(repaired)

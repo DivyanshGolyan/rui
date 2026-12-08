@@ -304,6 +304,11 @@ pub const PageWork = struct {
     work: session_work.Work = .{ .state = .{ .idle = .{ .since = 0 } } },
     revision: u64 = 0,
     workspace: Bounded(workspace_path.max_bytes) = .{},
+
+    /// What the overview adopts from this read: its version and the Session's work.
+    pub fn snapshot(self: PageWork) session_list.Snapshot {
+        return .{ .read_version = self.read_version, .work = self.work };
+    }
 };
 
 pub const Page = struct {

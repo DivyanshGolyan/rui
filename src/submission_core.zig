@@ -139,8 +139,7 @@ pub fn Core(comptime Loan: type) type {
             /// `/recover`, optionally naming the key it expects: arms a retry when the send may be retried.
             recover: ?[]const u8,
             observe: queue_lifecycle.Event,
-            /// What the Host said of the settled message the probe asked about.
-            settle: struct { probe: Probe, verdict: Verdict },
+            settle: Settle,
             /// Drop the settled message's loan.
             dispose,
             /// Drop a send the Host rejected, or one never sent.
@@ -365,6 +364,22 @@ pub const Answered = struct { answer: mutation_answer.Answer, session: []const u
 pub const Joined = struct { result: anyerror!Answered, sealed: bool };
 
 /// What the Host said of a settled message it was asked about.
+/// What the Host said of the settled message the probe asked about.
+pub const Settle = struct { probe: Probe, verdict: Verdict };
+
+/// What the chat screen may ask of a send between its begin and its join.
+pub const Request = union(enum) {
+    recover: ?[]const u8,
+    observe: queue_lifecycle.Event,
+    settle: Settle,
+    dispose,
+    discard,
+    /// Disarms a retry and asks the worker to stop, before an upgrade.
+    quiesce,
+    /// Asks the worker to stop; the send ends at the next join.
+    cancel,
+};
+
 pub const Verdict = enum { taken, queued, stopped, unverified, elsewhere };
 /// Where to look for a settled message the Host already accepted: its Store and key.
 pub const Probe = struct { store: protocol.Bounded(protocol.max_store_bytes), key: [36]u8 };
