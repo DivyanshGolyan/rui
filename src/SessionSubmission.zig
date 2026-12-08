@@ -1047,12 +1047,12 @@ test "SUI-163 the Host's answer for an accepted key settles its loan only throug
         _ = input.append("next draft");
         defer _ = self.send(.dispose) catch unreachable;
         try std.testing.expectEqualStrings("/canonical-store", self.facts().probe.?.store.slice());
-        try std.testing.expect(!((self.send(.{ .settle = .{ .key = @splat('X'), .verdict = case.verdict } }) catch unreachable).settled));
+        try std.testing.expect(!((self.send(.{ .settle = .{ .probe = .{ .store = .{}, .key = @splat('X') }, .verdict = case.verdict } }) catch unreachable).settled));
         try std.testing.expect(self.facts().message_settled);
-        try std.testing.expect(((self.send(.{ .settle = .{ .key = key, .verdict = case.verdict } }) catch unreachable).settled));
+        try std.testing.expect(((self.send(.{ .settle = .{ .probe = .{ .store = .{}, .key = key }, .verdict = case.verdict } }) catch unreachable).settled));
         const released = case.verdict == .taken or case.verdict == .stopped;
         try std.testing.expectEqual(!released, self.facts().message_settled);
-        try std.testing.expectEqual(released, !((self.send(.{ .settle = .{ .key = key, .verdict = case.verdict } }) catch unreachable).settled));
+        try std.testing.expectEqual(released, !((self.send(.{ .settle = .{ .probe = .{ .store = .{}, .key = key }, .verdict = case.verdict } }) catch unreachable).settled));
         try std.testing.expectEqualStrings("next draft", input.composition().bytes);
     }
     var input: Input = undefined;
