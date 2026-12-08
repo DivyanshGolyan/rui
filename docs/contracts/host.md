@@ -29,7 +29,7 @@ Clients never auto-start a Host or touch SQLite.
 For this release the residual race is a previous-release Host that creates `rui.lock` after the ownership check, since it does not take the directory's lock; so a previous-release Host must not share a MySQL Store with a current Host.
 Interface directories rely on OS temp cleaners deleting only regular files and old empty directories (macOS clean-tmps and tmp_cleaner; systemd-tmpfiles spares live sockets and, from v242, locked directories); a Host stalled between claim and bind for a cleaner's whole age fails with `EndpointLost`.
 
-The `store_owner` row owns a MySQL Store: open raises its `epoch`, and every write transaction first advances `commit_seq` only where both match what this Host last saw, so a Host that lost the Store fails its next write.
+The `store` row owns a MySQL Store: open raises its `epoch`, and every write transaction first advances `commit_seq` only where both match what this Host last saw, so a Host that lost the Store fails its next write.
 `GET_LOCK` only refuses a second Host on the same database early.
 One MySQL server must be the one writer: multi-primary topologies, where `GET_LOCK` is local to a member, are unsupported.
 Every message sets its own session settings and relies on none left by an earlier one.

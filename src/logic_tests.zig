@@ -158,6 +158,7 @@ const cores = .{
     .{ "github_workflow_requests.zig", @import("github_workflow_requests.zig") },
     .{ "held_failure.zig", @import("held_failure.zig") },
     .{ "hex_value.zig", @import("hex_value.zig") },
+    .{ "history_import_limits.zig", @import("history_import_limits.zig") },
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
     .{ "host_drain.zig", @import("host_drain.zig") },
@@ -254,6 +255,7 @@ const cores = .{
     .{ "queued_line.zig", @import("queued_line.zig") },
     .{ "read_diagnostic.zig", @import("read_diagnostic.zig") },
     .{ "read_image_arguments.zig", @import("read_image_arguments.zig") },
+    .{ "readiness_rule.zig", @import("readiness_rule.zig") },
     .{ "ready_set.zig", @import("ready_set.zig") },
     .{ "release_schedule.zig", @import("release_schedule.zig") },
     .{ "replay_binding.zig", @import("replay_binding.zig") },
@@ -381,6 +383,7 @@ test {
     _ = @import("SessionInput.zig");
     _ = @import("composer_thumbnails.zig");
     _ = @import("image_tiles.zig");
+    _ = @import("tile_layout.zig");
     _ = @import("TerminalEditor.zig");
     _ = @import("DraftEditor.zig");
     _ = @import("keypress.zig");
