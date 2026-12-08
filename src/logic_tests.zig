@@ -21,9 +21,11 @@ const per_client = .{
     .{ "ClientTask.zig", @import("ClientTask.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
     .{ "DraftEditor.zig", @import("DraftEditor.zig") },
+    .{ "ImageViewer.zig", @import("ImageViewer.zig") },
     .{ "InputCapture.zig", @import("InputCapture.zig") },
     .{ "Palette.zig", @import("Palette.zig") },
     .{ "PermissionCard.zig", @import("PermissionCard.zig") },
+    .{ "SessionChrome.zig", @import("SessionChrome.zig") },
     .{ "SessionInput.zig", @import("SessionInput.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
 };
