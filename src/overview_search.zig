@@ -11,10 +11,23 @@ pub const Snippet = Bounded(160);
 pub const capacity = 64;
 pub const session_limit = 1024;
 
+/// Where a matched Activity sits in its chat's transcript.
+pub const Activity = struct { position: u64, ordinal: u64 };
+
 pub const Target = struct {
     session: Reference,
     position: u64,
     ordinal: u64,
+
+    /// The chat the match is in.
+    pub fn chat(self: Target) Reference {
+        return self.session;
+    }
+
+    /// The matched Activity within its chat.
+    pub fn activity(self: Target) Activity {
+        return .{ .position = self.position, .ordinal = self.ordinal };
+    }
 };
 
 pub const Row = struct {
@@ -67,9 +80,9 @@ pub const Event = union(enum) {
     key: Action,
     choose: Choice,
     viewport: struct { top: usize, height: usize },
-    page: struct { generation: u64, page: Page },
-    failure: struct { generation: u64, status: Status, at_ms: u64 = 0 },
-    restart: u64,
+    page: struct { work: Work, page: Page },
+    failure: struct { work: Work, status: Status, at_ms: u64 = 0 },
+    restart: Work,
     retry,
     take_work,
     take_target,
@@ -198,7 +211,7 @@ pub const Search = struct {
                 self.phase = self.more();
             },
             .page => |answer| {
-                if (!self.opened or answer.generation != self.generation or !self.inFlight()) return effect;
+                if (!self.opened or answer.work.generation != self.generation or !self.inFlight()) return effect;
                 const before = self.count;
                 self.add(answer.page);
                 self.phase = .ready;
@@ -207,7 +220,7 @@ pub const Search = struct {
             },
             .failure => |failure| {
                 std.debug.assert(failure.status == .failed or failure.status == .building or failure.status == .unsupported);
-                if (!self.opened or failure.generation != self.generation or !self.inFlight()) return effect;
+                if (!self.opened or failure.work.generation != self.generation or !self.inFlight()) return effect;
                 self.phase = switch (failure.status) {
                     .failed => .failed,
                     .building => .building,
@@ -217,7 +230,7 @@ pub const Search = struct {
                 if (failure.status == .building) self.retry_at = failure.at_ms + 1000;
                 effect.accepted = true;
             },
-            .restart => |generation| if (self.opened and generation == self.generation) {
+            .restart => |work| if (self.opened and work.generation == self.generation) {
                 self.phase = self.begin();
                 effect.accepted = true;
             },
@@ -380,14 +393,14 @@ test "overview search says searching until the Host has nothing more, for every 
         const work = search.step(.take_work).work.?;
         try std.testing.expectEqual(Status.loading, search.presentation().?.status);
         const next: ?Cursor = if (case.more) try Cursor.from("next") else null;
-        try std.testing.expect(search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = case.rows, .next = next, .catching_up = false } } }).accepted);
+        try std.testing.expect(search.step(.{ .page = .{ .work = work, .page = .{ .rows = case.rows, .next = next, .catching_up = false } } }).accepted);
         const shown = search.presentation().?;
         try std.testing.expectEqual(case.status, shown.status);
         try std.testing.expectEqual(case.shown, shown.rows.len);
         const asked = search.step(.take_work).work;
         try std.testing.expectEqual(case.asks, asked != null);
         if (asked) |continuation| {
-            try std.testing.expect(search.step(.{ .page = .{ .generation = continuation.generation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
+            try std.testing.expect(search.step(.{ .page = .{ .work = continuation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
             try std.testing.expectEqual(Status.ready, search.presentation().?.status);
             try std.testing.expectEqual(@as(usize, 0), search.presentation().?.rows.len);
         }
@@ -403,16 +416,16 @@ test "overview search invalidates stale work and refreshes indexing snapshot" {
     const fresh = search.step(.take_work).work.?;
     try std.testing.expect(fresh.generation != old.generation);
     try std.testing.expectEqualStrings("old", fresh.request.start.slice());
-    try std.testing.expect(!search.step(.{ .page = .{ .generation = old.generation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
-    try std.testing.expect(search.step(.{ .page = .{ .generation = fresh.generation, .page = .{ .rows = &.{}, .next = null, .catching_up = true } } }).accepted);
+    try std.testing.expect(!search.step(.{ .page = .{ .work = old, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
+    try std.testing.expect(search.step(.{ .page = .{ .work = fresh, .page = .{ .rows = &.{}, .next = null, .catching_up = true } } }).accepted);
     try std.testing.expect(search.presentation().?.catching_up);
     _ = search.step(.{ .key = .refresh });
     const refreshed = search.step(.take_work).work.?;
     try std.testing.expect(!search.presentation().?.catching_up);
-    try std.testing.expect(search.step(.{ .page = .{ .generation = refreshed.generation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
+    try std.testing.expect(search.step(.{ .page = .{ .work = refreshed, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
     try std.testing.expect(search.step(.close).focus_chat);
     try std.testing.expect(search.presentation() == null);
-    try std.testing.expect(!search.step(.{ .page = .{ .generation = refreshed.generation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
+    try std.testing.expect(!search.step(.{ .page = .{ .work = refreshed, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } }).accepted);
 }
 
 test "overview search keeps distinct sessions across evicted pages and caps results" {
@@ -428,12 +441,12 @@ test "overview search keeps distinct sessions across evicted pages and caps resu
             row.* = .{ .target = .{ .session = std.fmt.bytesToHex([_]u8{ @intCast(n >> 8), @truncate(n), 0 }, .lower), .position = n + 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
         }
         if (page == 0) first = rows[0];
-        try std.testing.expect(search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
+        try std.testing.expect(search.step(.{ .page = .{ .work = work, .page = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
         if (page == 3) {
             _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[15].target } });
             _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
             work = search.step(.take_work).work.?;
-            try std.testing.expect(search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = &.{first}, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
+            try std.testing.expect(search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{first}, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
             try std.testing.expectEqual(@as(usize, 48), search.presentation().?.rows.len);
             work = search.step(.take_work).work.?;
         } else if (page + 1 < session_limit / rows.len) {
@@ -458,9 +471,9 @@ test "overview search edits unicode and retries a failed continuation" {
     try std.testing.expectEqual(@as(usize, 1), search.presentation().?.cursor);
     _ = search.step(.{ .typed = .{ .text = "aéz", .cursor = 3 } });
     const start = search.step(.take_work).work.?;
-    try std.testing.expect(search.step(.{ .page = .{ .generation = start.generation, .page = .{ .rows = &.{}, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
+    try std.testing.expect(search.step(.{ .page = .{ .work = start, .page = .{ .rows = &.{}, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
     const next = search.step(.take_work).work.?;
-    try std.testing.expect(search.step(.{ .failure = .{ .generation = next.generation, .status = .building, .at_ms = 500 } }).accepted);
+    try std.testing.expect(search.step(.{ .failure = .{ .work = next, .status = .building, .at_ms = 500 } }).accepted);
     try std.testing.expect(search.step(.{ .poll = .{ .busy = false, .upgrading = false, .at_ms = 1499 } }).work == null);
     const retry = search.step(.{ .poll = .{ .busy = false, .upgrading = false, .at_ms = 1500 } }).work.?;
     try std.testing.expectEqualStrings("next", retry.request.next.slice());
@@ -485,7 +498,7 @@ test "overview search keeps the selected target when paging evicts rows" {
     for (&rows, 0..) |*row, index| {
         row.* = .{ .target = .{ .session = std.fmt.bytesToHex([_]u8{ @intCast(index), 0, 0 }, .lower), .position = index + 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
     }
-    try std.testing.expect(search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
+    try std.testing.expect(search.step(.{ .page = .{ .work = work, .page = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } }).accepted);
     _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
     try std.testing.expect(search.step(.take_work).work == null);
     _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[63].target } });
@@ -503,12 +516,12 @@ test "overview search rejects an obsolete drawn result rather than opening a new
     _ = search.step(typedAll("match"));
     const first = search.step(.take_work).work.?;
     var row: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
-    _ = search.step(.{ .page = .{ .generation = first.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .page = .{ .work = first, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
     const drawn: Choice = .{ .generation = first.generation, .target = row.target };
     _ = search.step(.{ .key = .refresh });
     const second = search.step(.take_work).work.?;
     row.target.position = 2;
-    _ = search.step(.{ .page = .{ .generation = second.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .page = .{ .work = second, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
     _ = search.step(.{ .choose = drawn });
     try std.testing.expect(search.step(.take_target).target == null);
     _ = search.step(.{ .choose = .{ .generation = second.generation, .target = row.target } });

@@ -35,6 +35,12 @@ pub const Observation = union(enum) {
         };
     }
 
+    /// The running Host's instance, once a read saw it ready.
+    pub fn instance(self: Observation) ?[16]u8 {
+        const host = self.facts() orelse return null;
+        return host.instance;
+    }
+
     /// The Host cannot serve requests now.
     pub fn held(self: Observation) bool {
         return switch (self) {
@@ -157,6 +163,32 @@ pub const HostFacts = struct {
         }
     }
 
+    /// What the overview's Host line says, given whether an upgrade holds the Host and a start runs.
+    pub const Shown = enum { ready, stopped, paused, incompatible, unreadable, starting };
+
+    pub fn shown(self: HostFacts, upgrading: bool, starting: bool) Shown {
+        if (upgrading) return .paused;
+        if (starting) return .starting;
+        return switch (self.observation) {
+            .unread => .ready,
+            .ready => |ready| if (ready.paused) .paused else .ready,
+            .unavailable => .paused,
+            .incompatible => .incompatible,
+            .unreadable => .unreadable,
+            .stopped => .stopped,
+        };
+    }
+
+    /// The Host cannot serve requests now.
+    pub fn held(self: HostFacts) bool {
+        return self.observation.held();
+    }
+
+    /// The failed start still worth showing, if any.
+    pub fn failedStart(self: *const HostFacts) ?*const Launch {
+        return if (self.launch) |*launch| launch else null;
+    }
+
     /// What starting the Host would be offered as now: `start` unless the last start failed, and
     /// nothing after a failure no retry can fix.
     pub fn launchNext(self: HostFacts) ?Launch.Next {
@@ -245,4 +277,25 @@ test "Host facts offer Restore only for a settings refusal with an applied docum
     var handover = restorable;
     handover.handover_words = "failed at observation";
     try std.testing.expect(!handover.restore());
+}
+
+test "the Host line shows paused through an upgrade, then starting, then what the last read saw" {
+    const Case = struct { observation: Observation, shown: HostFacts.Shown };
+    const cases = [_]Case{
+        .{ .observation = .unread, .shown = .ready },
+        .{ .observation = ready_host, .shown = .ready },
+        .{ .observation = .{ .ready = .{ .facts = ready_host.ready.facts, .paused = true } }, .shown = .paused },
+        .{ .observation = .{ .stopped = .asked }, .shown = .stopped },
+        .{ .observation = .unavailable, .shown = .paused },
+        .{ .observation = .incompatible, .shown = .incompatible },
+        .{ .observation = .unreadable, .shown = .unreadable },
+    };
+    for (cases) |case| {
+        const facts: HostFacts = .{ .observation = case.observation };
+        try std.testing.expectEqual(case.shown, facts.shown(false, false));
+        try std.testing.expectEqual(HostFacts.Shown.starting, facts.shown(false, true));
+        try std.testing.expectEqual(HostFacts.Shown.paused, facts.shown(true, true));
+        try std.testing.expectEqual(case.observation.held(), facts.held());
+        try std.testing.expectEqual(if (case.observation == .ready) case.observation.ready.facts.instance else null, case.observation.instance());
+    }
 }
