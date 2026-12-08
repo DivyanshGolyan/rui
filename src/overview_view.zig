@@ -180,7 +180,6 @@ pub const Listed = struct {
     subtree_state_change_at: u64,
     descendant_count: u64,
     descendant_needs_you_count: u64,
-    workspace: []const u8,
     provider: Provider,
     model: []const u8 = "",
     label: ?[]const u8 = null,
@@ -208,7 +207,6 @@ pub const Listed = struct {
             .subtree_state_change_at = row.subtree_state_change_at,
             .descendant_count = row.descendant_count,
             .descendant_needs_you_count = row.descendant_needs_you_count,
-            .workspace = row.workspace.slice(),
             .provider = row.provider,
             .model = row.model.slice(),
             .label = if (row.label) |*text| text.slice() else null,
@@ -245,7 +243,6 @@ pub const Listed = struct {
             .archive_state = .archived,
             .archive_seq = row.archive_seq,
             .label = if (row.label) |*text| text.slice() else null,
-            .workspace = "",
             .provider = pn(.codex),
             .state = .{ .stopped = .{ .since = row.stopped_at, .cause = .stop } },
             .state_change_at = 0,
@@ -1430,7 +1427,6 @@ pub const Row = struct {
     born_held: bool = false,
     flash_until_ms: u64 = 0,
 
-    workspace: u32,
     provider: ?Provider = null,
     model: Bounded(model_capability.max_model_bytes) = .{},
     label: ?Bounded(max_label_bytes),
@@ -1496,7 +1492,6 @@ pub const State = struct {
     gpa: Allocator,
     home: []const u8,
 
-    cwd: u32,
     now_ms: u64 = 0,
 
     login_at: ?u64 = null,
@@ -1513,9 +1508,6 @@ pub const State = struct {
     order: Vec(u32) = .{},
 
     summary: Summary = .{},
-
-    workspaces: Vec([]const u8) = .{},
-    workspace_order: Vec(Keyed) = .{},
 
     lines: Vec(Bounded(max_line_bytes)) = .{},
 
@@ -1590,7 +1582,6 @@ pub const State = struct {
     releasing: bool = false,
 
     pub const Options = struct {
-        cwd: []const u8,
         home: []const u8,
         login_at: ?u64 = null,
         default: ?Default = null,
@@ -1604,9 +1595,7 @@ pub const State = struct {
     }
 
     pub fn init(self: *State, gpa: Allocator, options: Options) error{OutOfMemory}!void {
-        self.* = .{ .gpa = gpa, .home = options.home, .cwd = 0, .login_at = options.login_at, .default = options.default };
-        errdefer self.deinit();
-        self.cwd = try self.intern(options.cwd);
+        self.* = .{ .gpa = gpa, .home = options.home, .login_at = options.login_at, .default = options.default };
     }
 
     pub fn nextBinding(self: *const State) Binding {
@@ -1673,8 +1662,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State) void {
         self.models.menu.deinit(self.gpa);
-        for (self.workspaces.items) |bytes| self.gpa.free(bytes);
-        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.workspaces, &self.workspace_order, &self.lines, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
+        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.lines, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
     }
 
     pub fn find(self: *const State, ref: Reference) ?*const Row {
@@ -1968,7 +1956,6 @@ pub const State = struct {
                 try self.rows.append(self.gpa, .{
                     .reference = read.reference,
                     .listed = false,
-                    .workspace = self.cwd,
                     .label = null,
                     .state = .{ .idle = .{ .since = 0 } },
                     .turn = null,
@@ -2141,26 +2128,6 @@ pub const State = struct {
         }
     }
 
-    fn intern(self: *State, bytes: []const u8) error{OutOfMemory}!u32 {
-        const key = workspaceKey(bytes);
-        const order = self.workspace_order.items;
-        var low: usize = 0;
-        var high = order.len;
-        while (low < high) {
-            const middle = low + (high - low) / 2;
-            if (order[middle].key < key) low = middle + 1 else high = middle;
-        }
-        while (low < order.len and order[low].key == key) : (low += 1) {
-            if (std.mem.eql(u8, self.workspaces.items[order[low].index], bytes)) return order[low].index;
-        }
-        try self.workspaces.ensure(self.gpa, self.workspaces.items.len + 1);
-        try self.workspace_order.ensure(self.gpa, self.workspace_order.items.len + 1);
-        const added: u32 = @intCast(self.workspaces.items.len);
-        self.workspaces.appendAssumeCapacity(try self.gpa.dupe(u8, bytes));
-        self.workspace_order.insertAssumeCapacity(low, .{ .key = key, .index = added });
-        return added;
-    }
-
     fn say(self: *State, colour: Colour, comptime format: []const u8, args: anytype) void {
         var notice: Notice = .{ .colour = colour };
         var writer = std.Io.Writer.fixed(&notice.bytes);
@@ -2264,12 +2231,6 @@ fn Vec(comptime T: type) type {
             self.* = .{};
         }
     };
-}
-
-fn workspaceKey(bytes: []const u8) u64 {
-    var hash: u64 = 0xcbf29ce484222325;
-    for (bytes) |byte| hash = (hash ^ byte) *% 0x100000001b3;
-    return hash;
 }
 
 fn referenceKey(ref: Reference) u64 {
@@ -2891,7 +2852,6 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
             row.list_needs_you = incoming.list_needs_you;
             row.clock_version = incoming.read_version;
         }
-        row.workspace = incoming.workspace;
         row.provider = incoming.provider;
         row.model = incoming.model;
         row.label = incoming.label;
@@ -3263,7 +3223,6 @@ fn pendingRow(state: *State, input: Listed) error{OutOfMemory}!Row {
         .descendant_count = listed.descendant_count,
         .descendant_needs_you_count = listed.descendant_needs_you_count,
         .list_needs_you = session_work.standing(listed.state, listed.actions.decide != null) == .needs_you,
-        .workspace = try state.intern(listed.workspace),
         .provider = listed.provider,
         .model = bounded(model_capability.max_model_bytes, listed.model),
         .label = if (listed.label) |text| labelOf(text) else null,
@@ -4826,7 +4785,7 @@ const test_now_s = 1_792_937_000;
 /// makes it: the first walk has started, and each later one is due a poll interval apart.
 fn testState() error{OutOfMemory}!State {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
+    try state.init(std.testing.allocator, .{ .home = "/home/d" });
     errdefer state.deinit();
     try testPolling(&state, test_now_s * 1000, .{ .instance = testToken(0).instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 });
     return state;
@@ -4907,7 +4866,6 @@ const TestSession = struct {
     archive_seq: ?u64 = null,
     pin_order: ?@import("session_pin.zig").PinOrder = null,
     label: ?[]const u8 = null,
-    workspace: []const u8 = "/home/d/code/rui",
     provider: Provider = pn(.codex),
     model: []const u8 = "gpt-6-luna",
     first: ?First = .{ .position = 1, .admission = 4, .sender = null, .content = test_first },
@@ -4929,7 +4887,6 @@ fn session(ref: *const [6]u8, state: WorkState, options: TestSession) Listed {
         .archive_state = options.archive_state,
         .archive_seq = options.archive_seq,
         .pin_order = options.pin_order,
-        .workspace = options.workspace,
         .provider = options.provider,
         .model = options.model,
         .label = options.label,
@@ -5222,13 +5179,13 @@ const mixed = [_]Listed{
     session("c3d4e5", .{ .retrying = .{ .since = test_now_s - 30, .due_at_ms = (test_now_s + 12) * 1000, .cause = bounded(session_work.max_code_bytes, "provider_temporary_error"), .attempt = 2 } }, .{ .label = "Audit permission paths" }),
     session("d4e5f6", .{ .pending = ago(5) }, .{ .label = "Trace Host shutdown order" }),
     session("e5f6g7", .{ .stopping = ago(8) }, .{ .label = "List unused build steps" }),
-    session("f6g7h8", .{ .working = ago(90) }, .{ .workspace = "/home/d/code/other", .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } }),
+    session("f6g7h8", .{ .working = ago(90) }, .{ .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } }),
     session("g7h8j9", .{ .idle = ago(2 * 3600) }, .{ .label = "Check macOS socket cleanup" }),
     session("m1n2p3", .{ .finished = ago(20 * 60) }, .{ .label = "Explain provider output parsing" }),
     session("n2p3q4", .{ .finished = ago(45 * 60) }, .{ .label = "Find the commit that broke WAL" }),
     session("p3q4r5", .{ .finished = ago(3600) }, .{}),
     session("q4r5s6", .{ .finished = ago(3 * 3600) }, .{ .label = "Summarize the build cache study" }),
-    session("s6t7v8", .{ .finished = ago(2 * 86400) }, .{ .label = "Check the release notes", .workspace = "/srv/work" }),
+    session("s6t7v8", .{ .finished = ago(2 * 86400) }, .{ .label = "Check the release notes" }),
     session("v8w9x0", .{ .finished = ago(3 * 86400) }, .{ .label = "Count flaky tests" }),
     session("w9x0y1", .{ .finished = ago(4 * 86400) }, .{ .label = "Map the CI shards" }),
     session("t7v8w9", .{ .failed = .{ .since = test_now_s - 15 * 60, .code = bounded(session_work.max_code_bytes, "provider_output_invalid"), .resets_at = null } }, .{ .label = "Bisect the WAL regression", .first = .{ .position = 1, .admission = 2, .sender = "k7m2qx".*, .content = test_first } }),
@@ -6529,7 +6486,7 @@ test "a first line arriving titles its unlabelled row" {
     try expectScreenLine(&state, position(&state, "h8q2mz".*).? + 1, "   summarize yesterday's CI failures                                        12m");
     try expectEffects(&.{}, try refresh(&state, .changed, testToken(2), &.{session("h8q2mz", .{ .working = ago(0) }, .{ .yours = true })}));
     try std.testing.expectEqualStrings("summarize yesterday's CI failures", state.lineOf(state.find("h8q2mz".*).?).?);
-    const f6g7h8 = session("f6g7h8", .{ .idle = ago(0) }, .{ .workspace = "/home/d/code/other", .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } });
+    const f6g7h8 = session("f6g7h8", .{ .idle = ago(0) }, .{ .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } });
     try expectEffects(&.{}, try refresh(&state, .changed, testToken(3), &.{f6g7h8}));
     var next_turn = mixed;
     next_turn[1].turn = 2;
@@ -6581,8 +6538,8 @@ test "Host facts change only the counts line, and a row from before a restart st
 
 test "a row from another Workspace keeps its title at every width" {
     var state = try opened(&.{
-        session("a1b2c3", .{ .working = ago(5) }, .{ .label = "Profile the queue", .workspace = "/srv/elsewhere/project" }),
-        session("d4e5f6", .{ .working = ago(5) }, .{ .label = "Trace the shutdown", .workspace = "/srv/elsewhere/project" }),
+        session("a1b2c3", .{ .working = ago(5) }, .{ .label = "Profile the queue" }),
+        session("d4e5f6", .{ .working = ago(5) }, .{ .label = "Trace the shutdown" }),
     });
     defer state.deinit();
     for (40..120) |width| {
@@ -7074,7 +7031,7 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
     {
         // A link that cannot read yet leaves the chat to poll on its own.
         var idle: State = undefined;
-        try idle.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
+        try idle.init(std.testing.allocator, .{ .home = "/home/d" });
         defer idle.deinit();
         _ = try step(&idle, .{ .conversation = ref });
         _ = try step(&idle, .{ .tick = test_now_s * 1000 });
@@ -8089,7 +8046,7 @@ test "archived window reads the line of a window row that has none, once, and dr
     const pending = try step(&moved, .{ .archived = .{ .read = moved_effects.slice()[0].read_archived, .page = hostPage(&host, .head, &buffer) } });
     try expectLineReads(pending, &.{"w00009".*});
     _ = try step(&moved, .{ .tick = moved.now_ms + list_interval_ms });
-    var live = [_]Listed{session("w00009", .{ .idle = ago(0) }, .{ .workspace = "/home/d/code/other" })};
+    var live = [_]Listed{session("w00009", .{ .idle = ago(0) }, .{})};
     _ = try respond(&moved, .changed, testToken(2), &live);
     try std.testing.expectEqual(ArchiveState.active, moved.find("w00009".*).?.archive_state);
     try std.testing.expectEqual(FirstLineRead.unread, moved.find("w00009".*).?.line);
@@ -9020,7 +8977,7 @@ test "a model list Rui cannot read says so; any other failure is no answer" {
 
 test "an Upgrade's end lists again at once, whatever it leaves Host intents" {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     for ([_]session_upgrade.Outcome{ .unchanged, .incompatible, .unchanged, .compatible }, [_]session_upgrade.After{ .reobserving, .blocked, .blocked, .reobserving }) |outcome, after| {
         _ = try step(&state, .start_upgrade);
@@ -9204,7 +9161,7 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
 
 test "overview long name truncates while mark and state age remain visible" {
     const name = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij";
-    const listed = session("k7m2qx", .{ .finished = ago(19) }, .{ .label = name, .workspace = "/work/drift" });
+    const listed = session("k7m2qx", .{ .finished = ago(19) }, .{ .label = name });
     var state = try opened(&.{listed});
     defer state.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -9748,7 +9705,7 @@ test "every line fits the screen as the terminal measures it" {
     const rockets = comptime repeated("🚀", 50);
     var state = try opened(&.{
         session("k7m2qx", .{ .working = ago(1) }, .{ .label = rockets[0..max_label_bytes] }),
-        session("r4t9vw", .{ .idle = ago(60) }, .{ .label = "修复存储测试在第二次运行时失败的原因并说明哪些是新问题", .workspace = "/home/d/代码/存储" }),
+        session("r4t9vw", .{ .idle = ago(60) }, .{ .label = "修复存储测试在第二次运行时失败的原因并说明哪些是新问题" }),
         session("h8q2mz", .{ .finished = ago(90) }, .{ .label = comptime repeated("👨‍👩‍👧‍👦", 4) }),
         session("m3n8pd", .{ .failed = .{ .since = test_now_s - 120, .code = bounded(session_work.max_code_bytes, "provider_output_invalid"), .resets_at = null } }, .{ .label = comptime repeated("Cafe\u{301} ", 14) }),
     });
@@ -9799,12 +9756,10 @@ test "empty Session projection retains full and delta metadata until any sender'
         try std.testing.expectEqual(@as(usize, 0), state.order.items.len);
         try std.testing.expect(state.cursor.selected == .new_session);
         empty.label = "Renamed";
-        empty.workspace = "/another/workspace";
         empty.provider = pn(.openai);
         _ = try refresh(&state, .changed, testToken(2), &.{empty});
         const row = state.find(empty.reference).?;
         try std.testing.expectEqualStrings("Renamed", row.label.?.slice());
-        try std.testing.expectEqualStrings("/another/workspace", state.workspaces.items[row.workspace]);
         try std.testing.expectEqual(@as(usize, 0), state.order.items.len);
         _ = try refresh(&state, .not_modified, testToken(2), &.{});
         try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
@@ -10629,7 +10584,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
     }
     {
         for (kind_cases, 0..) |case, index| for ([_]u16{ 40, 140 }) |width| {
-            var listed = session("k7m2qx", case.state, .{ .label = "A useful Session name", .first_action = 7, .workspace = "/work/drift" });
+            var listed = session("k7m2qx", case.state, .{ .label = "A useful Session name", .first_action = 7 });
             var state = try opened(&.{listed});
             defer state.deinit();
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -10852,7 +10807,7 @@ test "sidebar update admission binds drawn availability run and frontend readine
     const failed: upgrade_status.Run = .{ .ended = .{ .how = .{ .failed = .download }, .outcome = .unchanged } };
     for (versions) |drawn| for (versions) |current| for ([_]?upgrade_status.Run{ null, failed, .checking }) |drawn_run| for ([_]?upgrade_status.Run{ null, failed, .checking }) |current_run| for ([_]bool{ false, true }) |admitted| {
         var state: State = undefined;
-        try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+        try state.init(std.testing.allocator, .{ .home = "/h" });
         defer state.deinit();
         _ = try step(&state, .{ .available_upgrade = current });
         state.upgrade.run = current_run;
@@ -12450,7 +12405,7 @@ test "overview redraw ignores roster animation while search results are visible"
 
 test "overview search renders result lines and search control" {
     var state: State = undefined;
-    try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
+    try state.init(std.testing.allocator, .{ .home = "/h" });
     defer state.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
