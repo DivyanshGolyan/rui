@@ -1933,7 +1933,10 @@ pub const Store = struct {
         };
         if (surveyed.clean) self.identities().idle_checked = through;
         if (@import("builtin").is_test) if (ready.trusted())
-            oracle.expectWork(ready, surveyed.work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+            oracle.expectWork(ready, surveyed.work, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity) catch |err| {
+                oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), capacity);
+                std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+            };
         return surveyed.work;
     }
 
@@ -2900,7 +2903,10 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     const answered = self.readyKept(kept.asked == .paused, kept.capacity);
     if (checked and ready.trusted()) {
         if (@import("builtin").is_test)
-            oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+            oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| {
+                oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity);
+                std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+            };
     }
     const work = survey.work(answered) catch |err| {
         @as(anyerror!void, fence(self, err)) catch {};
