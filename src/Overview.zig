@@ -729,11 +729,11 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
     return self.search.step(.take_work).work;
 }
 
-/// A target carries the exact matching activity, including for the currently open Session.
 fn revealSearchMatch(frontend: *SessionFrontend, activity: overview_search.Activity) void {
     frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
 }
 
+/// A target carries the exact matching activity, including for the currently open Session.
 pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
     return self.search.step(.take_target).target;
 }
