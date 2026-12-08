@@ -1512,7 +1512,6 @@ pub const State = struct {
 
     summary: Summary = .{},
 
-
     lines: Vec(Bounded(max_line_bytes)) = .{},
 
     cursor: Cursor = .{},
