@@ -1046,7 +1046,7 @@ const uncertain_actions = rsql.Read(.{
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
         " AND NOT (action.sender_handle IS NOT NULL AND action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
-        " AND NOT EXISTS(SELECT 1 FROM action_task task WHERE task.action_id=action.action_id) ORDER BY action.action_id",
+        " AND action.task_handed_at IS NULL ORDER BY action.action_id",
     .Args = struct { live_low: []const u8, live_high: []const u8 },
     .Row = HeldRow,
     .cardinality = .each,
@@ -1069,9 +1069,8 @@ const line_claims = rsql.Read(.{
 
 /// `restarts_left` is an app call's (`app_call.cutOff`); null for any other runner.
 pub const held_facts = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,waiting.restarts_left FROM action_operation action " ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.app_restarts_left AS restarts_left FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "LEFT JOIN app_call waiting ON waiting.action_id=action.action_id " ++
         "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64 },
     .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, restarts_left: ?u64 },
@@ -1199,7 +1198,7 @@ pub const RecoverUncertain = struct {
             .facts => {
                 const found = t.facts orelse return error.ActionSelectionChanged;
                 // A stopped call is never offered again, so a stop still wins.
-                t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(r, action_id, found.restarts_left);
+                t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(r, action_id, found.session, found.restarts_left);
                 if (t.cut == .offer_again) {
                     r.write(offer_again, .{ .action_id = action_id, .session = found.session });
                     return .commit;

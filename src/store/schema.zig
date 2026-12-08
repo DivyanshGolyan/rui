@@ -2350,6 +2350,17 @@ pub const unfold_session_for_testing: []const u8 = blk: {
 /// Splits a current Store's model_call, output items, output parts and conversation entries back into the four tables
 /// format 120 held beside them, and gives the call its old name, so a test can recreate an older format from a fresh
 /// Store. It leaves the folded columns in place, because the step from 120 names the columns it reads.
+/// Puts an Action's app wait and server task back in the side tables they lived in before format 121.
+pub const unfold_action_for_testing: []const u8 =
+    "CREATE TABLE app_call(action_id INTEGER PRIMARY KEY NOT NULL, wait_ms INTEGER NOT NULL, wait_until INTEGER, restarts_left INTEGER) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO app_call SELECT action_id,app_wait_ms,app_wait_until,app_restarts_left FROM action_operation WHERE app_wait_ms IS NOT NULL;" ++
+    "CREATE TABLE action_task(action_id INTEGER PRIMARY KEY NOT NULL, server TEXT NOT NULL, task_id TEXT NOT NULL, ttl_ms INTEGER, poll_interval_ms INTEGER, handed_at INTEGER NOT NULL) STRICT, WITHOUT ROWID;" ++
+    "INSERT INTO action_task SELECT action_id,task_server,task_id,task_ttl_ms,task_poll_interval_ms,task_handed_at FROM action_operation WHERE task_handed_at IS NOT NULL;" ++
+    "DROP INDEX action_operation_app_due;" ++
+    "ALTER TABLE action_operation DROP COLUMN task_handed_at;ALTER TABLE action_operation DROP COLUMN task_poll_interval_ms;ALTER TABLE action_operation DROP COLUMN task_ttl_ms;" ++
+    "ALTER TABLE action_operation DROP COLUMN task_id;ALTER TABLE action_operation DROP COLUMN task_server;ALTER TABLE action_operation DROP COLUMN app_restarts_left;" ++
+    "ALTER TABLE action_operation DROP COLUMN app_wait_until;ALTER TABLE action_operation DROP COLUMN app_wait_ms;";
+
 pub const unfold_model_call_for_testing: []const u8 =
     "ALTER TABLE model_call RENAME TO model_operation;" ++
     "CREATE TABLE model_tool_call(operation_id INTEGER NOT NULL, session_ref TEXT NOT NULL, call_ordinal INTEGER NOT NULL, item_ordinal INTEGER NOT NULL, name_content_id INTEGER NOT NULL, call_id_content_id INTEGER NOT NULL, arguments_content_id INTEGER NOT NULL, label TEXT, subject TEXT, field_metadata BLOB NOT NULL, rejection_code TEXT, rejection_content_id INTEGER, acceptance_position INTEGER, action_kind INTEGER, PRIMARY KEY(operation_id,call_ordinal)) STRICT, WITHOUT ROWID;" ++
@@ -2379,7 +2390,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try bootstrapIn(database, root, form);
         // Recreate format 106: its catalog and metadata differ only by the corpus, the tables later steps add and the format
         // number (the step from 108 rebuilds session_change whatever its field CHECK).
-        try sqlite.exec(database, unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2402,7 +2413,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2413,7 +2424,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
     }
 }
 
-test "schema migrations rebuild canonical admission, conversation, Session and model call tables" {
+test "schema migrations rebuild canonical admission, conversation, Session, model call and Action tables" {
     const rebuilt = [_]struct { name: []const u8, step: u32 }{
         .{ .name = "admission", .step = 118 },
         .{ .name = "context_capture", .step = 118 },
@@ -2425,7 +2436,7 @@ test "schema migrations rebuild canonical admission, conversation, Session and m
         .{ .name = "model_call", .step = 120 },
         .{ .name = "model_output_item", .step = 120 },
         .{ .name = "model_output_part", .step = 120 },
-        .{ .name = "action_operation", .step = 120 },
+        .{ .name = "action_operation", .step = 121 },
     };
     const canonical = comptime objectsIn(.sqlite, .strict);
     for (rebuilt) |table| {

@@ -89,8 +89,6 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "context_capture(session_ref)->session", .session_not_found },
     .{ "context_capture(admission_id)->admission", .undecided },
     .{ "context_capture(content_id)->content", .content_unavailable },
-    .{ "action_task(action_id)->action_operation", .undecided },
-    .{ "app_call(action_id)->action_operation", .undecided },
     .{ "conversation_entry(turn_id)->turn", .undecided },
     .{ "conversation_entry(source_admission_id)->admission", .undecided },
     .{ "conversation_entry(source_admission_id,source_kind)->admission", .undecided },

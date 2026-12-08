@@ -1,5 +1,5 @@
 //! Calls an MCP server holds as tasks (#1911). The Store records each handle
-//! (`action_task`); this list polls them on the execution loop until each
+//! (its Action's `task_*` columns); this list polls them on the execution loop until each
 //! settles once through the one MCP result route.
 const std = @import("std");
 const store = @import("store.zig");

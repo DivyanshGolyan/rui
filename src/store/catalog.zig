@@ -565,32 +565,6 @@ pub const tables = blk: {
             },
         },
         .{
-            .name = "action_task",
-            .columns = &.{
-                .{ .name = "action_id", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "server", .type = .{ .text = .{ .min = 1, .max = tool_defs.max_server_bytes } } },
-                .{ .name = "task_id", .type = .{ .text = .{ .min = 1, .max = @import("../mcp_task_limits.zig").max_task_id_bytes } } },
-                .{ .name = "ttl_ms", .type = .int, .nullable = true, .range = .{ .min = 0 } },
-                .{ .name = "poll_interval_ms", .type = .int, .nullable = true, .range = .{ .min = 0 } },
-                .{ .name = "handed_at", .type = .int, .range = .{ .min = 1 } },
-            },
-            .primary_key = &.{"action_id"},
-            .foreign_keys = &.{references("action_id", "action_operation", &.{"action_id"})},
-            .without_rowid = true,
-        },
-        .{
-            .name = "app_call",
-            .columns = &.{
-                .{ .name = "action_id", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "wait_ms", .type = .int, .range = .{ .min = tool_defs.min_app_wait_ms, .max = tool_defs.max_app_wait_ms } },
-                .{ .name = "wait_until", .type = .int, .nullable = true, .range = .{ .min = 0 } },
-                .{ .name = "restarts_left", .type = .int, .nullable = true, .range = .{ .min = 0, .max = tool_defs.max_app_restart_limit } },
-            },
-            .primary_key = &.{"action_id"},
-            .foreign_keys = &.{references("action_id", "action_operation", &.{"action_id"})},
-            .without_rowid = true,
-        },
-        .{
             .name = "session_stop_owed",
             .columns = &.{
                 .{ .name = "child_ref", .type = .{ .text = null } },
@@ -888,6 +862,18 @@ pub const tables = blk: {
                     .sqlite_added = true,
                     .check = r.of("(outcome_text IS NULL AND outcome_link_at IS NULL AND outcome_link_session IS NULL AND outcome_completion IS NULL) OR (resolution_code IS NOT NULL AND outcome_text IS NOT NULL AND outcome_completion IS NOT NULL AND outcome_completion IN (0,1) AND (outcome_link_at IS NULL)=(outcome_link_session IS NULL))", .{}),
                 },
+                // An app call's wait (#2369, was app_call): set together when the Action's runner is the app, NULL on
+                // every other Action. `app_wait_until` is NULL while the call waits for approval or after its wait ended.
+                .{ .name = "app_wait_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = tool_defs.min_app_wait_ms, .max = tool_defs.max_app_wait_ms } },
+                .{ .name = "app_wait_until", .type = .int, .nullable = true, .sqlite_added = true, .check = r.of("app_wait_until IS NULL OR (app_wait_ms IS NOT NULL AND app_wait_until>=0)", .{}) },
+                .{ .name = "app_restarts_left", .type = .int, .nullable = true, .sqlite_added = true, .check = r.of("app_restarts_left IS NULL OR (app_wait_ms IS NOT NULL AND app_restarts_left BETWEEN 0 AND " ++ std.fmt.comptimePrint("{d}", .{tool_defs.max_app_restart_limit}) ++ ")", .{}) },
+                // The task a server holds for this Action (#2369, was action_task): all set once the Action is handed to
+                // its server, all NULL before and on every other Action.
+                .{ .name = "task_server", .type = .{ .text = .{ .min = 1, .max = tool_defs.max_server_bytes } }, .nullable = true, .sqlite_added = true },
+                .{ .name = "task_id", .type = .{ .text = .{ .min = 1, .max = @import("../mcp_task_limits.zig").max_task_id_bytes } }, .nullable = true, .sqlite_added = true },
+                .{ .name = "task_ttl_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 0 } },
+                .{ .name = "task_poll_interval_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 0 } },
+                .{ .name = "task_handed_at", .type = .int, .nullable = true, .sqlite_added = true, .check = r.of("(task_handed_at IS NULL AND task_server IS NULL AND task_id IS NULL AND task_ttl_ms IS NULL AND task_poll_interval_ms IS NULL) OR (task_handed_at IS NOT NULL AND task_handed_at>0 AND task_server IS NOT NULL AND task_id IS NOT NULL)", .{}) },
             },
             .primary_key = &.{"action_id"},
             .uniques = &.{&.{ "parent_operation_id", "call_ordinal" }},
@@ -934,7 +920,7 @@ pub const indexes = [_]Index{
     .{ .name = "conversation_entry_activity_user", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "source_kind", "session_position" } },
     .{ .name = "conversation_entry_activity_assistant", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "session_position" } },
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },
-    .{ .name = "app_call_due", .table = "app_call", .columns = &.{ "wait_until", "action_id" } },
+    .{ .name = "action_operation_app_due", .table = "action_operation", .columns = &.{ "app_wait_until", "action_id" } },
     .{ .name = "content_part_by_part", .table = "content_part", .columns = &.{"part_content_id"} },
     .{ .name = "session_obligation_parent", .table = "session", .columns = &.{ "parent_ref", "obligation_since", "session_ref" }, .where = "obligation_since IS NOT NULL" },
     .{ .name = "session_forward_owed_message", .table = "session_forward", .columns = &.{ "target_ref", "message_delivered" } },

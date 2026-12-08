@@ -2417,7 +2417,7 @@ pub const DecidePermission = struct {
             switch (command.decision) {
                 .allow_once => {
                     r.write(allow_action, .{ .action_id = command.action_id, .session = head });
-                    app_call_domain.allowed(r, command.action_id);
+                    app_call_domain.allowed(r, command.action_id, head);
                 },
                 .deny => {
                     if (r.faults().content_import) return error.InjectedContentImportFailure;
