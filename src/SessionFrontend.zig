@@ -130,7 +130,6 @@ app_palette: Palette = .{ .menu = undefined },
 tools: background_list.State = .{},
 tool_rows: background_list.Rows = .{},
 app_tools: BackgroundTools = undefined,
-/// The overview's tool stops still out, copied each frame for the list to draw.
 app_info: ChatInfo = undefined,
 /// The slash command and chat info save waiting for the reader to stop.
 pending: pending_command.Pending = .{},
