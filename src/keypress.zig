@@ -12,7 +12,6 @@ const chords = std.enums.EnumArray(Key, []const Chord).init(.{
     .ctrl_d = &.{.{ .code = 'd', .mods = .{ .ctrl = true } }},
     .ctrl_n = &.{.{ .code = 'n', .mods = .{ .ctrl = true } }},
     .ctrl_o = &.{.{ .code = 'o', .mods = .{ .ctrl = true } }},
-    .ctrl_p = &.{.{ .code = 'p', .mods = .{ .ctrl = true } }},
     .ctrl_r = &.{.{ .code = 'r', .mods = .{ .ctrl = true } }},
     .ctrl_s = &.{.{ .code = 's', .mods = .{ .ctrl = true } }},
     .ctrl_x = &.{.{ .code = 'x', .mods = .{ .ctrl = true } }},

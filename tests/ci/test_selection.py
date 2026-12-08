@@ -95,7 +95,7 @@ class AssertedTextSelectionTest(unittest.TestCase):
     def test_keys_panel_text_selects_human_cli_integration(self):
         path = "src/keymap.zig"
         text = (Path(__file__).resolve().parents[2] / path).read_text()
-        self.assertIn('"earlier message"', text)
+        self.assertIn('"new chat"', text)
         result = select([path], "review", AVAILABLE, contents={path: (text, text)})
         self.assertIn("human-cli-integration", result["targets"])
         self.assertIn("Asserted text: a fixture waits for text this file draws", result["reasons"])
