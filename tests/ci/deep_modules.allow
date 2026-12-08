@@ -71,7 +71,6 @@ scattered-transition store/engine/Mysql.State.replacement
 scattered-transition store/wire/mysql.Client.state
 scattered-transition wire_request.Ingress.content_state
 shallow-module SessionInput
-shallow-module SessionSubmission
 shallow-module app_input
 shallow-module cli_grammar
 shallow-module codecs/json_document
