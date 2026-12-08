@@ -11676,7 +11676,7 @@ test "Left from a chat archived while open lands on a list row" {
     var shown = try rig.shown(140, 30);
     shown.deinit();
 
-    try std.testing.expect(try rig.press("\x1ba") == null);
+    try archiveChat(rig, open);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqualStrings(&open, &Seen.now.archive_session);
     Files.archived = true;
