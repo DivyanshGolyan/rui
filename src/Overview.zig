@@ -71,21 +71,7 @@ const feed_window = @import("feed_window.zig");
 
 const Self = @This();
 
-pub const Options = struct {
-    store: []const u8,
-    workspace: []const u8,
-    home: []const u8,
-    directory: []const u8,
-    provider: ?[]const u8 = null,
-    model: ?[]const u8 = null,
-    login_at: ?u64 = null,
-    sign_in: bool = false,
-    selectors: new_session_selection.Intent = .{},
-    open: ?view.Reference = null,
-    restoration: ?*const handoff.Payload = null,
-    /// The start New Session already tried and the person can retry from the Host line.
-    launch: ?HostLaunch = null,
-};
+pub const Options = @import("overview_options.zig");
 
 pub const Relaunch = struct {
     executable: []const u8,
@@ -388,43 +374,6 @@ lent_failed: bool = false,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
 
-pub fn launchIntent(options: Options) view.LaunchIntent {
-    if (options.open != null) return .explicit_session;
-    if (options.restoration != null) return .restoring;
-    if (options.selectors.namesBinding()) return .named;
-    return .defaults;
-}
-
-test "launch intent maps the command line to one launch choice" {
-    const payload: handoff.Payload = undefined;
-    const selector_cases = [_]struct { provider: ?[]const u8, model: ?[]const u8 }{
-        .{ .provider = null, .model = null },
-        .{ .provider = "codex", .model = null },
-        .{ .provider = null, .model = "gpt-6-luna" },
-        .{ .provider = "codex", .model = "gpt-6-luna" },
-    };
-    for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |restore| for (selector_cases) |case| {
-        const options: Options = .{
-            .store = "/store",
-            .workspace = "/work",
-            .home = "/home",
-            .directory = "/requests",
-            .selectors = .{ .provider = case.provider, .model = case.model },
-            .open = if (open) "abcdef".* else null,
-            .restoration = if (restore) &payload else null,
-        };
-        const expected: view.LaunchIntent = if (open)
-            .explicit_session
-        else if (restore)
-            .restoring
-        else if (case.provider != null or case.model != null)
-            .named
-        else
-            .defaults;
-        try std.testing.expectEqual(expected, launchIntent(options));
-    };
-}
-
 test "a relaunch reopens the new-chat composer only when it was open" {
     for ([_]bool{ false, true }) |active| {
         var cancellation: client.Cancellation = .{};
@@ -468,7 +417,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     var app: TerminalApp = undefined;
     self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
     const ended = startup: {
-        self.prepareLaunch(launchIntent(options)) catch |err| break :startup @as(anyerror!void, err);
+        self.prepareLaunch(options.launchIntent()) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
         break :startup app.run(self.root.widget(), .{
             .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake },
@@ -3223,7 +3172,7 @@ test "startup model picker owns focus on its first frame and accepts a typed ID"
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "loopback", .model = "" }, fake_operations, &cancellation);
         defer rig.close();
         const root = &rig.overview.root;
-        try rig.overview.prepareLaunch(launchIntent(rig.overview.options));
+        try rig.overview.prepareLaunch(rig.overview.options.launchIntent());
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try root.widget().handleEvent(&ctx, .init);
@@ -10692,10 +10641,10 @@ test "named launch waits for sign-in before choosing its binding" {
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .selectors = .{ .provider = "openai" }, .sign_in = true }, ops, &cancellation);
     defer rig.close();
-    try std.testing.expectEqual(view.LaunchIntent.named, launchIntent(rig.overview.options));
+    try std.testing.expectEqual(view.LaunchIntent.named, rig.overview.options.launchIntent());
     try std.testing.expectEqual(@as(?view.Default, null), rig.overview.state.default);
     try std.testing.expect(rig.overview.root.input.layer.signInOpen());
-    _ = try view.step(&rig.overview.state, .{ .launch_start = launchIntent(rig.overview.options) });
+    _ = try view.step(&rig.overview.state, .{ .launch_start = rig.overview.options.launchIntent() });
     var shown = try rig.shown(140, 40);
     defer shown.deinit();
     var ctx = rig.context();
