@@ -118,12 +118,18 @@ test "Keys panel aligns strong keys and plain meanings over every width through 
     }
     const left_width = 1 + key_widths[0] + 3 + value_widths[0];
     const right_width = 1 + key_widths[1] + 3 + value_widths[1];
-    for (0..161) |width| for ([_]u16{ 0, 1, 6, 11, fields.len, 30 }) |height| {
+    for (0..161) |room| for ([_]u16{ 0, 1, 6, 11, fields.len, 30 }) |room_height| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var reference = panel(.{});
-        const surface = try reference.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = height }, .cell_size = .{} });
-        const columns: usize = if (width >= left_width + 2 + right_width) 2 else 1;
+        const surface = try reference.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(room), .height = room_height }, .cell_size = .{} });
+        const columns: usize = if (room >= left_width + 2 + right_width) 2 else 1;
+        // The list is as large as its rows: as wide as its columns and as tall as its rows, within the room.
+        const natural: usize = if (columns == 2) left_width + 2 + right_width else 1 + @max(key_widths[0], key_widths[1]) + 3 + @max(value_widths[0], value_widths[1]);
+        try std.testing.expectEqual(@as(usize, @min(room, natural)), surface.size.width);
+        try std.testing.expectEqual(@as(usize, @min(room_height, (fields.len + columns - 1) / columns)), surface.size.height);
+        const width: usize = surface.size.width;
+        const height: usize = surface.size.height;
         const occupied = try arena.allocator().alloc(bool, width * height);
         @memset(occupied, false);
         for (fields, 0..) |entry, index| {
