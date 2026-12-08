@@ -14,6 +14,8 @@ const style = @import("widget_style.zig");
 pub const Props = struct {
     caps: Caps = .{},
     document: *const viewport.Document,
+    /// The screen's colour setting; false draws every role in the plain style.
+    colour: bool = true,
 };
 
 const Look = struct {
@@ -39,7 +41,6 @@ look: Look = .{},
 first: viewport.Position = .{},
 next: viewport.Position = .end,
 size: vxfw.Size = .{},
-colour: bool = true,
 hover: Hover = .{},
 more: bool = false,
 handler: ?Handler = null,
@@ -164,7 +165,7 @@ fn drawHover(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void
             if (!action_at(handler.userdata, position)) continue;
             const rect: Hover.Rect = .{ .row = @intCast(row), .width = surface.size.width };
             try targets.append(arena, rect);
-            const open = self.colour and self.props.document.toolIsOpen(position.offset);
+            const open = self.props.colour and self.props.document.toolIsOpen(position.offset);
             if (!open and self.hover.contains(rect)) self.hovering(surface.buffer[row * surface.size.width ..][0..surface.size.width]);
         }
     };
@@ -289,7 +290,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const below = if (!self.more or self.size.height < 2) 0 else self.props.document.measure(shape, self.first, std.math.maxInt(u16)).rows;
     var text = window;
     if (below > self.size.height) text.height -= 1;
-    const drawn = self.props.document.draw(text, self.first, true, self.colour, self.look.style, self.look.colours);
+    const drawn = self.props.document.draw(text, self.first, true, self.props.colour, self.look.style, self.look.colours);
     self.next = drawn.next;
     if (below > self.size.height) {
         var quiet = self.look.style;
@@ -375,9 +376,8 @@ test "DocumentView forwards foreground roles and keeps its overflow state quiet"
     const colours = widget_style.colours(caps);
     const plain = widget_style.of(caps, .{});
     var transcript: Self = .{ .more = true };
-    transcript.present(.{ .caps = caps, .document = document });
     for ([_]bool{ true, false }) |colour| {
-        transcript.colour = colour;
+        transcript.present(.{ .caps = caps, .document = document, .colour = colour });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const surface = try transcript.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 32, .height = 3 }, .cell_size = .{} });
