@@ -6,6 +6,7 @@ const unicode = @import("terminal_unicode");
 const viewport = @import("ConversationViewport.zig");
 const View = @import("session_view.zig");
 const keymap = @import("keymap.zig");
+const feed_tools = @import("feed_tools.zig");
 const input_media = @import("input_media.zig");
 const Say = @import("marks.zig").Say;
 
@@ -76,8 +77,9 @@ pub const Images = struct {
 pub const row_capacity = 32 * 1024;
 pub const entry_capacity = 512;
 pub const byte_capacity = 65 * 1024;
+pub const Tools = feed_tools.State(Key);
 /// Open tool rows (one owner of the open-set type: tool_fold.Folds).
-pub const Opened = tool_fold.Folds(Key);
+pub const Opened = Tools.Opened;
 
 pub const RetryOffer = @import("session_work.zig").RetryOffer;
 
@@ -186,8 +188,8 @@ pub const Window = struct {
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,
-    opened: Opened = .{},
-    folds: Opened = .{},
+    /// What the person opened and unfolded; the window draws from it.
+    tools: Tools = .{},
     at_start: bool = false,
     at_end: bool = false,
     forward_partial: bool = false,
@@ -315,11 +317,13 @@ pub const Window = struct {
         return false;
     }
 
-    /// The open state a toggle of this tool row asks for; refuses to open a row past the open-rows cap.
     pub fn toolToggle(self: *const Window, key: Key) error{OpenToolsFull}!bool {
-        const has = self.opened.has(key);
-        if (!has and self.opened.full()) return error.OpenToolsFull;
-        return !has;
+        return self.tools.toolToggle(key);
+    }
+
+    /// The tool rows the person opened, which a read renders with their detail.
+    pub fn openRows(self: *const Window) Opened {
+        return self.tools.openRows();
     }
 
     /// Records the open state of a tool row and replaces its text when the row is resident; returns its index then.
@@ -327,18 +331,12 @@ pub const Window = struct {
     /// `images` replace the row's too: an opened tool row shows its output's images, a closed one none.
     pub fn showTool(self: *Window, key: Key, open: bool, new_text: Text, images: Images) Error!?usize {
         const index = self.indexOf(key) orelse {
-            self.setOpen(key, open);
+            self.tools.setOpen(key, open);
             return null;
         };
         try self.replaceShown(key, new_text, images);
-        self.setOpen(key, open);
+        self.tools.setOpen(key, open);
         return index;
-    }
-
-    /// Moves the tool row's open state to `open`. toolToggle refuses an opening past capacity before any caller gets here.
-    fn setOpen(self: *Window, key: Key, open: bool) void {
-        if (self.opened.has(key) == open) return;
-        self.opened = self.opened.update(.{ .toggle = key }) catch unreachable;
     }
 
     pub fn trim(self: *Window, drop_front: usize, drop_back: usize) void {
@@ -828,7 +826,7 @@ pub const Window = struct {
         const start = self.document.activityTextStart(entry.offset) orelse entry.offset;
         const end = self.document.lineEnd(entry.offset);
         if (end < start or end - start > step_heading_limit) return null;
-        const open = self.opened.has(entry.key);
+        const open = self.tools.isOpen(entry.key);
         const marker: []const u8 = if (!self.document.toolHeading(entry.offset))
             "    "
         else if (presentation.unicode)
@@ -906,11 +904,11 @@ pub const Window = struct {
     }
 
     pub fn toggleGroup(self: *Window, key: Key) error{Full}!void {
-        self.folds = try self.folds.update(.{ .toggle = key });
+        try self.tools.toggleGroup(key);
     }
 
     pub fn groupOpen(self: *const Window, key: Key) bool {
-        return self.folds.has(key);
+        return self.tools.groupOpen(key);
     }
 
     fn appendFmt(doc: *FoldDoc, comptime fmt: []const u8, args: anytype) void {
@@ -1293,11 +1291,11 @@ test "feed_window open keys survive trimming either edge and reloading" {
         try testing.expect(open);
         try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = position }, open, .{ .bytes = "" }, .{}));
     } else |err| try testing.expectEqual(error.OpenToolsFull, err);
-    try testing.expectEqual(Opened.capacity, window.opened.count);
+    try testing.expectEqual(Opened.capacity, window.tools.openRows().count);
     try testing.expectError(error.OpenToolsFull, window.toolToggle(.{ .position = position }));
     try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
     try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 100 }, false, .{ .bytes = "" }, .{}));
-    try testing.expect(!window.opened.full());
+    try testing.expect(!window.tools.openFull());
     try testing.expect(try window.toolToggle(.{ .position = position }));
 }
 
@@ -2074,7 +2072,7 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             var window: Window = .{};
             try window.append(&entries);
             if (group_open) try window.toggleGroup(.{ .position = 20 });
-            if (step_open) window.setOpen(.{ .position = 20 }, true);
+            if (step_open) window.tools.setOpen(.{ .position = 20 }, true);
             var total: u32 = 0;
             for (window.heightsWith(layout, presentation)) |entry| for (entry.lines) |rows| {
                 total += rows;
@@ -2140,11 +2138,11 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
             .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
-        if (step_open) window.setOpen(edit_key, true);
+        if (step_open) window.tools.setOpen(edit_key, true);
         // The same heading as an ordinary row, not in a run: the band an open heading draws.
         var plain: Window = .{};
         try plain.append(&.{.{ .key = edit_key, .text = edit, .tight = true }});
-        if (step_open) plain.setOpen(edit_key, true);
+        if (step_open) plain.tools.setOpen(edit_key, true);
 
         var screen: vaxis.Screen = .{ .width = width, .height = 8, .width_method = .unicode, .buf = cells[0 .. @as(usize, width) * 8] };
         const target: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 8, .screen = &screen };

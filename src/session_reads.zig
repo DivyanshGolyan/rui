@@ -36,61 +36,20 @@ const feed_window = @import("feed_window.zig");
 const Key = feed_window.Key;
 const FeedPolicy = feed_reads.Policy(Key);
 
-pub const RenderedRow = struct {
-    key: Key,
-    offset: u64,
-    length: u64,
-    tight: bool,
-    provisional: bool,
-    collapsed_targets: [16]View.Collapsed = undefined,
-    collapsed_count: usize = 0,
-    ended_turn: ?u64 = null,
-    message_key: ?[36]u8 = null,
-    excluded_key: ?[36]u8 = null,
-    queue_terminal: bool = false,
-    at: u64 = 0,
-    joins_group: bool = false,
-    images: RowImages = .{},
-};
-
-pub const max_row_images = feed_window.max_row_images;
-
-/// One image part of a sent message: where its bytes are read from and what they are. Holds no borrowed bytes.
-pub const RowImage = struct {
-    owner: content_value.Owner,
-    ordinal: u32,
-    reference: content_value.Reference,
-    media: input_media.Metadata,
-
-    pub fn part(self: RowImage) content_value.Part {
-        return .{ .ordinal = self.ordinal, .kind = .{ .image = .{ .media = self.media } }, .reference = self.reference };
-    }
-};
-
-/// A sent message's first `max_row_images` image parts in part order, and how many image parts it has in all.
-pub const RowImages = struct {
-    shown: [max_row_images]RowImage = undefined,
-    count: u8 = 0,
-    total: u32 = 0,
-
-    pub fn slice(self: *const RowImages) []const RowImage {
-        return self.shown[0..self.count];
-    }
-
-    /// The images as the feed window keeps them: digest and media, and the total.
-    pub fn resident(self: *const RowImages) feed_window.Images {
-        var images: feed_window.Images = .{ .total = self.total };
-        for (self.slice()) |image| images.addPart(image.reference, image.media);
-        return images;
-    }
-};
-
-pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
-pub const Configure = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, ConfigureAttempt) anyerror!@import("configure_outcome.zig").Completion;
-pub const Command = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, []u8) anyerror!void;
-pub const Requests = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, *std.Io.Writer, *SavedRequests) anyerror!void;
-pub const SavedRequests = slash_commands.Requests(protocol.max_key_bytes);
-pub const Status = *const fn (std.Io, *const protocol_reply.Current, std.Io.File, *status_page.Session, ?*const status_page.Session, std.Io.File) anyerror!bool;
+const values = @import("session_read_values.zig");
+pub const RenderedRow = values.RenderedRow;
+pub const max_row_images = values.max_row_images;
+pub const RowImage = values.RowImage;
+pub const RowImages = values.RowImages;
+pub const ConfigureAttempt = values.ConfigureAttempt;
+pub const Configure = values.Configure;
+pub const Command = values.Command;
+pub const Requests = values.Requests;
+pub const SavedRequests = values.SavedRequests;
+pub const Status = values.Status;
+pub const Copied = values.Copied;
+pub const Files = values.Files;
+pub const Target = values.Target;
 
 pub fn takeStatus(taken: *status_page.Session, current: *const protocol_reply.Current) !void {
     const settings = &current.settings;
@@ -141,15 +100,11 @@ pub const Inspection = @import("slash_route.zig").Inspection;
 
 pub const Copy = slash_commands.Copy;
 
-pub const Copied = union(enum) { no_answer, no_code, too_large, clipboard: AnswerRenderer.LastCode.Range, saved };
-
 pub const copy_name_bytes = "rui--answer.md".len + protocol.session_id_bytes;
 
 pub fn copyName(buffer: *[copy_name_bytes]u8, session: []const u8) []const u8 {
     return std.fmt.bufPrint(buffer, "rui-{s}-answer.md", .{session}) catch unreachable;
 }
-
-pub const Files = struct { scratch: std.Io.File, action: std.Io.File, inspection: std.Io.File, details: std.Io.File, actions: [2]std.Io.File, parts: std.Io.File };
 
 pub const Moment = session_line.Moment;
 pub const Line = session_line.Line;
@@ -203,143 +158,10 @@ fn readFirstLine(reads: client.SessionReads, job: *const Job, position: u64, val
 
 const plain = session_line.plain;
 
-pub const Target = union(enum) {
-    message: View.Collapsed,
-    tool: struct { key: Key, open: bool },
-};
-
-/// The handles a read runs with: where it reads and writes, never what it decides to read.
-pub const Env = struct {
-    init: std.process.Init = undefined,
-    home: []const u8 = "",
-    store: []const u8 = "",
-    session: []const u8 = "",
-    files: Files = undefined,
-    command: Command = undefined,
-    configure: ?Configure = null,
-    requests: Requests = undefined,
-    status: Status = undefined,
-    interrupted: *client.Cancellation = undefined,
-    status_shown: ?*const status_page.Session = null,
-    status_taken: ?*status_page.Session = null,
-    status_actions: std.Io.File = undefined,
-    /// Where shown images' bytes are put when `Request.tiles` is on; null leaves the bytes unread.
-    images: ?draft_image_store.Store = null,
-};
-
-/// What a read is asked to do, as plain values frozen when it starts.
-pub const Request = struct {
-    colour: bool = false,
-    unicode_script: bool = true,
-    width_method: Viewport.Method = .wcwidth,
-    /// A chat-info edit to save; label and model text live in `command_text`, so a copied Request still reads its own text.
-    info: ?Info = null,
-    info_slash: bool = false,
-    configure_keys: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Original = undefined,
-    configure_count: usize = 0,
-    phase: ReadPhase = .activity,
-    cursor: protocol_reply.ActivityCursor = .{},
-    opening: bool = false,
-    /// Which feed read this job makes, when its phase reads the feed.
-    feed_read: feed_reads.Read = .opening,
-    feed_page: ?FeedPolicy.Page = null,
-    reveal: ?Key = null,
-    target: ?Target = null,
-    opened: feed_window.Opened = .{},
-    recall: ?Input.Step = null,
-    queued_line: u64 = 0,
-    local_message_key: ?[36]u8 = null,
-    accepted: ?Submission.Probe = null,
-    inspection_kind: Inspection = .requests,
-    command_text: [@import("pending_command.zig").command_capacity]u8 = undefined,
-    command_text_length: usize = 0,
-    inspection_submission: ?Submission.View = null,
-    open_status: bool = false,
-    watch_status: bool = false,
-    /// The composer's background list is open, so each read takes the running tools' rows, not only reads after a change.
-    read_tools: bool = false,
-    line_read: ?Moment = null,
-    hint_first: ?Line.First = null,
-    provider: ?@import("connection.zig").Name = null,
-    /// Whether the read carries sent messages' images and puts the shown ones' bytes in the draft store.
-    tiles: bool = false,
-
-    const Info = union(enum) {
-        value: ChatInfo.Edit,
-        text: struct { kind: enum { model, label }, length: usize },
-    };
-
-    pub fn setInfoEdit(self: *Request, edit: ChatInfo.Edit) !void {
-        self.info = switch (try edit.copiedInto(&self.command_text)) {
-            .model => |text| .{ .text = .{ .kind = .model, .length = text.len } },
-            .label => |text| .{ .text = .{ .kind = .label, .length = text.len } },
-            else => |value| .{ .value = value },
-        };
-    }
-
-    pub fn infoEdit(self: *const Request) ?ChatInfo.Edit {
-        return switch (self.info orelse return null) {
-            .value => |value| value,
-            .text => |text| switch (text.kind) {
-                .model => .{ .model = self.command_text[0..text.length] },
-                .label => .{ .label = self.command_text[0..text.length] },
-            },
-        };
-    }
-};
-
-pub const Job = struct {
-    env: Env = .{},
-    request: Request = .{},
-    result: Result = .{},
-
-    pub const Result = struct {
-        work: protocol.PageWork = .{},
-        line: ?Line = null,
-        hint: ?session_line.Hint.Found = null,
-        status: bool = false,
-        tools: ?background_list.Rows = null,
-        rows: [16]RenderedRow = undefined,
-        row_count: usize = 0,
-        low: ?Key = null,
-        high: ?Key = null,
-        at_start: bool = false,
-        at_end: bool = false,
-        new_rows: usize = 0,
-        queued: protocol.Queued = .{},
-        queue_cutoff: ?u64 = null,
-        queued_line: ?queued_line.Shown = null,
-        accepted: ?Submission.Verdict = null,
-        calls: protocol.CallActivity = .{},
-        cursor: protocol_reply.ActivityCursor = .{},
-        rendering: bool = false,
-        reveal_detail: bool = false,
-        command_stderr_restored: bool = false,
-        configure: @import("configure_outcome.zig").Completion = .{},
-        configure_resolved: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Resolved = undefined,
-        configure_resolved_count: usize = 0,
-        action: ?u64 = null,
-        output_length: u64 = 0,
-        copied: Copied = .no_answer,
-        requests: SavedRequests = .{},
-        recalled: ?Input.Found = null,
-        recall_passed: bool = false,
-
-        /// The rows this read staged, in page order.
-        pub fn shownRows(self: *const Result) []const RenderedRow {
-            return self.rows[0..self.row_count];
-        }
-
-        /// The configure receipts this read found settled.
-        pub fn resolvedConfigures(self: *const Result) []const @import("configure_outcome.zig").Resolved {
-            return self.configure_resolved[0..self.configure_resolved_count];
-        }
-    };
-
-    fn sessionProvider(self: *const Job) ?@import("connection.zig").Name {
-        return if (self.result.line) |line| line.provider else self.request.provider;
-    }
-};
+const job_types = @import("session_read_job.zig");
+pub const Env = job_types.Env;
+pub const Request = job_types.Request;
+pub const Job = job_types.Job;
 
 pub fn recall(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));

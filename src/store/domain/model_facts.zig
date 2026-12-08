@@ -20,30 +20,30 @@ pub const Fact = struct {
 };
 
 pub const source = rsql.Read(.{
-    .sql = "SELECT etag,generation,fetched_at FROM model_catalog_source WHERE slot=1",
+    .sql = "SELECT catalog_etag AS etag,catalog_generation AS generation,catalog_fetched_at AS fetched_at FROM store WHERE slot=1 AND catalog_generation IS NOT NULL",
     .Args = struct {},
     .Row = Source,
     .cardinality = .optional,
 });
 
 pub const fact = rsql.Read(.{
-    .sql = "SELECT fact.context_window,fact.efforts,fact.openai_listed,fact.generation,fact.output_limit FROM model_fact fact JOIN model_catalog_source source ON source.generation=fact.generation WHERE source.slot=1 AND fact.model_id=?1",
+    .sql = "SELECT fact.context_window,fact.efforts,fact.openai_listed,fact.generation,fact.output_limit FROM model_fact fact JOIN store source ON source.catalog_generation=fact.generation WHERE source.slot=1 AND fact.model_id=?1",
     .Args = struct { id: []const u8 },
     .Row = Fact,
     .cardinality = .optional,
 });
 
 pub const openai_ids = rsql.Read(.{
-    .sql = "SELECT fact.model_id FROM model_fact fact JOIN model_catalog_source source ON source.generation=fact.generation WHERE source.slot=1 AND fact.openai_listed=1 ORDER BY fact.model_id",
+    .sql = "SELECT fact.model_id FROM model_fact fact JOIN store source ON source.catalog_generation=fact.generation WHERE source.slot=1 AND fact.openai_listed=1 ORDER BY fact.model_id",
     .Args = struct {},
     .Row = struct { model_id: Bounded(256) },
     .cardinality = .each,
 });
 
 fn selectionSql(comptime columns: []const u8, comptime model: ?[]const u8) []const u8 {
-    return "SELECT " ++ columns ++ " FROM model_catalog_source source LEFT JOIN model_fact fact " ++
-        "ON fact.generation=source.generation" ++
-        (if (model) |id| " AND fact.model_id=" ++ id else "") ++ " WHERE source.slot=1";
+    return "SELECT " ++ columns ++ " FROM store source LEFT JOIN model_fact fact " ++
+        "ON fact.generation=source.catalog_generation" ++
+        (if (model) |id| " AND fact.model_id=" ++ id else "") ++ " WHERE source.slot=1 AND source.catalog_generation IS NOT NULL";
 }
 const selection_columns = "fact.model_id,fact.context_window,fact.efforts,fact.openai_listed,fact.output_limit";
 
@@ -154,18 +154,13 @@ const update_fact = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 const SourceArgs = struct { etag: ?[]const u8, generation: u64 };
-const insert_source = rsql.Write(.{
-    .sql = "INSERT INTO model_catalog_source(slot,etag,generation,fetched_at) VALUES(1,?1,?2,@now)",
-    .Args = SourceArgs,
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
 const update_source = rsql.Write(.{
-    .sql = "UPDATE model_catalog_source SET etag=?1,generation=?2,fetched_at=@now WHERE slot=1",
+    .sql = "UPDATE store SET catalog_etag=?1,catalog_generation=?2,catalog_fetched_at=@now WHERE slot=1",
     .Args = SourceArgs,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub const save_statements = .{ source, existing, insert_fact, update_fact, insert_source, update_source };
+pub const save_statements = .{ source, existing, insert_fact, update_fact, update_source };
 
 const Existing = struct {
     ids: std.StringHashMap(bool),
@@ -213,7 +208,7 @@ pub const Save = struct {
             old.* = true;
         }
         const args: SourceArgs = .{ .etag = t.input.etag, .generation = generation };
-        if (t.previous != null) r.write(update_source, args) else r.write(insert_source, args);
+        r.write(update_source, args);
         return .commit;
     }
 

@@ -31,6 +31,7 @@ pub fn undecided() []const []const u8 {
 }
 
 const expected = [_]struct { []const u8, Outcome }{
+    .{ "store(host_tool_set_id)->tool_set", .undecided },
     .{ "content_chunk(content_id)->content", .content_unavailable },
     .{ "content_part(content_id)->content", .content_unavailable },
     .{ "content_part(part_content_id)->content", .content_unavailable },
@@ -38,7 +39,6 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "tool_record(input_schema_content_id)->content", .content_unavailable },
     .{ "tool_set_member(tool_set_id)->tool_set", .undecided },
     .{ "tool_set_member(tool_record_id)->tool_record", .undecided },
-    .{ "host_tool_set(tool_set_id)->tool_set", .undecided },
     .{ "session(instructions_content_id)->content", .content_unavailable },
     .{ "session(tool_set_id)->tool_set", .undecided },
     .{ "session(loaded_tool_set_id)->tool_set", .undecided },
