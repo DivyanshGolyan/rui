@@ -998,16 +998,20 @@ const Walk = struct {
     /// The last walk failed or was refused after the Host stopped being trusted, so what the rows show may be out of date.
     stale: bool = false,
     token: ?Token = null,
-    /// Rows of the walk under way, staged until its answer commits them; at most `max_rows` active ones.
+    /// Rows of the walk under way, staged until its answer commits them: at most `max_rows`
+    /// active ones, and of the rest only those the overview holds.
     pending: Vec(Row) = .{},
     /// Active chats the walk passed over or let go past the cap, by the side they left from.
     seen_above: u32 = 0,
     seen_below: u32 = 0,
+    /// Archive keys of chats the walk saw archived that the overview does not hold.
+    archived: ArchivedKeys = .{},
 
     fn clear(self: *Walk) void {
         self.pending.items.len = 0;
         self.seen_above = 0;
         self.seen_below = 0;
+        self.archived = .{};
     }
 
     /// Stages a listed row, keeping the walk within `max_rows` active chats of the band: on a full
@@ -2804,7 +2808,14 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
             rejectPage(state, page, effects);
             return;
         }
-        state.walk.stage(try pendingRow(state, listed), windowOf(state));
+        const row = try pendingRow(state, listed);
+        // A chat no longer in the active list matters only if the overview holds it; an archived
+        // one it does not hold may still move the archived window.
+        if (!row.active() and state.find(row.reference) == null) {
+            if (row.hasMembership()) if (row.archive_seq) |key| state.walk.archived.add(key);
+            continue;
+        }
+        state.walk.stage(row, windowOf(state));
     }
     const answer = page.answer orelse return;
     if (answer.delta == .full and state.walk.asksChangesOnly()) {
@@ -2869,6 +2880,7 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
     if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
         if (incoming.hasMembership() and incoming.archive_state == .archived) try routeArchived(state, incoming);
     };
+    if (answer.delta != .not_modified) refreshArchived(state, state.walk.archived);
     if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership()) {
             if (lookup(state.by_reference.items, incoming.reference)) |at| {
@@ -2953,12 +2965,35 @@ fn archivedBounds(state: *const State) struct { first: ?u64, last: ?u64 } {
     return .{ .first = first, .last = last };
 }
 
-fn coversArchived(state: *const State, key: u64) bool {
+/// The archive keys the held archived window answers for: those between its ends, those above
+/// it when it reaches the head, and those below it when nothing more is below.
+fn archivedCover(state: *const State) ?[2]u64 {
     const bounds = archivedBounds(state);
-    const first = bounds.first orelse return state.archived.at_head;
-    if (key > first) return state.archived.at_head;
-    if (key < bounds.last.?) return !state.archived.more_below;
-    return true;
+    const first = bounds.first orelse return if (state.archived.at_head) .{ 0, std.math.maxInt(u64) } else null;
+    return .{ if (state.archived.more_below) bounds.last.? else 0, if (state.archived.at_head) std.math.maxInt(u64) else first };
+}
+
+/// A summary of archive keys: how many, and the highest and lowest.
+const ArchivedKeys = struct {
+    count: u32 = 0,
+    high: u64 = 0,
+    low: u64 = std.math.maxInt(u64),
+
+    fn add(self: *ArchivedKeys, key: u64) void {
+        self.count +|= 1;
+        self.high = @max(self.high, key);
+        self.low = @min(self.low, key);
+    }
+};
+
+/// Asks the archived window again when chats the overview does not hold were archived where it
+/// answers for: from the one key when only one was, else from the head, which may read once more
+/// than needed but never misses one.
+fn refreshArchived(state: *State, keys: ArchivedKeys) void {
+    if (keys.count == 0) return;
+    const cover = archivedCover(state) orelse return;
+    if (keys.high < cover[0] or keys.low > cover[1]) return;
+    scheduleRefresh(state, keys);
 }
 
 fn selectedAt(state: *const State) usize {
@@ -2983,12 +3018,14 @@ fn applyArchived(state: *State, row: *Row, incoming: *const Row) error{OutOfMemo
 fn routeArchived(state: *State, incoming: *const Row) error{OutOfMemory}!void {
     if (lookup(state.by_reference.items, incoming.reference)) |index| state.rows.items[index].listed = false;
     const key = incoming.archive_seq orelse return;
-    if (coversArchived(state, key)) scheduleRefresh(state, key);
+    var keys: ArchivedKeys = .{};
+    keys.add(key);
+    refreshArchived(state, keys);
 }
 
-fn scheduleRefresh(state: *State, key: u64) void {
+fn scheduleRefresh(state: *State, keys: ArchivedKeys) void {
     const bounds = archivedBounds(state);
-    const from: session_list.ArchivedCursor = if (state.archived.refresh != null or bounds.first == null or key > bounds.first.?) .head else .{ .below = key +| 1 };
+    const from: session_list.ArchivedCursor = if (state.archived.refresh != null or keys.count > 1 or bounds.first == null or keys.high > bounds.first.?) .head else .{ .below = keys.high +| 1 };
     state.archived.refresh = from;
 }
 
@@ -8802,6 +8839,39 @@ test "an archived delta refreshes the window from the Host and is never synthesi
     try serveWindow(&state, &newer, walked);
     try std.testing.expect(state.find(archived.reference) != null);
     try expectWindowMatchesHost(&state, &newer);
+}
+
+test "a walk stages no archived chat the overview does not hold, and several archived refresh the window from the head" {
+    var host: [4]Listed = undefined;
+    var refs: [4][6]u8 = undefined;
+    for (&refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "e{d:0>5}", .{at}) catch unreachable;
+    for (0..host.len) |index| {
+        const key: u64 = 40 - 10 * index;
+        host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
+    }
+    var state = try opened(&.{});
+    defer state.deinit();
+    state.size = .{ .width = 80, .height = 2 };
+    var effects: Effects = .{};
+    try changeArchiveView(&state, .archived, &effects);
+    try serveWindow(&state, &host, effects);
+
+    const outside = session("yyyyyy", .{ .stopped = .{ .since = test_now_s - 5, .cause = .stop } }, .{ .label = "below the window", .archive_state = .archived, .archive_seq = 5 });
+    const inside = session("zzzzzz", .{ .stopped = .{ .since = test_now_s - 25, .cause = .stop } }, .{ .label = "inside the window", .archive_state = .archived, .archive_seq = 25 });
+    _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{ outside, inside }, .answer = null } } });
+    try std.testing.expectEqual(@as(usize, 0), state.walk.pending.items.len);
+    const walked = try respond(&state, .changed, testToken(2), &.{});
+    try std.testing.expect(state.find(outside.reference) == null and state.find(inside.reference) == null);
+    var reads: usize = 0;
+    for (walked.slice()) |effect| switch (effect) {
+        .read_archived => |read| {
+            reads += 1;
+            try std.testing.expect(read.from == .head);
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), reads);
 }
 
 fn activeRosterFullFallback() !void {
