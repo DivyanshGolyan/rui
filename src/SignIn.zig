@@ -60,7 +60,7 @@ pub const Browser = struct {
     failure: ?core.Failure,
 
     pub fn init(self: *Browser) void {
-        self.link.len = 0;
+        self.link = .{};
         self.len = 0;
         self.confirmed = 0;
         self.overflow = false;
@@ -238,7 +238,7 @@ pub fn open(self: *Self, intent: selection.Intent, target: []const u8) !void {
 pub fn reset(self: *Self) !void {
     std.debug.assert(self.task.thread == null and self.browser == null);
     self.closeForm();
-    self.code.len = 0;
+    self.code = .{};
     self.shown_pending = false;
     self.state = .{};
     self.saved = null;
@@ -522,7 +522,7 @@ fn begin(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt) !void {
 const SetupFault = enum { browser_map, worker_start };
 fn beginWithFault(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt, fault: ?SetupFault) !void {
     self.attempt = attempt;
-    self.code.len = 0;
+    self.code = .{};
     self.shown_pending = false;
     std.debug.assert(self.outcome == null);
     if (attempt == .key or self.frozen == null or self.frozen.?.provider != .openai) self.saved = null;
@@ -700,13 +700,13 @@ fn failureText(failure: core.Failure) []const u8 {
 }
 
 fn formEditable(self: *const Self) bool {
-    return self.state.page == .api and self.task.thread == null and self.drawn.page == .api and self.drawn.attempt == self.state.attempt;
+    return self.state.current() == .api and self.task.thread == null and self.drawn.page == .api and self.drawn.attempt == self.state.attemptNumber();
 }
 
 fn focusedAction(self: *const Self) ?core.Action {
-    if (self.drawn.attempt != self.state.attempt or self.drawn.page != std.meta.activeTag(self.state.page)) return null;
+    if (self.drawn.attempt != self.state.attemptNumber() or self.drawn.page != std.meta.activeTag(self.state.current())) return null;
     const focused = self.drawn.focused orelse return null;
-    return if (focused.control == self.state.focus) focused.action else null;
+    return if (focused.control == self.state.focused()) focused.action else null;
 }
 fn activeField(self: *const Self) ?core.Field {
     if (!self.formEditable()) return null;
@@ -757,7 +757,7 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
             _ = self.state.step(.{ .invalid = .model });
             return false;
         }
-        if (self.target.len != 0) intent.store = self.target.slice();
+        if (self.target.slice().len != 0) intent.store = self.target.slice();
         intent.provider = "openai";
         intent.model = model;
         self.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = if (using_saved) .{ .existing = &form.original } else .{ .provided = form.key.text() }, .endpoint = endpoint_edit };
@@ -776,7 +776,7 @@ fn activateDrawn(self: *Self, ctx: *vxfw.EventContext, action: core.Action) !voi
     return self.activateDrawnWithFault(ctx, action, null);
 }
 fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Action, form_fault: ?FormFault) !void {
-    if (self.drawn.attempt != self.state.attempt or self.drawn.page != std.meta.activeTag(self.state.page)) return;
+    if (self.drawn.attempt != self.state.attemptNumber() or self.drawn.page != std.meta.activeTag(self.state.current())) return;
     var next = self.state;
     const effect = next.step(.{ .activate = .{ .attempt = self.drawn.attempt, .page = self.drawn.page, .action = action } });
     if (effect == .cancel and self.task.thread != null and self.gate.load(.acquire) == .publishing) {
@@ -784,7 +784,7 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
         ctx.redraw = true;
         return;
     }
-    const needs_form = next.page == .api and self.form == null;
+    const needs_form = next.current() == .api and self.form == null;
     if (effect == .start or needs_form) {
         self.stageReceipt(null) catch {
             self.issue = "Previous sign-in details could not be retained. Exit Rui to report them before retrying.";
@@ -798,9 +798,9 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
             return;
         }
     }
-    const previous = self.state.page;
+    const previous = self.state.current();
     self.state = next;
-    if (previous == .api and self.state.page != .api and effect != .start) if (self.form) |mapped| mapped.value.wipeKey();
+    if (previous == .api and self.state.current() != .api and effect != .start) if (self.form) |mapped| mapped.value.wipeKey();
     if (needs_form) {
         _ = self.ensureFormWithFault(form_fault) catch |err| {
             self.attempt = .key;
@@ -832,11 +832,11 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effect: core.Effect) !void {
         .open => |link_| {
             const init_ = self.init orelse return;
             const opener = @import("os").linkOpener(init_.environ_map) orelse {
-                self.issue = if (self.state.page == .browser) "No browser opener is available. Copy URL to open it manually." else "No browser opener is available. Open the displayed URL manually.";
+                self.issue = if (self.state.current() == .browser) "No browser opener is available. Copy URL to open it manually." else "No browser opener is available. Open the displayed URL manually.";
                 return;
             };
             opener.open(init_.io, link_) catch {
-                self.issue = if (self.state.page == .browser) "Couldn't open a browser. Copy URL to open it manually." else "Couldn't open a browser. Open the displayed URL manually.";
+                self.issue = if (self.state.current() == .browser) "Couldn't open a browser. Copy URL to open it manually." else "Couldn't open a browser. Open the displayed URL manually.";
                 return;
             };
             self.issue = null;
@@ -1013,7 +1013,7 @@ fn appendLines(rows: *std.ArrayList(Row), ctx: vxfw.DrawContext, label: []const 
 }
 
 fn pasteStatus(self: *const Self, a: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
-    if (self.state.page != .api) return null;
+    if (self.state.current() != .api) return null;
     const mapped = self.form orelse return null;
     const field = mapped.value.refusedField() orelse return null;
     return try std.fmt.allocPrint(a, "Paste refused in {s}. Press Enter or edit it to continue.", .{mapped.value.label(field)});
@@ -1021,7 +1021,7 @@ fn pasteStatus(self: *const Self, a: std.mem.Allocator) std.mem.Allocator.Error!
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
-    self.drawn = .{ .attempt = self.state.attempt, .page = std.meta.activeTag(self.state.page) };
+    self.drawn = .{ .attempt = self.state.attemptNumber(), .page = std.meta.activeTag(self.state.current()) };
     if (size.width == 0 or size.height == 0) return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
     const look = self.palette();
     const fit = Dialog.bound(size);
@@ -1030,7 +1030,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var buttons: std.ArrayList(Button) = .empty;
     var code_field: ?usize = null;
     const a = ctx.arena;
-    const title: []const u8 = switch (self.state.page) {
+    const title: []const u8 = switch (self.state.current()) {
         .account => "Welcome to Rui",
         .method => "ChatGPT account",
         .api => "Connect with an API key",
@@ -1060,7 +1060,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }
     const device_link = "https://auth.openai.com/codex/device";
-    switch (self.state.page) {
+    switch (self.state.current()) {
         .account => {
             try append(&rows, a, "ChatGPT", "Use your subscription", .chatgpt, .{ .choose = .chatgpt });
             try append(&rows, a, "API key", "OpenAI or a custom Responses API", .api_key, .{ .choose = .api_key });
@@ -1104,7 +1104,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .device => {
             try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
             code_field = rows.items.len;
-            try append(&rows, a, "Code", if (code.len != 0) try a.dupe(u8, code.slice()) else "Waiting for code...", null, null);
+            try append(&rows, a, "Code", if (code.slice().len != 0) try a.dupe(u8, code.slice()) else "Waiting for code...", null, null);
             try button(&buttons, a, "Copy code", .copy_code, if (code.len != 0) .{ .copy = code } else null);
             try button(&buttons, a, "Open browser", .open_page, .{ .open = device_link });
             try button(&buttons, a, "Change method", .switch_method, .switch_method);
@@ -1146,7 +1146,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var selected: usize = 0;
     for (rows.items, fields, 0..) |row, *field, i| {
         field.* = .{ .label = row.label, .value = row.value, .selectable = row.control != null or row.action != null };
-        if (row.control == self.state.focus) {
+        if (row.control == self.state.focused()) {
             selected = i;
             self.drawn.focused = if (row.action) |action| .{ .control = row.control.?, .action = action } else null;
         }
@@ -1155,13 +1155,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     for (buttons.items, labels, 0..) |entry, *label, i| {
         label.* = entry.label;
         button_width += @as(usize, ctx.stringWidth(entry.label)) + if (i == 0) @as(usize, 0) else 5;
-        if (entry.control == self.state.focus) {
+        if (entry.control == self.state.focused()) {
             selected = rows.items.len + i;
             self.drawn.focused = if (entry.action) |action| .{ .control = entry.control, .action = action } else null;
         }
     }
     var footer_surface: ?vxfw.Surface = null;
-    if (room > 6 and self.state.page == .device) {
+    if (room > 6 and self.state.current() == .device) {
         const footer = try a.create(vxfw.Text);
         footer.* = .{ .text = comptime std.fmt.comptimePrint("{u} copies code. Esc back.", .{keymap.letter(.copy_code)}), .style = look.quiet };
         const natural = try footer.draw(ctx.withConstraints(.{}, .{ .width = room - 6 }));
@@ -1171,8 +1171,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var panel: Panel = .{
         .props = .{
             .title = title,
-            .subtitle = if (self.state.page == .account) "Sign in to begin. Your sign-in never enters a chat." else null,
-            .unicode = self.caps.unicode,
+            .subtitle = if (self.state.current() == .account) "Sign in to begin. Your sign-in never enters a chat." else null,
+            .unicode = self.caps.drawsUnicode(),
             .fields = fields,
             .actions = labels,
             .action_gap = 1,
@@ -1242,7 +1242,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = line.paint(ctx, child, view.text, 0, 0, look.selection, width);
             child.cursor = .{ .row = 0, .col = view.caret };
         } else {
-            if (self.state.page == .device) self.drawn.copy = null;
+            if (self.state.current() == .device) self.drawn.copy = null;
             _ = line.paint(ctx, child, selected_label, 0, 0, look.selection, width);
         }
         if (selected_action) |action| {
