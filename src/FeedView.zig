@@ -28,6 +28,8 @@ pub const Props = struct {
     tail: ?vxfw.Widget = null,
     retry: ?resident.RetryOffer = null,
     thumbnails: ?Thumbnails = null,
+    /// The screen's colour setting; false draws every role in the plain style.
+    colour: bool = true,
 };
 
 const Look = struct {
@@ -55,7 +57,6 @@ anchor: *Feed,
 props: Props = .{},
 look: Look = .{},
 hover: Hover = .{},
-colour: bool = true,
 size: vxfw.Size = .{},
 handler: ?Handler = null,
 selection: ?Selection = null,
@@ -870,7 +871,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const visible = self.anchor.visible(entries, self.size.height);
     var screen: vaxis.Screen = .{ .width = self.size.width, .height = self.size.height, .width_method = self.look.method, .buf = surface.buffer };
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = screen.height, .screen = &screen };
-    try self.window.drawWith(visible, win, self.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
+    try self.window.drawWith(visible, win, self.props.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
     if (self.props.welcome and self.window.count == 0 and self.size.height >= 2) {
         const title = "rui";
         const subtitle = if (self.look.unicode) "cotton · light enough to carry far" else "cotton - light enough to carry far";
@@ -1067,7 +1068,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
             if (continues) {
                 targets.items[last.?.target].height += 1;
             } else {
-                const open = self.colour and self.window.toolOpenAt(position, self.layout(), self.presentation());
+                const open = self.props.colour and self.window.toolOpenAt(position, self.layout(), self.presentation());
                 try lines.append(arena, .{ .offset = position.offset, .fold = fold, .target = targets.items.len, .lit = !open });
                 try targets.append(arena, .{ .row = @intCast(row), .width = surface.size.width });
             }
@@ -1668,10 +1669,9 @@ test "FeedView open grouped step row keeps its selection background under the po
         var view: Self = .{
             .window = window,
             .anchor = &anchor,
-            .colour = colour,
             .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
         };
-        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none } });
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .colour = colour });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -1763,10 +1763,9 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
             var view: Self = .{
                 .window = window,
                 .anchor = &anchor,
-                .colour = colour,
                 .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
             };
-            view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none, .unicode = unicode } });
+            view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none, .unicode = unicode }, .colour = colour });
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -2240,8 +2239,8 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         try window.append(&.{.{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&document) }});
         var anchor: Feed = .{};
         var fixture: RetryClicks = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler(), .colour = colour };
-        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none } });
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .colour = colour });
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -2350,8 +2349,8 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         });
         var anchor: Feed = .{};
         var fixture: RetryClicks = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler(), .colour = colour };
-        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none } });
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .colour = colour });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -2809,8 +2808,8 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
             .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&long) },
         });
         var anchor: Feed = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .colour = colour };
-        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none } });
+        var view: Self = .{ .window = window, .anchor = &anchor };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .colour = colour });
         // Night palette: the chat ground is 0x1b,0x21,0x36 and the user band is the midpoint of ground and selvedge; no depth has no background.
         const ground: vaxis.Color = if (colour) .{ .rgb = .{ 0x1b, 0x21, 0x36 } } else .default;
         const user_band: vaxis.Color = .{ .rgb = .{ 0x1f, 0x26, 0x3d } };
@@ -3214,7 +3213,7 @@ fn activityGap() !void {
         }
         const activity: vxfw.Text = .{ .text = "Thinking" };
         var anchor: Feed = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .colour = colour };
+        var view: Self = .{ .window = window, .anchor = &anchor };
         view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .tail = if (kind == 2) null else activity.widget() });
         // Night palette, as in the SUI-38 test: ground 0x1b,0x21,0x36, user band midpoint of ground and selvedge.
         const ground: vaxis.Color = if (colour) .{ .rgb = .{ 0x1b, 0x21, 0x36 } } else .default;

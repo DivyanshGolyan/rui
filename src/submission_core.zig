@@ -21,6 +21,13 @@ pub fn Intent(comptime Loan: type) type {
         message_then_deny: struct { ticket: Loan, action: u64 },
         decision: @import("session_consent.zig").Decision,
 
+        /// The send that creates a chat from its draft, under the defaults revision it saw.
+        pub fn first(loan: Loan, draft: FirstCreation, defaults_revision: ?u64) @This() {
+            var creation = draft;
+            creation.defaults_revision = defaults_revision;
+            return .{ .first_message = .{ .ticket = loan, .creation = creation } };
+        }
+
         pub fn kind(self: @This()) original_state.Kind {
             return switch (self) {
                 .message, .first_message, .message_then_deny => .message,
@@ -32,7 +39,7 @@ pub fn Intent(comptime Loan: type) type {
         pub fn ticket(self: @This()) ?Loan {
             return switch (self) {
                 .message => |message| message,
-                .first_message => |first| first.ticket,
+                .first_message => |opening| opening.ticket,
                 .message_then_deny => |reason| reason.ticket,
                 .decision, .session_retry => null,
             };
@@ -132,8 +139,8 @@ pub fn Core(comptime Loan: type) type {
             /// `/recover`, optionally naming the key it expects: arms a retry when the send may be retried.
             recover: ?[]const u8,
             observe: queue_lifecycle.Event,
-            /// What the Host said of a settled message, by key.
-            settle: struct { key: [36]u8, verdict: Verdict },
+            /// What the Host said of the settled message the probe asked about.
+            settle: struct { probe: Probe, verdict: Verdict },
             /// Drop the settled message's loan.
             dispose,
             /// Drop a send the Host rejected, or one never sent.
@@ -179,10 +186,10 @@ pub fn Core(comptime Loan: type) type {
                 .observe => |queue_event| return self.observe(queue_event),
                 .settle => |asked| {
                     const settled = self.settled_message orelse return .{};
-                    if (!std.mem.eql(u8, &settled.key, &asked.key)) return .{};
+                    if (!std.mem.eql(u8, &settled.key, &asked.probe.key)) return .{};
                     var effect: Effect = switch (asked.verdict) {
-                        .taken => self.observe(.{ .applied = asked.key }),
-                        .stopped => self.observe(.{ .excluded = asked.key }),
+                        .taken => self.observe(.{ .applied = asked.probe.key }),
+                        .stopped => self.observe(.{ .excluded = asked.probe.key }),
                         .queued, .unverified, .elsewhere => .{},
                     };
                     effect.settled = true;
@@ -368,6 +375,10 @@ test "an intent names its kind and the draft loan it carries" {
     try std.testing.expectEqual(@as(?u64, 4), (Test{ .message_then_deny = .{ .ticket = 4, .action = 9 } }).ticket());
     try std.testing.expectEqual(original_state.Kind.session_retry, (Test{ .session_retry = 1 }).kind());
     try std.testing.expectEqual(@as(?u64, null), (Test{ .session_retry = 1 }).ticket());
+    const draft: FirstCreation = .{ .route = .{ .connection = @import("connection.zig").Name.parse("codex").?, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    const first = Test.first(6, draft, 12);
+    try std.testing.expectEqual(@as(?u64, 6), first.ticket());
+    try std.testing.expectEqual(@as(?u64, 12), first.first_message.creation.defaults_revision);
 }
 
 test "a send's facts follow its intent, progress and settled message" {
@@ -415,8 +426,8 @@ test "a send's steps arm retries by key, discard only what may go, and hand back
     try std.testing.expectEqual(Core(u64).Effect{}, try core.step(.discard, false));
 
     core.settled_message = .{ .ticket = 5, .key = @splat('S') };
-    try std.testing.expect(!(try core.step(.{ .settle = .{ .key = @splat('X'), .verdict = .taken } }, false)).settled);
-    try std.testing.expect((try core.step(.{ .settle = .{ .key = @splat('S'), .verdict = .queued } }, false)).settled);
+    try std.testing.expect(!(try core.step(.{ .settle = .{ .probe = .{ .store = .{}, .key = @splat('X') }, .verdict = .taken } }, false)).settled);
+    try std.testing.expect((try core.step(.{ .settle = .{ .probe = .{ .store = .{}, .key = @splat('S') }, .verdict = .queued } }, false)).settled);
     try std.testing.expectEqual(@as(?u64, 5), (try core.step(.dispose, false)).release);
     try std.testing.expect(core.settled_message == null);
     try std.testing.expectEqual(@as(?u64, null), (try core.step(.dispose, false)).release);

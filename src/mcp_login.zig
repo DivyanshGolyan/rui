@@ -1,4 +1,4 @@
-//! `rui host sign-in --server NAME` and `rui host sign-out --server NAME`: the
+//! `rui mcp sign-in NAME` and `rui mcp sign-out NAME`: the
 //! person's own sign-in to one saved HTTP MCP server. The sign-in lives in a
 //! private file beside the Host, keyed by the server's URL, where a running
 //! Host reads it on its next request to that server.
@@ -23,8 +23,8 @@ pub const Command = enum {
 
     fn words(self: Command) []const u8 {
         return switch (self) {
-            .sign_in => "rui host sign-in",
-            .sign_out => "rui host sign-out",
+            .sign_in => "rui mcp sign-in",
+            .sign_out => "rui mcp sign-out",
         };
     }
 };
@@ -173,7 +173,7 @@ fn failed(command: Command, message: []const u8) error{Reported} {
 
 /// What the person reads when a sign-in fails; every way it can fail has its words.
 fn failureText(buffer: []u8, name: []const u8, err: flow.RunError) []const u8 {
-    const again = " Nothing was saved; run rui host sign-in again.";
+    const again = " Nothing was saved; run rui mcp sign-in again.";
     return switch (err) {
         error.LoginInterrupted => "Sign-in cancelled. Nothing was saved.",
         error.NoMetadata => std.fmt.bufPrint(buffer, "MCP server {s} does not say where to sign in (it publishes no OAuth metadata). Nothing was saved.", .{name}),
@@ -197,7 +197,7 @@ fn failureText(buffer: []u8, name: []const u8, err: flow.RunError) []const u8 {
 fn signOutFailure(err: flow.SignOutError) []const u8 {
     return switch (err) {
         error.Unreadable => "could not read the sign-in file. Nothing was changed.",
-        error.NotStored => "could not change the sign-in file, so its tokens are still there; run rui host sign-out again.",
+        error.NotStored => "could not change the sign-in file, so its tokens are still there; run rui mcp sign-out again.",
     };
 }
 
@@ -205,11 +205,11 @@ test "each sign-in failure names its cause in the words the person reads" {
     var buffer: [512]u8 = undefined;
     for ([_]struct { flow.RunError, []const u8 }{
         .{ error.NoMetadata, "MCP server docs does not say where to sign in (it publishes no OAuth metadata). Nothing was saved." },
-        .{ error.TimedOut, "no sign-in answer arrived in 30 minutes. Nothing was saved; run rui host sign-in again." },
-        .{ error.InvalidGrant, "MCP server docs's sign-in server refused the sign-in code. Nothing was saved; run rui host sign-in again." },
-        .{ error.Unanswered, "could not reach MCP server docs's sign-in server. Nothing was saved; run rui host sign-in again." },
+        .{ error.TimedOut, "no sign-in answer arrived in 30 minutes. Nothing was saved; run rui mcp sign-in again." },
+        .{ error.InvalidGrant, "MCP server docs's sign-in server refused the sign-in code. Nothing was saved; run rui mcp sign-in again." },
+        .{ error.Unanswered, "could not reach MCP server docs's sign-in server. Nothing was saved; run rui mcp sign-in again." },
         .{ error.Declined, "the sign-in was declined. Nothing was saved." },
-        .{ error.InvalidAnswer, "MCP server docs's sign-in server answered with tokens Rui cannot keep. Nothing was saved; run rui host sign-in again." },
+        .{ error.InvalidAnswer, "MCP server docs's sign-in server answered with tokens Rui cannot keep. Nothing was saved; run rui mcp sign-in again." },
     }) |case| try std.testing.expectEqualStrings(case[1], failureText(&buffer, "docs", case[0]));
     for ([_]struct { flow.SignedOut, []const u8 }{
         .{ .absent, "Rui: no sign-in to MCP server docs is kept here. Nothing was changed.\n" },

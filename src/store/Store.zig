@@ -25,6 +25,7 @@ const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
 const import_open = @import("domain/import_open.zig");
+const import_result = @import("domain/import_result.zig");
 const app_call_domain = @import("domain/app_call.zig");
 const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
@@ -1695,7 +1696,27 @@ pub const Store = struct {
     }
 
     /// An Action's result: text, or parts captured on the Host.
-    pub const ActionValue = union(enum) { text: []const u8, parts: @import("../InputCapture.zig").Loan };
+    pub const ActionValue = union(enum) {
+        text: []const u8,
+        parts: @import("../InputCapture.zig").Loan,
+
+        /// Start saving this result in `saving`; an empty text result is refused.
+        fn save(value: ActionValue, saving: *content_parts.Saving) !void {
+            saving.* = try .init(switch (value) {
+                .text => |text| .{ .text = .{ .slice = text } },
+                .parts => |captured| .{ .captured = captured },
+            });
+            if (saving.reference == .bytes and saving.reference.bytes.length == 0) return error.InvalidActionResult;
+        }
+    };
+
+    /// What the source of an imported history recorded for a call: its result, or that it stopped
+    /// before the call returned.
+    pub const ImportedResult = union(import_result.Outcome) {
+        succeeded: ActionValue,
+        failed: ActionValue,
+        lost,
+    };
 
     /// What an Action Attempt settles with: its result, and the AGENTS.md files the call reached, which commit with it.
     pub const AttemptResult = struct {
@@ -1721,11 +1742,7 @@ pub const Store = struct {
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
         defer self.scratch_use = .none;
-        saving.* = try .init(switch (result.value) {
-            .text => |text| .{ .text = .{ .slice = text } },
-            .parts => |captured| .{ .captured = captured },
-        });
-        if (saving.reference == .bytes and saving.reference.bytes.length == 0) return error.InvalidActionResult;
+        try result.value.save(saving);
         const text = switch (result.value) {
             .text => |text| text,
             .parts => &.{},
@@ -1772,6 +1789,22 @@ pub const Store = struct {
 
     fn openImportedOperationHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
         return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
+    }
+
+    /// Resolve the imported call `call_id` with what the source recorded for it, as the next item
+    /// of import `step.import_id`; see `import_result.ResolveImported`.
+    pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
+        return self.queue().write(resolveImportedCallHeld, .{ self, session, step, call_id, recorded, faults });
+    }
+
+    fn resolveImportedCallHeld(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
+        const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
+        defer self.scratch_use = .none;
+        switch (recorded) {
+            .succeeded, .failed => |value| try value.save(saving),
+            .lost => {},
+        }
+        return transition.apply(self, import_result.ResolveImported, .{ .session = session, .step = &step, .call_id = call_id, .outcome = recorded, .saving = saving, .io = self.io }, faults);
     }
 
     /// Land a user item of import `step.import_id` as the Session's next Message. Its key must
