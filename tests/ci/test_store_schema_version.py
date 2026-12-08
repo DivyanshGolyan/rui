@@ -5,7 +5,6 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
-from unittest import mock
 
 from release_numbers import (BASELINE, STEPS, STEPS_OWNER, check_clause_lint, check_clause_message, format_source, git,
                              main_base, migration_steps, stack_bases, quoted_check_needles, released_tag, schema_version,
@@ -194,11 +193,14 @@ class StoreSchemaVersionTest(unittest.TestCase):
             run("update-ref", "refs/remotes/origin/parent", parent)
             run("update-ref", "refs/remotes/origin/copy", parent)
             commit("child")
-            with mock.patch.dict(os.environ, {"GITHUB_BASE_REF": "parent"}):
-                self.assertEqual(stack_bases(root), [parent])
-            for unstacked in ({"GITHUB_BASE_REF": "main"}, {"GITHUB_BASE_REF": ""}):
-                with self.subTest(env=unstacked), mock.patch.dict(os.environ, unstacked):
-                    self.assertEqual(stack_bases(root), [main], "a commit another branch holds is not a base")
+            saved = os.environ.get("GITHUB_BASE_REF")
+            try:
+                for base_ref, expected in (("parent", [parent]), ("main", [main]), ("", [main])):
+                    with self.subTest(base_ref=base_ref):
+                        os.environ["GITHUB_BASE_REF"] = base_ref
+                        self.assertEqual(stack_bases(root), expected, "a commit another branch holds is not a base")
+            finally:
+                os.environ["GITHUB_BASE_REF"] = saved or ""
 
     def test_schema_version_appends_without_rewriting_main_or_releases(self):
         base_commit = main_base(ROOT)
