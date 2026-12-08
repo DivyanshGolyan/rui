@@ -998,7 +998,7 @@ test "the plain reads and the admission rule select what the scoped selection st
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
             try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
             try stop(&storage, parent, "parent-stop");
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_stop_owed WHERE child_ref=?1 AND settled=0", .{child.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE child_ref=?1 AND settled=0", .{child.slice()}));
 
             // A Session importing a history, holding the import's first Message.
             const importing = try configureTestSession(&storage, "importing");
