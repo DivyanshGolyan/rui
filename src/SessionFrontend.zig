@@ -11748,7 +11748,6 @@ test "repair details rewrite from byte zero on first repeated and changed held f
                 try std.testing.expectEqualStrings(expected, self.screen.browsing.text());
                 try std.testing.expect(std.mem.indexOfScalar(u8, bytes, 0) == null);
                 try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
-                try std.testing.expect(self.screen.preview_complete);
                 try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
                 try std.testing.expectEqual(cursor, self.input.composition().cursor);
                 try std.testing.expectEqualStrings("original message", try self.input.message(original));

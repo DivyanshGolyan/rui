@@ -1920,10 +1920,10 @@ test "MCP approval uses the saved description and renders exact arguments with A
         try screen.adopt(std.testing.io, action, 7, true);
         try std.testing.expect(screen.consent.?.presentation == .complete);
         var pending = screen.consent.?;
-        var projection = Consent.project(pending, .{ .action_page = true, .read = true }, false);
+        var projection = Consent.project(pending, .{ .action_page = true }, false);
         try std.testing.expect(Consent.offered(pending, projection.approval).? == .allow_once);
         pending.highlight = .deny;
-        projection = Consent.project(pending, .{ .action_page = true, .read = true }, false);
+        projection = Consent.project(pending, .{ .action_page = true }, false);
         try std.testing.expect(Consent.offered(pending, projection.approval).? == .deny);
     }
 }
@@ -2000,7 +2000,7 @@ test "MCP approval marks argument lines escapes controls and refuses a viewport 
     try std.testing.expect(sink.offset > Viewport.capacity);
     try screen.adopt(std.testing.io, action, 9, true);
     try std.testing.expect(screen.consent.?.presentation == .preview);
-    const projection = Consent.project(screen.consent, .{ .action_page = true, .read = true }, false);
+    const projection = Consent.project(screen.consent, .{ .action_page = true }, false);
     try std.testing.expect(projection.approval == .preview);
     try std.testing.expect(Consent.offered(screen.consent, projection.approval) == null);
 }
