@@ -2,7 +2,7 @@
 //! starts, and the slot its result lands in. Shells hold a Job only while its read runs.
 
 const std = @import("std");
-const reads = @import("session_reads.zig");
+const reads = @import("session_read_values.zig");
 const client = @import("client.zig");
 const status_page = @import("status_page.zig");
 const draft_image_store = @import("draft_image_store.zig");
@@ -25,9 +25,9 @@ const Command = reads.Command;
 const Configure = reads.Configure;
 const Requests = reads.Requests;
 const Status = reads.Status;
-const Line = reads.Line;
-const Moment = reads.Moment;
-const Inspection = reads.Inspection;
+const Line = session_line.Line;
+const Moment = session_line.Moment;
+const Inspection = @import("slash_route.zig").Inspection;
 const RenderedRow = reads.RenderedRow;
 const Copied = reads.Copied;
 const SavedRequests = reads.SavedRequests;

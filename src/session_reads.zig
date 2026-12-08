@@ -36,54 +36,20 @@ const feed_window = @import("feed_window.zig");
 const Key = feed_window.Key;
 const FeedPolicy = feed_reads.Policy(Key);
 
-pub const RenderedRow = struct {
-    key: Key,
-    offset: u64,
-    length: u64,
-    tight: bool,
-    provisional: bool,
-    collapsed_targets: [16]View.Collapsed = undefined,
-    collapsed_count: usize = 0,
-    ended_turn: ?u64 = null,
-    message_key: ?[36]u8 = null,
-    excluded_key: ?[36]u8 = null,
-    queue_terminal: bool = false,
-    at: u64 = 0,
-    joins_group: bool = false,
-    images: RowImages = .{},
-};
-
-pub const max_row_images = feed_window.max_row_images;
-
-/// One image part of a sent message: where its bytes are read from and what they are. Holds no borrowed bytes.
-pub const RowImage = struct {
-    owner: content_value.Owner,
-    ordinal: u32,
-    reference: content_value.Reference,
-    media: input_media.Metadata,
-
-    pub fn part(self: RowImage) content_value.Part {
-        return .{ .ordinal = self.ordinal, .kind = .{ .image = .{ .media = self.media } }, .reference = self.reference };
-    }
-};
-
-/// A sent message's first `max_row_images` image parts in part order, and how many image parts it has in all.
-pub const RowImages = struct {
-    shown: [max_row_images]RowImage = undefined,
-    count: u8 = 0,
-    total: u32 = 0,
-
-    pub fn slice(self: *const RowImages) []const RowImage {
-        return self.shown[0..self.count];
-    }
-};
-
-pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
-pub const Configure = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, ConfigureAttempt) anyerror!@import("configure_outcome.zig").Completion;
-pub const Command = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, []u8) anyerror!void;
-pub const Requests = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, *std.Io.Writer, *SavedRequests) anyerror!void;
-pub const SavedRequests = slash_commands.Requests(protocol.max_key_bytes);
-pub const Status = *const fn (std.Io, *const protocol_reply.Current, std.Io.File, *status_page.Session, ?*const status_page.Session, std.Io.File) anyerror!bool;
+const values = @import("session_read_values.zig");
+pub const RenderedRow = values.RenderedRow;
+pub const max_row_images = values.max_row_images;
+pub const RowImage = values.RowImage;
+pub const RowImages = values.RowImages;
+pub const ConfigureAttempt = values.ConfigureAttempt;
+pub const Configure = values.Configure;
+pub const Command = values.Command;
+pub const Requests = values.Requests;
+pub const SavedRequests = values.SavedRequests;
+pub const Status = values.Status;
+pub const Copied = values.Copied;
+pub const Files = values.Files;
+pub const Target = values.Target;
 
 pub fn takeStatus(taken: *status_page.Session, current: *const protocol_reply.Current) !void {
     const settings = &current.settings;
@@ -134,15 +100,11 @@ pub const Inspection = @import("slash_route.zig").Inspection;
 
 pub const Copy = slash_commands.Copy;
 
-pub const Copied = union(enum) { no_answer, no_code, too_large, clipboard: AnswerRenderer.LastCode.Range, saved };
-
 pub const copy_name_bytes = "rui--answer.md".len + protocol.session_id_bytes;
 
 pub fn copyName(buffer: *[copy_name_bytes]u8, session: []const u8) []const u8 {
     return std.fmt.bufPrint(buffer, "rui-{s}-answer.md", .{session}) catch unreachable;
 }
-
-pub const Files = struct { scratch: std.Io.File, action: std.Io.File, inspection: std.Io.File, details: std.Io.File, actions: [2]std.Io.File, parts: std.Io.File };
 
 pub const Moment = session_line.Moment;
 pub const Line = session_line.Line;
@@ -195,11 +157,6 @@ fn readFirstLine(reads: client.SessionReads, job: *const Job, position: u64, val
 }
 
 const plain = session_line.plain;
-
-pub const Target = union(enum) {
-    message: View.Collapsed,
-    tool: struct { key: Key, open: bool },
-};
 
 const job_types = @import("session_read_job.zig");
 pub const Env = job_types.Env;
