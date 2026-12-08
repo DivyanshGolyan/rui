@@ -182,14 +182,8 @@ const Form = struct {
 };
 const Frozen = struct { intent: selection.Intent, provider: core.Provider, model: []const u8, key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit };
 const Paste = core.Paste;
-const Hit = struct { row: u16, start: u16, end: u16, action: core.Action };
-const Drawn = struct {
-    attempt: u64 = 0,
-    page: std.meta.Tag(core.Page) = .account,
-    focused: ?struct { control: core.Control, action: core.Action } = null,
-    copy: ?core.Code = null,
-    hits: []const Hit = &.{},
-};
+const Layout = @import("sign_in_layout.zig");
+const Hit = Layout.Hit;
 
 state: core.State = .{},
 init: ?std.process.Init = null,
@@ -209,8 +203,8 @@ caps: *const Caps = &default_caps,
 form: ?pages.Mapped(Form) = null,
 issue: ?[]const u8 = null,
 paste: Paste = .none,
-drawn: Drawn = .{},
-scroll: usize = 0,
+/// What the screen last drew and where its panel is scrolled.
+layout: Layout = .{},
 task: ClientTask = .{},
 exchange: std.Io.Mutex = .init,
 gate: std.atomic.Value(enum(u8) { cancellable, cancelled, publishing }) = .init(.cancellable),
@@ -245,8 +239,8 @@ pub fn reset(self: *Self) !void {
     self.frozen = null;
     self.issue = null;
     self.paste = self.paste.next(.reset);
-    self.drawn = .{};
-    self.scroll = 0;
+    self.layout.drawn = .{};
+    self.layout.scroll = 0;
     if (self.selectors.store) |store| try self.target.set(store);
 }
 
@@ -700,12 +694,12 @@ fn failureText(failure: core.Failure) []const u8 {
 }
 
 fn formEditable(self: *const Self) bool {
-    return self.state.current() == .api and self.task.thread == null and self.drawn.page == .api and self.drawn.attempt == self.state.attemptNumber();
+    return self.state.current() == .api and self.task.thread == null and self.layout.drawn.page == .api and self.layout.drawn.attempt == self.state.attemptNumber();
 }
 
 fn focusedAction(self: *const Self) ?core.Action {
-    if (self.drawn.attempt != self.state.attemptNumber() or self.drawn.page != std.meta.activeTag(self.state.current())) return null;
-    const focused = self.drawn.focused orelse return null;
+    if (self.layout.drawn.attempt != self.state.attemptNumber() or self.layout.drawn.page != std.meta.activeTag(self.state.current())) return null;
+    const focused = self.layout.drawn.focused orelse return null;
     return if (focused.control == self.state.focused()) focused.action else null;
 }
 fn activeField(self: *const Self) ?core.Field {
@@ -776,9 +770,9 @@ fn activateDrawn(self: *Self, ctx: *vxfw.EventContext, action: core.Action) !voi
     return self.activateDrawnWithFault(ctx, action, null);
 }
 fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Action, form_fault: ?FormFault) !void {
-    if (self.drawn.attempt != self.state.attemptNumber() or self.drawn.page != std.meta.activeTag(self.state.current())) return;
+    if (self.layout.drawn.attempt != self.state.attemptNumber() or self.layout.drawn.page != std.meta.activeTag(self.state.current())) return;
     var next = self.state;
-    const effect = next.step(.{ .activate = .{ .attempt = self.drawn.attempt, .page = self.drawn.page, .action = action } });
+    const effect = next.step(.{ .activate = .{ .attempt = self.layout.drawn.attempt, .page = self.layout.drawn.page, .action = action } });
     if (effect == .cancel and self.task.thread != null and self.gate.load(.acquire) == .publishing) {
         self.issue = "Finishing publication. Its saved result cannot be cancelled.";
         ctx.redraw = true;
@@ -912,7 +906,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
     if (input == .mouse) {
         const mouse = input.mouse;
-        if (mouse.type == .press and mouse.button == .left) for (self.drawn.hits) |hit| {
+        if (mouse.type == .press and mouse.button == .left) for (self.layout.drawn.hits) |hit| {
             if (mouse.row == hit.row and mouse.col >= hit.start and mouse.col < hit.end) return self.activateDrawn(ctx, hit.action);
         };
         return;
@@ -948,8 +942,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.redraw = true;
     } else if (key.matchExact(vaxis.Key.enter, .{})) {
         if (focused_action) |action| try self.activateDrawn(ctx, action);
-    } else if (key.matchExact(keymap.letter(.copy_code), .{}) and self.drawn.copy != null) {
-        try self.activateDrawn(ctx, .{ .copy = self.drawn.copy.? });
+    } else if (key.matchExact(keymap.letter(.copy_code), .{}) and self.layout.drawn.copy != null) {
+        try self.activateDrawn(ctx, .{ .copy = self.layout.drawn.copy.? });
     }
 }
 
@@ -957,7 +951,7 @@ const Button = struct { label: []const u8, control: core.Control, action: ?core.
 fn button(buttons: *std.ArrayList(Button), alloc: std.mem.Allocator, label: []const u8, control: core.Control, action: ?core.Action) !void {
     try buttons.append(alloc, .{ .label = if (std.mem.eql(u8, label, "Close")) try alloc.dupe(u8, label) else try std.fmt.allocPrint(alloc, "[ {s} ]", .{label}), .control = control, .action = action });
 }
-const Row = struct { label: []const u8, value: []const u8 = "", control: ?core.Control = null, action: ?core.Action = null, caret: ?u16 = null };
+const Row = Layout.Row;
 fn append(rows: *std.ArrayList(Row), alloc: std.mem.Allocator, label: []const u8, value: []const u8, control: ?core.Control, action: ?core.Action) !void {
     try rows.append(alloc, .{ .label = label, .value = value, .control = control, .action = action });
 }
@@ -1021,7 +1015,7 @@ fn pasteStatus(self: *const Self, a: std.mem.Allocator) std.mem.Allocator.Error!
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
-    self.drawn = .{ .attempt = self.state.attemptNumber(), .page = std.meta.activeTag(self.state.current()) };
+    self.layout.drawn = .{ .attempt = self.state.attemptNumber(), .page = std.meta.activeTag(self.state.current()) };
     if (size.width == 0 or size.height == 0) return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
     const look = self.palette();
     const fit = Dialog.bound(size);
@@ -1148,7 +1142,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         field.* = .{ .label = row.label, .value = row.value, .selectable = row.control != null or row.action != null };
         if (row.control == self.state.focused()) {
             selected = i;
-            self.drawn.focused = if (row.action) |action| .{ .control = row.control.?, .action = action } else null;
+            self.layout.drawn.focused = if (row.action) |action| .{ .control = row.control.?, .action = action } else null;
         }
     }
     var button_width: usize = 3;
@@ -1157,7 +1151,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         button_width += @as(usize, ctx.stringWidth(entry.label)) + if (i == 0) @as(usize, 0) else 5;
         if (entry.control == self.state.focused()) {
             selected = rows.items.len + i;
-            self.drawn.focused = if (entry.action) |action| .{ .control = entry.control, .action = action } else null;
+            self.layout.drawn.focused = if (entry.action) |action| .{ .control = entry.control, .action = action } else null;
         }
     }
     var footer_surface: ?vxfw.Surface = null;
@@ -1191,7 +1185,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             },
         },
         .cursor = .{ .selected = selected },
-        .scroll = self.scroll,
+        .scroll = self.layout.scroll,
     };
     const panel_surface = try panel.widget().draw(ctx.withConstraints(.{}, .{ .width = room, .height = fit.height - footer_height }));
     // The box ends where the rows end: as wide as the widest row (or the footer), never the whole room.
@@ -1207,9 +1201,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     @memcpy(parts[0..panel_surface.children.len], panel_surface.children);
     if (footer_surface) |surface| parts[parts.len - 1] = .{ .origin = .{ .row = @intCast(panel_surface.size.height), .col = 3 }, .surface = surface };
     child.children = parts;
-    self.scroll = panel.scroll;
+    self.layout.scroll = panel.scroll;
     if (code_field) |index| if (panel.fieldRow(index) != null and code.slice().len != 0 and ctx.stringWidth(code.slice()) <= Panel.valueWidth(width)) {
-        self.drawn.copy = code;
+        self.layout.drawn.copy = code;
     };
     var hits: std.ArrayList(Hit) = .empty;
     var focused_visible = false;
@@ -1220,7 +1214,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             if (target_.index == selected and Panel.valueWidth(width) > 0) child.cursor = .{ .row = target_.row, .col = @min(Panel.valueEnd(width) - 1, Panel.value_column + caret) };
         };
         if (action_) |action| {
-            if (action == .copy and self.drawn.copy == null) continue;
+            if (action == .copy and self.layout.drawn.copy == null) continue;
             if (target_.index == selected) focused_visible = true;
             if (action == .open and field) {
                 const linked = @import("ConversationViewport.zig").linkedSegment(rows.items[target_.index].value, look.ground, action.open);
@@ -1234,7 +1228,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const selected_action = if (selected < rows.items.len) rows.items[selected].action else buttons.items[selected - rows.items.len].action;
         const selected_label = if (selected < rows.items.len) rows.items[selected].label else buttons.items[selected - rows.items.len].label;
         if (selected_action != null and selected_action.? == .copy and selected_action.?.copy.len <= width) {
-            self.drawn.copy = selected_action.?.copy;
+            self.layout.drawn.copy = selected_action.?.copy;
             _ = line.paint(ctx, child, try a.dupe(u8, selected_action.?.copy.slice()), 0, 0, look.selection, width);
         } else if (selected_action != null and selected_action.? == .field and self.form != null) {
             const field = selected_action.?.field;
@@ -1242,18 +1236,18 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             _ = line.paint(ctx, child, view.text, 0, 0, look.selection, width);
             child.cursor = .{ .row = 0, .col = view.caret };
         } else {
-            if (self.state.current() == .device) self.drawn.copy = null;
+            if (self.state.current() == .device) self.layout.drawn.copy = null;
             _ = line.paint(ctx, child, selected_label, 0, 0, look.selection, width);
         }
         if (selected_action) |action| {
-            if (action != .copy or self.drawn.copy != null) {
+            if (action != .copy or self.layout.drawn.copy != null) {
                 try hits.append(a, .{ .row = @intCast(origin.row), .start = @intCast(origin.col), .end = @intCast(origin.col + width), .action = action });
                 focused_visible = true;
             }
         }
     }
-    self.drawn.hits = hits.items;
-    if (!focused_visible) self.drawn.focused = null;
+    self.layout.drawn.hits = hits.items;
+    if (!focused_visible) self.layout.drawn.focused = null;
     return Dialog.lay(ctx, self.widget(), look, child, size, .{});
 }
 
@@ -1597,7 +1591,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
         _ = form.model.set("model-before", "model-before".len);
         _ = try testingDraw(&page, ctx.alloc, 90, 28);
         var clicked = false;
-        for (page.drawn.hits) |hit| if (hit.action == .connect) {
+        for (page.layout.drawn.hits) |hit| if (hit.action == .connect) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
             clicked = true;
             break;
@@ -1639,7 +1633,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
 }
 
 fn testingClickConnect(page: *Self, ctx: *vxfw.EventContext) !void {
-    for (page.drawn.hits) |hit| if (hit.action == .connect) {
+    for (page.layout.drawn.hits) |hit| if (hit.action == .connect) {
         try page.widget().handleEvent(ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
         return;
     };
@@ -1844,17 +1838,17 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
         try page.target.set("/synthetic store");
         const account = try testingDraw(&page, ctx.alloc, width, 30);
         const text = try testingText(account, ctx.alloc);
-        try std.testing.expectEqual(@as(usize, 3), page.drawn.hits.len);
+        try std.testing.expectEqual(@as(usize, 3), page.layout.drawn.hits.len);
         try std.testing.expect(std.mem.indexOf(u8, text, "Choose account") == null and std.mem.indexOf(u8, text, "Navigation") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Sign in to begin.") != null and std.mem.indexOf(u8, text, "Tab / Shift-Tab") == null);
         try std.testing.expectEqual(@as(usize, 1), account.children[0].surface.children.len);
-        const button_hit = page.drawn.hits[2];
-        try std.testing.expect(button_hit.action == .close and button_hit.row > page.drawn.hits[1].row + 1);
+        const button_hit = page.layout.drawn.hits[2];
+        try std.testing.expect(button_hit.action == .close and button_hit.row > page.layout.drawn.hits[1].row + 1);
         try std.testing.expectEqualStrings("C", account.children[0].surface.readCell(@intCast(button_hit.start - account.children[0].origin.col), @intCast(button_hit.row - account.children[0].origin.row)).char.grapheme);
         try testingSend(&page, &ctx, "\t\t\r", width, 30);
         try std.testing.expectEqual(@as(usize, 1), owner.closed);
         _ = try testingDraw(&page, ctx.alloc, width, 30);
-        for (page.drawn.hits) |hit| if (hit.action == .close) {
+        for (page.layout.drawn.hits) |hit| if (hit.action == .close) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
             break;
         };
@@ -1877,14 +1871,14 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
                 const frame = try testingDraw(&page, ctx.alloc, width, 30);
                 try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), label) != null);
                 if (case.page == .browser and control == .open_page) {
-                    try std.testing.expect(page.drawn.focused == null);
+                    try std.testing.expect(page.layout.drawn.focused == null);
                     continue;
                 }
-                try std.testing.expectEqual(control, page.drawn.focused.?.control);
+                try std.testing.expectEqual(control, page.layout.drawn.focused.?.control);
                 var visible = false;
-                for (page.drawn.hits) |hit| {
+                for (page.layout.drawn.hits) |hit| {
                     try std.testing.expect(hit.row < 30 and hit.start < hit.end and hit.end <= width);
-                    if (std.meta.activeTag(hit.action) == std.meta.activeTag(page.drawn.focused.?.action)) visible = true;
+                    if (std.meta.activeTag(hit.action) == std.meta.activeTag(page.layout.drawn.focused.?.action)) visible = true;
                 }
                 try std.testing.expect(visible);
                 const controls = page.state.controls();
@@ -1904,7 +1898,7 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
             page.state = .{ .page = from, .focus = .back };
             _ = try testingDraw(&page, ctx.alloc, width, 30);
             var clicked = false;
-            for (page.drawn.hits) |hit| if (hit.action == .back) {
+            for (page.layout.drawn.hits) |hit| if (hit.action == .back) {
                 try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
                 clicked = true;
                 break;
@@ -1966,11 +1960,11 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
             }
             try std.testing.expectEqualStrings(url, readable.items);
             try std.testing.expectEqual(@as(usize, if (width == 46) 2 else 1), url_rows);
-            try std.testing.expectEqualStrings("ABCD-1234", page.drawn.copy.?.slice());
+            try std.testing.expectEqualStrings("ABCD-1234", page.layout.drawn.copy.?.slice());
             try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "c copies code. Esc back.") != null);
             try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
             var copied = false;
-            for (page.drawn.hits) |hit| if (hit.action == .copy) {
+            for (page.layout.drawn.hits) |hit| if (hit.action == .copy) {
                 try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
                 copied = true;
                 break;
@@ -1988,7 +1982,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         try page.code.set("ABCD-1234");
         _ = try testingDraw(&page, ctx.alloc, 90, 28);
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
-        try std.testing.expectEqualStrings("ABCD-1234", page.drawn.copy.?.slice());
+        try std.testing.expectEqualStrings("ABCD-1234", page.layout.drawn.copy.?.slice());
         try testingSend(&page, &ctx, "\x1b[200~c\r\x1b[201~", 90, 28);
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
         try testingSend(&page, &ctx, "c", 90, 28);
@@ -1996,23 +1990,23 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         try std.testing.expectEqualStrings("ABCD-1234", ctx.cmds.items[0].copy_to_clipboard);
         page.state.focus = .open_page;
         const tiny = try testingDraw(&page, ctx.alloc, 72, 3);
-        try std.testing.expect(page.drawn.copy == null);
+        try std.testing.expect(page.layout.drawn.copy == null);
         try std.testing.expect(std.mem.indexOf(u8, try testingText(tiny, ctx.alloc), "ABCD-1234") == null);
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = keymap.letter(.copy_code), .text = "c" } });
         try std.testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
         for ([_]u16{ 0, 1, 2, 3 }) |height| for ([_]u16{ 0, 1, 8, 9, 28, 72 }) |width| {
             page.state.focus = .copy_code;
             const frame = try testingDraw(&page, ctx.alloc, width, height);
-            if (page.drawn.copy != null) try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "ABCD-1234") != null);
+            if (page.layout.drawn.copy != null) try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "ABCD-1234") != null);
         };
         for ([_]u16{ 27, 28, 29, 30, 31 }) |width| {
             page.state.focus = .copy_code;
             const frame = try testingDraw(&page, ctx.alloc, width, 30);
-            try std.testing.expectEqual(width >= 30, page.drawn.copy != null);
-            if (page.drawn.copy != null) try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "ABCD-1234") != null);
+            try std.testing.expectEqual(width >= 30, page.layout.drawn.copy != null);
+            if (page.layout.drawn.copy != null) try std.testing.expect(std.mem.indexOf(u8, try testingText(frame, ctx.alloc), "ABCD-1234") != null);
         }
         _ = try testingDraw(&page, ctx.alloc, 90, 28);
-        const old = page.drawn.copy.?;
+        const old = page.layout.drawn.copy.?;
         page.state.attempt += 1;
         try page.activateDrawn(&ctx, .{ .copy = old });
         try std.testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
@@ -2034,7 +2028,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         try testingSend(&page, &ctx, "\x1b[200~c\r\x1b[201~", width, 30);
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
         _ = try testingDraw(&page, ctx.alloc, width, 30);
-        const action = page.drawn.focused.?.action;
+        const action = page.layout.drawn.focused.?.action;
         page.state.attempt += 1;
         try page.activateDrawn(&ctx, action);
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
@@ -2053,7 +2047,7 @@ test "SUI-7 Sign-in copy preserves drawn browser and device values across input 
         try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
         _ = try testingDraw(&page, ctx.alloc, width, 30);
         const copy_tag: std.meta.Tag(core.Action) = if (browser_method) .copy_url else .copy;
-        for (page.drawn.hits) |hit| if (std.meta.activeTag(hit.action) == copy_tag) {
+        for (page.layout.drawn.hits) |hit| if (std.meta.activeTag(hit.action) == copy_tag) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
             break;
         };
@@ -2301,7 +2295,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
         page.state.focus = .back;
         _ = try testingDraw(&page, ctx.alloc, 46, 30);
         var back_clicked = false;
-        for (page.drawn.hits) |hit| if (hit.action == .back) {
+        for (page.layout.drawn.hits) |hit| if (hit.action == .back) {
             try page.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(hit.row), .col = @intCast(hit.start), .button = .left, .type = .press, .mods = .{} } });
             back_clicked = true;
             break;
