@@ -72,6 +72,8 @@ pub const Column = struct {
     read_by: ReadBy = .recipient,
     engines: Engines = .all,
     sqlite_added: bool = false,
+    /// One of the stamp columns ADD COLUMN gave every table at the stamp step (stamp_columns).
+    stamp: bool = false,
     holds: enum { bytes, value } = .bytes,
 };
 
@@ -185,7 +187,38 @@ const store_columns = blk: {
     };
 };
 
+/// The two columns every table carries (Drift's database rules: an indexed created_at and updated_at on every table):
+/// the Host's second when rsql inserted the row and when it last wrote it. 0 marks a row written before Rui stamped them.
+pub const stamp_columns = [_][]const u8{ "created_at", "updated_at" };
+
 pub const tables = blk: {
+    @setEvalBranchQuota(20_000);
+    var stamped = written_tables;
+    for (&stamped) |*table| {
+        const engines: Engines = if (streamsPayload(table.*)) .mysql else .all;
+        for (stamp_columns) |name| {
+            if (!hasColumn(table.*, name)) table.columns = table.columns ++ .{Column{ .name = name, .type = .int, .default = "0", .stamp = true, .engines = engines }};
+        }
+    }
+    break :blk stamped;
+};
+
+fn hasColumn(comptime table: Table, comptime name: []const u8) bool {
+    for (table.columns) |column| if (std.mem.eql(u8, column.name, name)) return true;
+    return false;
+}
+
+/// SQLite writes an unbounded payload as a zeroblob its writer then fills in place. That holds only while no column after
+/// it stores bytes in the row: a stamp would make SQLite build the whole blob in memory. Such a table keeps its stamps on
+/// MySQL, where the payload lives in content_chunk.
+fn streamsPayload(comptime table: Table) bool {
+    for (table.columns) |column| {
+        if (column.engines == .sqlite and column.type == .bytes and column.type.bytes == null) return true;
+    }
+    return false;
+}
+
+const written_tables = blk: {
     @setEvalBranchQuota(200_000);
     break :blk [_]Table{
         .{
@@ -910,7 +943,16 @@ pub const tables = blk: {
     };
 };
 
-pub const indexes = [_]Index{
+pub const indexes = written_indexes ++ blk: {
+    @setEvalBranchQuota(20_000);
+    var stamps: [tables.len * stamp_columns.len]Index = undefined;
+    for (tables, 0..) |table, at| {
+        for (stamp_columns, 0..) |name, offset| stamps[at * stamp_columns.len + offset] = .{ .name = table.name ++ "_" ++ name, .table = table.name, .columns = &.{name} };
+    }
+    break :blk stamps;
+};
+
+const written_indexes = [_]Index{
     .{ .name = "conversation_entry_activity_user", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "source_kind", "session_position" } },
     .{ .name = "conversation_entry_activity_assistant", .table = "conversation_entry", .columns = &.{ "session_ref", "entry_kind", "session_position" } },
     .{ .name = "action_stop_target", .table = "action_stop", .columns = &.{"target_action_id"} },

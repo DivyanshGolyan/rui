@@ -345,8 +345,10 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
 }
 
 fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
+    const written = comptime stamped(.mysql, spec.sql);
+    const written_sqlite = comptime stamped(.sqlite, spec.sql);
     const hit = comptime tableHit(table, .write, spec.sql, spec.Args, void, false);
-    const facts: Facts = comptime if (hit) |found| found.facts else factsOf(accepted(.write, spec.sql, spec.Args, void, false));
+    const facts: Facts = comptime if (hit) |found| found.facts else factsOf(accepted(.write, written, spec.Args, void, false));
     comptime if (shapeExpectError(facts.shape, spec.expect)) |message| @compileError(message ++ ": " ++ spec.sql);
     comptime if (shapeDeleteError(facts.shape, @import("builtin").is_test)) |message| @compileError(message ++ ": " ++ spec.sql);
     const Made = struct {
@@ -356,13 +358,124 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const expect = spec.expect;
         pub const guarded = facts.shape != .insert_row;
         pub const bound_columns = facts.bound;
-        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args)));
-        pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(spec.sql);
+        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(written_sqlite, fieldCount(Args)));
+        pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(written);
         pub const uses_now = facts.uses_now;
+        /// Whether the SQLite text binds @now: a table whose stamps live only on MySQL leaves them out there.
+        pub const sqlite_uses_now = marksNow(written_sqlite);
         pub const session_fields: []const []const u8 = sessionFields(Args);
     };
     if (collecting()) collect(.write, spec.sql, signature(.write, spec.Args, void, false), Made.sql, Made.mysql, facts);
     return Made;
+}
+
+/// The write `dialect` runs for `sql`. rsql alone writes the stamp columns every table carries (catalog.stamp_columns):
+/// an INSERT sets both to @now, and an UPDATE sets updated_at to @now, so no statement can leave a row unstamped. A
+/// table whose stamps `dialect` lacks takes none.
+fn stamped(comptime dialect: Dialect, comptime sql: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100 * sql.len + 10_000);
+        if (stampError(sql)) |message| @compileError(message ++ ": " ++ sql);
+        const tokens = tokenize(sql);
+        const target = if (tokens[0].is("UPDATE")) tokens[1].text else if (tokens[0].is("INSERT")) tokens[2].text else return sql;
+        if (schema.lacks(dialect, target, "updated_at")) return sql;
+        if (tokens[0].is("UPDATE")) {
+            const set = setAt(tokens) orelse return sql;
+            return spliced(sql, &.{.{ .at = endOf(tokens[set]), .text = " updated_at=@now," }});
+        }
+        if (!tokens[0].is("INSERT")) return sql;
+        // INSERT INTO t(columns) VALUES(...) | SELECT ...: tokens 0..3 are INSERT INTO t (.
+        const columns_end = closing(tokens, 3);
+        var splices: []const Splice = &.{.{ .at = endOf(tokens[columns_end - 1]), .text = ",created_at,updated_at" }};
+        if (tokens[columns_end + 1].is("VALUES")) {
+            splices = splices ++ .{Splice{ .at = endOf(tokens[closing(tokens, columns_end + 2) - 1]), .text = ",@now,@now" }};
+            return spliced(sql, splices);
+        }
+        // Each SELECT at the top level (one per compound arm) ends its result list at the next top-level clause.
+        var depth: usize = 0;
+        var in_results = false;
+        for (tokens[columns_end + 1 ..], columns_end + 1..) |token, at| {
+            if (token.isSymbol("(")) depth += 1;
+            if (token.isSymbol(")")) depth -= 1;
+            if (depth != 0) continue;
+            if (token.is("SELECT")) {
+                in_results = true;
+            } else if (in_results and for (result_list_ends) |word| (if (token.is(word)) break true) else false) {
+                splices = splices ++ .{Splice{ .at = endOf(tokens[at - 1]), .text = ",@now,@now" }};
+                in_results = false;
+            }
+        }
+        if (in_results) splices = splices ++ .{Splice{ .at = endOf(tokens[tokens.len - 1]), .text = ",@now,@now" }};
+        return spliced(sql, splices);
+    }
+}
+
+/// Refuses a write that names a stamp column among the columns it writes: rsql writes those itself.
+fn stampError(comptime sql: []const u8) ?[]const u8 {
+    comptime {
+        @setEvalBranchQuota(100 * sql.len + 10_000);
+        const tokens = tokenize(sql);
+        var written: []const Token = &.{};
+        if (tokens[0].is("UPDATE")) {
+            const set = setAt(tokens) orelse return null;
+            var depth: usize = 0;
+            for (tokens[set + 1 ..], set + 1..) |token, at| {
+                if (token.isSymbol("(")) depth += 1;
+                if (token.isSymbol(")")) depth -= 1;
+                if (depth != 0) continue;
+                if (token.is("WHERE")) break;
+                if (tokens[at - 1].is("SET") or tokens[at - 1].isSymbol(",")) written = written ++ .{token};
+            }
+        } else if (tokens[0].is("INSERT")) written = tokens[4..closing(tokens, 3)];
+        for (written) |token| for (catalog.stamp_columns) |name| {
+            if (token.is(name)) return "rsql: rsql writes " ++ name ++ " itself; drop it from the statement";
+        };
+        return null;
+    }
+}
+
+fn marksNow(comptime sql: []const u8) bool {
+    comptime {
+        @setEvalBranchQuota(100 * sql.len + 10_000);
+        for (tokenize(sql)) |token| if (token.kind == .marker and std.mem.eql(u8, token.text, "@now")) return true;
+        return false;
+    }
+}
+
+fn endOf(comptime token: Token) usize {
+    return token.start + token.text.len;
+}
+
+fn setAt(comptime tokens: []const Token) ?usize {
+    for (tokens, 0..) |token, at| if (token.is("SET")) return at;
+    return null;
+}
+
+const result_list_ends = [_][]const u8{ "FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "UNION", "EXCEPT", "INTERSECT" };
+
+const Splice = struct { at: usize, text: []const u8 };
+
+fn spliced(comptime sql: []const u8, comptime splices: []const Splice) []const u8 {
+    var text: []const u8 = "";
+    var from: usize = 0;
+    for (splices) |splice| {
+        text = text ++ sql[from..splice.at] ++ splice.text;
+        from = splice.at;
+    }
+    return text ++ sql[from..];
+}
+
+/// The index of the ")" that closes the "(" at tokens[open].
+fn closing(comptime tokens: []const Token, comptime open: usize) usize {
+    var depth: usize = 0;
+    for (tokens[open..], open..) |token, at| {
+        if (token.isSymbol("(")) depth += 1;
+        if (token.isSymbol(")")) {
+            depth -= 1;
+            if (depth == 0) return at;
+        }
+    }
+    @compileError("rsql: unclosed ( in a write");
 }
 
 // The statement table (rsql_table.zig, generated by tests/ci/rsql_table.py) holds what the comptime
@@ -760,7 +873,7 @@ fn boundOf(comptime statement: Statement) []const BoundColumn {
 
 pub const ObligationProjectionSpec = struct { sql: []const u8, Args: type };
 pub fn ObligationProjection(comptime spec: ObligationProjectionSpec) type {
-    const R = Read(.{
+    _ = Read(.{
         .sql = spec.sql,
         .Args = spec.Args,
         .Row = struct { session_ref: @import("../bounded.zig").Bounded(change_ring.id_bytes), saved_since: ?Positive, owed_since: ?Positive },
@@ -768,10 +881,10 @@ pub fn ObligationProjection(comptime spec: ObligationProjectionSpec) type {
         .compound = true,
     });
     const projected = "SELECT session_ref,min(saved_since) AS saved_since,min(owed_since) AS owed_since FROM (" ++ spec.sql ++ ") obligation_values GROUP BY session_ref";
-    const text = "UPDATE session SET obligation_since=(SELECT owed_since FROM (" ++ projected ++ ") obligation_new WHERE obligation_new.session_ref=session.session_ref) " ++
+    const text = "UPDATE session SET updated_at=@now,obligation_since=(SELECT owed_since FROM (" ++ projected ++ ") obligation_new WHERE obligation_new.session_ref=session.session_ref) " ++
         "WHERE session_ref IN (SELECT session_ref FROM (" ++ projected ++ ") obligation_changed WHERE @distinct(owed_since,saved_since))";
     const mysql_text = "UPDATE session JOIN (" ++ projected ++ ") obligation_new ON obligation_new.session_ref=session.session_ref " ++
-        "SET session.obligation_since=obligation_new.owed_since WHERE @distinct(obligation_new.owed_since,obligation_new.saved_since)";
+        "SET session.updated_at=@now,session.obligation_since=obligation_new.owed_since WHERE @distinct(obligation_new.owed_since,obligation_new.saved_since)";
     return struct {
         pub const kind: StatementKind = .write;
         pub const made_from = spec;
@@ -781,7 +894,7 @@ pub fn ObligationProjection(comptime spec: ObligationProjectionSpec) type {
         pub const bound_columns: []const BoundColumn = &.{};
         pub const sql = statementText(renderStatement(text, fieldCount(Args)));
         pub const mysql: Template = mysqlTemplate(mysql_text);
-        pub const uses_now = R.uses_now;
+        pub const uses_now = true;
         pub const session_fields: []const []const u8 = &.{};
     };
 }
@@ -3040,9 +3153,9 @@ test "SH-90 a statement renders the same SQLite and MySQL text whatever its piec
             .sqlite = Reordered.sql,
             .mysql = comptime Reordered.mysql.prepared(),
             .slots = Reordered.mysql.slots,
-            .want_sqlite = "UPDATE turn SET outcome_at=?3 WHERE turn_id=?2 AND session_ref=?1 AND operation_id>?2",
-            .want_mysql = "UPDATE turn SET outcome_at=? WHERE turn_id=? AND session_ref=? AND operation_id>?",
-            .want_slots = &.{ .now, .{ .argument = 1 }, .{ .argument = 0 }, .{ .argument = 1 } },
+            .want_sqlite = "UPDATE turn SET updated_at=?3, outcome_at=?3 WHERE turn_id=?2 AND session_ref=?1 AND operation_id>?2",
+            .want_mysql = "UPDATE turn SET updated_at=?, outcome_at=? WHERE turn_id=? AND session_ref=? AND operation_id>?",
+            .want_slots = &.{ .now, .now, .{ .argument = 1 }, .{ .argument = 0 }, .{ .argument = 1 } },
         },
         // @index is INDEXED BY on SQLite; MySQL drops an index it cannot force.
         .{
@@ -3522,7 +3635,7 @@ test "only a type Read, Write or Page made counts as a typed statement" {
         .Args = struct { session: []const u8 },
     });
     try std.testing.expect(comptime isStatement(Projection));
-    try std.testing.expect(std.mem.startsWith(u8, Projection.sql, "UPDATE session SET obligation_since="));
+    try std.testing.expect(std.mem.startsWith(u8, Projection.sql, "UPDATE session SET updated_at=?") and std.mem.indexOf(u8, Projection.sql, ",obligation_since=(SELECT") != null);
     try std.testing.expect(std.mem.indexOf(u8, Projection.sql, "IS NOT") != null);
     try std.testing.expectEqual(@as(usize, 0), Projection.session_fields.len);
     try std.testing.expect(!comptime isStatement(struct {
@@ -3597,6 +3710,22 @@ test "a typed statement renders @now after its Args, @session as its parameter a
     });
     try std.testing.expectEqualStrings("UPDATE turn SET outcome_at=?3 WHERE turn_id=?1 AND session_ref=?2", W.sql);
     try std.testing.expectEqualStrings("session", W.session_fields[0]);
+}
+
+test "rsql stamps every write: an INSERT sets created_at and updated_at to @now, an UPDATE sets updated_at" {
+    try std.testing.expectEqualStrings("INSERT INTO turn(turn_id,code,created_at,updated_at) VALUES(?1,(SELECT 1),@now,@now)", comptime stamped(.sqlite, "INSERT INTO turn(turn_id,code) VALUES(?1,(SELECT 1))"));
+    try std.testing.expectEqualStrings(
+        "INSERT INTO turn(turn_id,created_at,updated_at) WITH n(v) AS (SELECT 1 FROM store) SELECT v,@now,@now FROM n WHERE v>(SELECT 0 FROM store) UNION ALL SELECT 2,@now,@now",
+        comptime stamped(.sqlite, "INSERT INTO turn(turn_id) WITH n(v) AS (SELECT 1 FROM store) SELECT v FROM n WHERE v>(SELECT 0 FROM store) UNION ALL SELECT 2"),
+    );
+    try std.testing.expectEqualStrings("UPDATE turn SET updated_at=@now, outcome_at=@now WHERE turn_id=?1", comptime stamped(.sqlite, "UPDATE turn SET outcome_at=@now WHERE turn_id=?1"));
+    try std.testing.expectEqualStrings("DELETE FROM turn WHERE turn_id=?1", comptime stamped(.sqlite, "DELETE FROM turn WHERE turn_id=?1"));
+    // content keeps its stamps on MySQL only, behind SQLite's streamed payload (catalog.streamsPayload).
+    try std.testing.expectEqualStrings("INSERT INTO content(content_id) VALUES(?1)", comptime stamped(.sqlite, "INSERT INTO content(content_id) VALUES(?1)"));
+    try std.testing.expectEqualStrings("INSERT INTO content(content_id,created_at,updated_at) VALUES(?1,@now,@now)", comptime stamped(.mysql, "INSERT INTO content(content_id) VALUES(?1)"));
+    try std.testing.expectEqualStrings("rsql: rsql writes created_at itself; drop it from the statement", comptime stampError("INSERT INTO session(session_ref,created_at) VALUES(?1,@now)").?);
+    try std.testing.expectEqualStrings("rsql: rsql writes updated_at itself; drop it from the statement", comptime stampError("UPDATE turn SET code=?2, updated_at=?3 WHERE turn_id=?1").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime stampError("UPDATE turn SET code=(SELECT created_at FROM session) WHERE turn_id=?1"));
 }
 
 test "@now inside a string literal is text, not the Host's second" {

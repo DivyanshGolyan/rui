@@ -398,12 +398,16 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.ensureOpen();
             if (a.failure != null) return error.ContentWriteFailed;
             const e = &a.store.engine;
-            if (!e.chunkFits(id, index, n)) {
+            const now = store_core.transactionSecond(a.store) catch |err| {
+                a.failure = err;
+                return error.ContentWriteFailed;
+            };
+            if (!e.chunkFits(id, index, n, now)) {
                 a.pass();
-                if (a.failure == null and !e.chunkFits(id, index, n)) return error.ContentWriteFailed;
+                if (a.failure == null and !e.chunkFits(id, index, n, now)) return error.ContentWriteFailed;
             }
             const slot = a.reserve() orelse return error.ContentWriteFailed;
-            const w = e.beginChunk(id, index) catch |err| {
+            const w = e.beginChunk(id, index, now) catch |err| {
                 a.failure = err;
                 return error.ContentWriteFailed;
             };

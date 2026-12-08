@@ -124,7 +124,7 @@ test "obligation frontier read cost is flat in finished children" {
         var statement = c.sqlite3_next_stmt(storage.sqliteDatabase(), null);
         var writer_measured = false;
         while (statement) |each| : (statement = c.sqlite3_next_stmt(storage.sqliteDatabase(), each)) {
-            if (!std.mem.startsWith(u8, std.mem.span(c.sqlite3_sql(each)), "UPDATE session SET obligation_since=")) continue;
+            if (std.mem.indexOf(u8, std.mem.span(c.sqlite3_sql(each)), ",obligation_since=(SELECT owed_since") == null) continue;
             try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_RUN, 0));
             writer_cost.* = c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_VM_STEP, 0);
             writer_measured = true;
@@ -206,7 +206,7 @@ test "obligation reconciliation cost is flat in completed background Actions" {
             var statement = c.sqlite3_next_stmt(storage.sqliteDatabase(), null);
             var measured = false;
             while (statement) |each| : (statement = c.sqlite3_next_stmt(storage.sqliteDatabase(), each)) {
-                if (!std.mem.startsWith(u8, std.mem.span(c.sqlite3_sql(each)), "UPDATE session SET obligation_since=")) continue;
+                if (std.mem.indexOf(u8, std.mem.span(c.sqlite3_sql(each)), ",obligation_since=(SELECT owed_since") == null) continue;
                 try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_RUN, 0));
                 cost.* = c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_VM_STEP, 0);
                 measured = true;

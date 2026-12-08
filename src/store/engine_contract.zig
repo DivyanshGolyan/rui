@@ -134,14 +134,14 @@ const TestingDatingState = struct {
     next_position: u64,
     contents: u64,
     content_id: u64,
-    created_at: u64,
+    updated_at: u64,
 
     fn of(storage: *Store) !TestingDatingState {
         return .{
             .next_position = try store_testing.queryU64(storage, "SELECT next_position FROM session", .{}),
             .contents = try store_testing.queryU64(storage, "SELECT count(*) FROM content", .{}),
             .content_id = storage.identities().next.get(.content_id),
-            .created_at = try store_testing.queryU64(storage, "SELECT created_at FROM session", .{}),
+            .updated_at = try store_testing.queryU64(storage, "SELECT updated_at FROM session", .{}),
         };
     }
 };
@@ -296,9 +296,9 @@ const TestingFollow = struct {
     pub const Guards = error{TestingGuard};
     pub const Declined = error{};
     const created = rsql.Read(.{
-        .sql = "SELECT created_at FROM session WHERE session_ref=?1",
+        .sql = "SELECT updated_at FROM session WHERE session_ref=?1",
         .Args = struct { session_ref: []const u8 },
-        .Row = struct { created_at: u64 },
+        .Row = struct { updated_at: u64 },
         .cardinality = .one,
     });
 
@@ -316,7 +316,7 @@ const TestingFollow = struct {
         }
 
         pub fn followed(after: *After) void {
-            after.seen = after.row.created_at;
+            after.seen = after.row.updated_at;
         }
     };
 
@@ -409,7 +409,7 @@ const TestingBegin = struct {
 };
 
 const counted_dating = rsql.Write(.{
-    .sql = "UPDATE session SET created_at=?2 WHERE session_ref=@session(?1) AND revision=?3",
+    .sql = "UPDATE session SET compaction_trigger=?2 WHERE session_ref=@session(?1) AND revision=?3",
     .Args = struct { session: rsql.SessionHead, at: u64, revision: u64 },
     .expect = .{ .counted = .{ .otherwise = error.TestingGuard } },
 });
@@ -878,7 +878,7 @@ fn sh105_a_counted_write_commits_only_when_it(case: *store_testing.Case) !void {
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "counted-config");
-    const dated = "SELECT created_at FROM session";
+    const dated = "SELECT coalesce(compaction_trigger,0) FROM session";
     const created = try store_testing.queryU64(&storage, dated, .{});
     for ([_]u64{ 0, 2 }) |rows| {
         try std.testing.expectError(error.TestingGuard, countedDatingForTesting(&storage, session.slice(), 7, 1, rows));
@@ -1029,7 +1029,7 @@ fn sh106_a_transition_s_follow_reads_ride_its(case: *store_testing.Case) !void {
         if (case.rerun) continue;
         try std.testing.expectEqual(rounds + 2, storage.testing_content_work.rounds);
         if (follows and case.engine == .mysql) {
-            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT created_at FROM session", .{}), seen.?);
+            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT updated_at FROM session", .{}), seen.?);
         } else try std.testing.expectEqual(@as(?u64, null), seen);
     }
     try std.testing.expect(!storage.isFenced());
@@ -1346,8 +1346,8 @@ fn sh108_every_round_of_a_write_access_dates(case: *store_testing.Case) !void {
     var dating: Dating = .{ .storage = &storage, .io = io, .sessions = .{ first.slice(), second.slice() } };
     try TestingScript(Dating).run(&entry, &dating);
     const dated = dating.dated;
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(DISTINCT created_at) FROM session", .{}));
-    try std.testing.expectEqual(@as(u64, @intCast(dated)), try store_testing.queryU64(&storage, "SELECT max(created_at) FROM session", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(DISTINCT updated_at) FROM session", .{}));
+    try std.testing.expectEqual(@as(u64, @intCast(dated)), try store_testing.queryU64(&storage, "SELECT max(updated_at) FROM session", .{}));
     try store_core.begin(&storage);
     try std.testing.expect(try store_core.transactionSecond(&storage) > dated);
     try store_core.rollbackAfterError(&storage, .{});
@@ -1498,7 +1498,7 @@ fn sh109_an_access_that_touches_a_fifth_session(case: *store_testing.Case) !void
     }
     try std.testing.expect(storage.touched.everything);
     try std.testing.expect(!storage.isFenced());
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(DISTINCT created_at) FROM session", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(DISTINCT updated_at) FROM session", .{}));
 }
 
 fn sh109_the_touch_oracle_names_a_session_whose(case: *store_testing.Case) !void {
