@@ -2111,7 +2111,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 const running = (try storage.admitActionAttempt(.{ .action_id = running_id, .runner = .bash }, 30_000, .{})).?.permit.binding;
                 try std.testing.expectEqual(running_id, running.action_id);
                 var watch: MessageCutoff = undefined;
-                try storage.withActionLaunchHandoff(running, &watch, struct {
+                try storage.withActionLaunchHandoff(running, null, &watch, struct {
                     fn capture(out: *MessageCutoff, value: MessageCutoff) !void {
                         out.* = value;
                     }
@@ -2167,8 +2167,8 @@ test "interrupt regression: Message promotion watches running calls and ignores 
                         out.* = watch.cutoff;
                     }
                 }.handoff;
-                try storage.withActionLaunchHandoff(first, &cutoffs[0], capture);
-                try storage.withActionLaunchHandoff(second, &cutoffs[1], capture);
+                try storage.withActionLaunchHandoff(first, null, &cutoffs[0], capture);
+                try storage.withActionLaunchHandoff(second, null, &cutoffs[1], capture);
                 switch (scenario) {
                     0 => {
                         try submitTestMessage(&storage, &tmp, "watch-message", "watch-message", session.slice(), "interrupt both");
@@ -2270,7 +2270,7 @@ test "EXR-10 an Action read projects a compound Resolution as its owned parts va
     }.run);
 }
 
-test "an Action Resolution or value a database team deleted reads as unavailable on every route, and a private one fences" {
+test "an Action Resolution or value a database team deleted reads as unavailable on every route, and a private one reads as a damaged Session, fencing only a Turn or a write" {
     try store_testing.forEachEngine(struct {
         const action_read = @import("../../action_read.zig");
         const Route = enum { resolution_read, resolution_history, resolution_part, value_page, value_replay };
@@ -2338,9 +2338,17 @@ test "an Action Resolution or value a database team deleted reads as unavailable
                         try std.testing.expectEqual(@as(u64, 2), replayed.accepted.ordinal);
                     } else |err| err,
                 };
-                if (private) {
-                    try std.testing.expectError(error.CorruptStore, outcome);
-                    try std.testing.expect(storage.isFenced());
+                if (private) switch (route) {
+                    // Reads of one Session answer SessionDamaged and leave the Store open.
+                    .resolution_read, .resolution_part, .value_page => {
+                        try std.testing.expectError(error.SessionDamaged, outcome);
+                        try std.testing.expect(!storage.isFenced());
+                    },
+                    // A Turn's history preparation and a value write still fence.
+                    .resolution_history, .value_replay => {
+                        try std.testing.expectError(error.CorruptStore, outcome);
+                        try std.testing.expect(storage.isFenced());
+                    },
                 } else {
                     try outcome;
                     try std.testing.expect(!storage.isFenced());
@@ -2727,8 +2735,8 @@ test "action value pages preserve delivery state" {
                 try storage.readAction(&.{ .session = session, .action_id = action_id, .after = 21 }, result);
                 try std.testing.expectEqual(@as(usize, 2), result.values.count);
                 try store_testing.zeroContent(&storage, "SELECT content_id FROM action_value WHERE publication_key='unicode'");
-                try std.testing.expectError(error.CorruptStore, storage.readAction(&.{ .session = session, .action_id = action_id, .after = 21 }, result));
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expectError(error.SessionDamaged, storage.readAction(&.{ .session = session, .action_id = action_id, .after = 21 }, result));
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);

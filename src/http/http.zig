@@ -328,6 +328,7 @@ pub const Client = extern struct {
 
 pub const Exchange = struct {
     url: []const u8,
+    method: Method = .post,
     fields: []const Field,
     body: []const u8,
     response: []u8,
@@ -364,6 +365,7 @@ pub fn exchange(io: std.Io, request: Exchange) ExchangeError!ExchangeOutcome {
     var stream: Stream = .idle;
     try client.prepare(&stream, .{
         .endpoint = endpoint,
+        .method = request.method,
         .fields = request.fields,
         .body = .{ .bytes = request.body },
         .sink = .{ .buffer = request.response },

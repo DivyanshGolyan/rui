@@ -1357,7 +1357,7 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
                     return resolutionFailure(failure, path, source.source, err);
                 };
             }
-        } else if (server.url.slice().len != 0) {
+        } else if (server.url.slice().len != 0 and server.bearer_token.source != .default) {
             resolve(init, &server.bearer_token) catch |err| {
                 var path_buffer: [128]u8 = undefined;
                 return resolutionFailure(failure, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}), server.bearer_token.source, err);

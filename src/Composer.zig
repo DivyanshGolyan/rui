@@ -4,7 +4,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Editor = @import("DraftEditor.zig");
 const layout = @import("draft_layout.zig");
-const image_tiles = @import("image_tiles.zig");
+const tile_layout = @import("tile_layout.zig");
 const Self = @This();
 const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
@@ -38,6 +38,12 @@ draft: Draft = .shown,
 /// A control centred on the top edge, such as the way back to the feed's end; it takes the centre from the hidden-lines label.
 marker: ?vxfw.Widget = null,
 max_rows: u16 = std.math.maxInt(u16),
+/// The tile the keyboard has selected, as its place among the tiles shown (null: none); see image_tiles.zig.
+selected: ?usize = null,
+/// The selected tile of this frame, when the selection is among the tiles drawn.
+lit: ?usize = null,
+/// How many tiles the last frame drew: the keyboard's places are among these.
+tiles_drawn: usize = 0,
 
 /// What a frame presents: the caps derive the styles, and the rest are the frame's facts.
 pub const Props = struct {
@@ -50,6 +56,7 @@ pub const Props = struct {
     editor: *Editor,
     known_word: ?commands.Span = null,
     title: []const u8 = "",
+    selected: ?usize = null,
 };
 
 /// Takes this frame's presentation; the composer draws from it until the next call.
@@ -63,6 +70,7 @@ pub fn present(self: *Self, props: Props) void {
     self.placeholder = props.placeholder;
     self.known_word = props.known_word;
     self.title = props.title;
+    self.selected = props.selected;
     self.style = widget_style.of(caps, .{});
     self.quiet = widget_style.of(caps, .{ .colour = .quiet });
     self.legend = widget_style.of(caps, .{ .colour = .quiet });
@@ -191,7 +199,20 @@ pub fn frame(self: *Self, panel: ?vxfw.Widget, draft: Draft, marker: ?vxfw.Widge
     self.draft = draft;
     self.marker = marker;
     self.max_rows = layout.cap(area_height);
+    // A frame that does not draw the composer leaves no tile shown and none lit, so the frontend's selection normalizes away.
+    self.lit = null;
+    self.tiles_drawn = 0;
     return self.widget();
+}
+
+/// How many tiles the last frame drew.
+pub fn tilesDrawn(self: *const Self) usize {
+    return self.tiles_drawn;
+}
+
+/// Whether the last frame drew a tile selected, when the footer names the tile keys instead of the model.
+pub fn selecting(self: *const Self) bool {
+    return self.lit != null;
 }
 
 /// The columns each side of the box takes before the text: the side line and one cell of ground.
@@ -213,6 +234,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     const width = ctx.max.width.?;
     const height = ctx.max.height.?;
+    self.lit = null;
+    self.tiles_drawn = 0;
     if (width == 0 or height == 0) return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{});
     // The line box closes on all four sides with rounded corners; `rule` is the row inset and `side` the column inset each side:
     // the side line and one cell of ground, so the text never touches either side.
@@ -222,12 +245,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const inner: u16 = width - 2 * side;
     const held = self.draft == .shown and self.images != 0;
     // With a thumbnail to show, the images are tiles that replace the labels; otherwise each is a compact label.
-    const pictured = held and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and height > 2 * rule + thumbnail_rows and
+    const pictured = held and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and height > 2 * rule + picture_rows and
         for (self.thumbnails) |thumbnail| {
             if (thumbnail != null) break true;
         } else false;
     const labelled = held and !pictured and height > 2 * rule + 1;
-    const image_rows: u16 = if (pictured) thumbnail_rows else @intFromBool(labelled);
+    const image_rows: u16 = if (pictured) picture_rows else @intFromBool(labelled);
     const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
     const text = if (self.draft == .hidden) try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = inner, .height = 0 }) else text_drawn.surface;
     const shown = if (self.draft == .hidden) @TypeOf(text_drawn.shown){} else text_drawn.shown;
@@ -315,15 +338,17 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var controls: [2 * max_tiles]vxfw.SubSurface = undefined;
     var controls_shown: usize = 0;
     if (pictured) {
-        const top = text_row - thumbnail_rows;
+        const top = text_row - picture_rows;
         var widths: [max_tiles]u16 = undefined;
         const candidates = @min(self.images, max_tiles);
         for (widths[0..candidates], 0..) |*cols, index| cols.* = tileWidth(self.thumbnailAt(index), index + 1, ctx.cell_size);
-        const tiles = image_tiles.tilesShown(widths[0..candidates], self.images, inner);
+        const tiles = tile_layout.tilesShown(widths[0..candidates], self.images, inner);
+        self.tiles_drawn = tiles;
+        self.lit = if (self.selected) |at| if (at < tiles) at else null else null;
         var column: u16 = side;
         for (0..tiles) |index| {
             if (self.thumbnailAt(index)) |image| {
-                const size = image_tiles.tileSize(image.width, image.height, ctx.cell_size);
+                const size = tile_layout.tileSize(image.width, image.height, ctx.cell_size);
                 const opener = &self.openers[index];
                 opener.composer = self;
                 opener.index = index;
@@ -337,13 +362,19 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 _ = window.child(.{ .x_off = column, .y_off = top + 1, .height = 1, .width = widths[index] }).printSegment(.{ .text = tag, .style = self.quiet }, .{ .wrap = .none });
             }
             const cross_column = column + widths[index];
+            // The selected tile's line sits on the reserved row under it, as wide as the tile.
+            const lit = self.lit == index;
+            if (lit) for (0..widths[index]) |offset| surface.writeCell(@intCast(column + offset), @intCast(top + thumbnail_rows), .{
+                .char = .{ .grapheme = if (self.ascii) "-" else "━", .width = 1 },
+                .style = widget_style.of(self.caps, .{ .colour = .ink }),
+            });
             column = cross_column + tile_gap;
             if (self.on_images == null) continue;
             const remover = &self.removers[index];
             remover.composer = self;
             remover.index = index;
             remover.label = if (self.ascii) "x" else "✕";
-            remover.style = self.quiet;
+            remover.style = widget_style.of(self.caps, .{ .colour = if (lit) .strong else .quiet });
             remover.hover = Hover.underlined(self.command_style);
             controls[controls_shown] = .{ .origin = .{ .row = top, .col = cross_column }, .surface = try remover.widget().draw(ctx), .z_index = 1 };
             controls_shown += 1;
@@ -354,7 +385,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }
     if (self.draft == .shown and self.images == 0 and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
-    if (self.caret and self.draft == .shown) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
+    if (self.caret and self.draft == .shown and self.lit == null) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side, .shape = .block_blink };
     var children: [2 + 2 * max_tiles]vxfw.SubSurface = undefined;
     @memcpy(children[0..controls_shown], controls[0..controls_shown]);
     var count: usize = controls_shown;
@@ -395,14 +426,16 @@ fn thumbnailAt(self: *const Self, index: usize) ?vaxis.Image {
 }
 
 /// Rows a tile takes above the typing rows.
-const thumbnail_rows = image_tiles.thumbnail_rows;
+const thumbnail_rows = tile_layout.thumbnail_rows;
+/// A picture's rows: its tiles, then the row under them the selection's line sits on.
+const picture_rows: u16 = thumbnail_rows + 1;
 /// Columns after a tile's image: its ✕ and two cells of ground.
-const tile_gap = image_tiles.tile_gap;
+const tile_gap = tile_layout.tile_gap;
 
 /// The columns a tile's image takes: the fitted thumbnail, or the label of image `number` when it has none.
 fn tileWidth(thumbnail: ?vaxis.Image, number: usize, cell: vxfw.Size) u16 {
     const image = thumbnail orelse return @intCast(labelWidth(number));
-    return image_tiles.tileSize(image.width, image.height, cell).width;
+    return tile_layout.tileSize(image.width, image.height, cell).width;
 }
 
 /// The most images that get a tile or a ✕ (and a terminal thumbnail); the rest show as labels or in "+N".
@@ -958,8 +991,8 @@ test "composer tiles replace the labels with a thumbnail or label and a ✕ each
             try std.testing.expectEqual(0, surface.children.len);
             continue;
         }
-        // A top rule, the tiles, one typing row and a bottom rule; no label row.
-        try std.testing.expectEqual(3 + thumbnail_rows, surface.size.height);
+        // A top rule, the tiles, the reserved row under them (for the selection's line), one typing row and a bottom rule.
+        try std.testing.expectEqual(3 + thumbnail_rows + 1, surface.size.height);
         for (1..1 + thumbnail_rows) |row| try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, @intCast(row), 0, case.width, &row_storage), "[Image 1]") == null);
         try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 2, 0, case.width, &row_storage), case.middle) != null);
         // Each thumbnail is its own surface holding the placement in its first cell; each ✕ is a chip.
@@ -984,6 +1017,62 @@ test "composer tiles replace the labels with a thumbnail or label and a ✕ each
         try std.testing.expectEqual(case.pictured.len, placed);
         try std.testing.expectEqual(case.crosses.len, crossed);
     }
+}
+
+test "the selected tile draws its line on the reserved row under it with a strong ✕, and hides the caret; a place past the tiles draws nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var bytes: [8]u8 = undefined;
+    var editor: Editor = .init(&bytes);
+    const wide: vaxis.Image = .init(7, 1920, 1080);
+    const tall: vaxis.Image = .init(9, 100, 400);
+    const thumbnails = [_]?vaxis.Image{ wide, null, tall };
+    var ignored: u8 = 0;
+    const ignore = struct {
+        fn act(_: *anyopaque, _: *vxfw.EventContext, _: usize) !void {}
+    }.act;
+    const actions: ImageActions = .{ .userdata = &ignored, .removed = ignore, .opened = ignore };
+    const draw_ctx: vxfw.DrawContext = .{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 84, .height = 10 }, .cell_size = .{ .width = 10, .height = 20 } };
+    // The first tile is 11 columns from column 2, so its line covers columns 2 to 12 on the row under the tiles; its ✕ is at column 13.
+    const line_row = 1 + thumbnail_rows;
+    var composer: Self = .{ .editor = &editor };
+
+    composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 3, .thumbnails = &thumbnails, .on_images = actions, .selected = 0 });
+    const lit = try composer.widget().draw(draw_ctx);
+    try std.testing.expectEqual(3 + thumbnail_rows + 1, lit.size.height);
+    try std.testing.expectEqual(3, composer.tilesDrawn());
+    try std.testing.expect(composer.selecting());
+    for (2..13) |col| try std.testing.expectEqualStrings("━", lit.readCell(col, line_row).char.grapheme);
+    try std.testing.expect(!std.mem.eql(u8, "━", lit.readCell(1, line_row).char.grapheme));
+    try std.testing.expect(!std.mem.eql(u8, "━", lit.readCell(13, line_row).char.grapheme));
+    try std.testing.expect(lit.cursor == null);
+    var removers: usize = 0;
+    for (lit.children) |child| {
+        const style = child.surface.readCell(0, 0).style;
+        if (child.origin.col == 13) {
+            removers += 1;
+            try std.testing.expect(std.meta.eql(style, widget_style.of(composer.caps, .{ .colour = .strong })));
+        } else if (child.origin.col == 25 or child.origin.col == 30) {
+            removers += 1;
+            try std.testing.expect(std.meta.eql(style, widget_style.of(composer.caps, .{ .colour = .quiet })));
+        }
+    }
+    try std.testing.expectEqual(3, removers);
+
+    // Without a selection the row is blank under the tiles, the caret is back and nothing is selected.
+    composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 3, .thumbnails = &thumbnails, .on_images = actions });
+    const plain = try composer.widget().draw(draw_ctx);
+    for (2..13) |col| try std.testing.expect(!std.mem.eql(u8, "━", plain.readCell(col, line_row).char.grapheme));
+    try std.testing.expect(plain.cursor != null);
+    try std.testing.expect(!composer.selecting());
+
+    // A place past the three tiles shown selects nothing.
+    composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 3, .thumbnails = &thumbnails, .on_images = actions, .selected = 3 });
+    const past = try composer.widget().draw(draw_ctx);
+    for (0..84) |col| try std.testing.expect(!std.mem.eql(u8, "━", past.readCell(col, line_row).char.grapheme));
+    try std.testing.expect(past.cursor != null);
+    try std.testing.expect(!composer.selecting());
 }
 
 test "clicking a tile's image opens it and its ✕ removes it; without actions the tiles show no ✕ and clicks do nothing" {

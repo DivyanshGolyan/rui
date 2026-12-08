@@ -49,7 +49,7 @@ pub const Entry = struct {
 /// Most image parts a row holds for the draft image store; a row's further images are counted by the read, not kept.
 pub const max_row_images = 8;
 /// One image a row shows: its digest names the bytes in the draft image store, and its media sizes the tile.
-pub const Image = @import("image_tiles.zig").Held;
+pub const Image = @import("tile_layout.zig").Held;
 /// A row's shown images in part order, and how many image parts the row has in all (more than shown gets a "+N" mark).
 /// The feed holds them so the draft image store keeps their bytes.
 pub const Images = struct {

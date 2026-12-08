@@ -8,7 +8,7 @@ const TerminalText = @import("TerminalText.zig");
 const session_id = @import("session_id.zig");
 const tool_fold = @import("tool_fold.zig");
 const display_text = @import("display_text.zig");
-const image_tiles = @import("image_tiles.zig");
+const tile_layout = @import("tile_layout.zig");
 pub const Document = Sized(capacity, true);
 pub const Method = gwidth.Method;
 
@@ -652,7 +652,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (styled and kind == .user_message) {
                 top = self.lineHas(offset, user_start_bit);
                 lower_cap = self.lineHas(offset, user_end_bit) or (after == self.length and self.style & user_message_bit != 0);
-                if (self.lineHas(offset, tiles_bit)) tile_rows = image_tiles.band_rows;
+                if (self.lineHas(offset, tiles_bit)) tile_rows = tile_layout.band_rows;
             }
             const band_row = row + @as(i17, @intFromBool(top));
             const body_row = band_row + @as(i17, tile_rows);
@@ -2693,7 +2693,7 @@ test "a sent message with tiles reserves a tile band above its text at the full 
     try tiled.append(tiled_message);
     try tiled.prepare();
     const plain_rows = plain.lineRows(layout, 0);
-    try testing.expectEqual(plain_rows + image_tiles.band_rows, tiled.lineRows(layout, 0));
+    try testing.expectEqual(plain_rows + tile_layout.band_rows, tiled.lineRows(layout, 0));
 
     var cells: [20 * 12]vaxis.Cell = @splat(.{});
     var screen: vaxis.Screen = .{ .width = 20, .height = 12, .width_method = .unicode, .buf = cells[0..] };
@@ -2701,12 +2701,12 @@ test "a sent message with tiles reserves a tile band above its text at the full 
     window.fill(.{ .style = ground });
     const colours: Colours = .{ .user_band = band, .no_depth = false };
     const drawn = tiled.draw(window, .{}, true, true, ground, colours);
-    try testing.expectEqual(@as(usize, plain_rows + image_tiles.band_rows), drawn.rows);
+    try testing.expectEqual(@as(usize, plain_rows + tile_layout.band_rows), drawn.rows);
     // The top cap is row 0, the band follows it, and the text sits under the band at its left edge with its padding.
-    for (1..1 + image_tiles.band_rows) |row| for (0..20) |column| {
+    for (1..1 + tile_layout.band_rows) |row| for (0..20) |column| {
         try testing.expectEqual(band, screen.readCell(@intCast(column), @intCast(row)).?.style.bg);
     };
-    try testing.expectEqualStrings("o", screen.readCell(2, 1 + image_tiles.band_rows).?.char.grapheme);
+    try testing.expectEqualStrings("o", screen.readCell(2, 1 + tile_layout.band_rows).?.char.grapheme);
     try testing.expectEqualStrings(" ", screen.readCell(2, 1).?.char.grapheme);
 }
 

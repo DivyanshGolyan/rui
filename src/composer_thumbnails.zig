@@ -2,11 +2,11 @@
 //! each reconcile uploads a PNG the terminal lacks and forgets one no longer held, so no flag tracks them.
 const std = @import("std");
 const vaxis = @import("vaxis");
-const image_tiles = @import("image_tiles.zig");
+const tile_layout = @import("tile_layout.zig");
 const Self = @This();
 
 /// A held image: the draft's pasted images first, then the history images on screen. Its bytes are named by `digest`.
-pub const Held = image_tiles.Held;
+pub const Held = tile_layout.Held;
 
 /// A held image the terminal was sent; `image` is null when sending failed, so the image is not sent again while held.
 const Entry = struct { digest: [32]u8, image: ?vaxis.Image };

@@ -7,6 +7,7 @@ const host_endpoint = @import("host_endpoint.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const session_list = @import("session_list.zig");
 const vaxis = @import("vaxis");
+const image_tiles = @import("image_tiles.zig");
 const image_viewer = @import("image_viewer.zig");
 const vxfw = vaxis.vxfw;
 const AppScreen = @import("AppScreen.zig");
@@ -33,6 +34,7 @@ const activity_reply = @import("activity_reply.zig");
 const protocol = @import("protocol.zig");
 const content_value = @import("content_value.zig");
 const Input = @import("SessionInput.zig");
+const pending_command = @import("pending_command.zig");
 const clipboard_image = @import("os/clipboard_image.zig");
 const Submission = @import("SessionSubmission.zig");
 const original_state = @import("submission_state.zig");
@@ -117,8 +119,12 @@ thumbnails_shown: composer_thumbnails.Shown = @splat(null),
 /// The images this frame's thumbnails were reconciled for: the draft's images, then the history images the feed showed.
 held_thumbnails: [composer_thumbnails.max_tiles]feed_window.Image = undefined,
 held_thumbnail_count: usize = 0,
-/// The image opened big, while one is: a draft image by its place, or a sent message's image by the tile it was clicked from.
-viewing: ?Viewing = null,
+/// The place of the draft image opened big, while one is.
+viewer: image_viewer.Viewer = .{},
+/// The sent message's image opened big, by the tile it was clicked from, while one is. Opening a draft image clears it.
+history_viewing: ?FeedView.Opened = null,
+/// The draft image tile the keyboard has selected, while one is.
+tiles: image_tiles.Selection = .{},
 image_view: @import("ImageViewer.zig") = .{},
 app_screen: AppScreen.Session = undefined,
 app_preview: DocumentView = undefined,
@@ -132,12 +138,11 @@ app_tools: BackgroundTools = undefined,
 /// The overview's tool stops still out, copied each frame for the list to draw.
 tools_stopping: overview_view.ToolsStopping = .{},
 app_info: ChatInfo = undefined,
-info_edit: ?ChatInfo.Edit = null,
-info_bytes: [@max(status_page.max_label_bytes, status_page.max_model_bytes)]u8 = undefined,
+/// The slash command and chat info save waiting for the reader to stop.
+pending: pending_command.Pending = .{},
 app_hooks: AppHooks = .{ .caps = undefined, .root = undefined, .context = undefined, .leave = undefined, .copy = undefined, .on_open = undefined },
 interrupted: *client.Cancellation = undefined,
 lender: Lender = quiet_overview,
-colour: bool,
 input: Input = undefined,
 footer: session_chrome.Footer = .{},
 submission: Submission = undefined,
@@ -191,7 +196,7 @@ test "a read freezes its viewport width method for live and historical answers" 
     defer environment.deinit();
     try screen.init(std.testing.io, &environment, false);
     defer screen.deinit();
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen };
     var caps: Caps = .{};
     self.app_hooks.caps = &caps;
     self.init.io = std.testing.io;
@@ -211,7 +216,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
-        .request = .{ .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .tiles = self.tilesAllowed(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .tiles = self.tilesAllowed(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.opened },
     };
 
     const job = &self.job;
@@ -253,7 +258,7 @@ test "reader freezes borrowed HOME independently of process initialization" {
     var caps: Caps = .{};
     for ([_][]const u8{ "", "/home/a b" }) |home| {
         for (std.enums.values(ReadPhase)) |phase| {
-            self.* = .{ .init = undefined, .home = home, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
+            self.* = .{ .init = undefined, .home = home, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen };
             self.app_hooks.caps = &caps;
             self.init.io = std.testing.io;
             self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
@@ -369,33 +374,21 @@ pub const Lender = struct {
     /// Takes the read host_link owes this chat, for the scan starting now to answer.
     take_chat_read: ?*const fn (*anyopaque) ?host_link.Ticket = null,
 
-    pub const Said = struct {
-        notice: ?Say = null,
-        stoppable: bool = false,
-        stopping: overview_view.ToolsStopping = .{},
-    };
+    pub const Said = overview_view.Said;
 };
 
 /// What the viewer shows: a draft image by its place in the draft, or a sent message's image by its feed tile.
 const Viewing = union(enum) { draft: usize, history: FeedView.Opened };
 
-/// The draft place the viewer shows, or null when it shows none or a sent message's image.
-fn draftAt(viewing: ?Viewing) ?usize {
-    return switch (viewing orelse return null) {
-        .draft => |at| at,
-        .history => null,
-    };
-}
-
 pub const Outcome = departure.Outcome;
 
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []const u8, directory: []const u8, files: Files, command: Command, requests: Requests, status: Status, screen: *Screen, interrupted: *client.Cancellation, lender: Lender) void {
-    self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender, .colour = screen.colour };
+    self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .destination = if (session.len == 0) .prospective else .{ .existing = session }, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.screen.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
-    self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
+    self.app_document = .{ .colour = self.screen.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
     self.app_screen = .{ .content = &self.app_body, .input = self.app_input.widget(), .userdata = self, .on_event = appEvent };
 }
@@ -537,7 +530,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
         self.input.restoreWithImages(draft.snapshot, draft.images);
     };
     self.screen.setWidth(self.viewCaps().width);
-    self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
+    self.app_preview = .{ .colour = self.screen.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
@@ -669,11 +662,7 @@ fn reserveConfigure(self: *Self, intent: []const u8, remember_chat: bool) !overv
 fn finishConfigure(self: *Self, completion: @import("configure_outcome.zig").Completion) !void {
     if (self.panel.saveEffect() != .configure) return;
     _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = completion } });
-    self.toPanel(.{ .save = .{ .edit_done = switch (completion.outcome) {
-        .accepted => .saved,
-        .rejected, .not_sent => .failed,
-        .unconfirmed => .unconfirmed,
-    } } });
+    self.toPanel(.{ .save = .{ .edit_done = completion.settled() } });
 }
 
 fn configureJob(self: *const Self) bool {
@@ -704,10 +693,11 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
         fn configure(raw: *anyopaque, edit: ChatInfo.Edit) !void {
             const frontend = owner(raw);
             try frontend.infoMaySave();
-            const held = try edit.copiedInto(&frontend.info_bytes);
+            try frontend.pending.queueEdit(edit);
+            errdefer _ = frontend.pending.takeEdit();
+            const held = frontend.pending.edit().?;
             var intent_buffer: [1024]u8 = undefined;
             if (try frontend.reserveConfigure(configureIntent(&intent_buffer, held), held == .model or held == .effort) != .admitted) return error.Busy;
-            frontend.info_edit = held;
             frontend.toPanel(.{ .save = .{ .started = .edit } });
         }
         fn draft(raw: *anyopaque) ?ChatInfo.DraftChoice {
@@ -791,7 +781,7 @@ pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
 }
 
 fn infoMaySave(self: *const Self) !void {
-    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening.owing(), .command = self.commandActive(), .intent = self.submission.intent != null, .saving = info_save.saving(self.panel.saveEffect()) });
+    return info_save.maySave(.{ .host = self.hostHeld(), .upgrade = self.upgradeHeld(), .opening = self.reading.opening.owing(), .command = self.commandActive(), .intent = self.submission.view() != null, .saving = info_save.saving(self.panel.saveEffect()) });
 }
 
 fn showSubmissionFailure(self: *Self) !void {
@@ -855,27 +845,32 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
 }
 
 fn clickCommand(self: *Self, text: []const u8) !void {
-    if (!self.input.admitsCommand()) return self.sayBusy(null, false);
+    if (!self.pending.admitsCommand()) return self.sayBusy(null, false);
     try self.slashCommand(text);
+}
+
+/// A submit from the draft starts a slash command only while none waits for the reader.
+fn admits(self: *const Self, message: bool) Input.Admits {
+    return .{ .message = message, .command = self.pending.admitsCommand() };
 }
 
 fn sendFacts(self: *const Self) session_keys.Facts.Send {
     const held = self.heldOriginal();
     return .{
-        .command_active = self.input.queuedCommand() != null or self.inspection.running(),
+        .command_active = !self.pending.admitsCommand() or self.inspection.running(),
         .upgrade = self.upgradeHeld(),
-        .saving = self.info_edit != null,
+        .saving = self.pending.edit() != null,
         .rejected = held != null and held.?.state == .rejected,
         .host_held = self.hostHeld(),
         .opening = self.reading.opening.owing() or !self.firstReady(),
         .preparing = self.app_consent.preparing() or (self.reader.thread != null and self.job.request.phase == .permission),
-        .submitting = self.submission.intent != null or self.submission.messageHeld(),
+        .submitting = self.submission.view() != null or self.submission.messageHeld(),
     };
 }
 
 fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
     const refusal = self.sendFacts().refusal();
-    if (refusal == .submitting and self.submission.messageHeld() and self.submission.intent == null) {
+    if (refusal == .submitting and self.submission.messageHeld() and self.submission.view() == null) {
         self.refreshAcceptedMessage();
         return;
     }
@@ -1160,6 +1155,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
     const previous = self.app_consent.row;
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
+    const tiles_shown = self.app_input.composer.tilesDrawn();
     const take = session_keys.step(.{ .footer = &self.footer, .focus = &self.app_hooks.root.input, .consent = consent }, .{
         .quote_held = quote_held,
         .tools_open = self.tools.shown(),
@@ -1177,9 +1173,31 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .caret_at_start = self.input.composition().cursor == 0,
         .insertable = self.input.insertionTarget() != null,
         .send = self.sendFacts(),
+        .tiles = .{
+            .shown = tiles_shown,
+            .selected = self.tiles.selected(tiles_shown),
+            .first_line = self.input.editor().onFirstLine(),
+            .menu_pick = self.menu.drawnPick() != null,
+        },
     }, input);
-    if (take != .quote_ended) self.notice.update(.dismiss);
     switch (take) {
+        .tile_enter => {
+            self.tiles.enter(tiles_shown);
+            ctx.consumeAndRedraw();
+            return;
+        },
+        .tile => |tile| {
+            try self.tileKey(ctx, tiles_shown, tile);
+            return;
+        },
+        else => {
+            // Any key the tiles do not take returns the caret to the draft, which clears the selection.
+            self.tiles.leave();
+            if (take != .quote_ended) self.notice.update(.dismiss);
+        },
+    }
+    switch (take) {
+        .tile_enter, .tile => unreachable,
         .quote_ended => {
             ctx.consumeEvent();
             return;
@@ -1226,7 +1244,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         .details => try self.showSubmissionFailure(),
         .card => |choice| try self.app_card.take(ctx, choice, delivery.pasted),
         .needs_decision => self.notice.update(.{ .post = Say.quiet("Not sent: this Action needs a decision") }),
-        .consent_draft => switch (self.input.appEvent(conversation_keys, event, delivery.pasted, false)) {
+        .consent_draft => switch (self.input.appEvent(conversation_keys, event, delivery.pasted, self.admits(false))) {
             .busy => self.notice.update(.{ .post = Say.quiet("Not sent: this Action needs a decision") }),
             .editor => |outcome| switch (outcome) {
                 .action => |action| try self.perform(action),
@@ -1251,7 +1269,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         },
         .edit => |edit| {
             self.notice.update(.withdraw);
-            switch (self.input.appEvent(conversation_keys, event, delivery.pasted, edit.send)) {
+            switch (self.input.appEvent(conversation_keys, event, delivery.pasted, self.admits(edit.send))) {
                 .message => |ticket| try self.beginMessage(.{ .message = ticket }),
                 .command => try self.runLine(),
                 .busy => self.sayBusy(null, false),
@@ -1316,9 +1334,9 @@ fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipbo
             .timed_out => .attention("Clipboard read timed out"),
         } }),
         .text => |bytes| {
-            _ = self.input.appEvent(conversation_keys, .paste_start, true, false);
-            _ = self.input.appEvent(conversation_keys, .{ .key_press = .{ .codepoint = 0, .text = bytes } }, true, false);
-            const end = self.input.appEvent(conversation_keys, .paste_end, false, false);
+            _ = self.input.appEvent(conversation_keys, .paste_start, true, self.admits(false));
+            _ = self.input.appEvent(conversation_keys, .{ .key_press = .{ .codepoint = 0, .text = bytes } }, true, self.admits(false));
+            const end = self.input.appEvent(conversation_keys, .paste_end, false, self.admits(false));
             if (end == .editor and end.editor == .refused) self.notice.update(.{ .post = refusedNotice(end.editor.refused) });
         },
     }
@@ -1342,7 +1360,7 @@ fn pasteLocalImage(self: *Self) !void {
 fn attachImage(self: *Self, bytes: []u8) !void {
     defer std.heap.page_allocator.free(bytes);
     // A paste never opens the viewer: a place left from images since removed is gone before the count grows again.
-    self.viewing = self.keptViewing();
+    self.viewer.settle(self.input.images().len);
     const attachment = Input.Image.validate(bytes) catch {
         self.notice.update(.{ .post = Say.attention("Clipboard image is invalid or too large") });
         return;
@@ -1386,7 +1404,7 @@ fn sessionKey(event: vxfw.Event) session_keys.Key {
     return switch (event) {
         .paste_start => .paste_start,
         .paste_end => .paste_end,
-        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else if (key.matchExact(vaxis.Key.backspace, .{})) .backspace else switch (keypress.selectKey(conversation_keys, key)) {
+        .key_press => |key| if (imagePasteKey(key)) .paste_image else if (keypress.named(key)) |name| .{ .named = name } else if (keypress.isEnter(key)) .enter else if (key.matches('i', .{ .alt = true })) .info else if (key.matches('d', .{ .alt = true })) .details else if (hostStartKey(key)) .host_start else if (key.matchExact(vaxis.Key.backspace, .{})) .backspace else if (keypress.isDelete(key)) .delete else switch (keypress.selectKey(conversation_keys, key)) {
             .text => .text,
             else => .other,
         },
@@ -1430,10 +1448,15 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
 /// A tile's ✕ removes that image from the draft.
 fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    self.removeImage(index);
+    self.tiles.leave();
+    ctx.consumeAndRedraw();
+}
+
+fn removeImage(self: *Self, index: usize) void {
     self.notice.update(.withdraw);
     self.input.dropImage(index);
-    self.viewing = null;
-    ctx.consumeAndRedraw();
+    _ = self.viewer.update(self.input.images().len, .close);
 }
 
 /// Brings the terminal's thumbnails in line with the held images: the draft's, then the history images the last feed draw
@@ -1479,24 +1502,25 @@ fn thumbnailAt(raw: *anyopaque, digest: [32]u8) ?vaxis.Image {
 /// A click on a draft thumbnail opens that draft image big.
 fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.viewing = .{ .draft = index };
+    self.history_viewing = null;
+    _ = self.viewer.update(self.input.images().len, .{ .open = index });
+    self.tiles.leave();
     ctx.consumeAndRedraw();
 }
 
 /// A click on a sent message's image tile opens that image big; the feed names it by digest, place and total.
 fn appImage(raw: *anyopaque, ctx: *vxfw.EventContext, opened: FeedView.Opened) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.viewing = .{ .history = opened };
+    _ = self.viewer.update(self.input.images().len, .close);
+    self.history_viewing = opened;
     ctx.consumeAndRedraw();
 }
 
 /// What the viewer shows now: a draft place while the draft still holds it, and a sent message's image until it closes.
 fn keptViewing(self: *Self) ?Viewing {
-    const viewing = self.viewing orelse return null;
-    return switch (viewing) {
-        .draft => |at| if (image_viewer.shown(at, self.input.images().len)) |kept| .{ .draft = kept } else null,
-        .history => viewing,
-    };
+    if (self.viewer.shown(self.input.images().len)) |at| return .{ .draft = at };
+    const opened = self.history_viewing orelse return null;
+    return .{ .history = opened };
 }
 
 /// The opened image over the whole screen, while the draft still holds it or the feed still has it.
@@ -1522,7 +1546,7 @@ fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, viewing: V
         else => return,
     };
     switch (viewing) {
-        .draft => |at| {
+        .draft => {
             const key: image_viewer.Key = switch (press.codepoint) {
                 vaxis.Key.left => .previous,
                 vaxis.Key.right => .next,
@@ -1530,19 +1554,28 @@ fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, viewing: V
                 vaxis.Key.escape => .close,
                 else => return,
             };
-            const outcome = image_viewer.step(at, self.input.images().len, key);
-            if (outcome.removed) |index| {
+            if (self.viewer.update(self.input.images().len, .{ .key = key })) |index| {
                 self.notice.update(.withdraw);
                 self.input.dropImage(index);
             }
-            self.viewing = if (outcome.shown) |shown| .{ .draft = shown } else null;
         },
         .history => {
             if (press.codepoint != vaxis.Key.escape) return;
-            self.viewing = null;
+            self.history_viewing = null;
         },
     }
     ctx.redraw = true;
+}
+
+/// The draft's tile route has already chosen the key; this applies it to the selected tile and sets the selection it leaves.
+fn tileKey(self: *Self, ctx: *vxfw.EventContext, shown: usize, tile: session_keys.Tile) !void {
+    const outcome = self.tiles.press(tile.at, shown, tile.key);
+    if (outcome.opened) |index| {
+        _ = self.viewer.update(self.input.images().len, .{ .open = index });
+    } else if (outcome.removed) |index| {
+        self.removeImage(index);
+    }
+    ctx.consumeAndRedraw();
 }
 
 /// A notification may have been made by a reader already settled by a tick or departure.
@@ -1568,7 +1601,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         ctx.redraw = true;
     }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, false);
+        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, self.admits(false));
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.screen.showFile(self.init.io, self.files.action, .action);
         self.app_consent.apply(.{ .adopt = request });
@@ -1610,7 +1643,7 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .leaving) {
         const outcome = self.presence.leaving;
         self.closePresentation();
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, false);
+        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, self.admits(false));
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.keepDraft();
         self.app_card.withdraw();
@@ -1661,13 +1694,15 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.reconcileThumbnails();
     // A place the draft no longer holds closes the viewer for good, so a later paste cannot reopen it without a click.
-    self.viewing = self.keptViewing();
+    self.viewer.settle(self.input.images().len);
+    self.tiles.settle(self.app_input.composer.tilesDrawn());
     self.app_input.composer.present(.{
         .caps = caps,
         .images = self.input.images().len,
         // Only the first images get thumbnails; the composer shows the rest as labels.
         .thumbnails = self.thumbnails_shown[0..@min(self.input.images().len, self.thumbnails_shown.len)],
         .on_images = .{ .userdata = self, .removed = imageRemoved, .opened = imageOpened },
+        .selected = self.tiles.selected(self.app_input.composer.tilesDrawn()),
         .caret = keyboard,
         .title = session_chrome.name(&name_buffer, self.titleName()),
         .placeholder = if (self.prospective != null or self.line.empty()) "What shall we work on?" else "",
@@ -1711,7 +1746,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .open_group = self.open_group,
             .on_group = .{ .userdata = self, .on_group = appGroup },
             .method = caps.width,
-            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.colour, .colours = style.colours(caps) },
+            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.screen.colour, .colours = style.colours(caps) },
         },
         .list_visible = list_visible,
         .keyboard = keyboard,
@@ -1991,12 +2026,12 @@ test "App Session approval routing gives the draft editor first refusal for sing
         const normal = try std.testing.allocator.create(Input);
         defer std.testing.allocator.destroy(normal);
         normal.init();
-        _ = normal.appEvent(conversation_keys, .paste_start, true, true);
-        _ = normal.appEvent(conversation_keys, .{ .key_press = .{ .codepoint = 0, .text = draft.text } }, true, true);
-        _ = normal.appEvent(conversation_keys, .paste_end, false, true);
+        _ = normal.appEvent(conversation_keys, .paste_start, true, .{ .message = true, .command = true });
+        _ = normal.appEvent(conversation_keys, .{ .key_press = .{ .codepoint = 0, .text = draft.text } }, true, .{ .message = true, .command = true });
+        _ = normal.appEvent(conversation_keys, .paste_end, false, .{ .message = true, .command = true });
         try std.testing.expectEqualStrings(draft.text, normal.composition().bytes);
         normal.editor().setCursor(draft.cursor);
-        const outcome = normal.appEvent(conversation_keys, .{ .key_press = case.press }, false, true);
+        const outcome = normal.appEvent(conversation_keys, .{ .key_press = case.press }, false, .{ .message = true, .command = true });
         const vertical = case.key == .up or case.key == .down;
         const falls_through = vertical and !draft.multiline;
         if (falls_through) {
@@ -2290,7 +2325,7 @@ fn settle(self: *Self, restored: anyerror!void) Settled {
     self.followAdmission(admission) catch |err| {
         admission = .{ .failed = .{ .err = err } };
     };
-    if (self.submission.task.thread != null) admission = self.joinAdmission();
+    if (self.submission.running()) admission = self.joinAdmission();
     return .{ .restored = restored, .reader = reader, .admission_error = admission.failure(), .skills_error = skills_error };
 }
 
@@ -2361,7 +2396,7 @@ test "a draft holding fewer, as many or more images than get thumbnails draws, a
         _ = try held.shown();
         try imageOpened(&held.self, &ctx, count - 1);
         try std.testing.expect((try rowWith(held, "Image")) != null);
-        try std.testing.expectEqual(@as(?usize, count - 1), draftAt(held.self.viewing));
+        try std.testing.expectEqual(@as(?usize, count - 1), held.self.viewer.at);
     }
 }
 
@@ -2375,21 +2410,21 @@ test "an opened draft image takes the viewer's keys, and a place left by removal
     try imageOpened(&held.self, &ctx, 1);
     // Right moves on and stops at the end; typing waits; backspace removes the shown image and shows the one before it.
     try held.keys("\x1b[C\x1b[Cx");
-    try std.testing.expectEqual(@as(?usize, 2), draftAt(held.self.viewing));
+    try std.testing.expectEqual(@as(?usize, 2), held.self.viewer.at);
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
     try held.keys("\x7f");
     try std.testing.expectEqual(2, held.self.input.images().len);
-    try std.testing.expectEqual(@as(?usize, 1), draftAt(held.self.viewing));
+    try std.testing.expectEqual(@as(?usize, 1), held.self.viewer.at);
     try held.keys("\x1b");
-    try std.testing.expectEqual(@as(?usize, null), draftAt(held.self.viewing));
+    try std.testing.expectEqual(@as(?usize, null), held.self.viewer.at);
     try held.keys("y");
     try std.testing.expectEqualStrings("y", held.self.input.composition().bytes);
     // Removing the images from their tiles while a place is stored, then pasting again, leaves the viewer closed.
-    held.self.viewing = .{ .draft = 1 };
+    held.self.viewer.at = 1;
     try imageRemoved(&held.self, &ctx, 1);
     try imageRemoved(&held.self, &ctx, 0);
     for (0..2) |_| try held.self.attachImage(try std.heap.page_allocator.dupe(u8, png));
-    try std.testing.expectEqual(@as(?usize, null), draftAt(held.self.viewing));
+    try std.testing.expectEqual(@as(?usize, null), held.self.viewer.at);
     try held.keys("z");
     try std.testing.expectEqualStrings("yz", held.self.input.composition().bytes);
 }
@@ -2409,10 +2444,144 @@ test "a sent message's image opens over the screen with esc alone, and only esca
     try std.testing.expect(std.mem.indexOf(u8, cover, "← →") == null);
     // Arrows and typing wait while it is open; the draft is untouched.
     try held.keys("\x1b[Dx");
-    try std.testing.expect(held.self.viewing != null and held.self.viewing.? == .history);
+    try std.testing.expect(held.self.history_viewing != null);
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
     try held.keys("\x1b");
-    try std.testing.expectEqual(@as(?Viewing, null), held.self.viewing);
+    try std.testing.expect(held.self.history_viewing == null);
+}
+
+fn fakeThumbnails(_: *anyopaque, images: []const feed_window.Image) composer_thumbnails.Shown {
+    var shown: composer_thumbnails.Shown = @splat(null);
+    for (images, 0..) |_, index| {
+        if (index < shown.len) shown[index] = vaxis.Image.init(@intCast(index + 1), 100, 100);
+    }
+    return shown;
+}
+
+/// Draws the session with a cell size, so the composer pictures its images as tiles.
+fn drawPictured(held: *HeldFrontend) !vxfw.Surface {
+    testEnsureQueue(&held.self);
+    return held.self.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{ .width = 10, .height = 20 } });
+}
+
+fn shownPictured(held: *HeldFrontend) ![]const u8 {
+    return held.rendered(try drawPictured(held));
+}
+
+test "up on the draft's first line selects the last image tile, and only with tiles pictured" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.self.app_hooks.thumbnails = fakeThumbnails;
+    // With no images, up is the draft's own key and no tile is selected.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+    held.self.input.restore(.{ .bytes = "one\ntwo", .cursor = 1 });
+    for (0..3) |_| try held.self.input.addImage(image);
+    // Without a cell size the composer draws no tiles, so up has no tile to select.
+    _ = try held.draw();
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+    try std.testing.expectEqual(@as(usize, 1), held.self.input.editor().cursor());
+    _ = try drawPictured(held);
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
+    try std.testing.expectEqual(@as(usize, 1), held.self.input.editor().cursor());
+    try std.testing.expect(std.mem.indexOf(u8, try shownPictured(held), "choose") != null);
+}
+
+test "up on a draft line below the first moves the caret, and up on a selected image tile returns to the draft" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.self.app_hooks.thumbnails = fakeThumbnails;
+    held.self.input.restore(.{ .bytes = "one\ntwo", .cursor = 7 });
+    for (0..3) |_| try held.self.input.addImage(image);
+    _ = try drawPictured(held);
+    // The caret is on the second line, so the first up moves it to the first line and selects nothing.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+    try std.testing.expectEqual(@as(usize, 3), held.self.input.editor().cursor());
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
+    // A second up while the tile is selected is the draft's key again, not a reselection of the tile.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+}
+
+test "image tile keys move between tiles and stop at the ends, then open, remove or leave" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.self.app_hooks.thumbnails = fakeThumbnails;
+    held.self.input.restore(.{ .bytes = "one\ntwo", .cursor = 1 });
+    for (0..3) |_| try held.self.input.addImage(image);
+    _ = try drawPictured(held);
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
+    // Left and right stop at the first and last tile.
+    try held.keys("\x1b[D");
+    try std.testing.expectEqual(@as(?usize, 1), held.self.tiles.at);
+    try held.keys("\x1b[D\x1b[D");
+    try std.testing.expectEqual(@as(?usize, 0), held.self.tiles.at);
+    try held.keys("\x1b[C");
+    try std.testing.expectEqual(@as(?usize, 1), held.self.tiles.at);
+    try held.keys("\x1b[C\x1b[C");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
+    // Enter opens the selected image and clears the selection.
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.viewer.at);
+    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?usize, null), held.self.viewer.at);
+    // Down returns to the draft with the caret where it was.
+    _ = try drawPictured(held);
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
+    try held.keys("\x1b[B");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+    try std.testing.expectEqual(@as(usize, 1), held.self.input.editor().cursor());
+    // Escape returns to the draft too.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+    // Backspace removes the selected tile and selects the one now in its place.
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
+    try held.keys("\x7f");
+    try std.testing.expectEqual(@as(usize, 2), held.self.input.images().len);
+    try std.testing.expectEqual(@as(?usize, 1), held.self.tiles.at);
+    // Delete removes the tile at the selection, and the last tile left takes the selection at the end.
+    _ = try drawPictured(held);
+    try held.keys("\x1b[3~");
+    try std.testing.expectEqual(@as(usize, 1), held.self.input.images().len);
+    try std.testing.expectEqual(@as(?usize, 0), held.self.tiles.at);
+    // Removing the last image returns to the draft.
+    _ = try drawPictured(held);
+    try held.keys("\x7f");
+    try std.testing.expectEqual(@as(usize, 0), held.self.input.images().len);
+    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+}
+
+test "a typed letter leaves the image tile for the draft and is inserted there" {
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.self.app_hooks.thumbnails = fakeThumbnails;
+    held.self.input.restore(.{ .bytes = "", .cursor = 0 });
+    for (0..3) |_| try held.self.input.addImage(image);
+    _ = try drawPictured(held);
+    try held.keys("\x1b[A");
+    try std.testing.expectEqual(@as(?usize, 2), held.self.tiles.at);
+    try held.keys("y");
+    try std.testing.expectEqual(@as(?usize, null), held.self.tiles.at);
+    try std.testing.expectEqualStrings("y", held.self.input.composition().bytes);
+    try std.testing.expectEqual(@as(usize, 3), held.self.input.images().len);
 }
 
 test "Root paste delivery keeps a pending recall from replacing the pasted draft" {
@@ -2509,7 +2678,7 @@ test "frontend exit guidance preserves accepted identity and never substitutes i
         .{ Submission.Kind.decision, "rui: Decision accepted; do not repeat it. Use rui request inspect " ++ key ++ " to inspect the same saved admission.\n" },
     };
     inline for (cases) |case| {
-        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
+        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
         self.input.init();
         self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .accepted = .{ .kind = case[0], .key = key.* } };
         self.submission.close();
@@ -2537,7 +2706,7 @@ fn slashCommand(self: *Self, text: []const u8) !void {
         .archive => try self.perform(.archive),
         .unarchive => try self.converse(.unarchive),
         .pin => |pinned| try self.converse(.{ .pin = pinned }),
-        .queue => self.input.queueCommand(text),
+        .queue => self.pending.queueCommand(text),
         .discard => {
             self.submission.discardRejected() catch {
                 self.notice.update(.{ .post = Say.attention("Unresolved submission retained.") });
@@ -2570,7 +2739,7 @@ fn unknownCommand(self: *Self, text: []const u8) void {
 }
 
 test "frontend answers local and unknown commands in place and keeps Host commands for inspection" {
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
     self.input.init();
     self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     // What each command does is slash_route's table; this checks the shell says it or queues it.
@@ -2584,10 +2753,10 @@ test "frontend answers local and unknown commands in place and keeps Host comman
         try self.slashCommand(case[0]);
         if (case[1].len != 0) {
             try say_text.expect(case[1], self.notice.pending().?);
-            try std.testing.expect(self.input.queuedCommand() == null);
+            try std.testing.expect(self.pending.command() == null);
         } else {
             try std.testing.expect(self.notice.pending() == null);
-            try std.testing.expectEqualStrings(case[0], self.input.takeCommand().?);
+            try std.testing.expectEqualStrings(case[0], self.pending.takeCommand().?);
         }
     }
 }
@@ -2881,7 +3050,7 @@ test "typing /reload-tools queues the conversation command that asks the Host fo
     const self = &held.self;
     self.inspection.update(.launched);
     try sendKeys(self, "/reload-tools\r");
-    try std.testing.expectEqualStrings("/reload-tools", self.input.queuedCommand().?);
+    try std.testing.expectEqualStrings("/reload-tools", self.pending.command().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     try std.testing.expectEqualDeep(slash_route.Command{ .inspection = .command }, slash_route.parse("/reload-tools"));
 }
@@ -2893,7 +3062,7 @@ test "frontend consumed canonical reader and admission failures survive external
         }
     };
     for ([_]bool{ false, true }) |admission| {
-        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false };
+        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined };
         self.init.io = std.testing.io;
         self.input.init();
         self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
@@ -2918,7 +3087,7 @@ test "a skills read's canonical failure survives leaving the Session" {
             return error.CanonicalStoreFailure;
         }
     };
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .presence = .{ .leaving = .returned } };
     self.init.io = std.testing.io;
     self.init.gpa = std.testing.allocator;
     self.input.init();
@@ -2944,7 +3113,7 @@ test "Esc goes back to the overview only when the joined reader leaves nothing t
         }
     };
     for ([_]struct { Task.Run, ?anyerror }{ .{ Worker.read, null }, .{ Worker.fail, error.CanonicalStoreFailure } }) |case| {
-        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
+        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
         self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
@@ -2967,7 +3136,7 @@ test "Esc hands an unconfirmed original to the overview while it has room, and r
         .{ .state = .rejected, .room = true },
         .{ .state = .rejected, .room = false },
     }) |case| {
-        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .presence = .{ .leaving = .returned } };
+        var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .presence = .{ .leaving = .returned } };
         self.init.io = std.testing.io;
         self.input.init();
         self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = self.input.submitText("original A") }, .key = key, .progress = .{ .state = case.state, .publication = .published } };
@@ -3001,7 +3170,7 @@ pub fn admitsUpgrade(self: *const Self) bool {
 }
 
 pub fn atRest(self: *const Self) bool {
-    return self.reader.thread == null and self.submission.task.thread == null and self.skill_task.thread == null;
+    return self.reader.thread == null and !self.submission.running() and self.skill_task.thread == null;
 }
 
 fn quiesceUpgrade(self: *Self) !void {
@@ -3026,16 +3195,16 @@ fn quiesceUpgrade(self: *Self) !void {
 }
 
 fn startQueuedCommand(self: *Self) !void {
-    if (self.reader.thread == null) if (self.info_edit) |edit| {
+    if (self.reader.thread == null) if (self.pending.edit()) |edit| {
         self.inspection.update(.{ .chose = .command });
         const job = self.freeze(.inspection);
         try job.request.setInfoEdit(edit);
-        self.info_edit = null;
+        _ = self.pending.takeEdit();
         try self.launch(job, reads.runInfoConfigure);
         self.inspection.update(.launched);
         return;
     };
-    if (self.reader.thread == null) if (self.input.takeCommand()) |text| {
+    if (self.reader.thread == null) if (self.pending.takeCommand()) |text| {
         const kind = slash_route.parse(text).inspection;
         try self.leaveFor(kind);
         self.inspection.update(.{ .chose = kind });
@@ -3162,12 +3331,7 @@ fn menuSource(self: *Self) slash_menu.Source {
     const draft = self.input.composition();
     if (draft.bytes.len != 0) return .{ .draft = .{ .bytes = draft.bytes, .caret = draft.cursor, .revision = self.input.revision, .context = context, .skills = &self.skills } };
     const rows = self.requestList() orelse return .none;
-    var named = std.hash.Wyhash.init(0);
-    for (rows.shown()) |entry| {
-        named.update(entry.word);
-        named.update("\n");
-    }
-    return .{ .requests = .{ .revision = self.input.revision, .source = named.final(), .list = rows } };
+    return .{ .requests = .{ .revision = self.input.revision, .source = rows.identity(), .list = rows } };
 }
 
 fn acceptingRow(self: *Self, source: slash_menu.Source, how: slash_menu.How) ?slash_menu.Accepted {
@@ -3192,7 +3356,7 @@ fn recover(self: *Self, key: ?[]const u8) !void {
         self.notice.update(.{ .post = session_notice.decision(action) });
         return;
     }
-    if (self.submission.intent != null or key != null) {
+    if (self.submission.view() != null or key != null) {
         try self.submission.requestRecovery(key);
     } else if (self.submission.messageHeld()) {
         self.refreshAcceptedMessage();
@@ -3467,7 +3631,7 @@ test "prospective composer sends again after first admission outcomes" {
 }
 
 fn inspectionQueued(self: *const Self) bool {
-    return self.info_edit != null or self.input.queuedCommand() != null;
+    return self.pending.edit() != null or !self.pending.admitsCommand();
 }
 
 fn commandActive(self: *const Self) bool {
@@ -3751,14 +3915,14 @@ fn runLine(self: *Self) !void {
         if (configure) try self.finishConfigure(.{});
         return err;
     };
-    if (configure and self.input.queuedCommand() == null) try self.finishConfigure(.{});
+    if (configure and self.pending.admitsCommand()) try self.finishConfigure(.{});
 }
 
 fn takeRow(self: *Self, shown: *const slash_commands_shared.Shown) !void {
     const draft = self.input.composition();
     const refused = switch (skill_completion.enter(draft.bytes, draft.cursor, shown)) {
         .run => |change| {
-            if (!self.input.admitsCommand()) return self.sayBusy(null, false);
+            if (!self.pending.admitsCommand()) return self.sayBusy(null, false);
             switch (self.input.replace(.{ .start = change.start, .end = change.end, .text = change.text })) {
                 .refused => |why| self.notice.update(.{ .post = refusedNotice(why) }),
                 else => try self.runLine(),
@@ -4284,7 +4448,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
         }
         fn idle(_: *anyopaque, _: *Task) !void {}
     };
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .colour = false, .job = .{ .request = .{ .phase = .message } } };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .job = .{ .request = .{ .phase = .message } } };
     self.init.io = std.testing.io;
     self.input.init();
     try self.reader.start(std.testing.io, &self, Worker.fail);
@@ -4367,7 +4531,7 @@ fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
     self.toPanel(.{ .save = .receipt_observed });
     for (resolved) |receipt| {
         _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = receipt } });
-        self.app_info.clearUnconfirmed(receipt.original);
+        self.app_info.clearUnconfirmed(receipt);
     }
 }
 
@@ -4472,7 +4636,6 @@ fn queuedProjection() !void {
             .directory = "unused",
             .files = undefined,
             .command = undefined,
-            .colour = false,
             .submission = .{ .io = undefined, .store = "unused", .destination = .{ .existing = "unused" }, .directory = "unused", .input = undefined, .environment = .empty },
             .live = .{ .work = .{ .state = case.state } },
             .queue = .{ .queued = case.queued, .line = if (case.line) |admission| .{ .admission = admission, .line = line } else null },
@@ -4491,7 +4654,7 @@ fn queuedProjection() !void {
 fn showInspection(self: *Self) !void {
     const size = (try self.files.inspection.stat(self.init.io)).size;
     if (self.job.request.phase == .inspection and self.inspection.kind() == .command) {
-        if (size == 0 and self.job.result.configure.outcome == .accepted) {
+        if (size == 0 and self.job.result.configure.accepted()) {
             // An empty accepted Configure has no output to show over an Overview warning.
             const line = self.lender.line(self.lender.context, false);
             if (line.notice) |notice| if (notice.tone == .attention) {
@@ -4865,7 +5028,7 @@ test "a read asks for history tiles only when the terminal places images at a kn
     defer environment.deinit();
     try screen.init(std.testing.io, &environment, false);
     defer screen.deinit();
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen };
     var caps: Caps = .{};
     self.app_hooks.caps = &caps;
     self.init.io = std.testing.io;
@@ -5876,7 +6039,7 @@ test "each source admits a slash command while another is active as it always di
     const self = &held.self;
     self.inspection.update(.launched);
     try sendKeys(self, "/requests\r");
-    try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
+    try std.testing.expectEqualStrings("/requests", self.pending.command().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     for ([_][]const u8{ "/discard", "/archive", "/requests" }) |text| {
         self.notice.update(.withdraw);
@@ -5886,7 +6049,7 @@ test "each source admits a slash command while another is active as it always di
         try std.testing.expectEqualStrings(text, self.input.composition().bytes);
         try std.testing.expectEqualStrings("! Command still running.", try barShows(held));
         try std.testing.expect(self.presence == .here);
-        try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
+        try std.testing.expectEqualStrings("/requests", self.pending.command().?);
         self.input.clear();
     }
 }
@@ -6027,9 +6190,9 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
         try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
         try std.testing.expect(self.submission.intent == null);
         if (case.command) |command| {
-            try std.testing.expectEqualStrings(command, self.input.takeCommand().?);
-            try std.testing.expect(self.input.takeCommand() == null);
-        } else try std.testing.expect(self.input.queuedCommand() == null);
+            try std.testing.expectEqualStrings(command, self.pending.takeCommand().?);
+            try std.testing.expect(self.pending.takeCommand() == null);
+        } else try std.testing.expect(self.pending.command() == null);
     };
 }
 
@@ -6071,7 +6234,7 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         try std.testing.expectEqual(case.cursor, self.input.composition().cursor);
         try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
         try std.testing.expect(self.submission.intent == null);
-        try std.testing.expect(self.input.queuedCommand() == null);
+        try std.testing.expect(self.pending.command() == null);
     };
 }
 
@@ -6105,7 +6268,7 @@ test "Tab cannot take a stale row after draft caret or skill source changes" {
         try std.testing.expectEqual(draft.cursor, self.input.composition().cursor);
         try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
         try std.testing.expect(self.submission.intent == null);
-        try std.testing.expect(self.input.queuedCommand() == null);
+        try std.testing.expect(self.pending.command() == null);
     }
 }
 
@@ -6147,8 +6310,8 @@ test "Tab and pointer refuse effort rows from the previous model until repaint" 
             try appSelectCommand(self, &ctx, pick);
         } else try held.keys("\t");
         try std.testing.expectEqualStrings("/effort ", self.input.composition().bytes);
-        try std.testing.expect(self.input.queuedCommand() == null);
-        try std.testing.expect(self.info_edit == null);
+        try std.testing.expect(self.pending.command() == null);
+        try std.testing.expect(self.pending.edit() == null);
         try std.testing.expect(self.submission.intent == null);
         self.app_hooks.root.input.field = .input;
         _ = try held.draw();
@@ -6158,7 +6321,7 @@ test "Tab and pointer refuse effort rows from the previous model until repaint" 
             var ctx = held.context();
             try appSelectCommand(self, &ctx, fresh);
         } else try held.keys("\t");
-        try std.testing.expectEqualStrings("/effort default", self.input.takeCommand().?);
+        try std.testing.expectEqualStrings("/effort default", self.pending.takeCommand().?);
         try std.testing.expectEqualStrings("", self.input.composition().bytes);
         try std.testing.expect(self.submission.intent == null);
     }
@@ -6188,7 +6351,7 @@ test "Tab outside a drawn slash row retains footer navigation and the draft" {
         try std.testing.expectEqual(case.text.len, self.input.composition().cursor);
         try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
         try std.testing.expect(self.submission.intent == null);
-        try std.testing.expect(self.input.queuedCommand() == null);
+        try std.testing.expect(self.pending.command() == null);
     }
 }
 
@@ -6202,7 +6365,7 @@ test "pasted Tab beside a drawn row stays in the draft" {
     try std.testing.expectEqualStrings("/eff\t", held.self.input.composition().bytes);
     try std.testing.expectEqual(session_chrome.FooterFocus.input, held.root.input.field);
     try std.testing.expect(held.self.submission.intent == null);
-    try std.testing.expect(held.self.input.queuedCommand() == null);
+    try std.testing.expect(held.self.pending.command() == null);
 }
 
 test "a key before a new Session's first frame finds no list the previous Session drew" {
@@ -6228,7 +6391,7 @@ test "a fresh Session draws its own command list after the first frame" {
     try held.frame();
     try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
     try held.keys("\t");
-    try std.testing.expectEqualStrings("/setup", self.input.takeCommand().?);
+    try std.testing.expectEqualStrings("/setup", self.pending.takeCommand().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
 }
@@ -6288,13 +6451,13 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     try held.keys("\x1b[B\x1b[B");
     try std.testing.expectEqual(@as(usize, 2), held.self.menu.shown.?.highlight);
     try held.keys("\r");
-    try std.testing.expectEqualStrings("/result " ++ older, self.input.takeCommand().?);
+    try std.testing.expectEqualStrings("/result " ++ older, self.pending.takeCommand().?);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     try held.settle();
     try std.testing.expectEqualStrings("/recover " ++ original, held.self.menu.shown.?.completion());
     self.submission.intent = null;
     try held.keys("\r");
-    try std.testing.expect(self.input.queuedCommand() == null);
+    try std.testing.expect(self.pending.command() == null);
     try std.testing.expect(self.submission.retry == null);
     try held.settle();
     try std.testing.expectEqualStrings("/result " ++ original, held.self.menu.shown.?.list.entries[0].word);
@@ -6308,7 +6471,7 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
     try held.keys("\x07\r");
-    try std.testing.expectEqualStrings("/result " ++ newer, self.input.takeCommand().?);
+    try std.testing.expectEqualStrings("/result " ++ newer, self.pending.takeCommand().?);
     try held.settle();
     try held.keys("\x15");
     try held.settle();
@@ -6322,7 +6485,7 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     try std.testing.expect(held.screen.view != .inspection);
     try std.testing.expect(held.self.menu.shown == null);
     try held.keys("\r");
-    try std.testing.expect(self.input.queuedCommand() == null);
+    try std.testing.expect(self.pending.command() == null);
     try held.frame();
     try held.keys("\t\t");
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
@@ -6355,7 +6518,7 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
         try std.testing.expectEqualStrings("/result " ++ newer, drawn.list.entries[0].word);
         try held.keys("\r");
         try std.testing.expect(self.submission.retry == null);
-        try std.testing.expectEqualStrings("/result " ++ newer, self.input.takeCommand().?);
+        try std.testing.expectEqualStrings("/result " ++ newer, self.pending.takeCommand().?);
         self.submission.intent = null;
     }
 }
@@ -6537,7 +6700,7 @@ const quiet_overview: Lender = .{ .context = undefined, .step = struct {
     }
 }.service, .line = struct {
     fn line(_: *anyopaque, _: bool) Lender.Said {
-        return .{};
+        return .{ .stoppable = false };
     }
 }.line, .observed = struct {
     fn observed(_: *anyopaque, _: session_list.Snapshot, _: bool) !void {}
@@ -6873,7 +7036,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
             try std.testing.expectEqual(@as(usize, 0), host.starts);
             try std.testing.expectEqual(stopped, host.stopped);
             try std.testing.expect(held.self.panel.open and held.left == null);
-            try std.testing.expect(held.self.submission.intent == null and held.self.info_edit == null);
+            try std.testing.expect(held.self.submission.intent == null and held.self.pending.edit() == null);
             try std.testing.expectEqual(selected, page.panel.selected);
             try std.testing.expectEqualStrings(if (draft) "kept draft" else "", held.self.input.composition().bytes);
         }
@@ -6994,12 +7157,12 @@ test "chat info saves typed edits without touching the draft and reports refusal
     defer held.destroy();
     try captureInfo(held, "Fix retry deadline");
     try held.keys("kept draft\x1bi\x1b[B\r\x1b[B\r");
-    try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, held.self.info_edit.?);
+    try std.testing.expectEqual(ChatInfo.Edit{ .permission = .ask }, held.self.pending.edit().?);
     try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
-    try std.testing.expect(held.self.input.queuedCommand() == null);
+    try std.testing.expect(held.self.pending.command() == null);
     try held.keys("\x07");
     try std.testing.expect(!held.self.panel.open);
-    held.self.info_edit = null;
+    _ = held.self.pending.takeEdit();
     held.self.panel.save = .saved;
     try captureInfo(held, "Renamed");
     var ctx = held.context();
@@ -7032,7 +7195,7 @@ test "app settings starts the overview's run and keeps the original submission; 
         _ = try overview_view.step(&overview.state, .start_upgrade);
         try std.testing.expect(overview.state.upgrade.run.? == .checking);
         try std.testing.expectEqualStrings("", self.input.composition().bytes);
-        try std.testing.expect(self.input.queuedCommand() == null);
+        try std.testing.expect(self.pending.command() == null);
         try std.testing.expectEqual(session_upgrade.Phase.quiescing, self.upgradePhase());
         try held.settle();
         try std.testing.expect(self.submission.retry == null);
@@ -7086,15 +7249,15 @@ test "app settings Upgrade admission includes pending typed chat edits and comma
         defer held.destroy();
         const self = &held.self;
         try held.keys("kept draft");
-        if (typed) self.info_edit = .{ .permission = .ask };
-        if (command) self.input.queueCommand("/requests");
+        if (typed) try self.pending.queueEdit(.{ .permission = .ask });
+        if (command) self.pending.queueCommand("/requests");
         self.inspection.busy = running;
         try std.testing.expectEqual(!typed and !command and !running, self.admitsUpgrade());
-        try std.testing.expectEqual(typed, self.info_edit != null);
-        try std.testing.expectEqual(command, self.input.queuedCommand() != null);
+        try std.testing.expectEqual(typed, self.pending.edit() != null);
+        try std.testing.expectEqual(command, self.pending.command() != null);
         try std.testing.expectEqual(running, self.inspection.running());
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
-        self.info_edit = null;
+        _ = self.pending.takeEdit();
         self.inspection.update(.ended);
     };
 }
@@ -7142,7 +7305,7 @@ test "an Upgrade hold refuses commands without losing their drafts" {
         try std.testing.expect(overview.state.upgrading());
         try sendKeys(self, line);
         try sendKeys(self, "\r");
-        try std.testing.expect(self.input.queuedCommand() == null);
+        try std.testing.expect(self.pending.command() == null);
         try std.testing.expectEqualStrings(line, self.input.composition().bytes);
         try std.testing.expectEqual(Updated.waiting, (try self.update(.allow_margin)).phase);
         try std.testing.expect(self.atRest());
@@ -7239,8 +7402,7 @@ const ArchiveOverview = struct {
 
     fn line(raw: *anyopaque, can_stop: bool) Lender.Said {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
-        const said = overview_view.conversation(&self.state, "k7m2qx".*, can_stop);
-        return .{ .notice = said.notice, .stoppable = said.stoppable, .stopping = said.stopping };
+        return overview_view.conversation(&self.state, "k7m2qx".*, can_stop);
     }
 
     fn upgrade(raw: *anyopaque) session_upgrade.Upgrade {
@@ -7329,7 +7491,7 @@ test "Alt-A archives the open conversation at once without submitting or changin
         try std.testing.expectEqualStrings("/rename unfinished", held.self.input.composition().bytes);
         try std.testing.expectEqual(before.cursor, held.self.input.composition().cursor);
         try std.testing.expectEqual(revision, held.self.input.revision);
-        try std.testing.expect(held.self.input.queuedCommand() == null);
+        try std.testing.expect(held.self.pending.command() == null);
         try std.testing.expect(held.self.submission.view() == null);
         if (original) try std.testing.expectEqualStrings("retained original", try held.self.input.message(ticket.?));
     };
@@ -7387,7 +7549,7 @@ test "conversation slash archive archives a busy Session at once and consumes on
             try sendKeys(&held.self, "\r");
             try std.testing.expectEqual(@as(usize, 1), overview.archives);
             try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-            try std.testing.expect(held.self.input.queuedCommand() == null);
+            try std.testing.expect(held.self.pending.command() == null);
         }
         try std.testing.expectEqual(@as(usize, 0), UnusedArchiveCommand.calls);
         try std.testing.expectEqualStrings("k7m2qx", &overview.archived.?);
@@ -7421,7 +7583,7 @@ test "conversation slash and shortcut archive restore share one pending or unkno
         try sendKeys(&held.self, "\x1ba");
         try std.testing.expectEqual(@as(usize, 1), overview.archives);
         try std.testing.expectEqual(@as(usize, 1), overview.state.request_count);
-        try std.testing.expect(held.self.input.queuedCommand() == null);
+        try std.testing.expect(held.self.pending.command() == null);
         try std.testing.expect(held.self.input.submitted == null);
         try std.testing.expect(held.self.submission.view() == null);
         try std.testing.expectEqual(@as(usize, 0), UnusedArchiveCommand.calls);
@@ -7539,7 +7701,7 @@ test "conversation slash archive errors propagate and consume only the submitted
         try std.testing.expectError(error.TestArchiveDispatchFailed, sendKeys(&held.self, command));
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
         try std.testing.expectEqualStrings("original", try held.self.input.message(original));
-        try std.testing.expect(held.self.input.queuedCommand() == null);
+        try std.testing.expect(held.self.pending.command() == null);
     }
 }
 
@@ -7611,7 +7773,7 @@ test "upgrade holds refuse archive shortcuts and slash commands without consumin
         try std.testing.expectEqual(revision, held.self.input.revision);
         try std.testing.expectEqualStrings("original request", try held.self.input.message(original));
         try std.testing.expectEqualStrings(&@as([36]u8, @splat('H')), &held.self.submission.view().?.key);
-        try std.testing.expect(held.self.input.queuedCommand() == null);
+        try std.testing.expect(held.self.pending.command() == null);
         try std.testing.expect(held.self.reader.thread == null and held.self.submission.task.thread == null);
     };
 }
@@ -9004,29 +9166,29 @@ test "App Session info opens while commands wait and refused originals keep thei
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.input.queueCommand("/requests");
+    self.pending.queueCommand("/requests");
     for (0..2) |_| try self.chrome.info.on_click(self.chrome.info.userdata, &fixture.ctx);
     try std.testing.expect(self.panel.open);
-    try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
+    try std.testing.expectEqualStrings("/requests", self.pending.command().?);
     try fixture.press(.{ .codepoint = vaxis.Key.escape });
     _ = self.input.append("/effort low");
     try fixture.press(.{ .codepoint = vaxis.Key.enter });
-    try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
+    try std.testing.expectEqualStrings("/requests", self.pending.command().?);
     try std.testing.expectEqualStrings("/effort low", self.input.composition().bytes);
     try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "! Command still running. ─╯") != null);
     const original = self.input.submitText("original model input");
     self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .key = @splat('K'), .progress = .{ .state = .rejected } };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .destination = .{ .existing = self.session }, .directory = self.directory, .input = &self.input, .environment = .empty };
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
-    try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
+    try std.testing.expectEqualStrings("/requests", self.pending.command().?);
     try std.testing.expectEqual(Submission.State.rejected, self.submission.view().?.state);
-    _ = self.input.takeCommand();
+    _ = self.pending.takeCommand();
     self.submission.progress.state = .not_started;
     self.holdFailure(.{ .too_large = null });
     self.files.details = try fixture.tmp.dir.createFile(std.testing.io, "repair-details", .{ .read = true });
     defer self.files.details.close(std.testing.io);
     try self.chrome.status.key.on_click(self.chrome.status.key.userdata, &fixture.ctx);
-    try std.testing.expect(self.input.queuedCommand() == null);
+    try std.testing.expect(self.pending.command() == null);
     try std.testing.expectEqual(Screen.ViewKind.details, self.screen.view);
     try std.testing.expectEqual(Submission.State.not_started, self.submission.view().?.state);
 }
@@ -10540,7 +10702,7 @@ test "SessionFrontend End encodings return to end only when the editor delegates
                 try held.keys(encoded.bytes);
             }
             try std.testing.expect(held.self.presence == .here);
-            try std.testing.expect(held.self.input.queuedCommand() == null);
+            try std.testing.expect(held.self.pending.command() == null);
             try std.testing.expect(held.self.submission.view() == null);
         }
     }
@@ -11065,7 +11227,7 @@ test "chat info Archive delegates once and settles only its exact Session answer
         try std.testing.expect(held.self.app_info.pending == null);
         try std.testing.expectEqual(ending != 0, held.self.app_info.failures[8] != null);
         try std.testing.expectEqualStrings("draft", held.self.input.composition().bytes);
-        try std.testing.expect(held.self.input.queuedCommand() == null);
+        try std.testing.expect(held.self.pending.command() == null);
     }
 }
 
@@ -11221,10 +11383,10 @@ test "chat info Configure and Copy admission either owns work or refuses before 
             .upgrade_blocked => held.upgrade = .{ .after = .blocked },
             .upgrade_reobserving => held.upgrade = .{ .after = .reobserving },
             .opening => self.reading.opening.owed = true,
-            .queued_command => self.input.queueCommand("/requests"),
+            .queued_command => self.pending.queueCommand("/requests"),
             .running_command => self.inspection.busy = true,
             .typed_edit => {
-                self.info_edit = .{ .permission = .bypass };
+                try self.pending.queueEdit(.{ .permission = .bypass });
                 self.panel.save = .configure;
             },
             .message => self.submission.intent = .{ .message = self.input.submitText("original") },
@@ -11233,8 +11395,8 @@ test "chat info Configure and Copy admission either owns work or refuses before 
         defer self.app_hooks.host = null;
         try held.keys("kept draft");
         const before_effect = self.panel.saveEffect();
-        const before_edit = self.info_edit;
-        const before_command = self.input.queuedCommand();
+        const before_edit = self.pending.edit();
+        const before_command = self.pending.command();
         const cursor = self.input.composition().cursor;
         const backend = self.infoBackend();
         var ctx = held.context();
@@ -11243,17 +11405,17 @@ test "chat info Configure and Copy admission either owns work or refuses before 
             try std.testing.expectError(error.Busy, result);
             try std.testing.expectEqual(overview_view.IntentAdmission.refused, try backend.archive(backend.context));
             try std.testing.expectEqual(before_effect, self.panel.saveEffect());
-            try std.testing.expectEqualDeep(before_edit, self.info_edit);
-            try std.testing.expectEqualDeep(before_command, self.input.queuedCommand());
+            try std.testing.expectEqualDeep(before_edit, self.pending.edit());
+            try std.testing.expectEqualDeep(before_command, self.pending.command());
         } else {
             try result;
             try std.testing.expectEqual(ChatInfo.SaveState.pending, backend.state(backend.context));
             if (effect == edits.len) {
-                try std.testing.expectEqualStrings("/copy", self.input.queuedCommand().?);
-                try std.testing.expect(self.info_edit == null);
+                try std.testing.expectEqualStrings("/copy", self.pending.command().?);
+                try std.testing.expect(self.pending.edit() == null);
             } else {
-                try std.testing.expectEqualDeep(edits[effect], self.info_edit.?);
-                try std.testing.expect(self.input.queuedCommand() == null);
+                try std.testing.expectEqualDeep(edits[effect], self.pending.edit().?);
+                try std.testing.expect(self.pending.command() == null);
             }
             try std.testing.expectError(error.Busy, backend.configure(backend.context, .{ .label = "Second" }));
             try std.testing.expectError(error.Busy, backend.copy_last_answer(backend.context, &ctx));
@@ -11292,7 +11454,7 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
     const backend = self.infoBackend();
     try backend.configure(backend.context, .{ .effort = .high });
-    try std.testing.expectEqual(ChatInfo.Edit{ .effort = .high }, self.info_edit.?);
+    try std.testing.expectEqual(ChatInfo.Edit{ .effort = .high }, self.pending.edit().?);
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
 }
 
@@ -11305,7 +11467,7 @@ test "SUI-136 a configuring slash line never overwrites a save that awaits Curre
         try held.keys("/effort high");
         try self.runLine();
         try std.testing.expectEqual(effect, self.panel.saveEffect());
-        try std.testing.expect(self.input.queuedCommand() == null);
+        try std.testing.expect(self.pending.command() == null);
         try say_text.expect("! Busy; try again shortly.", self.notice.pending().?);
     }
 }
@@ -11531,7 +11693,7 @@ test "chat info typed configure supersedes every cancellable read without making
         try self.launch(self.freeze(phase), CancelledRead.cancelled);
         const backend = self.infoBackend();
         try backend.configure(backend.context, .{ .permission = .ask });
-        try std.testing.expect(self.input.queuedCommand() == null);
+        try std.testing.expect(self.pending.command() == null);
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), self, Configure.settled);
         try std.testing.expectEqual(@as(usize, 1), Configure.calls);
         try std.testing.expectEqual(.failed, self.panel.saveEffect());
@@ -11664,7 +11826,7 @@ test "repair details own their page identity and one Escape returns without inhe
                 try std.testing.expectEqualStrings(original_key, &self.submission.key);
                 try std.testing.expectEqualStrings("exact original", try self.input.message(message));
                 try std.testing.expect(self.submission.intent != null and self.submission.retry == null);
-                try std.testing.expect(self.input.queuedCommand() == null);
+                try std.testing.expect(self.pending.command() == null);
             };
         };
     };
@@ -11699,7 +11861,7 @@ test "repair details keep explicit command cancellation and return to the adopte
         try std.testing.expectEqualDeep(consent, self.screen.consent);
         try std.testing.expect(self.presence == .here and held.left == null);
         try std.testing.expectEqualStrings("exact original", try self.input.message(self.submission.intent.?.message));
-        try std.testing.expect(self.submission.retry == null and self.input.queuedCommand() == null);
+        try std.testing.expect(self.submission.retry == null and self.pending.command() == null);
     }
 }
 
@@ -12038,7 +12200,7 @@ test "App Session palette clicks follow Enter for command words options and valu
         }
         try widget_.handleEvent(&events, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .type = .press, .mods = .{} } });
         try std.testing.expectEqualStrings(case.after, held.self.input.composition().bytes);
-        if (case.queued) |expected| try std.testing.expectEqualStrings(expected, held.self.input.queuedCommand().?) else try std.testing.expectEqual(null, held.self.input.queuedCommand());
+        if (case.queued) |expected| try std.testing.expectEqualStrings(expected, held.self.pending.command().?) else try std.testing.expectEqual(null, held.self.pending.command());
         if (case.notice) |expected| try say_text.expect(expected, held.self.notice.current(held.self.nowMs()).?);
         try std.testing.expect(held.self.submission.view() == null);
     }
@@ -12059,7 +12221,7 @@ test "App Session palette refuses clicks on stale drafts closed lists and during
     try held.keys("\x1b[B\x1b[A");
     try widget_.handleEvent(&events, click);
     try std.testing.expectEqualStrings("/ren", held.self.input.composition().bytes);
-    try std.testing.expectEqual(null, held.self.input.queuedCommand());
+    try std.testing.expectEqual(null, held.self.pending.command());
     _ = try held.draw();
     held.root.input.pasting = true;
     events.consume_event = false;
@@ -12074,7 +12236,7 @@ test "App Session palette refuses clicks on stale drafts closed lists and during
     held.self.menu.shown.?.close();
     try widget_.handleEvent(&events, click);
     try std.testing.expectEqualStrings("/ren", held.self.input.composition().bytes);
-    try std.testing.expectEqual(null, held.self.input.queuedCommand());
+    try std.testing.expectEqual(null, held.self.pending.command());
 }
 
 test "App Session rejected editor clicks retain Enter refusal effects" {
@@ -12098,7 +12260,7 @@ test "App Session rejected editor clicks retain Enter refusal effects" {
         } else try held.keys("\r");
         try std.testing.expectEqualStrings(if (case.clears) "" else "/eff", self.input.composition().bytes);
         try std.testing.expectEqualStrings(case.notice, try barShows(held));
-        try std.testing.expect(self.input.queuedCommand() == null);
+        try std.testing.expect(self.pending.command() == null);
         try std.testing.expect(self.submission.intent == null);
     };
 }
@@ -12124,7 +12286,7 @@ test "App Session palette clicks requests rows with an empty draft as Enter does
     try std.testing.expectEqual(@as(usize, 0), held.self.menu.shown.?.highlight);
     try widget_.handleEvent(&events, .mouse_leave);
     try widget_.handleEvent(&events, .{ .mouse = .{ .col = @intCast(target.col), .row = @intCast(target.row), .button = .left, .type = .press, .mods = .{} } });
-    try std.testing.expectEqualStrings("/result " ++ older, held.self.input.queuedCommand().?);
+    try std.testing.expectEqualStrings("/result " ++ older, held.self.pending.command().?);
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
 }
 
@@ -12162,7 +12324,7 @@ test "App Session palette clicks replace the caret skill without sending or movi
     try widget_.handleEvent(&events, .{ .mouse = .{ .col = @intCast(target.col), .row = @intCast(target.row), .button = .left, .type = .press, .mods = .{} } });
     try std.testing.expectEqualStrings("please /review now", held.self.input.composition().bytes);
     try std.testing.expectEqual("please /review".len, held.self.input.composition().cursor);
-    try std.testing.expectEqual(null, held.self.input.queuedCommand());
+    try std.testing.expectEqual(null, held.self.pending.command());
     try std.testing.expectEqual(null, held.self.submission.view());
 }
 
@@ -12230,14 +12392,14 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         try std.testing.expect(self.app_info.standaloneOpen() and !self.panel.open);
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
-        try std.testing.expect(self.info_edit == null);
+        try std.testing.expect(self.pending.edit() == null);
         if (field == .model) {
             try std.testing.expect(self.app_info.model_choice.active);
             try held.keys("gpt-5.5\r");
-            try std.testing.expectEqualStrings("gpt-5.5", self.info_edit.?.model);
+            try std.testing.expectEqualStrings("gpt-5.5", self.pending.edit().?.model);
         } else {
             try held.keys("\x1b[A\r");
-            try std.testing.expectEqual(ChatInfo.Edit{ .effort = .medium }, self.info_edit.?);
+            try std.testing.expectEqual(ChatInfo.Edit{ .effort = .medium }, self.pending.edit().?);
         }
         try std.testing.expectEqual(.configure, self.panel.saveEffect());
         try std.testing.expect(!self.app_info.standaloneOpen());
@@ -12289,11 +12451,11 @@ test "chat footer pending save retains the original choice owner when another wo
     try held.keys("\x1b[B\r");
     try std.testing.expectEqual(@as(?usize, 0), self.app_info.pending);
     try std.testing.expectEqual(@as(?ChatInfo.Row, .effort), self.app_info.standaloneField());
-    const edit = self.info_edit.?;
+    const edit = self.pending.edit().?;
     try chromeClick(.{ .footer = .model })(self, &ctx);
     try std.testing.expectEqual(@as(?usize, 0), self.app_info.pending);
     try std.testing.expectEqual(@as(?ChatInfo.Row, .effort), self.app_info.standaloneField());
-    try std.testing.expectEqualDeep(edit, self.info_edit.?);
+    try std.testing.expectEqualDeep(edit, self.pending.edit().?);
     self.panel.save = .failed;
     try self.app_info.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(self.app_info.standaloneOpen());
@@ -12372,14 +12534,14 @@ test "chat footer enter pick hint clicks the existing choice without opening Cha
     }
     try std.testing.expectEqual(low, self.app_info.panel.choice.?.selected);
     try chromeClick(.footer_pick)(self, &ctx);
-    try std.testing.expectEqual(ChatInfo.Edit{ .effort = .low }, self.info_edit.?);
+    try std.testing.expectEqual(ChatInfo.Edit{ .effort = .low }, self.pending.edit().?);
     try std.testing.expectEqual(.configure, self.panel.saveEffect());
     try std.testing.expect(!self.panel.covers(self.app_info.standaloneOpen()));
     try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
     try std.testing.expectEqual(cursor, self.input.composition().cursor);
     try chromeClick(.footer_pick)(self, &ctx);
     try std.testing.expect(!self.panel.open);
-    try std.testing.expectEqual(ChatInfo.Edit{ .effort = .low }, self.info_edit.?);
+    try std.testing.expectEqual(ChatInfo.Edit{ .effort = .low }, self.pending.edit().?);
 }
 
 test "chat footer deferred model choice is cancelled by text paste tab or background click without losing input" {
@@ -12575,7 +12737,7 @@ test "chat standalone footer close clicks match Escape preserve paste and preser
             try std.testing.expectEqual(session_chrome.FooterFocus.input, self.app_hooks.root.input.field);
             try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
             try std.testing.expectEqual(cursor, self.input.composition().cursor);
-            try std.testing.expect(self.info_edit == null);
+            try std.testing.expect(self.pending.edit() == null);
             try self.app_info.openStandaloneChoice(&ctx, row);
             try held.keys("\x07");
             try std.testing.expect(!self.app_info.standaloneOpen());
@@ -13116,7 +13278,7 @@ test "new and clear navigate without sending or changing the old chat and reject
         try held.keys(name);
         try held.keys("\r");
         try std.testing.expectEqual(@as(?Outcome, .new_session), held.left);
-        try std.testing.expect(held.self.submission.intent == null and held.self.input.queuedCommand() == null);
+        try std.testing.expect(held.self.submission.intent == null and held.self.pending.command() == null);
         try std.testing.expectEqual(work, held.self.live.work);
         try std.testing.expectEqual(line, held.self.line);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "OLD ANSWER") != null);
@@ -13142,7 +13304,7 @@ test "conversation slash pin and unpin share organization admission without mode
         try std.testing.expectEqual(pinned, overview.pin_requested.?);
         try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
         try std.testing.expectEqualStrings("retained original", try held.self.input.message(original));
-        try std.testing.expect(held.self.input.queuedCommand() == null);
+        try std.testing.expect(held.self.pending.command() == null);
         try std.testing.expect(held.self.submission.view() == null);
         try std.testing.expectEqual(@as(usize, 0), UnusedArchiveCommand.calls);
         _ = try overview_view.step(&overview.state, .{ .pin = .{ .request = .{ .reference = "k7m2qx".*, .pinned = pinned }, .outcome = .{ .unconfirmed = "saved-pin-handle" } } });

@@ -17,7 +17,7 @@ const PendingText = @import("TerminalText.zig");
 const Caps = @import("terminal.zig").Caps;
 const style = @import("widget_style.zig");
 const display_text = @import("display_text.zig");
-const image_tiles = @import("image_tiles.zig");
+const tile_layout = @import("tile_layout.zig");
 const Reveal = @import("message_reveal.zig").Reveal(resident.Key);
 
 pub const Props = struct {
@@ -455,8 +455,8 @@ fn imagesAt(self: *const Self, offset: usize) ?resident.Images {
 
 /// Whether `band` holds a history band's rows whose positions are all on screen: row 1 of the message at `offset`, then rows 2 and on.
 fn bandOnScreen(band: []const ?viewport.Position, offset: usize) bool {
-    if (band.len < image_tiles.band_rows) return false;
-    for (band[0..image_tiles.band_rows], 0..) |slot, index| {
+    if (band.len < tile_layout.band_rows) return false;
+    for (band[0..tile_layout.band_rows], 0..) |slot, index| {
         const at = slot orelse return false;
         if (at.offset != offset or at.row != @as(u16, @intCast(index + 1))) return false;
     }
@@ -483,12 +483,12 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
         const held = images.slice();
         if (held.len == 0) continue;
         var widths: [resident.max_row_images]u16 = undefined;
-        for (held, 0..) |image, index| widths[index] = image_tiles.tileSize(image.media.width, image.media.height, cell).width;
-        const shown = image_tiles.tilesShown(widths[0..held.len], images.total, text.width);
+        for (held, 0..) |image, index| widths[index] = tile_layout.tileSize(image.media.width, image.media.height, cell).width;
+        const shown = tile_layout.tilesShown(widths[0..held.len], images.total, text.width);
         var column: u16 = text.x;
         for (held[0..shown], 0..) |image, index| {
-            const size = image_tiles.tileSize(image.media.width, image.media.height, cell);
-            defer column += size.width + image_tiles.tile_gap;
+            const size = tile_layout.tileSize(image.media.width, image.media.height, cell);
+            defer column += size.width + tile_layout.tile_gap;
             self.keepTileImage(image, .{ .row = @intCast(r), .col = column, .size = size, .at = index, .count = images.total });
             const thumbnail = thumbnails.at(thumbnails.userdata, image.digest) orelse continue;
             const placement = try ctx.cell_arena.create(vaxis.Image.Placement);

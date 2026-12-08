@@ -63,6 +63,16 @@ pub const Field = union(enum) {
         return "NOT EXISTS(SELECT 1 FROM content private_check WHERE private_check.content_id=" ++ reference ++ " AND private_check.private=1)";
     }
 
+    /// True when `reference` names content that is still stored; false once a database team deleted it.
+    pub fn stored(comptime reference: []const u8) []const u8 {
+        return "EXISTS(SELECT 1 FROM content present_check WHERE present_check.content_id=" ++ reference ++ ")";
+    }
+
+    /// True when `reference` names stored parts; deleted content reads as not parts, like its stand-in text.
+    pub fn isParts(comptime reference: []const u8) []const u8 {
+        return "EXISTS(SELECT 1 FROM content parts_check WHERE parts_check.content_id=" ++ reference ++ " AND parts_check.form<>0)";
+    }
+
     pub fn columns(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
         return reference ++ " AS " ++ alias ++ "_ref," ++ alias ++ ".byte_length AS " ++ alias ++ "_length," ++ alias ++ ".digest AS " ++ alias ++ "_digest," ++
             alias ++ ".private AS " ++ alias ++ "_private," ++ alias ++ ".form AS " ++ alias ++ "_form";
@@ -71,6 +81,11 @@ pub const Field = union(enum) {
     /// The bytes of the content `join` brought in as `alias`: NULL when a database team deleted it (#2371).
     pub fn bytes(comptime alias: []const u8) []const u8 {
         return "@payload(" ++ alias ++ ")";
+    }
+
+    /// The bytes `reference` names, as a scalar subquery: NULL once a database team deleted them.
+    pub fn bytesOf(comptime reference: []const u8) []const u8 {
+        return "(SELECT @payload(content) FROM content WHERE content_id=" ++ reference ++ ")";
     }
 
     /// The first `count` bytes of `alias`'s content: NULL when it was deleted.

@@ -1323,12 +1323,6 @@ export interface components {
             account: components["schemas"]["AccountEmail"] | null;
             usage: components["schemas"]["UsageReading"] | null;
         };
-        ContentText: {
-            /** @constant */
-            type: "text";
-            bytes: components["schemas"]["Decimal"];
-            sha256: string;
-        };
         ContentValue: {
             /** @constant */
             type: "text";
@@ -1601,9 +1595,9 @@ export interface components {
         HostedAction: {
             /** @enum {string} */
             kind: "none" | "search" | "open_page" | "find_in_page";
-            targets: components["schemas"]["ContentText"][];
+            targets: components["schemas"]["AvailableText"][];
             targets_total: components["schemas"]["Decimal"];
-            pattern: components["schemas"]["ContentText"] | null;
+            pattern: components["schemas"]["AvailableText"] | null;
         };
         InputPartSchema: {
             /** @constant */
