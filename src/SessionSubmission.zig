@@ -17,12 +17,7 @@ pub const Choice = @import("chat_choice.zig").Choice;
 
 pub const FirstCreation = submission_core.FirstCreation;
 
-pub const Created = struct {
-    reference: [session_id.bytes]u8,
-    store: protocol.Bounded(protocol.max_store_bytes),
-    route: Choice,
-    defaults_revision: ?u64 = null,
-};
+pub const Created = submission_core.Created;
 
 pub const Intent = submission_core.Intent(Input.Ticket);
 /// The send's state and its rules; this file runs its I/O.
@@ -31,18 +26,9 @@ pub const Kind = original_state.Kind;
 pub const State = original_state.State;
 pub const Publication = original_state.Publication;
 pub const Accepted = original_state.Accepted;
-pub const View = struct { kind: Kind, state: State, key: [36]u8, last_error: ?anyerror };
+pub const View = submission_core.View;
 pub const Recovery = original_state.Recovery;
-pub const End = union(enum) {
-    absent,
-    accepted: struct { kind: Kind, confirmed: bool, admission: ?u64 = null, denies: ?u64 = null, created: ?Created = null },
-    rejected: struct { kind: Kind, code: protocol.Bounded(protocol.max_code_bytes), first_key: ?[36]u8 = null },
-    failed: struct { err: anyerror, first_not_sent: bool = false },
-
-    pub fn failure(self: End) ?anyerror {
-        return if (self == .failed) self.failed.err else null;
-    }
-};
+pub const End = submission_core.End;
 
 pub const Destination = submission_core.Destination;
 
@@ -63,16 +49,15 @@ reply_buffer: client.ReplyBuffer = .{},
 reply: ?protocol_reply.MutationReply = null,
 
 pub fn sessionReference(self: *const Self) []const u8 {
-    return switch (self.core.destination) {
-        .existing => |session| session,
-        .prospective => "",
-        .created => |*session| session,
-    };
+    return self.core.reference();
 }
 
 pub fn view(self: *const Self) ?View {
-    const intent = self.core.intent orelse return null;
-    return .{ .kind = intent.kind(), .state = self.core.progress.state, .key = self.core.key, .last_error = self.core.last_error };
+    return self.facts().view;
+}
+
+fn facts(self: *const Self) Core.Facts {
+    return self.core.facts(self.task.thread != null);
 }
 
 /// Whether the send worker is out: a submission or resend still runs.
@@ -86,33 +71,40 @@ pub fn published(self: *const Self) bool {
 
 pub fn recovery(self: *const Self) Recovery {
     std.debug.assert(self.task.thread == null);
-    const original: ?original_state.Original = if (self.core.intent) |intent| .{ .kind = intent.kind(), .state = self.core.progress.state, .publication = self.core.progress.publication, .key = self.core.key } else null;
-    return original_state.recovery(original, self.core.accepted);
+    return self.core.recovery();
 }
 
 pub fn begin(self: *Self, intent: Intent, before: ?queue_lifecycle.Queue) !void {
-    std.debug.assert(self.core.intent == null and self.task.thread == null);
-    std.debug.assert(intent.ticket() == null or self.core.settled_message == null);
-    self.core.intent = intent;
-    const first = intent == .first_message;
-    std.debug.assert(first == (self.core.destination == .prospective));
-    errdefer if (first) self.restoreFirst();
-    self.core.progress.update(.begin);
+    try self.stepCore(.{ .begin = .{ .intent = intent, .before = before } });
+    errdefer self.stepCore(.abandon) catch unreachable;
     self.reply = null;
-    self.core.key = @splat(0);
-    if (intent.ticket() != null) self.core.queue = queue_lifecycle.step(self.core.queue, .{ .begin = .{ .key = self.core.key, .before = before } }).state;
     const target: client.CaptureTarget = .{ .generated = self.directory };
+    // The capture's location names the key in the core's own buffer, so the request and the send state share one key.
     self.target = .{ .reserved = try target.resolve(self.io, &self.path, &self.core.key) };
-    if (first) self.target.reserved.seal = &self.creation_seal;
-    if (intent.ticket() != null) self.core.queue = queue_lifecycle.step(self.core.queue, .{ .reserved = .{ .before = @splat(0), .key = self.core.key } }).state;
+    if (intent == .first_message) self.target.reserved.seal = &self.creation_seal;
+    try self.stepCore(.reserved);
     try self.startWorker(submit);
-    self.core.progress.update(.launched);
+    try self.stepCore(.launched);
 }
 
 pub fn requestRecovery(self: *Self, key: ?[]const u8) !void {
-    if (self.core.intent == null) return;
-    if (key) |requested| if (!std.mem.eql(u8, requested, &self.core.key)) return error.OriginalBindingMismatch;
-    self.core.retry = if (self.canRetry(self.core.key)) self.core.key else null;
+    try self.stepCore(.{ .recover = key });
+}
+
+/// Steps the core and carries out its effect on the draft and the capture.
+fn stepCore(self: *Self, event: Core.Event) !void {
+    _ = try self.stepped(event);
+}
+
+fn stepped(self: *Self, event: Core.Event) !Core.Effect {
+    const effect = try self.core.step(event, self.task.thread != null);
+    if (effect.restore) |ticket| self.input.restoreSubmitted(ticket) catch unreachable;
+    if (effect.release) |ticket| self.input.release(ticket) catch unreachable;
+    if (effect.retired) {
+        self.close();
+        self.creation_seal = null;
+    }
+    return effect;
 }
 
 pub fn advance(self: *Self) !End {
@@ -134,12 +126,11 @@ fn canRetry(self: *const Self, requested: [36]u8) bool {
 }
 
 fn retryable(self: *const Self) ?*const [36]u8 {
-    return if (self.core.intent != null and original_state.retries(self.core.progress.state)) &self.core.key else null;
+    return if (self.facts().retryable) &self.core.key else null;
 }
 
 pub fn unconfirmedMessage(self: *const Self) ?*const [36]u8 {
-    const key = self.retryable() orelse return null;
-    return if (original_state.retriesAsMessage(self.core.progress.state, self.core.intent.? == .message, self.task.thread != null)) key else null;
+    return if (self.facts().unconfirmed) &self.core.key else null;
 }
 
 fn launchRetry(self: *Self) !void {
@@ -303,7 +294,7 @@ pub fn cancel(self: *Self) void {
 }
 
 pub fn quiesce(self: *Self) void {
-    self.core.retry = null;
+    self.stepCore(.quiesce) catch unreachable;
     self.cancel();
 }
 
@@ -313,66 +304,22 @@ pub fn finished(self: *Self) bool {
 
 pub fn join(self: *Self) End {
     if (self.task.thread == null) return .absent;
-    const result = self.task.join();
-    return self.apply(result) catch |err| {
-        if (self.core.intent.? == .first_message and self.creation_seal == null) {
-            self.restoreFirst();
-            return .{ .failed = .{ .err = err, .first_not_sent = true } };
-        }
-        self.core.last_error = err;
-        self.core.progress.update(.failed);
-        return .{ .failed = .{ .err = err } };
-    };
+    return self.joined(self.task.join());
 }
 
-fn apply(self: *Self, result: anyerror!void) !End {
-    try result;
-    const answer = try self.reply.?.answer;
-    self.core.last_error = null;
-    const intent = self.core.intent.?;
-    const kind = intent.kind();
-    if (answer.result == .accepted) {
-        const created: ?Created = if (intent == .first_message) blk: {
-            const message = answer.result.accepted.message;
-            const configuration = message.configuration orelse return error.RequestBindingMismatch;
-            const expected = intent.first_message.creation.route;
-            if (!configuration.connection.eql(expected.connection) or !configuration.model.eql(expected.model.slice())) return error.RequestBindingMismatch;
-            const reference = self.reply.?.context.session.slice();
-            if (!session_id.valid(reference)) return error.RequestBindingMismatch;
-            break :blk .{ .reference = reference[0..session_id.bytes].*, .store = self.reply.?.context.store, .defaults_revision = intent.first_message.creation.defaults_revision, .route = .{
-                .connection = configuration.connection,
-                .model = configuration.model,
-                .effort = configuration.reasoning_effort,
-            } };
-        } else null;
-        if (created) |receipt| {
-            std.debug.assert(self.core.destination == .prospective);
-            self.core.destination = .{ .created = receipt.reference };
-        }
-        const confirmed = self.core.progress.state == .unconfirmed;
-        self.core.accepted = .{ .kind = kind, .key = self.core.key };
-        const admission: ?u64 = switch (answer.result.accepted) {
-            .message => |message| message.admission,
-            else => null,
-        };
-        const denies: ?u64 = if (intent == .message_then_deny) intent.message_then_deny.action else null;
-        if (intent.ticket() != null) self.core.queue = queue_lifecycle.step(self.core.queue, .{ .receipt = .{ .key = self.core.key, .admission = admission } }).state;
-        if (self.core.retain_message and intent.ticket() != null and !queue_lifecycle.accounted(self.core.queue, self.core.key)) {
-            self.holdAccepted(intent.ticket().?, self.core.key, self.reply.?.context.store);
-        } else self.release();
-        return .{ .accepted = .{ .kind = kind, .confirmed = confirmed, .admission = admission, .denies = denies, .created = created } };
-    }
-    self.core.progress.update(.rejected);
-    var code: protocol.Bounded(protocol.max_code_bytes) = .{};
-    if (answer.result == .rejected) code = answer.result.rejected else try code.set("request conflict");
-    const first_key = if (intent == .first_message) self.core.key else null;
-    if (first_key != null) self.restoreFirst();
-    return .{ .rejected = .{ .kind = kind, .code = code, .first_key = first_key } };
+/// Hands the worker's outcome and the Host's reply to the core and carries out what it decides.
+fn joined(self: *Self, worker: anyerror!void) End {
+    const result: anyerror!submission_core.Answered = if (worker) |_| answered: {
+        const reply = &self.reply.?;
+        const answer = reply.answer catch |err| break :answered err;
+        break :answered .{ .answer = answer, .session = reply.context.session.slice(), .store = reply.context.store };
+    } else |err| err;
+    const effect = self.stepped(.{ .joined = .{ .result = result, .sealed = self.creation_seal != null } }) catch unreachable;
+    return effect.end;
 }
 
 fn heldTicket(self: *const Self) ?Input.Ticket {
-    const ticket = if (self.core.intent) |intent| intent.ticket() else null;
-    return ticket orelse if (self.core.settled_message) |settled| settled.ticket else null;
+    return self.facts().held;
 }
 
 pub fn messageText(self: *const Self) ?[]const u8 {
@@ -391,19 +338,12 @@ pub fn holdAccepted(self: *Self, ticket: Input.Ticket, key: [36]u8, store: proto
     self.retire();
 }
 
-pub const Verdict = enum {
-    taken,
-    queued,
-    stopped,
-    unverified,
-    elsewhere,
-};
+pub const Verdict = submission_core.Verdict;
 
-pub const Probe = struct { store: protocol.Bounded(protocol.max_store_bytes), key: [36]u8 };
+pub const Probe = submission_core.Probe;
 
 pub fn acceptedProbe(self: *const Self) ?Probe {
-    const held = self.core.settled_message orelse return null;
-    return if (held.store.len == 0) null else .{ .store = held.store, .key = held.key };
+    return self.facts().probe;
 }
 
 pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
@@ -417,85 +357,45 @@ pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
 }
 
 pub fn settleAccepted(self: *Self, key: [36]u8, answer: Verdict) bool {
-    const held = self.core.settled_message orelse return false;
-    if (!std.mem.eql(u8, &held.key, &key)) return false;
-    switch (answer) {
-        .taken => _ = self.observe(.{ .applied = key }),
-        .stopped => _ = self.observe(.{ .excluded = key }),
-        .queued, .unverified, .elsewhere => {},
-    }
-    return true;
+    return (self.stepped(.{ .settle = .{ .key = key, .verdict = answer } }) catch unreachable).settled;
 }
 
 pub fn observe(self: *Self, event: queue_lifecycle.Event) struct { await_adoption: bool, stopped: bool } {
-    const held = self.messageKey();
-    const next = queue_lifecycle.step(self.core.queue, event);
-    self.core.queue = next.state;
-    if (next.accounted) if (self.core.settled_message) |settled| {
-        if (self.core.queue.message) |message| if (std.mem.eql(u8, &message.key, &settled.key)) {
-            self.input.release(settled.ticket) catch unreachable;
-            self.core.settled_message = null;
-        };
-    };
-    return .{ .await_adoption = next.await_adoption, .stopped = next.stopped and held != null and self.core.queue.message != null and std.mem.eql(u8, &held.?, &self.core.queue.message.?.key) };
+    const effect = self.stepped(.{ .observe = event }) catch unreachable;
+    return .{ .await_adoption = effect.await_adoption, .stopped = effect.stopped };
 }
 
 pub fn messageKey(self: *const Self) ?[36]u8 {
-    if (self.core.intent) |intent| if (intent.ticket() != null) return self.core.key;
-    return if (self.core.settled_message) |settled| settled.key else null;
+    return self.facts().message_key;
 }
 
 pub fn queueView(self: *const Self, queue: ?queue_lifecycle.Queue, at_latest: bool) queue_lifecycle.Presentation {
-    return queue_lifecycle.view(self.core.queue, queue, self.heldTicket() != null, at_latest);
+    return self.core.queueView(queue, at_latest);
 }
 
 pub fn lastMessageKey(self: *const Self) ?[36]u8 {
-    return queue_lifecycle.lastKey(self.core.queue);
+    return self.facts().last_key;
 }
 
 pub fn messageAdmission(self: *const Self) ?u64 {
-    const key = self.messageKey() orelse return null;
-    const message = self.core.queue.message orelse return null;
-    return if (std.mem.eql(u8, &key, &message.key)) message.admission else null;
+    return self.facts().admission;
 }
 
 pub fn messageHeld(self: *const Self) bool {
-    return self.core.settled_message != null;
+    return self.facts().message_settled;
 }
 
 pub fn disposeMessage(self: *Self) void {
     std.debug.assert(self.task.thread == null);
-    const settled = self.core.settled_message orelse return;
-    self.input.release(settled.ticket) catch unreachable;
-    self.core.settled_message = null;
+    self.stepCore(.dispose) catch unreachable;
 }
 
 pub fn discardRejected(self: *Self) !void {
-    if (self.core.intent == null) return;
-    if (!original_state.discardable(self.core.progress.state, self.task.thread != null)) return error.SubmissionUnresolved;
-    if (self.core.intent.?.ticket() != null) self.core.queue = queue_lifecycle.step(self.core.queue, .{ .discard = self.core.key }).state;
-    self.release();
-}
-
-fn release(self: *Self) void {
-    std.debug.assert(self.task.thread == null);
-    if (self.core.intent.?.ticket()) |ticket| self.input.release(ticket) catch unreachable;
-    self.retire();
-}
-
-fn restoreFirst(self: *Self) void {
-    self.input.restoreSubmitted(self.core.intent.?.first_message.ticket) catch unreachable;
-    self.core.queue = queue_lifecycle.step(self.core.queue, .{ .discard = self.core.key }).state;
-    self.retire();
+    try self.stepCore(.discard);
 }
 
 fn retire(self: *Self) void {
-    self.close();
-    self.creation_seal = null;
-    self.core.intent = null;
-    self.core.progress.update(.retired);
-    self.core.last_error = null;
-    self.core.retry = null;
+    self.stepCore(.retire) catch unreachable;
 }
 
 pub fn close(self: *Self) void {
@@ -1135,7 +1035,7 @@ test "accepted native Message keeps its exact input loan until canonical inserti
     var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .message = ticket }, .key = @splat('A'), .retain_message = true, .progress = .{ .state = .submitting } } };
     self.core.queue = queue_lifecycle.step(.{}, .{ .begin = .{ .key = @splat('A'), .before = null } }).state;
     self.reply = .{ .status = 200, .context = .{ .kind = .message }, .target = .{ .message = .{ .bytes = 21, .digest = protocol.contentDigest("same text\nsecond line") } }, .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } } };
-    const end = try self.apply({});
+    const end = self.joined({});
     try std.testing.expect(end == .accepted);
     try std.testing.expect(self.core.intent == null and self.view() == null);
     try std.testing.expect(self.messageHeld());
@@ -1236,7 +1136,7 @@ test "uncertain canonical observation hides only the echo and retains original r
     try std.testing.expectEqual(@as([36]u8, @splat('A')), self.core.retry.?);
     try std.testing.expect(self.recovery() == .saved);
     self.reply = .{ .status = 200, .context = .{ .kind = .message }, .target = .{ .message = .{ .bytes = 9, .digest = protocol.contentDigest("same text") } }, .answer = .{ .replayed = true, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } } };
-    const end = try self.apply({});
+    const end = self.joined({});
     try std.testing.expect(end.accepted.confirmed);
     try std.testing.expect(self.core.intent == null and !self.messageHeld());
     try std.testing.expectError(error.NoSubmission, input.message(ticket));
@@ -1253,7 +1153,7 @@ test "accepted reason presentation loan never delays or borrows the denial autho
     var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .message_then_deny = .{ .ticket = ticket, .action = 19 } }, .key = @splat('A'), .retain_message = true, .progress = .{ .state = .submitting } } };
     self.core.queue = queue_lifecycle.step(.{}, .{ .begin = .{ .key = @splat('A'), .before = null } }).state;
     self.reply = .{ .status = 200, .context = .{ .kind = .message }, .target = .{ .message = .{ .bytes = 6, .digest = protocol.contentDigest("reason") } }, .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 37 } } } } };
-    const end = try self.apply({});
+    const end = self.joined({});
     try std.testing.expectEqual(@as(?u64, 19), end.accepted.denies);
     try std.testing.expect(self.core.intent == null and self.messageHeld());
     self.core.intent = .{ .decision = .{ .action = 19, .choice = .deny } };

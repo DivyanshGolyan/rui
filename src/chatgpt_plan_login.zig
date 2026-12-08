@@ -1,5 +1,4 @@
 const std = @import("std");
-const authorize_core = @import("oauth/authorize.zig");
 const loopback = @import("oauth/loopback.zig");
 const wire = @import("chatgpt_plan_wire.zig");
 const policy = @import("codex_credential_policy.zig");
@@ -102,7 +101,7 @@ pub fn login(io: std.Io, options: Options, display: anytype, paste: Paste, cance
         .timed_out => return fail(display, .timed_out),
         .no_answer_source => return fail(display, .no_answer_source),
     };
-    errdefer if (browser) |connection| connection.answer(io, authorize_core.page_failed);
+    errdefer if (browser) |connection| connection.answer(io, loopback.page_failed);
     const grant = switch (room.callback) {
         .granted => |*grant| grant,
         .refused => |*code| return fail(display, .{ .refused = code.slice() }),
@@ -122,7 +121,7 @@ pub fn login(io: std.Io, options: Options, display: anytype, paste: Paste, cance
     wire.loginRecord(&room.attempt, grant, status, room.response.bytes[0..room.response.len], codex_auth.nowSeconds(io), record, &room.scratch) catch |err|
         return fail(display, .{ .exchange = exchangeFailure(err) });
     try publish(context, record);
-    if (browser) |connection| connection.answer(io, authorize_core.page_signed_in);
+    if (browser) |connection| connection.answer(io, loopback.page_signed_in);
 }
 
 fn fail(display: anytype, failure: Failure) anyerror {

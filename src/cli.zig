@@ -34,6 +34,7 @@ const codex_auth = @import("codex_auth.zig");
 const provider_login = @import("provider_login.zig");
 const codex_credentials = @import("codex_credentials.zig");
 const chatgpt_plan_login = @import("chatgpt_plan_login.zig");
+const host_mcp_sign_in = @import("host_mcp_sign_in.zig");
 const model_adapter = @import("model_adapter.zig");
 const providers = @import("providers.zig");
 const api_key = @import("api_key.zig");
@@ -322,6 +323,7 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
             try out.interface.flush();
         } else try checkStore(init, parsed.get("store")),
         .host_start, .host_pause, .host_reload_tools, .host_status => try host(init, command, parsed),
+        .host_sign_in, .host_sign_out => try mcpSignIn(init, command, parsed),
         .host_restart => try @import("host_coordinator.zig").restartAll(init),
         .host_serve => unreachable,
         .host_set, .host_unset, .host_settings => try hostSettings(init, command, parsed),
@@ -1151,6 +1153,30 @@ fn writeHostStatus(io: std.Io, status: protocol_reply.HostStatus, diagnostics_di
     }
     try writer.writeAll("}\n");
     try output.finish();
+}
+
+fn mcpSignIn(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
+    var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const selected = try selectedStore(init, parsed.get("store"), &fallback);
+    const name = parsed.get("server").?;
+    const words = if (command == .host_sign_out) "rui host sign-out" else "rui host sign-in";
+    var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory = credential_location.mcpDirectory(init.environ_map, &directory_buffer) catch |err| {
+        if (err == error.HomeRequired)
+            stderr.diagnostic("{s}: HOME is not set, and sign-ins are kept in HOME/.config/rui/mcp unless " ++ credential_location.mcp_variable ++ " names a directory. Nothing was changed.\n", .{words})
+        else
+            stderr.diagnostic("{s}: " ++ credential_location.mcp_variable ++ " must name an absolute directory. Nothing was changed.\n", .{words});
+        return error.Reported;
+    };
+    if (command == .host_sign_out) return host_mcp_sign_in.signOut(init, selected, name, directory);
+    var interrupt = LoginInterrupt.init();
+    defer interrupt.deinit();
+    host_mcp_sign_in.signIn(init, selected, name, directory, .{ .fd = std.Io.File.stdin().handle, .read = readStdin }, loginInterrupted) catch |err| {
+        if (err != error.LoginInterrupted) return err;
+        stderr.diagnostic("\nrui host sign-in: Sign-in cancelled. Nothing was saved.\n", .{});
+        recordExit(.unclassified);
+        return error.Reported;
+    };
 }
 
 fn reloadTools(io: std.Io, gpa: std.mem.Allocator, selected: []const u8, name: ?[]const u8) !void {

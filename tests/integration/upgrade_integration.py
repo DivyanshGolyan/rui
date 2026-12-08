@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 import live_engines
 import settings_fixture
+from human_cli_fixture import info_click
 from terminal_screen import composer_shown, composer_text, split_pane_row
 
 import host_process
@@ -1509,7 +1510,7 @@ def conversation_case(root, binary, releases, artifacts):
             assert other_host.poll() is None and other.status()["instance"] == other_previous["instance"]
             screen.send("X")
             screen.draft("conXversation β draft", 4)
-            screen.send("\x1bi")
+            screen.send(info_click(screen.observe()).decode())
             screen.until(lambda: "unavailable" not in screen.capture.completed
                          and all(value in screen.capture.completed for value in
                                  ("Copy last answer", "Model", "Folder", "gpt-6-luna")),

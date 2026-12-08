@@ -309,38 +309,77 @@ const ready_call_from_sql = "FROM action_operation action JOIN model_operation o
 /// Every call takes a free execution slot to start, whatever its runner (Divyansh 12-05: no exemption for stop_action).
 const slot_sql = "?1=1";
 
+const ReadyActionRow = struct {
+    action_id: rsql.Positive,
+    parent_operation_id: rsql.Positive,
+    turn_id: rsql.Positive,
+    session: rsql.SessionHead,
+    background: bool,
+    bash_timeout_override_ms: ?rsql.Positive,
+    runner: tool_defs.Runner,
+    name: Bounded(tool_defs.max_name_bytes),
+    server: Bounded(tool_defs.max_server_bytes),
+    arguments_gone: bool,
+};
+
 /// The oldest call any runner can start now, read in one walk of the ready index, and whether a database team
 /// deleted its arguments (#2371).
-const next_ready_action = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background," ++
-        "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone " ++
-        "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
-        content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
-        "WHERE " ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " " ++
-        "ORDER BY action.action_id LIMIT 1",
-    .Args = struct { slot_free: bool, mcp_open: bool, bash_open: bool },
-    .Row = struct {
-        action_id: rsql.Positive,
-        parent_operation_id: rsql.Positive,
-        turn_id: rsql.Positive,
-        session: rsql.SessionHead,
-        background: bool,
-        bash_timeout_override_ms: ?rsql.Positive,
-        runner: tool_defs.Runner,
-        name: Bounded(tool_defs.max_name_bytes),
-        server: Bounded(tool_defs.max_server_bytes),
-        arguments_gone: bool,
-    },
-    .cardinality = .optional,
-});
+fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
+    return rsql.Read(.{
+        .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background," ++
+            "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone " ++
+            "FROM action_operation action" ++ from ++ " JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+            "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
+            "JOIN model_tool_call tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
+            content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
+            "WHERE " ++ scope ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " " ++
+            "ORDER BY action.action_id LIMIT 1",
+        .Args = Args,
+        .Row = ReadyActionRow,
+        .cardinality = .optional,
+    });
+}
+const next_ready_action = NextReadyAction(" @index(action_operation_executable)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
+/// The call the ready set picked, if it is still the one any runner can start now.
+const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 });
 pub const next_ready_action_sql = next_ready_action.sql;
 
 fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Result) void {
     const work = capacity.workInput();
     a.read(next_ready_action, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open }, next);
 }
+
+/// Reads the oldest ready call: every Session's when `picks` is null, else only the one the ready set picked.
+fn queueReadyCall(a: anytype, capacity: Capacity, picks: ?*const Picks, next: *next_ready_action.Result) void {
+    const chosen = picks orelse return queueNextReady(a, capacity, next);
+    const action_id = chosen.call orelse {
+        next.* = null;
+        return;
+    };
+    const work = capacity.workInput();
+    a.read(ready_action_at, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open, .action_id = action_id }, next);
+}
+
+/// What the ready set picked for the action lanes: the oldest ready call among the open lanes and the oldest
+/// declined approval, by action id, each read again before it is used.
+pub const Picks = struct {
+    call: ?u64,
+    declined: ?u64,
+
+    /// Which picks' reads found nothing: the set held work a commit that did not touch its Session ended.
+    pub fn missed(picks: *const Picks, call: anytype, declined: anytype) Miss {
+        return .{ .call = picks.call != null and call == null, .declined = picks.declined != null and declined == null };
+    }
+
+    pub const Miss = struct {
+        call: bool = false,
+        declined: bool = false,
+
+        pub fn any(miss: Miss) bool {
+            return miss.call or miss.declined;
+        }
+    };
+};
 
 /// A Message that arrived after an approval was asked declines it; the Host records that decline, which is not a tool call.
 /// The Session's oldest approval that a later Message declines.
@@ -353,15 +392,21 @@ const declined_sql = "action.authorized=0 AND action.resolution_code IS NULL AND
     "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
     "AND " ++ rules.render(messageDeclinesApproval("action", null));
 
-const message_declined_action = rsql.Read(.{
-    .sql = "SELECT action.action_id,s.session_ref AS session " ++
-        "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-        "WHERE " ++ declined_sql ++ " ORDER BY action.action_id LIMIT 1",
-    .Args = struct {},
-    .Row = struct { action_id: rsql.Positive, session: Bounded(session_id.max_reference_bytes) },
-    .cardinality = .optional,
-});
+fn MessageDeclinedAction(comptime scope: []const u8, comptime Args: type) type {
+    return rsql.Read(.{
+        .sql = "SELECT action.action_id,s.session_ref AS session " ++
+            "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
+            "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
+            "WHERE " ++ scope ++ declined_sql ++ " ORDER BY action.action_id LIMIT 1",
+        .Args = Args,
+        .Row = DeclinedRow,
+        .cardinality = .optional,
+    });
+}
+const DeclinedRow = struct { action_id: rsql.Positive, session: Bounded(session_id.max_reference_bytes) };
+const message_declined_action = MessageDeclinedAction("", struct {});
+/// The declined approval the ready set picked, if a later Message still declines it.
+const declined_action_at = MessageDeclinedAction("action.action_id=?1 AND ", struct { action_id: u64 });
 
 pub const CoreTool = tool_defs.CoreTool;
 
@@ -444,10 +489,13 @@ pub const CoreSelection = struct {
     declined: message_declined_action.Result = undefined,
     ready: next_ready_action.Result = undefined,
 
-    pub fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity) void {
+    /// Reads every Session's work when `picks` is null, else the links and only what the ready set picked.
+    pub fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity, picks: ?*const Picks) void {
         selection.links.queue(a);
-        a.read(message_declined_action, .{}, &selection.declined);
-        queueNextReady(a, capacity, &selection.ready);
+        if (picks) |chosen| {
+            if (chosen.declined) |action_id| a.read(declined_action_at, .{ .action_id = action_id }, &selection.declined) else selection.declined = null;
+        } else a.read(message_declined_action, .{}, &selection.declined);
+        queueReadyCall(a, capacity, picks, &selection.ready);
     }
 };
 
@@ -476,10 +524,14 @@ fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child)
 /// The work the core lane takes next: owed stops, endings and forwards first, then a Message's decline, then the
 /// oldest ready call when its runner is not Bash; a Bash call is the Bash lane's. A ready call whose arguments are
 /// gone is the core lane's whatever its runner.
-pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
+pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?CoreWork {
     var selection: CoreSelection = .{};
-    selection.queue(a, capacity);
+    selection.queue(a, capacity, picks);
     try a.run();
+    if (picks) |chosen| if (!selection.links.linked()) {
+        missed.* = chosen.missed(selection.ready, selection.declined);
+        if (missed.any()) return null;
+    };
     if (selection.links.stop) |owed| {
         var work: OwedStop = .{ .session = owed.child_ref, .key = .{} };
         var buffer: [idempotency_key.max_bytes]u8 = undefined;
@@ -1207,11 +1259,15 @@ pub const ReadyAction = struct {
 };
 
 /// The oldest ready call when `runner` runs it; null when there is none or another runner's call comes first.
-pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity) !?ReadyAction {
+pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?ReadyAction {
     if (runner == .core or runner == .provider or runner == .app or runner == .imported) @compileError("only Action runners can select Actions");
     var next: next_ready_action.Result = undefined;
-    queueNextReady(a, capacity, &next);
+    queueReadyCall(a, capacity, picks, &next);
     try a.run();
+    if (picks) |chosen| if (chosen.call != null and next == null) {
+        missed.* = .{ .call = true };
+        return null;
+    };
     const found = if (next) |*row| row else return null;
     if (found.runner != runner or found.arguments_gone) return null;
     return readyAction(found);
@@ -1372,4 +1428,18 @@ pub fn readMcpExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *Ac
         first = false;
         specific.root = parent orelse break;
     }
+}
+
+test "a pick misses only when the ready set picked it and its read found nothing" {
+    const found: ?u8 = 1;
+    const none: ?u8 = null;
+    const both: Picks = .{ .call = 7, .declined = 3 };
+    try std.testing.expectEqual(Picks.Miss{}, both.missed(found, found));
+    try std.testing.expectEqual(Picks.Miss{ .call = true }, both.missed(none, found));
+    try std.testing.expectEqual(Picks.Miss{ .declined = true }, both.missed(found, none));
+    try std.testing.expectEqual(Picks.Miss{ .call = true, .declined = true }, both.missed(none, none));
+    const call_only: Picks = .{ .call = 7, .declined = null };
+    try std.testing.expectEqual(Picks.Miss{ .call = true }, call_only.missed(none, none));
+    const nothing: Picks = .{ .call = null, .declined = null };
+    try std.testing.expect(!nothing.missed(none, none).any());
 }
