@@ -3217,19 +3217,26 @@ pub const Rank = struct {
     }
 };
 
-/// Chats the cap never drops: pinned, needing the person, at work or queued, open, or selected.
+/// Chats held outside the band: pinned, needing the person, at work or queued, open, or
+/// selected. Past the cap the others leave first, then these, but never the open or selected one,
+/// so the cap bounds every held chat.
 const Kept = struct {
     open: ?Reference,
     selected: ?Reference,
 
+    const Hold = enum { none, standing, always };
+
+    fn hold(self: Kept, row: *const Row) Hold {
+        for ([_]?Reference{ self.open, self.selected }) |held| if (held) |reference| if (std.mem.eql(u8, &reference, &row.reference)) return .always;
+        if (row.pin_order != null or row.list_needs_you or row.descendant_needs_you_count != 0) return .standing;
+        return switch (session_work.standing(row.state, row.actions.decide != null)) {
+            .needs_you, .working, .queued => .standing,
+            .failed, .done => .none,
+        };
+    }
+
     fn holds(self: Kept, row: *const Row) bool {
-        if (row.pin_order != null or row.list_needs_you or row.descendant_needs_you_count != 0) return true;
-        switch (session_work.standing(row.state, row.actions.decide != null)) {
-            .needs_you, .working, .queued => return true,
-            .failed, .done => {},
-        }
-        for ([_]?Reference{ self.open, self.selected }) |held| if (held) |reference| if (std.mem.eql(u8, &reference, &row.reference)) return true;
-        return false;
+        return self.hold(row) != .none;
     }
 };
 
@@ -3257,10 +3264,18 @@ const Window = struct {
         };
     }
 
-    /// Past the cap, the chat farthest from the band's anchor leaves first: the lowest ranked one,
-    /// or the highest when the band reaches up from an edge.
+    /// Past the cap, a chat the window does not keep leaves before a kept one, and among equals
+    /// the one farthest from the band's anchor: the lowest ranked, or the highest when the band
+    /// reaches up from an edge. The open and selected chats never leave (`droppable`).
     fn leavesFirst(self: Window, a: *const Row, b: *const Row) bool {
+        const hold_a = self.kept.hold(a);
+        const hold_b = self.kept.hold(b);
+        if (hold_a != hold_b) return @backingInt(hold_a) < @backingInt(hold_b);
         return if (self.band == .above) Rank.of(b).below(Rank.of(a)) else Rank.of(a).below(Rank.of(b));
+    }
+
+    fn droppable(self: Window, row: *const Row) bool {
+        return row.active() and self.kept.hold(row) != .always;
     }
 
     /// The side a chat dropped past the cap is on.
@@ -3273,8 +3288,7 @@ fn windowOf(state: *const State) Window {
     return .{ .band = state.band, .kept = .{ .open = state.conversing, .selected = if (state.cursor.selected == .session) state.cursor.selected.session else null } };
 }
 
-/// Removes the active rows the window drops first, among those it does not keep, until at most
-/// `max_rows` stay active. Returns whether any left.
+/// Removes the active rows the window drops first until at most `max_rows` stay active. Returns whether any left.
 fn trimActive(rows: *[]Row, window: Window) bool {
     var active: usize = 0;
     for (rows.*) |*row| active += @intFromBool(row.active());
@@ -3282,7 +3296,7 @@ fn trimActive(rows: *[]Row, window: Window) bool {
     while (active > max_rows) : (active -= 1) {
         var first: ?usize = null;
         for (rows.*, 0..) |*row, i| {
-            if (!row.active() or window.kept.holds(row)) continue;
+            if (!window.droppable(row)) continue;
             if (first == null or window.leavesFirst(row, &rows.*[first.?])) first = i;
         }
         const at = first orelse break;
@@ -3322,7 +3336,7 @@ fn capListed(state: *State) Dropped {
     while (active > max_rows) : (active -= 1) {
         var first: ?*Row = null;
         for (state.rows.items) |*row| {
-            if (!row.listed or !row.active() or window.kept.holds(row)) continue;
+            if (!row.listed or !window.droppable(row)) continue;
             if (first == null or window.leavesFirst(row, first.?)) first = row;
         }
         (first orelse break).listed = false;
@@ -12731,6 +12745,29 @@ test "the overview holds the newest 1,024 chats and never drops one that needs t
 
     _ = try refresh(&state, .full, testToken(3), rows[0..3]);
     try std.testing.expect(!state.older);
+}
+
+test "past the cap even chats at work leave, oldest first, but never the open one" {
+    const total = max_rows + 4;
+    const rows = try std.testing.allocator.alloc(Listed, total);
+    defer std.testing.allocator.free(rows);
+    var refs: [total][6]u8 = undefined;
+    for (&refs, 0..) |*ref, i| _ = std.fmt.bufPrint(ref, "w{d:0>5}", .{i}) catch unreachable;
+    for (rows, 0..) |*row, i| row.* = session(&refs[i], .{ .working = ago(10 + i) }, .{});
+    rows[0] = session(&refs[0], .{ .finished = ago(5) }, .{});
+    var state = try opened(rows[total - 1 ..]);
+    defer state.deinit();
+    state.conversing = refs[total - 1];
+    _ = try refresh(&state, .full, testToken(2), rows);
+    var active: usize = 0;
+    for (state.rows.items) |*row| active += @intFromBool(row.active());
+    try std.testing.expectEqual(@as(usize, max_rows), active);
+    try std.testing.expect(state.older);
+    // The finished chat leaves before any at work, then the oldest at work, never the open one.
+    try std.testing.expect(state.find(refs[0]) == null);
+    try std.testing.expect(state.find(refs[total - 1]) != null);
+    for (total - 4..total - 1) |dropped| try std.testing.expect(state.find(refs[dropped]) == null);
+    try std.testing.expect(state.find(refs[total - 5]) != null);
 }
 
 test "scrolling past the held chats reads the older ones, and back up reads the newer ones" {
