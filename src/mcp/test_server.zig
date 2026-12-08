@@ -207,6 +207,11 @@ pub fn releaseGated(self: *Script, reply: []const u8) bool {
     return true;
 }
 
+/// The last request the server read.
+pub fn request(self: *const Script) []const u8 {
+    return self.seen[0..self.seen_len];
+}
+
 pub fn stop(self: *Script) void {
     // Also release a scripted future accept when an assertion aborts a test.
     // A connection wakes it on every kernel; shutdown of the listener wakes

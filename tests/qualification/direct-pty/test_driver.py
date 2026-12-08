@@ -67,7 +67,7 @@ class NavigationTests(unittest.TestCase):
         for persistent in ([], ["Opening…"], ["held line 1", "held line 2", "held line 3"]):
             for draft in ("", "kept draft"):
                 for split in (False, True):
-                    for right in ("alt+i info", "! Unknown command /nosuch"):
+                    for right in ("details", "! Unknown command /nosuch"):
                         with self.subTest(persistent=persistent, draft=draft, split=split, right=right):
                             feed = 24 - len(persistent) - 3
                             # The open line box: a top rule ending in ╮, the text row with │ at the right edge, and the

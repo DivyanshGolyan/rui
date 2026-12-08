@@ -160,7 +160,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.stoppable = view.stoppable;
     self.stop_text = chrome.stopChip(caps.unicode);
     self.keys = chrome.footerKeys(view.choice);
-    self.details.label = if (view.details) "alt+d details" else "";
+    self.details.label = if (view.details) "details" else "";
     self.repair_details = view.repair_details;
     self.notice_priority = view.notice_priority;
     self.state.text = stateText(&self.state_text, self.status.bar.left, self.status.key.label);
@@ -790,11 +790,11 @@ test "SUI-248 SessionChrome recovery footer drops whole controls to fit beside t
         const stop_word = if (unicode) "▪ stop" else "# stop";
         // The keys fit after the lead and the count: details, then stop, each whole or not at all.
         const key_room = width - @as(u16, if (list_visible) 2 else 4) - @as(u16, if (background != 0) 6 else 0);
-        const stop_shown = stoppable and session_line.cells("alt+d details · ▪ stop", .unicode) + 2 <= key_room;
-        try std.testing.expect(std.mem.indexOf(u8, shown, "alt+d details") != null);
+        const stop_shown = stoppable and session_line.cells("details · ▪ stop", .unicode) + 2 <= key_room;
+        try std.testing.expect(std.mem.indexOf(u8, shown, "details") != null);
         try std.testing.expectEqual(stop_shown, std.mem.indexOf(u8, shown, stop_word) != null);
         if (!stop_shown) try std.testing.expect(std.mem.indexOf(u8, shown, "stop") == null);
-        try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, "& 3 · alt+d details") != null);
+        try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, "& 3 · details") != null);
         try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+r retries") == null);
         try std.testing.expect(std.mem.startsWith(u8, shown, if (list_visible) "─ " else "─ ‹ ") or !unicode);
         try std.testing.expect(session_line.cells(shown, .unicode) <= width);
@@ -1175,7 +1175,7 @@ test "SessionChrome standalone choice footer offers bounded existing pick and cl
     self.keys = chrome.footerKeys(.pick);
     self.stoppable = true;
     self.status.key.label = "ctrl+r retries";
-    self.details.label = "alt+d details";
+    self.details.label = "details";
     self.facts.identity = .{ .archive = .archived };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
