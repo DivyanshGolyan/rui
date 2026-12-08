@@ -24,7 +24,6 @@ const per_client = .{
     .{ "InputCapture.zig", @import("InputCapture.zig") },
     .{ "Palette.zig", @import("Palette.zig") },
     .{ "PermissionCard.zig", @import("PermissionCard.zig") },
-    .{ "SessionInput.zig", @import("SessionInput.zig") },
     .{ "TerminalEditor.zig", @import("TerminalEditor.zig") },
 };
 
