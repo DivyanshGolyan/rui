@@ -312,7 +312,7 @@ fn assistantItemsOpenOneOperation(case: *store_testing.Case) !void {
     try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
     try std.testing.expect((try fixtures.admitRetryForTesting(&storage)) == null);
     try std.testing.expectEqual(tools, try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE operation_id=?1", .{opened.operation_id}));
-    try std.testing.expectEqual(opened.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM session_admission WHERE session_ref=?1", .{session.slice()}));
+    try std.testing.expectEqual(opened.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE session_ref=?1", .{session.slice()}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -329,7 +329,7 @@ fn settleImportedForTesting(storage: *Store, opened: store_core.AttemptBinding, 
 }
 
 fn latestAdmission(storage: *Store, session: []const u8) !u64 {
-    return store_testing.queryU64(storage, "SELECT max(admission_id) FROM session_admission WHERE session_ref=?1", .{session});
+    return store_testing.queryU64(storage, "SELECT max(admission_id) FROM admission WHERE session_ref=?1", .{session});
 }
 
 fn assistantItemsContinueOnlyContinuableTurns(case: *store_testing.Case) !void {
@@ -373,7 +373,7 @@ fn assistantItemsContinueOnlyContinuableTurns(case: *store_testing.Case) !void {
     const second = (try storage.openImportedOperation(session.slice(), step(import.import_id, 3), tools, .{})).opened;
     try std.testing.expectEqual(first.turn_id, second.turn_id);
     try std.testing.expect(second.operation_id != first.operation_id);
-    try std.testing.expectEqual(first.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM session_admission WHERE admission_id=?1", .{queued}));
+    try std.testing.expectEqual(first.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE admission_id=?1", .{queued}));
     try std.testing.expectEqual(queued, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM turn WHERE turn_id=?1", .{first.turn_id}));
     // A crash before its settlement finds the same Operation again.
     try std.testing.expectEqual(import_open.Answer{ .opened = second }, try storage.openImportedOperation(session.slice(), step(import.import_id, 3), tools, .{}));

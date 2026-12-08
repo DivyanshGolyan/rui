@@ -294,7 +294,7 @@ test "Full history refuses content whose bytes no longer match their digest" {
                 const text: [2100]u8 = @splat('d');
                 try submitTestMessage(&storage, &tmp, "digest-message", "digest-message", session.slice(), &text);
                 if (fault) {
-                    try store_testing.zeroContent(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='digest-message'");
+                    try store_testing.zeroContent(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key='digest-message'");
                     try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
                     try std.testing.expect(!storage.isFenced());
                 } else std.testing.allocator.free(try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
@@ -554,9 +554,7 @@ test "Full Message projection work does not multiply Messages by stops, in round
             for (1..message_count + 1) |index| {
                 var key: [32]u8 = undefined;
                 const command_key = try std.fmt.bufPrint(&key, "message-{d}", .{index});
-                try store_testing.withoutForeignKeys(&storage, "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at) " ++
-                    "VALUES(?1,?2,?3,1)", .{ index, session.slice(), command_key });
-                try store_testing.withoutForeignKeys(&storage, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,admission_position,source_kind) " ++
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admitted_at,admission_position,source_kind) " ++
                     "VALUES(?1,?2,?3,1,1,?4,1)", .{ index, session.slice(), command_key, 1000 + index });
             }
             const last_command = try store_testing.queryU64(&storage, "SELECT coalesce(max(command_seq),0) FROM command", .{});

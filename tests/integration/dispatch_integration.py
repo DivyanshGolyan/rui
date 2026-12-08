@@ -4975,8 +4975,8 @@ def main(mode="all", correlation_case="all"):
         processes.remove(host)
         with sqlite3.connect(rollback_store / "rui.sqlite3") as database:
             assert database.execute(
-                "SELECT count(*),count(a.turn_id) FROM message_admission m JOIN session_admission a USING (admission_id) "
-                "WHERE a.command_key='rollback-message'"
+                "SELECT count(*),count(a.turn_id) FROM admission a "
+                "WHERE a.command_key='rollback-message' AND a.source_kind IS NOT NULL"
             ).fetchone() == (1, 0)
             assert database.execute(
                 "SELECT count(*) FROM turn WHERE session_ref=?", (rollback_session,)
@@ -5006,8 +5006,8 @@ def main(mode="all", correlation_case="all"):
         processes.remove(host)
         with sqlite3.connect(rollback_store / "rui.sqlite3") as database:
             assert database.execute(
-                "SELECT count(*),count(a.turn_id) FROM message_admission m JOIN session_admission a USING (admission_id) "
-                "WHERE a.command_key='rollback-message'"
+                "SELECT count(*),count(a.turn_id) FROM admission a "
+                "WHERE a.command_key='rollback-message' AND a.source_kind IS NOT NULL"
             ).fetchone() == (1, 1)
             assert database.execute(
                 "SELECT count(*) FROM turn WHERE session_ref=?", (rollback_session,)
@@ -5066,7 +5066,7 @@ def main(mode="all", correlation_case="all"):
         processes.remove(host)
         with sqlite3.connect(first_store / "rui.sqlite3") as database:
             assert database.execute(
-                "SELECT count(*),count(DISTINCT a.turn_id) FROM message_admission m JOIN session_admission a USING (admission_id) "
+                "SELECT count(*),count(DISTINCT a.turn_id) FROM admission a "
                 "WHERE a.command_key IN ('first-message','first-later-message')"
             ).fetchone() == (2, 2)
             assert database.execute(

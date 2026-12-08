@@ -189,8 +189,8 @@ fn exercise(case: *testing.Case, background: bool) !void {
                     const replay = storage.backgroundAction(.{ .command = &promotion }, .{});
                     try std.testing.expect(replay == .accepted and replay.accepted.replayed);
                     try std.testing.expectEqual(receipt_position, replay.accepted.selection.position);
-                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE source_action_id=?1 AND content_id=?2", .{ selected.action_id, content }));
-                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE source_admission_id IN (SELECT admission_id FROM message_admission WHERE source_action_id=?1) AND content_id=?2", .{ selected.action_id, content }));
+                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_action_id=?1 AND content_id=?2", .{ selected.action_id, content }));
+                    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE source_admission_id IN (SELECT admission_id FROM admission WHERE source_action_id=?1) AND content_id=?2", .{ selected.action_id, content }));
                 }
             }
         }

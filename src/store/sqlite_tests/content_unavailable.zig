@@ -123,7 +123,7 @@ test "a waiting message a database team deleted is admitted and the Turn runs wi
     defer storage.close() catch unreachable;
     const session = try store_testing.configureTestSession(&storage, "gone-waiting");
     try store_testing.submitTestMessage(&storage, &tmp, "gone-waiting-one", "gone-waiting-one", session.slice(), "question");
-    const message = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE session_ref=?1", .{session.slice()});
+    const message = try store_testing.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{session.slice()});
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
     try store_testing.sqlite_only.exec(&storage, "DELETE FROM content WHERE content_id=?1", .{message});
     const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

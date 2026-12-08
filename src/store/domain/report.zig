@@ -220,18 +220,17 @@ pub fn archiveState(a: *ReadAccess, session: []const u8) !session_archive.State 
 }
 
 // MySQL needs the leading index column in the correlated ORDER BY to stop at the first matching row.
-pub const first_admission_join = " LEFT JOIN message_admission first_pick ON first_pick.admission_id=" ++
-    "(SELECT m.admission_id FROM message_admission m @index(message_admission_session_id) " ++
-    "WHERE m.session_ref=session.session_ref ORDER BY m.session_ref,m.admission_id LIMIT 1)";
+pub const first_admission_join = " LEFT JOIN admission first_pick ON first_pick.admission_id=" ++
+    "(SELECT m.admission_id FROM admission m @index(admission_session_id) " ++
+    "WHERE m.session_ref=session.session_ref AND m.source_kind IS NOT NULL ORDER BY m.session_ref,m.admission_id LIMIT 1)";
 pub const first_pick_position_columns = "first_pick.admission_id AS first_admission,first_pick.admission_position AS first_position";
 pub const first_pick_content_columns = content_domain.Field.columns("first_content", "first_pick.content_id");
-pub const first_pick_columns = first_pick_position_columns ++ ",first_work.admitted_at AS first_admitted_at," ++
+pub const first_pick_columns = first_pick_position_columns ++ ",first_pick.admitted_at AS first_admitted_at," ++
     "first_pick.sender_session_ref AS first_sender," ++ first_pick_content_columns;
-pub const first_pick_content_join = " LEFT JOIN session_admission first_work ON first_work.admission_id=first_pick.admission_id" ++
-    " " ++ content_domain.Field.join("first_content", "first_pick.content_id");
+pub const first_pick_content_join = " " ++ content_domain.Field.join("first_content", "first_pick.content_id");
 
 pub fn personMessageSql(comptime session: []const u8) []const u8 {
-    return "SELECT a.admitted_at FROM message_admission m @index(message_admission_person) JOIN session_admission a ON a.admission_id=m.admission_id " ++
+    return "SELECT m.admitted_at FROM admission m @index(admission_person) " ++
         "WHERE m.session_ref=" ++ session ++ " AND " ++ rules.render(sourced_input.person("m")) ++ " ORDER BY m.admission_position DESC LIMIT 1";
 }
 
@@ -255,8 +254,8 @@ const FirstMessageColumns = struct {
 };
 
 pub const first_message = rsql.Read(.{
-    .sql = "SELECT " ++ first_pick_columns ++ " FROM message_admission first_pick @index(message_admission_session_id)" ++ first_pick_content_join ++
-        " WHERE first_pick.session_ref=?1 ORDER BY first_pick.admission_id LIMIT 1",
+    .sql = "SELECT " ++ first_pick_columns ++ " FROM admission first_pick @index(admission_session_id)" ++ first_pick_content_join ++
+        " WHERE first_pick.session_ref=?1 AND first_pick.source_kind IS NOT NULL ORDER BY first_pick.admission_id LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = FirstMessageColumns,
     .cardinality = .optional,
@@ -507,12 +506,12 @@ fn oldestRunningSql(comptime columns: []const u8, comptime joins: []const u8, co
 }
 
 fn pendingAfterSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
-    return "SELECT " ++ columns ++ " FROM session_admission @index(session_admission_session_pending) WHERE session_ref=" ++ session ++
+    return "SELECT " ++ columns ++ " FROM admission @index(admission_session_pending) WHERE session_ref=" ++ session ++
         " AND turn_id IS NULL AND admission_id>" ++ cutoff ++ " ORDER BY admission_id LIMIT 1";
 }
 
 fn excludedByCutoffSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
-    return "SELECT " ++ columns ++ " FROM session_admission @index(session_admission_session_pending) WHERE session_ref=" ++ session ++
+    return "SELECT " ++ columns ++ " FROM admission @index(admission_session_pending) WHERE session_ref=" ++ session ++
         " AND turn_id IS NULL AND admission_id<=" ++ cutoff ++ " ORDER BY admission_id DESC LIMIT 1";
 }
 
@@ -664,7 +663,7 @@ const WorkOldestRow = struct {
     call_subject_label: ?Bounded(tool_presentation.max_label_bytes),
 };
 
-const pending_session_sql = "(SELECT pending.session_ref FROM session_admission pending LEFT JOIN turn own ON own.turn_id=pending.turn_id " ++
+const pending_session_sql = "(SELECT pending.session_ref FROM admission pending LEFT JOIN turn own ON own.turn_id=pending.turn_id " ++
     "WHERE pending.command_key=?1 AND own.outcome_code IS NULL)";
 
 const pending_operation_sql = "(SELECT CASE WHEN latest.outcome_code IS NULL THEN latest.operation_id END FROM turn latest @index(turn_session_latest) " ++
@@ -676,7 +675,7 @@ const pending_actions = WorkActions(PendingArgs, pending_operation_sql, pending_
 const pending_oldest = WorkOldest(PendingArgs, pending_operation_sql);
 
 const work_queued = rsql.Read(.{
-    .sql = "SELECT a.admitted_at,CASE WHEN a.retry_turn_id IS NULL THEN coalesce(m.admission_position,0) END AS admission_position FROM session_admission a LEFT JOIN message_admission m ON m.admission_id=a.admission_id " ++
+    .sql = "SELECT a.admitted_at,CASE WHEN a.retry_turn_id IS NULL THEN coalesce(a.admission_position,0) END AS admission_position FROM admission a " ++
         "WHERE a.admission_id=(" ++ pendingAfterSql("admission_id", "?1", "?2") ++ ")",
     .Args = struct { session: []const u8, cutoff: u64 },
     .Row = struct { admitted_at: rsql.Positive, admission_position: ?rsql.Positive },
@@ -714,7 +713,7 @@ pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_se
     "work_running.action_id AS running_action,work_running.attempt_at AS running_at," ++
     reads_domain.call_line_columns("work_running_call", "work_running_name", "work_running_subject", "running_") ++ ",work_running.call_ordinal AS running_call," ++
     rules.render(command_domain.newestStopCutoff(rules.of(work_session_ref, .{}))) ++ " AS stop_cutoff," ++
-    "work_queued.admitted_at AS queued_at,CASE WHEN work_queued.retry_turn_id IS NULL THEN coalesce(queued_payload.admission_position,0) END AS queued_position," ++
+    "work_queued.admitted_at AS queued_at,CASE WHEN work_queued.retry_turn_id IS NULL THEN coalesce(work_queued.admission_position,0) END AS queued_position," ++
     "work_excluded.admission_id AS excluded_admission," ++
     "work_stop.command_key IS NOT NULL AS stop_found,work_stop.stop_position AS stop_position,work_stop.stopped_at AS stop_at," ++
     "work_session.obligation_since AS owed_since," ++ obligation.backgroundSql(work_session_ref) ++ " AS background";
@@ -725,9 +724,8 @@ pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.
     "LEFT JOIN model_tool_call work_running_call ON work_running_call.operation_id=work_running.parent_operation_id " ++
     "AND work_running_call.call_ordinal=work_running.call_ordinal " ++
     reads_domain.call_line_joins("work_running_call", "work_running_name", "work_running_subject") ++ " " ++
-    "LEFT JOIN session_admission work_queued ON work_queued.admission_id=(" ++ pendingAfterSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
-    "LEFT JOIN message_admission queued_payload ON queued_payload.admission_id=work_queued.admission_id " ++
-    "LEFT JOIN session_admission work_excluded ON work_excluded.admission_id=(" ++ excludedByCutoffSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
+    "LEFT JOIN admission work_queued ON work_queued.admission_id=(" ++ pendingAfterSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
+    "LEFT JOIN admission work_excluded ON work_excluded.admission_id=(" ++ excludedByCutoffSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
     "LEFT JOIN command work_stop ON work_stop.command_seq=(" ++ stopAfterSql("command_seq", work_session_ref, "work_excluded.admission_id") ++ ") ";
 
 pub const work_rows_source = "SELECT work_session.session_ref AS work_ref," ++ work_columns ++ " FROM session work_session " ++ work_joins ++
@@ -1744,15 +1742,15 @@ noinline fn readRevisions(a: *ReadAccess, session_ref: []const u8, watched: anyt
 
 pub const full_messages = rsql.Page(.{
     .arms = &.{.{
-        .on = .{ .index = "message_admission_position" },
+        .on = .{ .index = "admission_position" },
         .alias = "m",
-        .columns = "m.admission_id,admitted.command_key,m.content_id," ++ content_domain.Field.columns("input", "m.content_id") ++ "," ++
-            "admitted.turn_id,t.operation_id,o.attempt_ordinal,t.outcome_code,t.outcome_content_id," ++ content_domain.Field.columns("outcome", "t.outcome_content_id") ++ "," ++
-            "CASE WHEN admitted.turn_id IS NULL THEN (SELECT stopped.command_key FROM command stopped " ++
+        .columns = "m.admission_id,m.command_key,m.content_id," ++ content_domain.Field.columns("input", "m.content_id") ++ "," ++
+            "m.turn_id,t.operation_id,o.attempt_ordinal,t.outcome_code,t.outcome_content_id," ++ content_domain.Field.columns("outcome", "t.outcome_content_id") ++ "," ++
+            "CASE WHEN m.turn_id IS NULL THEN (SELECT stopped.command_key FROM command stopped " ++
             "WHERE stopped.session_ref=m.session_ref AND stopped.admission_cutoff>=m.admission_id " ++
             "ORDER BY stopped.admission_cutoff,stopped.stop_position LIMIT 1) END AS excluding_stop",
-        .joins = "LEFT JOIN session_admission admitted ON admitted.admission_id=m.admission_id " ++ content_domain.Field.join("input", "m.content_id") ++
-            "LEFT JOIN turn t ON t.turn_id=admitted.turn_id LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
+        .joins = content_domain.Field.join("input", "m.content_id") ++
+            "LEFT JOIN turn t ON t.turn_id=m.turn_id LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
             content_domain.Field.join("outcome", "t.outcome_content_id"),
     }},
     .Row = struct {
@@ -1781,7 +1779,7 @@ pub const full_messages = rsql.Page(.{
 });
 
 const unpositioned_message = rsql.Read(.{
-    .sql = "SELECT 1 AS found FROM message_admission @index(message_admission_unpositioned) WHERE session_ref=?1 AND admission_position IS NULL LIMIT 1",
+    .sql = "SELECT 1 AS found FROM admission @index(admission_unpositioned) WHERE session_ref=?1 AND source_kind IS NOT NULL AND admission_position IS NULL LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { found: bool },
     .cardinality = .optional,

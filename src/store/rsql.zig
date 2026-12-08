@@ -3387,7 +3387,7 @@ fn mutated(comptime T: type, comptime value: T) T {
 test "fixture SQL meets the Store's own grammar, so MySQL takes what the build takes" {
     const written_read = "rsql: MySQL refuses a write whose subquery reads the table it writes (error 1093); read the value first and bind it";
     try std.testing.expectEqualStrings(written_read, comptime fixtureError("UPDATE session SET loaded_tool_set_id=(SELECT tool_set_id FROM session WHERE session_ref=?1) WHERE session_ref=?2").?);
-    try std.testing.expectEqualStrings(written_read, comptime fixtureError("UPDATE message_admission SET admitted_at=2000 WHERE admission_id=(SELECT max(admission_id) FROM message_admission)").?);
+    try std.testing.expectEqualStrings(written_read, comptime fixtureError("UPDATE admission SET admitted_at=2000 WHERE admission_id=(SELECT max(admission_id) FROM admission)").?);
     try std.testing.expectEqualStrings(written_read, comptime fixtureError("INSERT INTO command(command_key,command_seq) VALUES(?1,(SELECT coalesce(max(command_seq),0)+1 FROM command))").?);
     try std.testing.expectEqualStrings(written_read, comptime fixtureError("DELETE FROM turn WHERE turn_id IN (SELECT turn_id FROM turn)").?);
     try std.testing.expectEqualStrings(
@@ -3669,10 +3669,10 @@ test "a write names its Session with @session on its table's own session_ref" {
 test "a Message's write names its two Sessions, each on its own column" {
     const Sent = struct { id: u64, session: SessionHead, key: []const u8, content_id: u64, position: u64, sender: SessionHead };
     const Person = struct { id: u64, session: SessionHead, key: []const u8, content_id: u64, position: u64 };
-    const columns = "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref) ";
+    const columns = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref) ";
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6))", Sent, void));
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,NULL)", Person, void));
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at) VALUES(?1,@session(?2),?3,?4,?5,@now)", Person, void));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at) VALUES(?1,@session(?2),?3,?4,?5,@now)", Person, void));
     try std.testing.expectEqual(2, Write(.{ .sql = columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6))", .Args = Sent, .expect = .{ .at_most = 1 } }).session_fields.len);
 
     const sender = "rsql: an INSERT names its Session as the sender_session_ref value of its VALUES row";
@@ -3681,26 +3681,26 @@ test "a Message's write names its two Sessions, each on its own column" {
     try std.testing.expectEqualStrings("rsql: an INSERT names its Session as the session_ref value of its VALUES row", comptime statementError(.write, columns ++ "VALUES(?1,NULL,?3,?4,?5,@now,@session(?2))", Person, void).?);
     try std.testing.expectEqualStrings("rsql: an INSERT names each of its Sessions with its own SessionHead", comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?2))", Person, void).?);
     try std.testing.expectEqualStrings("rsql: an INSERT gives each SessionHead as a Session column's value", comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,@session(?4),?5,@now,NULL)", struct { id: u64, session: SessionHead, key: []const u8, sender: SessionHead, position: u64 }, void).?);
-    try std.testing.expectEqualStrings("rsql: a write to message_admission names each of its Sessions at most once, and one at least, as @session(?k)", comptime statementError(.write, columns ++ "VALUES(?1,?2,?3,?4,?5,@now,NULL)", struct { id: u64, session: []const u8, key: []const u8, content_id: u64, position: u64 }, void).?);
-    try std.testing.expectEqualStrings("rsql: an INSERT ... SELECT copies one Session's row; message_admission names its Sessions otherwise", comptime statementError(.write, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at) SELECT ?1,session_ref,?3,?4,@now FROM session WHERE session_ref=@session(?2)", struct { id: u64, session: SessionHead, key: []const u8, content_id: u64 }, void).?);
+    try std.testing.expectEqualStrings("rsql: a write to admission names each of its Sessions at most once, and one at least, as @session(?k)", comptime statementError(.write, columns ++ "VALUES(?1,?2,?3,?4,?5,@now,NULL)", struct { id: u64, session: []const u8, key: []const u8, content_id: u64, position: u64 }, void).?);
+    try std.testing.expectEqualStrings("rsql: an INSERT ... SELECT copies one Session's row; admission names its Sessions otherwise", comptime statementError(.write, "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admitted_at) SELECT ?1,session_ref,?3,?4,@now FROM session WHERE session_ref=@session(?2)", struct { id: u64, session: SessionHead, key: []const u8, content_id: u64 }, void).?);
 
     const Update = struct { turn_id: u64, session: SessionHead };
     const tie = "rsql: an UPDATE or DELETE names its Session as the conjunct session_ref=@session(?k) of its WHERE";
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL", Update, void));
-    try std.testing.expectEqualStrings(tie, comptime statementError(.write, "UPDATE message_admission SET turn_id=?1 WHERE sender_session_ref=@session(?2)", Update, void).?);
-    try std.testing.expectEqualStrings(tie, comptime statementError(.write, "UPDATE message_admission SET sender_session_ref=NULL,turn_id=?1 WHERE session_ref=@session(?2)", Update, void).?);
-    try std.testing.expectEqualStrings("rsql: expected a name at '('", comptime statementError(.write, "UPDATE message_admission SET (sender_session_ref,turn_id)=(NULL,?1) WHERE session_ref=@session(?2)", Update, void).?);
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND sender_session_ref IS NULL", Update, void));
-    try std.testing.expectEqualStrings("rsql: a DELETE from message_admission would drop two Sessions' facts; no writer deletes them", comptime statementError(.write, "DELETE FROM message_admission WHERE session_ref=@session(?2) AND turn_id=?1", Update, void).?);
-    const sender_reads = "rsql: message_admission.admitted_at is read by its sender too; an UPDATE of it has the conjunct sender_session_ref=@session(?j) or sender_session_ref IS NULL";
-    try std.testing.expectEqualStrings(sender_reads, comptime statementError(.write, "UPDATE message_admission SET admitted_at=@now WHERE session_ref=@session(?1)", struct { session: SessionHead }, void).?);
-    try std.testing.expectEqualStrings(sender_reads, comptime statementError(.write, "UPDATE message_admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref IS NOT NULL", struct { session: SessionHead }, void).?);
-    try std.testing.expectEqualStrings(sender_reads, comptime statementError(.write, "UPDATE message_admission SET admitted_at=@now WHERE session_ref=@session(?1) AND (sender_session_ref IS NULL OR turn_id=1)", struct { session: SessionHead }, void).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL", Update, void));
+    try std.testing.expectEqualStrings(tie, comptime statementError(.write, "UPDATE admission SET turn_id=?1 WHERE sender_session_ref=@session(?2)", Update, void).?);
+    try std.testing.expectEqualStrings(tie, comptime statementError(.write, "UPDATE admission SET sender_session_ref=NULL,turn_id=?1 WHERE session_ref=@session(?2)", Update, void).?);
+    try std.testing.expectEqualStrings("rsql: expected a name at '('", comptime statementError(.write, "UPDATE admission SET (sender_session_ref,turn_id)=(NULL,?1) WHERE session_ref=@session(?2)", Update, void).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND sender_session_ref IS NULL", Update, void));
+    try std.testing.expectEqualStrings("rsql: a DELETE from admission would drop two Sessions' facts; no writer deletes them", comptime statementError(.write, "DELETE FROM admission WHERE session_ref=@session(?2) AND turn_id=?1", Update, void).?);
+    const sender_reads = "rsql: admission.admitted_at is read by its sender too; an UPDATE of it has the conjunct sender_session_ref=@session(?j) or sender_session_ref IS NULL";
+    try std.testing.expectEqualStrings(sender_reads, comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1)", struct { session: SessionHead }, void).?);
+    try std.testing.expectEqualStrings(sender_reads, comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref IS NOT NULL", struct { session: SessionHead }, void).?);
+    try std.testing.expectEqualStrings(sender_reads, comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND (sender_session_ref IS NULL OR turn_id=1)", struct { session: SessionHead }, void).?);
     const Both = struct { session: SessionHead, sender: SessionHead };
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE message_admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref=@session(?2)", Both, void));
-    try std.testing.expectEqual(2, Write(.{ .sql = "UPDATE message_admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref=@session(?2)", .Args = Both, .expect = .{ .at_most = 1 } }).session_fields.len);
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE message_admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref IS NULL", struct { session: SessionHead }, void));
-    try std.testing.expectEqualStrings("rsql: an UPDATE of message_admission names its second Session as the conjunct sender_session_ref=@session(?j) of its WHERE", comptime statementError(.write, "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IN (SELECT turn_id FROM turn WHERE session_ref=@session(?3))", struct { turn_id: u64, session: SessionHead, sender: SessionHead }, void).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref=@session(?2)", Both, void));
+    try std.testing.expectEqual(2, Write(.{ .sql = "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref=@session(?2)", .Args = Both, .expect = .{ .at_most = 1 } }).session_fields.len);
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref IS NULL", struct { session: SessionHead }, void));
+    try std.testing.expectEqualStrings("rsql: an UPDATE of admission names its second Session as the conjunct sender_session_ref=@session(?j) of its WHERE", comptime statementError(.write, "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IN (SELECT turn_id FROM turn WHERE session_ref=@session(?3))", struct { turn_id: u64, session: SessionHead, sender: SessionHead }, void).?);
     try std.testing.expectEqualStrings("rsql: an UPDATE or DELETE names its Session as the conjunct session_ref=@session(?k) of its WHERE", comptime statementError(.write, "UPDATE turn SET session_ref=(SELECT session_ref FROM session) WHERE turn_id=?1 AND session_ref=@session(?2)", Update, void).?);
 }
 
@@ -3961,7 +3961,7 @@ fn messagesSelect(comptime select: []const u8, comptime source: []const u8) []co
 const MessagesCopy = struct { session: SessionHead, turn_id: u64, ordinal_base: u64, position_base: u64, first_admission: u64 };
 const counted_copy: Expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } };
 
-const tied_messages = "FROM message_admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5";
+const tied_messages = "FROM admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5";
 const SessionCopy = struct { session: SessionHead, key: []const u8 };
 const one_copy: Expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } };
 
@@ -3979,10 +3979,10 @@ const session_cases = [_]SessionCase{
     .{
         .name = "11 a WITH name's column in the slot",
         .rule = "slot",
-        .legal = entry_columns ++ "WITH m AS (SELECT session_ref,turn_id,admission_id,content_id FROM message_admission WHERE session_ref=@session(?1)) " ++
-            messagesSelect("w.session_ref", "FROM m JOIN message_admission w ON w.admission_id=m.admission_id WHERE w.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
-        .refused = entry_columns ++ "WITH m AS (SELECT session_ref,turn_id,admission_id,content_id FROM message_admission WHERE session_ref=@session(?1)) " ++
-            messagesSelect("m.session_ref", "FROM m JOIN message_admission w ON w.admission_id=m.admission_id WHERE w.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
+        .legal = entry_columns ++ "WITH m AS (SELECT session_ref,turn_id,admission_id,content_id FROM admission WHERE session_ref=@session(?1)) " ++
+            messagesSelect("w.session_ref", "FROM m JOIN admission w ON w.admission_id=m.admission_id WHERE w.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
+        .refused = entry_columns ++ "WITH m AS (SELECT session_ref,turn_id,admission_id,content_id FROM admission WHERE session_ref=@session(?1)) " ++
+            messagesSelect("m.session_ref", "FROM m JOIN admission w ON w.admission_id=m.admission_id WHERE w.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
         .Args = MessagesCopy,
         .expect = counted_copy,
         .message = copied_message,
@@ -4004,56 +4004,56 @@ const session_cases = [_]SessionCase{
         .name = "3 the tie on the sender's column",
         .rule = "walk",
         .legal = messagesCopy("session_ref", tied_messages),
-        .refused = messagesCopy("session_ref", "FROM message_admission WHERE sender_session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5"),
+        .refused = messagesCopy("session_ref", "FROM admission WHERE sender_session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5"),
         .Args = MessagesCopy,
         .expect = counted_copy,
-        .message = untiedMessage("message_admission", "message_admission"),
+        .message = untiedMessage("admission", "admission"),
     },
     .{ .name = "5a a joined table not tied", .rule = "walk", .legal = messagesSelectJoin("m.session_ref", "turn t ON t.session_ref=m.session_ref AND t.turn_id=m.turn_id"), .refused = messagesSelectJoin("m.session_ref", "turn t ON t.turn_id=m.turn_id"), .Args = MessagesCopy, .expect = counted_copy, .message = untiedMessage("turn", "t") },
     .{
         .name = "5b the copied table tied only through a join on another column",
         .rule = "walk",
-        .legal = messagesCopy("m.session_ref", "FROM message_admission m JOIN turn t ON t.session_ref=m.session_ref WHERE t.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
-        .refused = messagesCopy("m.session_ref", "FROM message_admission m JOIN turn t ON t.turn_id=m.turn_id WHERE t.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
+        .legal = messagesCopy("m.session_ref", "FROM admission m JOIN turn t ON t.session_ref=m.session_ref WHERE t.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
+        .refused = messagesCopy("m.session_ref", "FROM admission m JOIN turn t ON t.turn_id=m.turn_id WHERE t.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
         .Args = MessagesCopy,
         .expect = counted_copy,
-        .message = untiedMessage("message_admission", "m"),
+        .message = untiedMessage("admission", "m"),
     },
     .{
         .name = "6 a tie in a LEFT JOIN's ON, which keeps every row on its left",
         .rule = "outer",
-        .legal = messagesCopy("m.session_ref", "FROM message_admission m LEFT JOIN turn t ON t.session_ref=m.session_ref WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
-        .refused = messagesCopy("m.session_ref", "FROM message_admission m LEFT JOIN turn t ON t.session_ref=m.session_ref AND m.session_ref=@session(?1) WHERE m.turn_id=?2 AND m.admission_id>=?5"),
+        .legal = messagesCopy("m.session_ref", "FROM admission m LEFT JOIN turn t ON t.session_ref=m.session_ref WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5"),
+        .refused = messagesCopy("m.session_ref", "FROM admission m LEFT JOIN turn t ON t.session_ref=m.session_ref AND m.session_ref=@session(?1) WHERE m.turn_id=?2 AND m.admission_id>=?5"),
         .Args = MessagesCopy,
         .expect = counted_copy,
-        .message = untiedMessage("message_admission", "m"),
+        .message = untiedMessage("admission", "m"),
     },
     .{
         .name = "7 the tie inside OR",
         .rule = "walk",
         .legal = messagesCopy("session_ref", tied_messages),
-        .refused = messagesCopy("session_ref", "FROM message_admission WHERE session_ref=@session(?1) OR turn_id=?2 AND admission_id>=?5"),
+        .refused = messagesCopy("session_ref", "FROM admission WHERE session_ref=@session(?1) OR turn_id=?2 AND admission_id>=?5"),
         .Args = MessagesCopy,
         .expect = counted_copy,
-        .message = untiedMessage("message_admission", "message_admission"),
+        .message = untiedMessage("admission", "admission"),
     },
     .{
         .name = "8 the tie only inside a subquery",
         .rule = "walk",
-        .legal = messagesCopy("session_ref", "FROM message_admission WHERE admission_id IN (SELECT admission_id FROM message_admission WHERE session_ref=@session(?1)) AND session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5"),
-        .refused = messagesCopy("session_ref", "FROM message_admission WHERE admission_id IN (SELECT admission_id FROM message_admission WHERE session_ref=@session(?1)) AND turn_id=?2 AND admission_id>=?5"),
+        .legal = messagesCopy("session_ref", "FROM admission WHERE admission_id IN (SELECT admission_id FROM admission WHERE session_ref=@session(?1)) AND session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5"),
+        .refused = messagesCopy("session_ref", "FROM admission WHERE admission_id IN (SELECT admission_id FROM admission WHERE session_ref=@session(?1)) AND turn_id=?2 AND admission_id>=?5"),
         .Args = MessagesCopy,
         .expect = counted_copy,
-        .message = untiedMessage("message_admission", "message_admission"),
+        .message = untiedMessage("admission", "admission"),
     },
     .{
         .name = "9 the tie under NOT",
         .rule = "walk",
         .legal = messagesCopy("session_ref", tied_messages),
-        .refused = messagesCopy("session_ref", "FROM message_admission WHERE NOT (session_ref<>@session(?1)) AND turn_id=?2 AND admission_id>=?5"),
+        .refused = messagesCopy("session_ref", "FROM admission WHERE NOT (session_ref<>@session(?1)) AND turn_id=?2 AND admission_id>=?5"),
         .Args = MessagesCopy,
         .expect = counted_copy,
-        .message = untiedMessage("message_admission", "message_admission"),
+        .message = untiedMessage("admission", "admission"),
     },
     .{
         .name = "A a subquery that reads another Session's revisions",
@@ -4067,28 +4067,28 @@ const session_cases = [_]SessionCase{
     .{
         .name = "B a subquery that reads another Session's Messages",
         .rule = "walk",
-        .legal = messagesWithContent("(SELECT o.content_id FROM message_admission o WHERE o.session_ref=message_admission.session_ref AND ?6 IS NOT NULL LIMIT 1)", tied_messages),
-        .refused = messagesWithContent("(SELECT o.content_id FROM message_admission o WHERE o.session_ref=?6 LIMIT 1)", tied_messages),
+        .legal = messagesWithContent("(SELECT o.content_id FROM admission o WHERE o.session_ref=admission.session_ref AND ?6 IS NOT NULL LIMIT 1)", tied_messages),
+        .refused = messagesWithContent("(SELECT o.content_id FROM admission o WHERE o.session_ref=?6 LIMIT 1)", tied_messages),
         .Args = struct { session: SessionHead, turn_id: u64, ordinal_base: u64, position_base: u64, first_admission: u64, other: []const u8 },
         .expect = counted_copy,
-        .message = untiedMessage("message_admission", "o"),
+        .message = untiedMessage("admission", "o"),
     },
     .{
         .name = "C a subquery tied to the sender's column",
         .rule = "walk",
-        .legal = messagesWithContent("(SELECT o.content_id FROM message_admission o WHERE o.session_ref=message_admission.session_ref LIMIT 1)", tied_messages),
-        .refused = messagesWithContent("(SELECT o.content_id FROM message_admission o WHERE o.session_ref=message_admission.sender_session_ref LIMIT 1)", tied_messages),
+        .legal = messagesWithContent("(SELECT o.content_id FROM admission o WHERE o.session_ref=admission.session_ref LIMIT 1)", tied_messages),
+        .refused = messagesWithContent("(SELECT o.content_id FROM admission o WHERE o.session_ref=admission.sender_session_ref LIMIT 1)", tied_messages),
         .Args = MessagesCopy,
         .expect = counted_copy,
-        .message = untiedMessage("message_admission", "o"),
+        .message = untiedMessage("admission", "o"),
     },
     .{
         .name = "D an UPDATE's subquery not tied to the row it writes",
         .rule = "walk",
-        .legal = "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL AND NOT EXISTS(SELECT 1 FROM command stopped " ++
-            "WHERE stopped.session_ref=message_admission.session_ref AND message_admission.admission_id<=stopped.admission_cutoff)",
-        .refused = "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL AND NOT EXISTS(SELECT 1 FROM command stopped " ++
-            "WHERE stopped.command_key=message_admission.command_key AND message_admission.admission_id<=stopped.admission_cutoff)",
+        .legal = "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL AND NOT EXISTS(SELECT 1 FROM command stopped " ++
+            "WHERE stopped.session_ref=admission.session_ref AND admission.admission_id<=stopped.admission_cutoff)",
+        .refused = "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL AND NOT EXISTS(SELECT 1 FROM command stopped " ++
+            "WHERE stopped.command_key=admission.command_key AND admission.admission_id<=stopped.admission_cutoff)",
         .Args = struct { turn_id: u64, session: SessionHead },
         .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
         .message = untiedMessage("command", "stopped"),
@@ -4105,7 +4105,7 @@ const session_cases = [_]SessionCase{
 };
 
 fn messagesSelectJoin(comptime select: []const u8, comptime join: []const u8) []const u8 {
-    return comptime messagesCopy(select, "FROM message_admission m JOIN " ++ join ++ " WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5");
+    return comptime messagesCopy(select, "FROM admission m JOIN " ++ join ++ " WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?5");
 }
 
 test "a copy takes session_ref from a table its SELECT reads, and every table a write reads is tied to its Session" {
@@ -4127,16 +4127,16 @@ test "a copy takes session_ref from a table its SELECT reads, and every table a 
 }
 
 test "a copy's other refusals come from the rule that owns each" {
-    const tied = "FROM message_admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5";
+    const tied = "FROM admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5";
     try std.testing.expectEqualStrings("rsql: a write holds no compound SELECT", comptime writeError(messagesCopy("session_ref", tied ++ " UNION ALL SELECT 'zzzzzz',1,1,1,?2,1,NULL,NULL,1,1"), MessagesCopy, counted_copy).?);
-    try std.testing.expectEqualStrings("rsql: an INSERT ... SELECT copies one Session's row; message_admission names its Sessions otherwise", comptime writeError(
-        "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at) SELECT ?1,session_ref,?3,?4,@now FROM message_admission WHERE session_ref=@session(?2)",
+    try std.testing.expectEqualStrings("rsql: an INSERT ... SELECT copies one Session's row; admission names its Sessions otherwise", comptime writeError(
+        "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admitted_at) SELECT ?1,session_ref,?3,?4,@now FROM admission WHERE session_ref=@session(?2)",
         struct { id: u64, session: SessionHead, key: []const u8, content_id: u64 },
         counted_copy,
     ).?);
     try std.testing.expectEqualStrings("rsql: the SessionHead ?k binds is used only in @session(?k)", comptime writeError(
         entry_columns ++ "SELECT session_ref,coalesce((SELECT max(entry_ordinal) FROM conversation_entry WHERE session_ref=?1),0)+row_number() OVER (ORDER BY admission_id)," ++
-            "?3+row_number() OVER (ORDER BY admission_id)-1,1,?2,admission_id,NULL,NULL,content_id,@now FROM message_admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?4",
+            "?3+row_number() OVER (ORDER BY admission_id)-1,1,?2,admission_id,NULL,NULL,content_id,@now FROM admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?4",
         struct { session: SessionHead, turn_id: u64, position_base: u64, first_admission: u64 },
         counted_copy,
     ).?);
@@ -4164,10 +4164,10 @@ test "a copy's other refusals come from the rule that owns each" {
     try std.testing.expectEqualStrings(values_message, comptime writeError(stop, Stop, .{ .exact = .{ .rows = 2, .otherwise = error.CorruptStore } }).?);
     const Bind = struct { turn_id: u64, session: SessionHead };
     const counted_bind: Expect = .{ .counted = .{ .otherwise = error.SelectionChanged } };
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime writeError("UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL", Bind, counted_bind));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime writeError("UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL", Bind, counted_bind));
     try std.testing.expectEqualStrings(
-        "rsql: message_admission.admitted_at is read by its sender too; an UPDATE of it has the conjunct sender_session_ref=@session(?j) or sender_session_ref IS NULL",
-        comptime writeError("UPDATE message_admission SET turn_id=?1,admitted_at=@now WHERE session_ref=@session(?2) AND turn_id IS NULL", Bind, counted_bind).?,
+        "rsql: admission.admitted_at is read by its sender too; an UPDATE of it has the conjunct sender_session_ref=@session(?j) or sender_session_ref IS NULL",
+        comptime writeError("UPDATE admission SET turn_id=?1,admitted_at=@now WHERE session_ref=@session(?2) AND turn_id IS NULL", Bind, counted_bind).?,
     );
 }
 
@@ -4195,7 +4195,7 @@ test "@index forces only named real-column MySQL indexes, after the table or ali
     inline for (.{
         .{ "SELECT revision FROM session_revision @index(session_revision_instructions) WHERE session_ref=?1 AND instructions_content_id=?2", "SELECT revision FROM session_revision FORCE INDEX (session_revision_instructions) WHERE session_ref=? AND instructions_content_id=?" },
         .{ "SELECT r.revision FROM session_revision r @index(session_revision_output_schema) WHERE r.session_ref=?1 AND r.output_schema_content_id=?2", "SELECT r.revision FROM session_revision r FORCE INDEX (session_revision_output_schema) WHERE r.session_ref=? AND r.output_schema_content_id=?" },
-        .{ "SELECT m.admission_id FROM message_admission AS m @index(message_admission_session_order) WHERE m.session_ref=?1 AND m.turn_id>?2", "SELECT m.admission_id FROM message_admission AS m FORCE INDEX (message_admission_session_order) WHERE m.session_ref=? AND m.turn_id>?" },
+        .{ "SELECT m.admission_id FROM admission AS m @index(admission_session_order) WHERE m.session_ref=?1 AND m.turn_id>?2", "SELECT m.admission_id FROM admission AS m FORCE INDEX (admission_session_order) WHERE m.session_ref=? AND m.turn_id>?" },
         .{ "SELECT a.action_id FROM action_operation a @index(action_operation_executable) WHERE a.action_id>?1 AND a.attempt_at<=?2", "SELECT a.action_id FROM action_operation a  WHERE a.action_id>? AND a.attempt_at<=?" },
         .{ "SELECT t.turn_id FROM turn t @index(turn_one_active_per_session) WHERE t.session_ref=?1 AND t.turn_id>?2 AND t.outcome_code IS NULL", "SELECT t.turn_id FROM turn t  WHERE t.session_ref=? AND t.turn_id>? AND t.outcome_code IS NULL" },
     }) |case| {

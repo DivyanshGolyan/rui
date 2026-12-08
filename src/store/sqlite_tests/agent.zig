@@ -86,15 +86,15 @@ test "a message_agent call runs as one core command: the Message is admitted fro
     try std.testing.expectEqualStrings(caller.slice(), first.session.slice());
     const bound: @import("../domain/skills.zig").MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo body" }} } };
     try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessageBound(first.binding, receiver.slice(), "report back", &bound, .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM message_skill k JOIN message_admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1 AND k.position=1 AND k.name='demo'", .{receiver.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1 AND k.position=1 AND k.name='demo'", .{receiver.slice()}));
     const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(second.binding.action_id != first.binding.action_id);
     try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(second.binding, "zzzzzz", "hi", .{}));
     try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
     try std.testing.expectError(error.StaleActionAttemptBinding, storage.deliverAgentMessage(first.binding, receiver.slice(), "report back", .{}));
 
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE m.session_ref=?1 AND m.sender_session_ref=?2 AND a.turn_id IS NULL", .{ receiver.slice(), caller.slice() }));
-    const text_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM message_admission WHERE session_ref=?1", .{receiver.slice()});
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission m WHERE m.session_ref=?1 AND m.sender_session_ref=?2 AND m.turn_id IS NULL", .{ receiver.slice(), caller.slice() }));
+    const text_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{receiver.slice()});
     try expectContent(&storage, try testingContentReference(&storage, text_id), "report back");
     var delivered_buffer: [32]u8 = undefined;
     for ([_]struct { []const u8, []const u8 }{
@@ -159,7 +159,7 @@ test "a message_agent call of the longest escaped text is read back past one con
     try std.testing.expect(check == .accepted);
     try std.testing.expectEqualStrings(text, read_text.list.items);
     try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(input.binding, check.accepted.id.slice(), read_text.list.items, .{}));
-    const text_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM message_admission WHERE session_ref=?1", .{receiver.slice()});
+    const text_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{receiver.slice()});
     var reader: content_domain.ContentReader = undefined;
     reader.open(try storage.openContent(try testingContentReference(&storage, text_id)));
     defer reader.close();
@@ -245,10 +245,10 @@ test "child endings deliver once with their answer and sender; standalone ending
     try expectContent(&storage, ending.answer.?, "hello");
     try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
     try std.testing.expect(!try storage.deliverChildEnding(ending.turn_id, .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1 AND sender_session_ref=?2", .{ parent.slice(), child.slice() }));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND sender_session_ref=?2", .{ parent.slice(), child.slice() }));
     try std.testing.expectEqual(
         try store_testing.sqlite_only.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{ending.turn_id}),
-        try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM message_admission WHERE session_ref=?1", .{parent.slice()}),
+        try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{parent.slice()}),
     );
     try expectOnlyForwardsThenIdle(&storage);
     const solo = try configureTestSession(&storage, "ending-solo");
@@ -310,7 +310,7 @@ test "a client stopped child delivers a nonquiet stopped ending" {
     try std.testing.expectEqual(.stopped, ending.ending);
     try std.testing.expect(!ending.quiet);
     try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1 AND sender_session_ref=?2", .{ parent.slice(), child.slice() }));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND sender_session_ref=?2", .{ parent.slice(), child.slice() }));
 }
 
 test "a child's core call selected before its parent stopped runs only after the stop it owes, which cancels it" {
@@ -336,14 +336,14 @@ test "a child's core call selected before its parent stopped runs only after the
     var stop = try completeSessionStop("priority-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     try std.testing.expectEqual(command_domain.AgentDelivery.stopped, try storage.deliverAgentMessage(selected.binding, parent.slice(), "late", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{parent.slice()}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.stop;
     var owed_stop = try completeSessionStop(owed.key.slice(), owed.session.slice());
     try std.testing.expect(storage.stopOwedSession(&owed_stop, .{}) == .accepted);
     const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
     try std.testing.expect(ending.quiet);
     try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{parent.slice()}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try expectOnlyForwardsThenIdle(&storage);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
 }
@@ -441,7 +441,7 @@ test "a stop that selects a message_agent call's Turn cancels it before it runs"
     try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
     try std.testing.expectError(error.StaleActionAttemptBinding, storage.deliverAgentMessage(pending.binding, caller.slice(), "later", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{caller.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{caller.slice()}));
 }
 
 test "a start_agent call creates its agent where its caller works, with the task from the caller, and may only narrow" {
@@ -522,8 +522,8 @@ test "a start_agent call creates its agent where its caller works, with the task
         }
         try std.testing.expectEqual(@as(usize, 1), children);
     }
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE m.sender_session_ref=?1 AND m.admission_position=1 AND a.command_key LIKE 'rui.core/start_agent/%'", .{caller.slice()}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN session s ON s.session_ref=m.session_ref JOIN content c ON c.content_id=m.content_id WHERE s.parent_ref=?1 AND c.byte_length=14", .{caller.slice()}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission m WHERE m.sender_session_ref=?1 AND m.admission_position=1 AND m.command_key LIKE 'rui.core/start_agent/%'", .{caller.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission m JOIN session s ON s.session_ref=m.session_ref JOIN content c ON c.content_id=m.content_id WHERE s.parent_ref=?1 AND c.byte_length=14", .{caller.slice()}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed'", .{}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE CAST(c.payload AS TEXT) LIKE 'Started %'", .{}));

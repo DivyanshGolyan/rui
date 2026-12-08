@@ -65,9 +65,9 @@ test "message admissions remain queued in order and retain bounded canonical con
     try std.testing.expect(second_reply == .accepted);
     try std.testing.expect(first_reply.accepted.admission_id < second_reply.accepted.admission_id);
     const after = try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT unixepoch()");
-    const stamped = try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT admitted_at FROM session_admission WHERE admission_id=1");
+    const stamped = try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT admitted_at FROM admission WHERE admission_id=1");
     try std.testing.expect(before <= stamped and stamped <= after);
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session_admission SET admitted_at=1000 WHERE admission_id=1", .{});
+    try store_testing.sqlite_only.exec(&storage, "UPDATE admission SET admitted_at=1000 WHERE admission_id=1", .{});
 
     const replay = storage.submitMessageWithModel(&first, commits.callback(), .{});
     try std.testing.expectEqual(@as(usize, 1), commits.count);
@@ -104,7 +104,7 @@ test "message admissions remain queued in order and retain bounded canonical con
     const restarted = try store_testing.observeCommandForTesting(&storage, "message-1");
     try std.testing.expectEqual(first_reply.accepted.admission_id, restarted.kind.message.?.queue.?.admission_id);
     try std.testing.expectEqual(@as(u64, 2), (try storage.inspectSessionForTesting(created_session_0.slice())).pending_messages);
-    try std.testing.expectEqual(@as(u32, 1000), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT admitted_at FROM session_admission WHERE admission_id=1"));
+    try std.testing.expectEqual(@as(u32, 1000), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT admitted_at FROM admission WHERE admission_id=1"));
 }
 
 test "a message's text is stored once and its parts replay as lengths of it" {

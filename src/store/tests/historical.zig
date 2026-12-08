@@ -1100,10 +1100,10 @@ test "historical compound action-final provenance answers SessionDamaged for a M
             _ = try storage.settleActionAttempt(effect, .succeeded, "plain final", .{});
             try store_testing.submitTestMessageParts(&storage, &tmp, "forged-final-parts", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const content = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='forged-final-parts'", .{});
-            try store_testing.exec(&storage, "UPDATE command SET primary_content_id=?1 WHERE command_key IN (SELECT a.command_key FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE m.source_action_id=?2)", .{ content, action });
-            try store_testing.exec(&storage, "UPDATE message_admission SET content_id=?1 WHERE source_action_id=?2", .{ content, action });
-            try store_testing.exec(&storage, "UPDATE conversation_entry SET content_id=?1 WHERE source_admission_id IN (SELECT admission_id FROM message_admission WHERE source_action_id=?2)", .{ content, action });
+            const content = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key='forged-final-parts'", .{});
+            try store_testing.exec(&storage, "UPDATE command SET primary_content_id=?1 WHERE command_key IN (SELECT m.command_key FROM admission m WHERE m.source_action_id=?2)", .{ content, action });
+            try store_testing.exec(&storage, "UPDATE admission SET content_id=?1 WHERE source_action_id=?2", .{ content, action });
+            try store_testing.exec(&storage, "UPDATE conversation_entry SET content_id=?1 WHERE source_admission_id IN (SELECT admission_id FROM admission WHERE source_action_id=?2)", .{ content, action });
             var view: TestingPage = undefined;
             view.open(&storage, binding);
             defer view.close();

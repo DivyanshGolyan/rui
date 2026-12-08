@@ -62,7 +62,7 @@ const Row = struct {
 const readiness = rsql.Read(.{
     .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
         "SELECT session_ref FROM turn WHERE outcome_code IS NULL UNION " ++
-        "SELECT session_ref FROM session_admission WHERE turn_id IS NULL UNION " ++
+        "SELECT session_ref FROM admission WHERE turn_id IS NULL UNION " ++
         "SELECT session_ref FROM action_operation WHERE resolution_code IS NULL)) ORDER BY s.session_ref LIMIT ?3",
     .Args = struct { from: []const u8, every: bool, limit: u64 },
     .Row = Row,
@@ -110,7 +110,7 @@ const CallRow = struct {
 
 /// The named Sessions' approvals not decided, with the position of each Session's newest person or peer Message.
 const undecided_approvals = rsql.Read(.{
-    .sql = "WITH " ++ action_cutoffs_sql ++ ",said AS (SELECT m.session_ref,max(m.admission_position) AS position FROM message_admission m " ++
+    .sql = "WITH " ++ action_cutoffs_sql ++ ",said AS (SELECT m.session_ref,max(m.admission_position) AS position FROM admission m " ++
         "WHERE m.session_ref" ++ in_batch ++ " AND " ++ rules.render(sourced_input.message("m")) ++ " GROUP BY m.session_ref) " ++
         "SELECT action.session_ref,action.action_id,action.approval_position,action.background_position IS NOT NULL AS background," ++
         "active.outcome_code IS NULL AS turn_open,active.operation_id=operation.operation_id AS current," ++ action_stops_selected ++ ",said.position AS said " ++

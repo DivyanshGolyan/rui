@@ -61,7 +61,7 @@ inventory comparisons. Explicit `-Dtest-filter` runs retain one process.
 
 Seven MySQL tests change server-global admission settings or packet limits.
 The partition owner also isolates the native obligation and creator rollup read comparisons. The
-obligation test requires equal reads separately on `turn` and `message_admission`,
+obligation test requires equal reads separately on `turn` and `admission`,
 the tables it grows. It observes the private schema through `performance_schema`
 on a separate fixture connection and calibrates each counter with a primary-index
 scan. The creator rollup test

@@ -299,8 +299,8 @@ test "format 106 preserves bound and queued Messages and replays the queued rece
             var storage: store_core.Store = undefined;
             try openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_admission a JOIN turn t ON t.turn_id=a.turn_id AND t.first_admission_id=a.admission_id WHERE a.retry_turn_id IS NULL AND t.session_ref=a.session_ref", .{}));
-            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT a.admission_id FROM session_admission a JOIN message_admission m ON m.admission_id=a.admission_id WHERE a.turn_id IS NULL AND a.retry_turn_id IS NULL AND a.admitted_at=1793781800 AND m.admission_position=6", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission a JOIN turn t ON t.turn_id=a.turn_id AND t.first_admission_id=a.admission_id WHERE a.retry_turn_id IS NULL AND t.session_ref=a.session_ref", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE turn_id IS NULL AND retry_turn_id IS NULL AND admitted_at=1793781800 AND admission_position=6", .{}));
             var message: @import("../wire_request.zig").MessageCommand = .{};
             try message.key.set("pending-105");
             try message.session.set("d8mv7p");
@@ -310,7 +310,7 @@ test "format 106 preserves bound and queued Messages and replays the queued rece
             try std.testing.expect(reply == .accepted and reply.accepted.replayed);
             try std.testing.expectEqual(@as(u64, 3), reply.accepted.admission_id);
             try std.testing.expectEqualStrings("d8mv7p", reply.accepted.session.slice());
-            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_admission", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission", .{}));
         }
     }.run);
 }

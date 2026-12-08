@@ -63,7 +63,7 @@ pub fn uncoveredInputSql(comptime sessions: []const u8) []const u8 {
 /// Each named Session with its open Turn, the Turn's current Operation, and the counts over them the rule needs.
 pub const session_facts = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
-        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM session_admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
         "owed AS (SELECT child_ref FROM session_stop_owed WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref)," ++
         "selecting AS (" ++ openTurnSql("", "JOIN command source_stop ON source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id ") ++ ")," ++
@@ -79,7 +79,7 @@ pub const session_facts = rsql.Read(.{
         "coalesce(proposed.proposals,0) AS proposals,coalesce(called.calls,0) AS calls,coalesce(proposed.unanswered,0) AS unanswered " ++
         "FROM session s LEFT JOIN history_import i ON i.session_ref=s.session_ref AND i.sealed_at IS NULL " ++
         "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
-        "LEFT JOIN session_admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
+        "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
         "LEFT JOIN model_operation current ON current.operation_id=active.operation_id " ++
         "LEFT JOIN owed ON owed.child_ref=s.session_ref LEFT JOIN queued ON queued.session_ref=s.session_ref " ++
         "LEFT JOIN selecting ON selecting.session_ref=s.session_ref LEFT JOIN responded ON responded.session_ref=s.session_ref " ++
@@ -169,8 +169,8 @@ pub const Picked = struct {
 /// The picked Session's input that no Turn took and no stop covers, each with its skills.
 const picked_queue = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql("=?1") ++ " SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills " ++
-        "FROM session_admission m @index(session_admission_session_pending) LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
-        "LEFT JOIN message_skill k ON k.admission_id=m.admission_id WHERE " ++ uncoveredInputSql("=?1") ++ " GROUP BY m.admission_id,m.retry_turn_id",
+        "FROM admission m @index(admission_session_pending) LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE " ++ uncoveredInputSql("=?1") ++ " GROUP BY m.admission_id,m.retry_turn_id",
     .Args = struct { session: []const u8 },
     .Row = struct { admission_id: rsql.Positive, retry: bool, skills: u64 },
     .cardinality = .each,

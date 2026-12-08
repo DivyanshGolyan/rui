@@ -66,7 +66,7 @@ pub fn newestStopCutoff(comptime session: rules.Expr) rules.Expr {
 const newest_stop_cutoff_rendered = rules.render(newestStopCutoff(rules.of("?1", .{})));
 pub const session_stop_cutoff_sql = newest_stop_cutoff_rendered[1 .. newest_stop_cutoff_rendered.len - 1];
 pub fn pendingMessageCountSql(comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
-    return "SELECT count(*) AS pending FROM session_admission @index(session_admission_session_order) WHERE session_ref=" ++ session ++
+    return "SELECT count(*) AS pending FROM admission @index(admission_session_order) WHERE session_ref=" ++ session ++
         " AND turn_id IS NULL AND admission_id>" ++ cutoff ++ " AND retry_turn_id IS NULL";
 }
 pub const pending_message_count_sql = pendingMessageCountSql("?1", "?2");
@@ -141,8 +141,8 @@ const MessageProjection = struct {
 };
 
 const message_replay = rsql.Read(.{
-    .sql = "SELECT m.admission_id,m.session_ref," ++ content_domain.Field.columns("input", "m.content_id") ++ " FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id " ++
-        content_domain.Field.join("input", "m.content_id") ++ "WHERE demand.command_key=?1",
+    .sql = "SELECT m.admission_id,m.session_ref," ++ content_domain.Field.columns("input", "m.content_id") ++ " FROM admission m " ++
+        content_domain.Field.join("input", "m.content_id") ++ "WHERE m.command_key=?1 AND m.source_kind IS NOT NULL",
     .Args = struct { key: []const u8 },
     .Row = struct {
         admission_id: rsql.Positive,
@@ -239,7 +239,7 @@ fn admitFromSession(
 
 const name_first_sender_creator = rsql.Write(.{
     .sql = "UPDATE session SET creator_ref=?2 WHERE session_ref=@session(?1) AND creator_ref IS NULL " ++
-        "AND NOT EXISTS(SELECT 1 FROM message_admission prior WHERE prior.session_ref=session.session_ref)",
+        "AND NOT EXISTS(SELECT 1 FROM admission prior WHERE prior.session_ref=session.session_ref AND prior.source_kind IS NOT NULL)",
     .Args = struct { target: rsql.SessionHead, sender: []const u8 },
     .expect = .{ .at_most = 1 },
 });
@@ -1512,7 +1512,7 @@ pub const ResolveCoreCall = struct {
 };
 
 const stop_target = rsql.Read(.{
-    .sql = "SELECT session_ref,workspace_key,next_position,(SELECT coalesce(max(admission_id),0) FROM session_admission WHERE session_ref=?1) AS admission_cutoff," ++
+    .sql = "SELECT session_ref,workspace_key,next_position,(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=1) AS in_flight," ++
@@ -1994,7 +1994,7 @@ pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) 
         "AND EXISTS(SELECT 1 FROM conversation_entry entry @index(conversation_entry_activity_user) WHERE entry.session_ref=" ++ session ++ " AND entry.entry_kind=1) " ++
         "AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of(session, .{}), rules.of("source_stop.admission_cutoff>=" ++ t ++ "first_admission_id", .{}))) ++
         " AND NOT " ++ @import("session_obligation.zig").backgroundSql(session) ++
-        " AND NOT EXISTS(SELECT 1 FROM session_admission retried WHERE retried.retry_turn_id=" ++ t ++ "turn_id) THEN " ++ t ++ "turn_id END";
+        " AND NOT EXISTS(SELECT 1 FROM admission retried WHERE retried.retry_turn_id=" ++ t ++ "turn_id) THEN " ++ t ++ "turn_id END";
 }
 
 const retry_target = rsql.Read(.{
@@ -2005,7 +2005,7 @@ const retry_target = rsql.Read(.{
 });
 
 const retry_receipt = rsql.Read(.{
-    .sql = "SELECT retry_turn_id FROM session_admission WHERE command_key=?1",
+    .sql = "SELECT retry_turn_id FROM admission WHERE command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct { retry_turn_id: rsql.Positive },
     .cardinality = .one,
@@ -2085,7 +2085,7 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
                         .unpin => r.write(clear_pin, .{ .session = session }),
                     }
                 },
-                .session_retry => r.write(sourced_input.admit_session, .{ .admission_id = try r.identity(.admission_id), .session = session, .key = key, .retry_turn_id = request.retry_offer }),
+                .session_retry => r.write(sourced_input.admit_retry, .{ .admission_id = try r.identity(.admission_id), .session = session, .key = key, .retry_turn_id = request.retry_offer }),
                 else => unreachable,
             }
         }
@@ -2176,14 +2176,14 @@ const interruption_operation = rsql.Read(.{
 
 /// Whether a Session holds an admission after its newest stop that no Turn has taken yet.
 pub fn pendingAdmissionAfterStop(comptime session: rules.Expr) rules.Expr {
-    return rules.of("EXISTS(SELECT 1 FROM session_admission WHERE session_ref={session} AND turn_id IS NULL AND admission_id>coalesce({cutoff},0))", .{ .session = session, .cutoff = newestStopCutoff(session) });
+    return rules.of("EXISTS(SELECT 1 FROM admission WHERE session_ref={session} AND turn_id IS NULL AND admission_id>coalesce({cutoff},0))", .{ .session = session, .cutoff = newestStopCutoff(session) });
 }
 
 test "stop cutoff and pending-after-stop rules render the text the stop statements were built from" {
     try std.testing.expectEqualStrings("SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1", session_stop_cutoff_sql);
     try std.testing.expectEqualStrings("(SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1)", comptime rules.render(newestStopCutoff(rules.of("work_session.session_ref", .{}))));
-    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))));
-    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM session_admission WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("work_session.session_ref", .{}))));
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))));
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM admission WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingAdmissionAfterStop(rules.of("work_session.session_ref", .{}))));
 }
 
 const applicable_pending = rsql.Read(.{
@@ -2667,20 +2667,20 @@ const recovery_range_sql =
     "a.session_ref=m.session_ref AND a.resolution_code='indeterminate' " ++
     "AND a.parent_operation_id BETWEEN (SELECT first_operation.operation_id " ++
     "FROM model_operation first_operation @index(model_operation_turn_history) " ++
-    "WHERE first_operation.turn_id=demand.turn_id ORDER BY first_operation.operation_id LIMIT 1) AND t.operation_id";
+    "WHERE first_operation.turn_id=m.turn_id ORDER BY first_operation.operation_id LIMIT 1) AND t.operation_id";
 
 const message_observation = rsql.Read(.{
-    .sql = "SELECT m.session_ref,m.content_id,m.admission_id,demand.command_key,demand.turn_id,t.operation_id,o.attempt_ordinal," ++
-        "t.outcome_code,t.outcome_content_id,CASE WHEN demand.turn_id IS NULL THEN (" ++
+    .sql = "SELECT m.session_ref,m.content_id,m.admission_id,m.command_key,m.turn_id,t.operation_id,o.attempt_ordinal," ++
+        "t.outcome_code,t.outcome_content_id,CASE WHEN m.turn_id IS NULL THEN (" ++
         "SELECT stopped.command_key FROM command stopped WHERE stopped.session_ref=m.session_ref " ++
         "AND m.admission_id<=stopped.admission_cutoff ORDER BY stopped.command_seq LIMIT 1) END AS excluding_stop," ++
         content_domain.Field.columns("input", "m.content_id") ++ ",answer.byte_length AS answer_length,answer.digest AS answer_digest," ++
-        "s.created_at,demand.admitted_at,EXISTS(SELECT 1 FROM action_operation a @index(action_operation_indeterminate) WHERE " ++ recovery_range_sql ++ ") AS has_recovery " ++
-        "FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id " ++ content_domain.Field.join("input", "m.content_id") ++ "JOIN session s ON s.session_ref=m.session_ref " ++
-        "LEFT JOIN turn t ON t.turn_id=demand.turn_id " ++
+        "s.created_at,m.admitted_at,EXISTS(SELECT 1 FROM action_operation a @index(action_operation_indeterminate) WHERE " ++ recovery_range_sql ++ ") AS has_recovery " ++
+        "FROM admission m " ++ content_domain.Field.join("input", "m.content_id") ++ "JOIN session s ON s.session_ref=m.session_ref " ++
+        "LEFT JOIN turn t ON t.turn_id=m.turn_id " ++
         "LEFT JOIN model_operation o ON o.operation_id=t.operation_id " ++
         content_domain.Field.join("answer", "t.outcome_content_id") ++
-        "WHERE demand.command_key=?1",
+        "WHERE m.command_key=?1 AND m.source_kind IS NOT NULL",
     .Args = struct { key: []const u8 },
     .Row = struct {
         session_ref: Bounded(session_id.max_reference_bytes),
@@ -2860,10 +2860,10 @@ fn readMessageWork(a: *report_domain.ReadAccess, read: *report_domain.WorkRead, 
 
 const recovery_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolved_at," ++ reads_domain.call_line_columns("c", "call_name", "call_subject", "call_") ++ " " ++
-        "FROM session_admission demand JOIN message_admission m ON m.admission_id=demand.admission_id JOIN turn t ON t.turn_id=demand.turn_id " ++
+        "FROM admission m JOIN turn t ON t.turn_id=m.turn_id " ++
         "JOIN action_operation a @index(action_operation_indeterminate) ON a.session_ref=m.session_ref " ++
         "JOIN model_tool_call c ON c.operation_id=a.parent_operation_id AND c.call_ordinal=a.call_ordinal " ++ reads_domain.call_line_joins("c", "call_name", "call_subject") ++ " " ++
-        "WHERE demand.command_key=?1 AND " ++ recovery_range_sql ++ " " ++
+        "WHERE m.command_key=?1 AND m.source_kind IS NOT NULL AND " ++ recovery_range_sql ++ " " ++
         "ORDER BY a.parent_operation_id DESC,a.call_ordinal DESC LIMIT 5",
     .Args = struct { key: []const u8 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, call_tool: ?reads_domain.CallTool, call_gone_name: ?[32]u8, call_rejection: ?tool_proposal.Rejection, call_label: ?Bounded(tool_presentation.max_description_bytes), call_subject: ?reads_domain.CallSubject, call_subject_label: ?Bounded(tool_presentation.max_label_bytes) },
@@ -2893,8 +2893,8 @@ const message_result = rsql.Read(.{
     .sql = "SELECT t.outcome_code,t.outcome_content_id,EXISTS(" ++
         "SELECT 1 FROM command stopped WHERE stopped.session_ref=m.session_ref " ++
         "AND m.admission_id<=stopped.admission_cutoff) AS stopped,answer.byte_length AS answer_length,answer.digest AS answer_digest,answer.private AS outcome_private,0 AS direct " ++
-        "FROM command command JOIN session_admission demand ON demand.command_key=command.command_key JOIN message_admission m ON m.admission_id=demand.admission_id " ++
-        "LEFT JOIN turn t ON t.turn_id=demand.turn_id " ++ content_domain.Field.join("answer", "t.outcome_content_id") ++
+        "FROM command command JOIN admission m ON m.command_key=command.command_key AND m.source_kind IS NOT NULL " ++
+        "LEFT JOIN turn t ON t.turn_id=m.turn_id " ++ content_domain.Field.join("answer", "t.outcome_content_id") ++
         "WHERE command.command_key=?1 AND command.kind=2 AND command.accepted=1 UNION ALL " ++
         "SELECT NULL,CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END,0,outcome.byte_length,outcome.digest,outcome.private,1 " ++
         "FROM command command " ++ content_domain.Field.join("outcome", "CASE WHEN command.kind=2 THEN command.secondary_content_id ELSE command.primary_content_id END") ++

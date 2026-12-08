@@ -288,8 +288,7 @@ test "a reference is checked when its row is written, not at commit" {
             var sql: [560]u8 = undefined;
             try sqlite.exec(database, try std.fmt.bufPrintSentinel(
                 &sql,
-                "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at) VALUES(1000,'{0s}','{1s}',1); " ++
-                    "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) " ++
                     "SELECT 1000,session_ref,'{1s}',instructions_content_id,1,1 FROM session WHERE session_ref='{0s}'",
                 .{ session_ref, command_key },
                 0,

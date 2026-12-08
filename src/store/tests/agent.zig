@@ -208,8 +208,8 @@ test "a start_agent call fails and starts nothing when its key is taken or its t
             const bound: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{ .{ .name = "first", .bytes = "first body" }, .{ .name = "second", .bytes = "second body" } } } };
             try std.testing.expect(try core_tools.checkStartAgent(arena.allocator(), arguments, start) == .accepted);
             try std.testing.expect(try storage.startAgentWithInitialSkills(bound_call.binding, parent.slice(), start.task, start.attached, &start.configuration, null, null, &bound, .{}) == .started);
-            const child_sql = "SELECT count(*) FROM message_skill k JOIN message_admission m ON m.admission_id=k.admission_id JOIN content c ON c.content_id=k.content_id WHERE m.session_ref<>?1 AND k.position=?2 AND k.name=?3 AND c.digest=?4";
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill", .{}));
+            const child_sql = "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id JOIN content c ON c.content_id=k.content_id WHERE m.session_ref<>?1 AND k.position=?2 AND k.name=?3 AND c.digest=?4";
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE kind='skill'", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, child_sql, .{ parent.slice(), @as(u64, 1), "first", store_testing.Blob{ .bytes = &protocol.contentDigest("first body") } }));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, child_sql, .{ parent.slice(), @as(u64, 2), "second", store_testing.Blob{ .bytes = &protocol.contentDigest("second body") } }));
         }
@@ -342,7 +342,7 @@ test "session message writer covers message_agent start_agent and ending with wa
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, owner, "a.write(admit_message,"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "a.write(admit_sent_message,"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "a.identity(.admission_id)"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, callers, "INSERT INTO message_admission"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, callers, "INSERT INTO admission"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, callers, "sourced_input.queue("));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, callers, "try admitFromSession("));
     try store_testing.forEachEngine(struct {
@@ -425,10 +425,10 @@ test "session message writer covers message_agent start_agent and ending with wa
                     try std.testing.expect(commits.calls[0].from_peer);
                     try std.testing.expectEqualStrings(receiver.slice(), commits.calls[0].session.slice());
                 }
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN content c ON c.content_id=m.content_id JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1 AND m.session_ref=?2 AND m.sender_session_ref=?3 AND c.digest=?4", .{ key, receiver.slice(), sender.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
-                const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{key});
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission m JOIN content c ON c.content_id=m.content_id WHERE m.command_key=?1 AND m.session_ref=?2 AND m.sender_session_ref=?3 AND c.digest=?4", .{ key, receiver.slice(), sender.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
+                const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{key});
                 try expectContent(&storage, try testingContentReference(&storage, content_id), text);
-                try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position-1 FROM session WHERE session_ref=?1", .{receiver.slice()}), try store_testing.queryU64(&storage, "SELECT m.admission_position FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{key}));
+                try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position-1 FROM session WHERE session_ref=?1", .{receiver.slice()}), try store_testing.queryU64(&storage, "SELECT m.admission_position FROM admission m WHERE m.command_key=?1", .{key}));
                 if (source == .message_agent) {
                     const missing = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(missing.binding, "zzzzzz", text, .{}));
@@ -449,9 +449,9 @@ test "core call writes roll back on injected faults and save every bound skill" 
         }
 
         fn expectSkills(storage: *Store, session: []const u8, comptime names: []const []const u8) !void {
-            try std.testing.expectEqual(@as(u64, names.len), try store_testing.queryU64(storage, "SELECT count(*) FROM message_skill k JOIN message_admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1", .{session}));
+            try std.testing.expectEqual(@as(u64, names.len), try store_testing.queryU64(storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1", .{session}));
             inline for (names, 1..) |name, position| {
-                const content_id = try store_testing.queryU64(storage, "SELECT k.content_id FROM message_skill k JOIN message_admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1 AND k.position=?2 AND k.name=?3", .{ session, @as(u64, position), name });
+                const content_id = try store_testing.queryU64(storage, "SELECT k.content_id FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1 AND k.position=?2 AND k.name=?3", .{ session, @as(u64, position), name });
                 try expectContent(storage, try testingContentReference(storage, content_id), name ++ " body");
             }
         }
@@ -498,8 +498,8 @@ test "core call writes roll back on injected faults and save every bound skill" 
                 const send = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                 try std.testing.expectError(fault[1], storage.deliverAgentMessageBound(send.binding, receiver.slice(), "hello", captured, fault[0]));
                 try reopen(case, &storage, &tmp, &opened);
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{receiver.slice()}));
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill", .{}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{receiver.slice()}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE kind='skill'", .{}));
                 try std.testing.expectEqual(send.binding.action_id, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action.binding.action_id);
             };
             const send = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
@@ -534,7 +534,7 @@ test "core call writes roll back on injected faults and save every bound skill" 
             const key = try std.fmt.bufPrint(&key_buffer, "rui.core/message_agent/{d}", .{taken.binding.action_id});
             try store_testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,1,'',0,0,1000000)", .{ key, receiver.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest("taken") } });
             try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(taken.binding, receiver.slice(), "hello", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{receiver.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{receiver.slice()}));
             try expectFailedOutcomeLine(&storage, taken.binding.action_id, "Messaged ", receiver.slice());
             const taken_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{taken.binding.action_id});
             try expectContent(&storage, try testingContentReference(&storage, taken_id), "Rui could not send this Message: its command key is already taken. Nothing was sent.");
@@ -562,7 +562,7 @@ test "core call writes roll back on injected faults and save every bound skill" 
             for (injected) |fault| for ([_]?*const skills_fixture_domain.MessageCapture{ null, &ending_bound }) |captured| {
                 try std.testing.expectError(fault[1], storage.deliverChildEndingBound(endings[0], captured, fault[0]));
                 try reopen(case, &storage, &tmp, &opened);
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{parent.slice()}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
             };
             try std.testing.expect(try storage.deliverChildEndingBound(endings[0], &ending_bound, .{}));
             try expectSkills(&storage, parent.slice(), &.{ "third", "fourth" });
@@ -573,7 +573,7 @@ test "core call writes roll back on injected faults and save every bound skill" 
             try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
             try store_testing.exec(&storage, "UPDATE session_forward SET suppress_message=0 WHERE source_id=?1 AND kind=2", .{endings[1]});
             try std.testing.expect(try storage.deliverChildEnding(endings[1], .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{parent.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_forward WHERE source_id=?1 AND kind=2", .{endings[1]}));
         }
     }.run);
@@ -631,10 +631,10 @@ test "child ending Message includes bounded provider report done answer and quie
                 }
                 try std.testing.expect(try storage.deliverChildEnding(model.turn_id, .{}));
                 try std.testing.expect(!try storage.deliverChildEnding(model.turn_id, .{}));
-                const count = try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{parent.slice()});
+                const count = try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()});
                 try std.testing.expectEqual(@as(u64, if (ending == .quiet) 0 else 1), count);
                 if (ending != .quiet) {
-                    const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE session_ref=?1", .{parent.slice()});
+                    const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{parent.slice()});
                     if (ending == .deleted) {
                         try expectContent(&storage, try testingContentReference(&storage, content_id), "[Rui: this agent's answer is unavailable.]");
                         try std.testing.expect(!storage.isFenced());
@@ -710,7 +710,7 @@ test "child ending forward is the single durable owed fact across recovery for e
                 opened = false;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 opened = true;
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{parent.slice()}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
                 try std.testing.expect(try storage.deliverChildEnding(model.turn_id, .{}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_forward WHERE forward_id=?1", .{first}));
                 try storage.close();
@@ -718,13 +718,13 @@ test "child ending forward is the single durable owed fact across recovery for e
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 opened = true;
                 try std.testing.expect(!try storage.deliverChildEnding(model.turn_id, .{}));
-                try std.testing.expectEqual(@as(u64, if (ending == .quiet) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{parent.slice()}));
+                try std.testing.expectEqual(@as(u64, if (ending == .quiet) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
                 const hop = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
                 try std.testing.expect(try storage.deliverSessionForward(hop, .{}));
                 try std.testing.expect(!try storage.deliverSessionForward(hop, .{}));
                 try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE source_id=?1 AND position IS NOT NULL", .{model.turn_id}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE source_id=?1 AND message_delivered IS NOT NULL", .{model.turn_id}));
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{ancestor.slice()}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{ancestor.slice()}));
                 try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
             }
         }
@@ -775,7 +775,7 @@ test "ending migration preserves unsettled and settled Messages exactly once wit
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_forward WHERE source_id=?1 AND message_delivered IS NOT NULL", .{turns[1]}));
                     try std.testing.expectEqual(@as(u64, @intFromBool(suppress_message)), try store_testing.queryU64(&storage, "SELECT suppress_message FROM session_forward WHERE source_id=?1 AND message_delivered=0", .{turns[1]}));
                     try std.testing.expect(!try storage.deliverChildEnding(turns[0], .{}));
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{"parent"}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{"parent"}));
                     try std.testing.expect(try storage.deliverChildEnding(turns[1], .{}));
                     try storage.close();
                     opened = false;
@@ -783,7 +783,7 @@ test "ending migration preserves unsettled and settled Messages exactly once wit
                     opened = true;
                     try std.testing.expect(!try storage.deliverChildEnding(turns[0], .{}));
                     try std.testing.expect(!try storage.deliverChildEnding(turns[1], .{}));
-                    try std.testing.expectEqual(@as(u64, if (suppress_message) 1 else 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{"parent"}));
+                    try std.testing.expectEqual(@as(u64, if (suppress_message) 1 else 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{"parent"}));
                 }
             }
         }
@@ -840,7 +840,7 @@ test "the step to format 97 drops the sender-side record and keeps the sender of
             const start = comptime senderRecord95();
             try history.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='sent-peer' AND m.session_ref='d8mv7p' AND m.sender_session_ref='brhkcj' AND m.source_kind=2 AND m.admission_position=6", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission m WHERE m.command_key='sent-peer' AND m.session_ref='d8mv7p' AND m.sender_session_ref='brhkcj' AND m.source_kind=2 AND m.admission_position=6", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key='sent-refused' AND accepted=0 AND code='unknown_session'", .{}));
             try std.testing.expectEqual(@as(u64, 11), try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref='brhkcj'", .{}));
         }
@@ -883,7 +883,7 @@ test "configure parent inherits binding without a task, uses the create round bu
             try expectToolSetNames(&storage, configured.tool_set_id, &.{"bash"});
             try std.testing.expectEqualStrings("ask", configured.permission_mode.slice());
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2 AND workspace=?3 AND provider='codex'", .{ session.slice(), parent.slice(), workspace }));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{session.slice()}));
             const report = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 128 * 1024, .current);
             defer std.testing.allocator.free(report);
             const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, report, .{});
@@ -909,7 +909,7 @@ test "configure parent inherits binding without a task, uses the create round bu
             try settleItemsForTesting(&storage, &tmp, model, &.{item}, "hello");
             const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
             try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission WHERE session_ref=?1 AND sender_session_ref=?2", .{ parent.slice(), session.slice() }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND sender_session_ref=?2", .{ parent.slice(), session.slice() }));
         }
     }.run);
 }
@@ -1018,16 +1018,16 @@ test "received Activity rejects disagreement with their accepted Message source"
                     const request: protocol.ActivityPage = .{ .session = receiver, .kinds = .initOne(.received) };
                     const page = try store_core.activityPageForTesting(&storage, request);
                     try std.testing.expectEqual(@as(usize, 1), page.count);
-                    const id = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE session_ref=?1", .{receiver.slice()});
+                    const id = try store_testing.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{receiver.slice()});
                     try expectContent(&storage, try testingContentReference(&storage, id), original);
                     try std.testing.expect(!storage.isFenced());
                     switch (damage) {
-                        .kind => try store_testing.exec(&storage, "UPDATE command SET kind=1 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .accepted => try store_testing.exec(&storage, "UPDATE command SET accepted=0 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .target => try store_testing.exec(&storage, "UPDATE command SET target=?1 WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?2)", .{ sender.slice(), receiver.slice() }),
-                        .content => try store_testing.exec(&storage, "UPDATE command SET primary_content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='source-check-task') WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .missing_content => try store_testing.exec(&storage, "UPDATE command SET primary_content_id=NULL WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
-                        .missing_command => try store_testing.withoutForeignKeys(&storage, "DELETE FROM command WHERE command_key=(SELECT command_key FROM session_admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .kind => try store_testing.exec(&storage, "UPDATE command SET kind=1 WHERE command_key=(SELECT command_key FROM admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .accepted => try store_testing.exec(&storage, "UPDATE command SET accepted=0 WHERE command_key=(SELECT command_key FROM admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .target => try store_testing.exec(&storage, "UPDATE command SET target=?1 WHERE command_key=(SELECT command_key FROM admission WHERE session_ref=?2)", .{ sender.slice(), receiver.slice() }),
+                        .content => try store_testing.exec(&storage, "UPDATE command SET primary_content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='source-check-task') WHERE command_key=(SELECT command_key FROM admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .missing_content => try store_testing.exec(&storage, "UPDATE command SET primary_content_id=NULL WHERE command_key=(SELECT command_key FROM admission WHERE session_ref=?1)", .{receiver.slice()}),
+                        .missing_command => try store_testing.withoutForeignKeys(&storage, "DELETE FROM command WHERE command_key=(SELECT command_key FROM admission WHERE session_ref=?1)", .{receiver.slice()}),
                     }
                     try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
                     try std.testing.expect(!storage.isFenced());
@@ -1379,7 +1379,7 @@ fn Damaged(comptime damage: CallDamage, comptime reader: CallReader) type {
             defer storage.close() catch unreachable;
             const long_session = try configureTestSession(&storage, "line-long");
             try submitTestMessage(&storage, &tmp, "line-long-input", "line-long-message", long_session.slice(), &@as([100]u8, @splat('x')));
-            const long_name = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='line-long-message'", .{});
+            const long_name = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key='line-long-message'", .{});
             const operation = if (reader == .recovery) fixture.recovery_model.operation_id else fixture.model.operation_id;
             const call: u64 = if (reader == .recovery) 1 else 0;
             switch (damage) {

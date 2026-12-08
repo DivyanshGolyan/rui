@@ -597,18 +597,23 @@ test "Store check counts missing Message payloads, payloads on retries, and retr
     defer _ = c.sqlite3_close(raw);
     const db = try plainDatabase(&raw);
     const all = comptime store_check.checks(.sqlite);
-    try sqlite.exec(db, "INSERT INTO session_admission(admission_id,session_ref,command_key,admitted_at,retry_turn_id) VALUES(1,'aaaaaa','message',1,NULL),(2,'aaaaaa','retry',2,1)");
-    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "session_admission.cause"));
-    try sqlite.exec(db, "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admitted_at,source_kind) VALUES(1,'aaaaaa','message',1,1,1)");
-    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "session_admission.cause"));
-    try sqlite.exec(db, "UPDATE message_admission SET admission_id=2");
-    try std.testing.expectEqual(@as(u32, 2), try countOf(db, all, "session_admission.cause"));
+    try sqlite.exec(db, "INSERT INTO admission(admission_id,session_ref,command_key,admitted_at,retry_turn_id) VALUES(1,'aaaaaa','message',1,NULL),(2,'aaaaaa','retry',2,1)");
+    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "admission#0"));
+    try sqlite.exec(db, "UPDATE admission SET source_kind=1 WHERE admission_id=1");
+    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "admission#0"));
+    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "admission#1"));
+    try sqlite.exec(db, "UPDATE admission SET content_id=1 WHERE admission_id=1");
+    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "admission#1"));
+    try sqlite.exec(db, "UPDATE admission SET source_kind=1,content_id=1 WHERE admission_id=2");
+    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "admission#0"));
+    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "admission#1"));
+    try sqlite.exec(db, "UPDATE admission SET source_kind=NULL,content_id=NULL WHERE admission_id=2");
     try sqlite.exec(db, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) VALUES(1,'aaaaaa',1,1,1)");
-    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "session_admission.failed_turn"));
+    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "admission.failed_turn"));
     try sqlite.exec(db, "UPDATE turn SET outcome_code='provider_failure'");
-    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "session_admission.failed_turn"));
+    try std.testing.expectEqual(@as(u32, 0), try countOf(db, all, "admission.failed_turn"));
     try sqlite.exec(db, "UPDATE turn SET session_ref='bbbbbb'");
-    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "session_admission.failed_turn"));
+    try std.testing.expectEqual(@as(u32, 1), try countOf(db, all, "admission.failed_turn"));
 }
 
 test "SH-184 store check holds exactly one statement per rule and reference the schema holds" {

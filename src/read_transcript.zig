@@ -567,7 +567,7 @@ test "read_transcript of a damaged Session fails that call only and leaves the H
 
     const other = try storage.testing.configureTestSession(&database, "damaged-other");
     try storage.testingSubmitMessage(&database, &tmp, "damaged-input", "damaged-input", other.slice(), "private words");
-    try storage.testing.sqlite_only.exec(&database, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM message_admission WHERE session_ref=?1)", .{other.slice()});
+    try storage.testing.sqlite_only.exec(&database, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)", .{other.slice()});
 
     const arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\"}}", .{other.slice()});
     const quoted = try std.json.Stringify.valueAlloc(arena, arguments, .{});
@@ -932,7 +932,7 @@ test "read_transcript reads a Message a database team deleted as its outline, ma
             const arena = memory.allocator();
             const session = try storage.testing.configureTestSession(&database, "gone-transcript");
             try storage.testingSubmitMessage(&database, &tmp, "gone-transcript-input", "gone-transcript-input", session.slice(), "deleted words");
-            try storage.testing.withoutForeignKeys(&database, "DELETE FROM content WHERE content_id=(SELECT content_id FROM message_admission)", .{});
+            try storage.testing.withoutForeignKeys(&database, "DELETE FROM content WHERE content_id=(SELECT content_id FROM admission)", .{});
             const page = try arena.create(protocol.ActivityFacts);
             try database.activityPage(&.{ .session = session, .kinds = .initOne(.admission) }, page);
             try std.testing.expectEqual(@as(usize, 1), page.count);

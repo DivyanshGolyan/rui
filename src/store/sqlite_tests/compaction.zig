@@ -333,7 +333,7 @@ test "canonical compound pressure classifies invalid forms alone and beside vali
                     .{ .bytes = @embedFile("../../codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
                 });
                 try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-                try store_testing.sqlite_only.exec(&storage, "UPDATE content SET form=?1 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='invalid-form-pressure-damaged')", .{tag});
+                try store_testing.sqlite_only.exec(&storage, "UPDATE content SET form=?1 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='invalid-form-pressure-damaged')", .{tag});
                 try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
                 if (report) {
                     try expectMalformedPressurePreparationForTesting(&storage, session.slice());
@@ -367,7 +367,7 @@ test "a floor rejects unknown Message content forms instead of dropping their un
     try std.testing.expect(!storage.isFenced());
     const sqlite = @import("../sqlite.zig");
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE content SET form=2 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='floor-form-large')", .{});
+    try store_testing.sqlite_only.exec(&storage, "UPDATE content SET form=2 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='floor-form-large')", .{});
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
     try std.testing.expectError(error.CorruptStore, storage.settleModelAttemptFailure(compaction, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{}));
     try std.testing.expect(storage.isFenced());

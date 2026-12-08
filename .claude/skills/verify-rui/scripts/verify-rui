@@ -2766,12 +2766,12 @@ def delete_message_content(run, sid, positions, answers=(), results=()):
     with contextlib.closing(sqlite3.connect(run.store / "rui.sqlite3", timeout=10)) as database, database:
         admissions, contents = [], []
         for admission, content in database.execute(
-                "SELECT admission_id,content_id FROM message_admission WHERE session_ref=? ORDER BY admission_id", (sid,)):
+                "SELECT admission_id,content_id FROM admission WHERE session_ref=? AND source_kind IS NOT NULL ORDER BY admission_id", (sid,)):
             admissions.append(admission)
             contents.append(content)
         outcomes = [row[0] for row in database.execute(
-            "SELECT t.outcome_content_id FROM message_admission m JOIN turn t ON t.first_admission_id=m.admission_id "
-            "WHERE m.session_ref=? ORDER BY m.admission_id", (sid,))]
+            "SELECT t.outcome_content_id FROM admission m JOIN turn t ON t.first_admission_id=m.admission_id "
+            "WHERE m.session_ref=? AND m.source_kind IS NOT NULL ORDER BY m.admission_id", (sid,))]
         if any(n > len(contents) for n in positions):
             raise FrameFailure(f"Session {sid} has {len(contents)} admitted Messages; cannot delete content of {positions}")
         if any(n > len(outcomes) or outcomes[n - 1] is None for n in answers):
@@ -2779,7 +2779,7 @@ def delete_message_content(run, sid, positions, answers=(), results=()):
         if any(n > len(admissions) for n in results):
             raise FrameFailure(f"Session {sid} has {len(admissions)} admitted Messages; cannot delete the tool results of {list(results)}")
         tool_results = {n: [row[0] for row in database.execute(
-            "SELECT coalesce(a.background_content_id,a.resolution_content_id) FROM message_admission m "
+            "SELECT coalesce(a.background_content_id,a.resolution_content_id) FROM admission m "
             "JOIN turn t ON t.first_admission_id=m.admission_id JOIN model_operation o ON o.turn_id=t.turn_id "
             "JOIN action_operation a ON a.parent_operation_id=o.operation_id "
             "WHERE m.session_ref=? AND m.admission_id=? ORDER BY a.action_id", (sid, admissions[n - 1]))] for n in results}

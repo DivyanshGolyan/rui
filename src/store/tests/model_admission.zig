@@ -984,10 +984,13 @@ test "the plain reads and the admission rule select what the scoped selection st
             // A retry is not on offer while input waits, so a hand edit moves the retry behind a Message.
             try retry(&storage, retry_later, "retry-later-retry");
             try submitTestMessage(&storage, &tmp, "retry-later-message", "retry-later-message", retry_later.session.slice(), "before the retry");
-            const retried = try store_testing.queryU64(&storage, "SELECT min(admission_id) FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
-            const behind = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM session_admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
-            try store_testing.exec(&storage, "UPDATE session_admission SET retry_turn_id=NULL WHERE admission_id=?1", .{retried});
-            try store_testing.exec(&storage, "UPDATE session_admission SET retry_turn_id=?1 WHERE admission_id=?2", .{ retry_later.turn, behind });
+            const retried = try store_testing.queryU64(&storage, "SELECT min(admission_id) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
+            const behind = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{retry_later.session.slice()});
+            // A retry row carries no Message columns, so the edit swaps the two rows' keys rather than moving the retry.
+            const swapping: u64 = 1_000_000_000;
+            try store_testing.exec(&storage, "UPDATE admission SET admission_id=?1 WHERE admission_id=?2", .{ swapping, retried });
+            try store_testing.exec(&storage, "UPDATE admission SET admission_id=?1 WHERE admission_id=?2", .{ retried, behind });
+            try store_testing.exec(&storage, "UPDATE admission SET admission_id=?1 WHERE admission_id=?2", .{ behind, swapping });
 
             // A child owed its parent's stop, whose queued Message waits for it.
             const parent = try configureTestSession(&storage, "parent");
@@ -1713,7 +1716,7 @@ test "a Session retry resumes its saved peer task and tool result before later i
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
                 try std.testing.expect(first.turn_id != failed.turn_id);
-                try std.testing.expectEqual(first.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM session_admission WHERE command_key='retry'", .{}));
+                try std.testing.expectEqual(first.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE command_key='retry'", .{}));
                 const response = if (compact) response: {
                     try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(first));
                     try settleCompactionForTesting(&storage, &tmp, first, &.{.compaction});

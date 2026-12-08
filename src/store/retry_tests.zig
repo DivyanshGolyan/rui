@@ -77,7 +77,7 @@ test "Session retry replays one receipt across competing commands and restart" {
             try std.testing.expect(storage.retrySession(&retry, .{}) == .conflict);
             try retry.key.set("original");
             try std.testing.expect(storage.retrySession(&retry, .{}) == .conflict);
-            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_admission WHERE retry_turn_id IS NOT NULL", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE retry_turn_id IS NOT NULL", .{}));
         }
     }.run);
 }

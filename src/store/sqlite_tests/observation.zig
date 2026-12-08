@@ -88,20 +88,20 @@ test "SH-68 compound observations project identity and parts listing certifies c
     const sqlite = @import("../sqlite.zig");
     const cases = [_]struct { mutation: [:0]const u8, listing_error: ?anyerror = null, fences: bool = false }{
         .{
-            .mutation = "UPDATE content SET digest=zeroblob(32) WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')",
+            .mutation = "UPDATE content SET digest=zeroblob(32) WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='observe-parts')",
             .listing_error = error.SessionDamaged,
         },
         .{
-            .mutation = "UPDATE content SET byte_length=byte_length+1 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')",
+            .mutation = "UPDATE content SET byte_length=byte_length+1 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='observe-parts')",
             .listing_error = error.ContentReadFailed,
             .fences = true,
         },
         .{
-            .mutation = "UPDATE content_part SET part_content_id=(SELECT second.part_content_id FROM content_part second WHERE second.content_id=content_part.content_id AND second.ordinal=1) WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts') AND ordinal=0",
+            .mutation = "UPDATE content_part SET part_content_id=(SELECT second.part_content_id FROM content_part second WHERE second.content_id=content_part.content_id AND second.ordinal=1) WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='observe-parts') AND ordinal=0",
             .listing_error = error.SessionDamaged,
         },
-        .{ .mutation = "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')" },
-        .{ .mutation = "UPDATE content SET form=255 WHERE content_id=(SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key='observe-parts')" },
+        .{ .mutation = "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='observe-parts')" },
+        .{ .mutation = "UPDATE content SET form=255 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='observe-parts')" },
         .{ .mutation = "UPDATE command SET primary_content_id=(SELECT min(part_content_id) FROM content_part) WHERE command_key='observe-parts'" },
     };
     for (cases) |case| {

@@ -330,7 +330,7 @@ test "skills a creating Message saves the skills its text bound with its admissi
             const capture: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo body" }} } };
             const reply = storage.submitMessageCapturedSkills(&message, null, null, &capture, .{});
             try std.testing.expect(reply == .accepted);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill k JOIN content c ON c.content_id=k.content_id WHERE k.admission_id=?1 AND k.name='demo' AND c.digest=?2", .{ reply.accepted.admission_id, store_testing.Blob{ .bytes = &protocol.contentDigest("demo body") } }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN content c ON c.content_id=k.content_id WHERE k.admission_id=?1 AND k.name='demo' AND c.digest=?2", .{ reply.accepted.admission_id, store_testing.Blob{ .bytes = &protocol.contentDigest("demo body") } }));
         }
     }.run);
 }
@@ -353,8 +353,8 @@ test "a Message's replay whose admission names other content fences the Store" {
             try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}) == .accepted);
             try std.testing.expect(storage.submitMessageWithModel(&second, null, .{}) == .accepted);
             try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}).accepted.replayed);
-            const other = try store_testing.queryU64(&storage, "SELECT m.content_id FROM message_admission m JOIN session_admission a ON a.admission_id=m.admission_id WHERE a.command_key=?1", .{"replay-content-second"});
-            try store_testing.exec(&storage, "UPDATE message_admission SET content_id=?2 WHERE admission_id=(SELECT admission_id FROM session_admission WHERE command_key=?1)", .{ "replay-content-first", other });
+            const other = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{"replay-content-second"});
+            try store_testing.exec(&storage, "UPDATE admission SET content_id=?2 WHERE command_key=?1", .{ "replay-content-first", other });
             try std.testing.expect(storage.submitMessageWithModel(&first, null, .{}) == .infrastructure_failure);
             try std.testing.expect(storage.isFenced());
         }
@@ -463,7 +463,7 @@ test "inline skills a peer Session's Message may list the recipient's skills" {
             };
             try std.testing.expectEqualStrings(sender.slice(), received.origin.peer.session.slice());
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest(authored), &received.content.value.text.digest);
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill k JOIN message_admission m ON m.admission_id=k.admission_id JOIN content c ON c.content_id=k.content_id WHERE m.sender_session_ref=?2 AND k.position=1 AND k.name='demo' AND c.digest=?1", .{ store_testing.Blob{ .bytes = &protocol.contentDigest(body) }, sender.slice() }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id JOIN content c ON c.content_id=k.content_id WHERE m.sender_session_ref=?2 AND k.position=1 AND k.name='demo' AND c.digest=?1", .{ store_testing.Blob{ .bytes = &protocol.contentDigest(body) }, sender.slice() }));
         }
     }.run);
 }
@@ -665,7 +665,7 @@ test "skills native reload validates targets after replay without changing ordin
             try std.testing.expectEqual(@as(u64, 1), accepted.accepted.revision);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog", .{}));
             try std.testing.expect(!storage.isFenced());
@@ -774,7 +774,7 @@ test "inline skills keep the typed text once and project each bound skill as its
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest(typed), &reply.accepted.content.text.digest);
             const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.admission) });
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest(typed), &page.items[0].value.admission.content.value.text.digest);
-            try std.testing.expectEqual(@as(u64, 7), try store_testing.queryU64(&storage, "SELECT count(DISTINCT content_id) FROM message_skill", .{}));
+            try std.testing.expectEqual(@as(u64, 7), try store_testing.queryU64(&storage, "SELECT count(DISTINCT content_id) FROM context_capture WHERE kind='skill'", .{}));
             _ = (try storage.admitNextModelAttempt(.{})).?;
             const Entry = struct { kind: u64, skill: u64, name: []const u8, bytes: []const u8 };
             const expected = [_]Entry{ .{ .kind = 1, .skill = 0, .name = "", .bytes = typed }, .{ .kind = 4, .skill = 1, .name = "other", .bytes = body }, .{ .kind = 4, .skill = 2, .name = "demo", .bytes = body }, .{ .kind = 4, .skill = 8, .name = "s8", .bytes = "eight" } };
@@ -782,7 +782,7 @@ test "inline skills keep the typed text once and project each bound skill as its
             for (expected) |entry| {
                 const offset = entry.skill;
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
-                    "LEFT JOIN message_skill k ON k.admission_id=e.source_skill_admission_id AND k.position=e.source_skill_position " ++
+                    "LEFT JOIN context_capture k ON k.admission_id=e.source_skill_admission_id AND k.position=e.source_skill_position " ++
                     "WHERE e.session_ref=?1 AND e.session_position=?2 AND e.entry_kind=?3 AND coalesce(e.source_skill_position,0)=?4 AND coalesce(k.name,'')=?5 AND c.digest=?6", .{ session.slice(), first + offset, entry.kind, entry.skill, entry.name, store_testing.Blob{ .bytes = &protocol.contentDigest(entry.bytes) } }));
             }
             const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.SqliteExecFailed;
@@ -827,7 +827,7 @@ test "inline skills initial failure preserves all ordinary configuration refusal
                 try std.testing.expect(reply == .rejected);
                 try std.testing.expectEqual(test_case.code, reply.rejected.code);
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission", .{}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission", .{}));
                 try std.testing.expectEqual(baseline + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command cmd JOIN content c ON c.content_id=cmd.primary_content_id WHERE cmd.command_key=?1 AND cmd.accepted=0 AND c.byte_length=8 AND c.digest=?2 AND c.form=0 AND cmd.secondary_content_id IS NULL", .{ command.key.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest("authored") } }));
             }
@@ -1025,13 +1025,13 @@ test "SH-59 compound skills submission commits and rolls back with its callback"
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expectEqual(baseline, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE kind='skill'", .{}));
             const accepted = try storage.submitMessagePartsCapturedSkills(&command, loan, commits.callback(), &skills_fixture_initial, &captured, .{});
             try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
             try std.testing.expectEqual(@as(usize, 1), commits.count);
             try std.testing.expectEqual(accepted.accepted.admission_id, commits.calls[0].admission_id);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE kind='skill'", .{}));
             try std.testing.expect((try storage.submitMessagePartsCapturedSkills(&command, loan, commits.callback(), &skills_fixture_initial, &captured, .{})).accepted.replayed);
             try std.testing.expectEqual(@as(usize, 1), commits.count);
         }

@@ -94,7 +94,7 @@ test "stop_action settles owned Actions once and suppresses background input" {
                     try run(&database, arena, &resumed, .{});
                 }
                 try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ target, if (mode == .ended) "succeeded" else "cancelled" }));
-                if (mode != .ended) try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM message_admission WHERE source_action_id=?1", .{target}));
+                if (mode != .ended) try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{target}));
                 try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{stop.binding.action_id}));
             }
         }
@@ -198,7 +198,7 @@ test "stop_action cancellation races do not fence the Store" {
                     try std.testing.expectError(error.StaleActionAttemptBinding, database.stopAction(source, target, .{}));
                     if (phase == .after_stop_selection) {
                         try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='cancelled'", .{target}));
-                        try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM message_admission WHERE source_action_id=?1", .{target}));
+                        try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{target}));
                     }
                     try std.testing.expect(!database.isFenced());
                     try configure.key.set("unrelated-still-works");
@@ -393,7 +393,7 @@ test "client Action stop shares selection, replay and final input suppression" {
                 try std.testing.expect(replay == .accepted and replay.accepted.replayed);
                 try std.testing.expectEqual(result.accepted.resolution, replay.accepted.resolution);
                 try std.testing.expectEqual(@as(u64, 1), try storage.testing.queryU64(&database, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ target, if (mode == .ended) "succeeded" else "cancelled" }));
-                if (mode != .ended) try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM message_admission WHERE source_action_id=?1", .{target}));
+                if (mode != .ended) try std.testing.expectEqual(@as(u64, 0), try storage.testing.queryU64(&database, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{target}));
                 try stop.key.set("stop-after");
                 const after = database.requestActionStop(&stop, .{});
                 try std.testing.expectEqual(try storage.testing.queryU64(&database, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{target}), after.accepted.resolution.?);

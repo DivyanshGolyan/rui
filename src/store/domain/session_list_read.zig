@@ -592,7 +592,7 @@ fn clockColumnsSql(comptime session: []const u8) []const u8 {
     const latest_turn = "(SELECT turn_id FROM turn WHERE session_ref=" ++ session ++ " ORDER BY turn_id DESC LIMIT 1)";
     return "(SELECT COALESCE((SELECT e.recorded_at FROM conversation_entry e WHERE e.source_admission_id=t.first_admission_id AND e.entry_kind=1)," ++
         "CASE WHEN m.retry_turn_id IS NOT NULL OR (m.turn_id IS NULL AND (SELECT o.purpose FROM model_operation o WHERE o.turn_id=t.turn_id ORDER BY o.operation_id DESC LIMIT 1)=1) THEN m.admitted_at END) " ++
-        "FROM turn t JOIN session_admission m ON m.admission_id=t.first_admission_id " ++
+        "FROM turn t JOIN admission m ON m.admission_id=t.first_admission_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ ") AS clock_started_at," ++
         "(SELECT max(o.resolved_at) FROM model_operation o JOIN turn t ON t.turn_id=o.turn_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ " " ++

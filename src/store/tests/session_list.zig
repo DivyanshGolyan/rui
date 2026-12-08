@@ -532,7 +532,7 @@ test "a list row carries its Session's Label, times, first Message, work and pee
                 try std.testing.expect(listed.get(&.{ "peers", "from_person_at" }) == .null);
             }
             try submitTestMessage(&storage, &tmp, "row-first", "row-first", session.slice(), "hello");
-            try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=1000", .{});
+            try store_testing.exec(&storage, "UPDATE admission SET admitted_at=1000", .{});
             {
                 var listed = try testingListRow(&storage, &tmp, session.slice());
                 defer listed.deinit();
@@ -548,8 +548,8 @@ test "a list row carries its Session's Label, times, first Message, work and pee
             }
             _ = (try storage.admitNextModelAttempt(.{})).?;
             try submitTestMessage(&storage, &tmp, "row-second", "row-second", session.slice(), "and then");
-            const newest_admission = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM message_admission", .{});
-            try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=2000 WHERE admission_id=?1", .{newest_admission});
+            const newest_admission = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM admission", .{});
+            try store_testing.exec(&storage, "UPDATE admission SET admitted_at=2000 WHERE admission_id=?1", .{newest_admission});
             {
                 var listed = try testingListRow(&storage, &tmp, session.slice());
                 defer listed.deinit();
@@ -640,7 +640,7 @@ test "SL-5: a list row's first Message, first approval are the owners' values, f
                     const peer = try configureTestSession(storage, "sl5-peer");
                     const receiver = try configureTestSession(storage, "sl5-receiver");
                     try submitTestMessage(storage, tmp, "sl5-peer-file", "sl5-peer-message", receiver.slice(), "from a peer");
-                    try store_testing.exec(storage, "UPDATE message_admission SET source_kind=2,sender_session_ref=?1 WHERE session_ref=?2", .{ peer.slice(), receiver.slice() });
+                    try store_testing.exec(storage, "UPDATE admission SET source_kind=2,sender_session_ref=?1 WHERE session_ref=?2", .{ peer.slice(), receiver.slice() });
                     return receiver;
                 },
                 .bare => return configureTestSession(storage, "sl5-bare"),
@@ -1201,7 +1201,7 @@ test "SL-3: Session list dates meaningful work transitions" {
             try store_testing.exec(&store, "UPDATE session SET created_at=100 WHERE session_ref=?1", .{session.slice()});
             try expectClock(&store, &tmp, session.slice(), 100);
             try submitTestMessage(&store, &tmp, "sl3-first", "sl3-first-key", session.slice(), "first");
-            try store_testing.exec(&store, "UPDATE session_admission SET admitted_at=120 WHERE command_key='sl3-first-key'", .{});
+            try store_testing.exec(&store, "UPDATE admission SET admitted_at=120 WHERE command_key='sl3-first-key'", .{});
             try expectClock(&store, &tmp, session.slice(), 120);
             const first = (try store.admitNextModelAttempt(.{})).?.permit.binding;
             try store_testing.exec(&store, "UPDATE conversation_entry SET recorded_at=150 WHERE session_ref=?1 AND entry_kind=1", .{session.slice()});
@@ -1215,7 +1215,7 @@ test "SL-3: Session list dates meaningful work transitions" {
             try store_testing.exec(&store, "UPDATE turn SET outcome_at=200 WHERE session_ref=?1", .{session.slice()});
             try expectClock(&store, &tmp, session.slice(), 200);
             try submitTestMessage(&store, &tmp, "sl3-queued", "sl3-queued-key", session.slice(), "next");
-            try store_testing.exec(&store, "UPDATE session_admission SET admitted_at=300 WHERE command_key='sl3-queued-key'", .{});
+            try store_testing.exec(&store, "UPDATE admission SET admitted_at=300 WHERE command_key='sl3-queued-key'", .{});
             try expectClock(&store, &tmp, session.slice(), 300);
             var stop = try completeSessionStop("sl3-stop", session.slice());
             try std.testing.expect(store.stopSession(&stop, .{}) == .accepted);
@@ -1279,7 +1279,7 @@ test "SL-3: Session list dates meaningful work transitions" {
             const child = try configureTestSession(&store, "sl3-owed-child");
             try store_testing.exec(&store, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
             try submitTestMessage(&store, &tmp, "sl3-owed-input", "sl3-owed-key", child.slice(), "work");
-            try store_testing.exec(&store, "UPDATE session_admission SET admitted_at=300 WHERE command_key='sl3-owed-key'", .{});
+            try store_testing.exec(&store, "UPDATE admission SET admitted_at=300 WHERE command_key='sl3-owed-key'", .{});
             try shared_fixtures.refreshFrontierForTesting(&store, child.slice());
             try expectClock(&store, &tmp, root.slice(), 300);
         }
@@ -1309,7 +1309,7 @@ test "SL-3: Session list dates meaningful work transitions" {
             try store_testing.exec(&store, "UPDATE session SET created_at=100 WHERE session_ref=?1", .{session.slice()});
             try store_testing.exec(&store, "UPDATE conversation_entry SET recorded_at=150 WHERE session_ref=?1 AND entry_kind=1", .{session.slice()});
             try store_testing.exec(&store, "UPDATE turn SET outcome_at=200 WHERE session_ref=?1 AND outcome_at IS NOT NULL", .{session.slice()});
-            try store_testing.exec(&store, "UPDATE session_admission SET admitted_at=300 WHERE command_key='sl3-compact-next-key'", .{});
+            try store_testing.exec(&store, "UPDATE admission SET admitted_at=300 WHERE command_key='sl3-compact-next-key'", .{});
             const compact = (try store.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(@import("../domain/historical.zig").ModelOperationKind.compaction, try store.modelOperationKind(compact));
             try expectClock(&store, &tmp, session.slice(), 300);
@@ -1322,7 +1322,7 @@ test "SL-3: Session list dates meaningful work transitions" {
                     try expectClock(&store, &tmp, session.slice(), 300);
                     try store_testing.settleCompactionForTesting(&store, &tmp, retry, &.{.compaction});
                     _ = (try store.admitNextModelAttempt(.{})).?.permit.binding;
-                    try store_testing.exec(&store, "UPDATE conversation_entry SET recorded_at=400 WHERE source_admission_id=(SELECT admission_id FROM session_admission WHERE command_key='sl3-compact-next-key')", .{});
+                    try store_testing.exec(&store, "UPDATE conversation_entry SET recorded_at=400 WHERE source_admission_id=(SELECT admission_id FROM admission WHERE command_key='sl3-compact-next-key')", .{});
                 },
                 .failure => {
                     try store.settleModelAttemptFailure(compact, .{ .uncorrelated = "bad_compaction" }, .ordinary, .{});
@@ -1516,7 +1516,7 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
             try std.testing.expectEqual(protocol.ListDelta.changed, delta.delta);
             try delta.expectReferences(&affected);
             try store_testing.exec(&storage, "UPDATE session SET created_at=100 WHERE created_at>0", .{});
-            try store_testing.exec(&storage, "UPDATE session_admission SET admitted_at=110 WHERE admitted_at>0", .{});
+            try store_testing.exec(&storage, "UPDATE admission SET admitted_at=110 WHERE admitted_at>0", .{});
             try store_testing.exec(&storage, "UPDATE conversation_entry SET recorded_at=CASE WHEN session_ref=?1 THEN 300 WHEN session_ref=?2 THEN 200 ELSE 150 END WHERE recorded_at>0", .{ nested.child.slice(), first.child.slice() });
             try store_testing.exec(&storage, "UPDATE turn SET outcome_at=CASE WHEN session_ref=?1 THEN 150 WHEN session_ref=?2 THEN 200 ELSE 180 END WHERE outcome_at IS NOT NULL", .{ root.slice(), first.child.slice() });
             try store_testing.exec(&storage, "UPDATE model_operation SET resolved_at=CASE WHEN session_ref=?1 THEN 400 ELSE 150 END WHERE resolved_at IS NOT NULL", .{nested.child.slice()});

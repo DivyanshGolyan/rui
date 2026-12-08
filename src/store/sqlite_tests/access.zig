@@ -88,7 +88,7 @@ fn takeEveryIdentityForTesting(storage: *Store) ![std.enums.values(store_core.Id
         "SELECT max(content_id) FROM content",
         "SELECT max(created_seq) FROM session",
         "SELECT max(command_seq) FROM command",
-        "SELECT max(admission_id) FROM message_admission",
+        "SELECT max(admission_id) FROM admission",
         "SELECT max(tool_record_id) FROM tool_record",
         "SELECT max(tool_set_id) FROM tool_set",
         "SELECT max(forward_id) FROM session_forward",
