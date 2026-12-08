@@ -6381,7 +6381,7 @@
                             }
                           ],
                           "format": "credential-source",
-                          "description": "HTTP bearer-token source. Leave it unset for a server that needs no token, or one you sign in to with rui host sign-in."
+                          "description": "HTTP bearer-token source. Leave it unset for a server that needs no token, or one you sign in to with rui mcp sign-in."
                         },
                         {
                           "type": "null"
@@ -6508,7 +6508,7 @@
                             }
                           },
                           "additionalProperties": false,
-                          "description": "The OAuth client you registered with the server's sign-in service, for rui host sign-in. Leave it unset to let Rui register itself."
+                          "description": "The OAuth client you registered with the server's sign-in service, for rui mcp sign-in. Leave it unset to let Rui register itself."
                         },
                         {
                           "type": "null"
