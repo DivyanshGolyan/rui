@@ -1250,6 +1250,11 @@ pub const Default = struct {
         return binding;
     }
 
+    /// The connection and model a confirmed chat saved as the defaults.
+    pub fn confirmed(chat: configure_outcome.Confirmed) Default {
+        return .{ .provider = chat.accepted.choice.connection, .model = chat.accepted.choice.model };
+    }
+
     pub fn needsModel(self: Default) bool {
         return self.model.len == 0;
     }

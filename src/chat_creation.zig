@@ -18,6 +18,39 @@ pub const Settings = struct {
     served: NameSet,
 };
 
+/// A draft as plain text and choices, which a relaunched TUI turns back into one.
+pub const Saved = struct {
+    connection: []const u8,
+    model: []const u8,
+    effort: ?session_line.ReasoningEffort,
+    workspace: []const u8,
+    preferred_effort: ?session_line.ReasoningEffort,
+    permission: @FieldType(ConfigureInput.Preferences, "permission_mode"),
+
+    pub fn of(draft: *const FirstCreation) Saved {
+        return .{
+            .connection = draft.route.connection.slice(),
+            .model = draft.route.model.slice(),
+            .effort = draft.route.effort,
+            .workspace = draft.workspace.slice(),
+            .preferred_effort = draft.preferences.reasoning_effort,
+            .permission = draft.preferences.permission_mode,
+        };
+    }
+
+    pub fn restore(self: Saved) error{ InvalidConnection, ValueTooLong, InvalidUtf8 }!FirstCreation {
+        return .{
+            .route = .{
+                .connection = Connection.parse(self.connection) orelse return error.InvalidConnection,
+                .model = try .from(self.model),
+                .effort = self.effort,
+            },
+            .workspace = try .from(self.workspace),
+            .preferences = .{ .reasoning_effort = self.preferred_effort, .permission_mode = self.permission },
+        };
+    }
+};
+
 pub const FirstCreation = struct {
     route: Choice,
     workspace: protocol.Bounded(protocol.max_workspace_bytes),
@@ -35,6 +68,13 @@ pub const FirstCreation = struct {
             .workspace = try .from(workspace),
             .preferences = .{ .reasoning_effort = if (remembered == null) saved.reasoning_effort else null, .permission_mode = saved.permission_mode },
         };
+    }
+
+    /// The draft as sent under the defaults revision its chat saw.
+    pub fn under(self: FirstCreation, defaults_revision: ?u64) FirstCreation {
+        var sent = self;
+        sent.defaults_revision = defaults_revision;
+        return sent;
     }
 
     /// Whether the draft can be created: a model is chosen and its connection is served. `served`
@@ -225,4 +265,22 @@ test "a new chat takes the effort last used on its own route in its Store, else 
         try std.testing.expectEqual(case.saved.permission_mode, creation.preferences.permission_mode);
         try std.testing.expectEqualStrings("/work", creation.workspace.slice());
     }
+}
+
+test "a saved draft restores the same route, folder and preferences, and refuses a malformed connection name" {
+    var draft: FirstCreation = .{
+        .route = .{ .connection = Connection.parse("claude").?, .model = try .from("opus"), .effort = .high },
+        .workspace = try .from("/work"),
+        .preferences = .{ .reasoning_effort = .low, .permission_mode = .bypass },
+    };
+    const back = try Saved.of(&draft).restore();
+    try std.testing.expect(back.route.connection.eql(draft.route.connection));
+    try std.testing.expectEqualStrings("opus", back.route.model.slice());
+    try std.testing.expectEqual(draft.route.effort, back.route.effort);
+    try std.testing.expectEqualStrings("/work", back.workspace.slice());
+    try std.testing.expectEqual(draft.preferences, back.preferences);
+    draft.route.effort = null;
+    var invalid: Saved = .of(&draft);
+    invalid.connection = "Not a name";
+    try std.testing.expectError(error.InvalidConnection, invalid.restore());
 }
