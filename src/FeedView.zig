@@ -452,10 +452,7 @@ fn tileAt(self: *const Self, at: Cell) ?Opened {
 
 /// The images of the row whose text holds the line at `offset`: a sent message's first line, or an opened tool output's line.
 fn imagesAt(self: *const Self, offset: usize) ?resident.Images {
-    for (self.window.entries[0..self.window.count]) |entry| {
-        if (offset >= entry.offset and offset < entry.offset + entry.length) return entry.images;
-    }
-    return null;
+    return self.window.imagesAt(offset);
 }
 
 /// Whether `band` holds a tile band's rows whose positions are all on screen: the band's `top` row of the line at `offset`, then the rows after it.

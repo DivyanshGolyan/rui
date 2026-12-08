@@ -217,6 +217,14 @@ pub const Window = struct {
         }
     };
 
+    /// The images of the held row whose text starts at document `offset`, or null when no held row starts there.
+    pub fn imagesAt(self: *const Window, offset: usize) ?Images {
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.offset == offset) return entry.images;
+        }
+        return null;
+    }
+
     pub fn heldImages(self: *const Window) HeldImages {
         return .{ .entries = self.entries[0..self.count] };
     }
