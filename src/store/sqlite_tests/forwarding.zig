@@ -105,7 +105,7 @@ test "K4 ancestor denial positions results in child and continues child turn" {
     const replay = storage.decidePermission(&allow, .{});
     try std.testing.expect(replay == .accepted);
     try std.testing.expect(replay.accepted.replayed);
-    const target_statement = try sqlite.prepare(storage.sqliteDatabase(), "SELECT target FROM core_command WHERE command_key='k4-allow'");
+    const target_statement = try sqlite.prepare(storage.sqliteDatabase(), "SELECT target FROM command WHERE command_key='k4-allow'");
     defer _ = c.sqlite3_finalize(target_statement);
     try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(target_statement));
     var target: protocol.Bounded(protocol.max_session_bytes) = .{};

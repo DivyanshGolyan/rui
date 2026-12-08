@@ -397,7 +397,7 @@ test "Bash admission entry points agree on readiness" {
                 .resolved => try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET resolution_code='failed',resolution_content_id=(SELECT min(content_id) FROM content),acceptance_position=1,resolved_at=1", .{}),
                 .attempted => try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET attempt_ordinal=1,attempt_at=1,attempt_timeout_ms=1", .{}),
                 .closed => try store_testing.sqlite_only.exec(&storage, "UPDATE turn SET outcome_code='cancelled',outcome_at=1", .{}),
-                .stopped => try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) SELECT 'bash-matrix',session_ref,turn_id,0,1 FROM turn", .{}),
+                .stopped => try store_testing.sqlite_only.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) SELECT 'bash-matrix-'||turn_id,3,session_ref,zeroblob(32),1,'',0,0,1000000+turn_id,session_ref,turn_id,0,0,NULL,1,0 FROM turn", .{}),
             }
             result.* = if (entry == 0)
                 (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) != null
@@ -416,7 +416,8 @@ const cell_domain = rule_agreement.cell_domain;
 
 const OuterAction = rule_agreement.Relation("outer_action", &.{ "action_id", "session_ref" }, 1);
 const OuterOperation = rule_agreement.Relation("outer_operation", &.{"turn_id"}, 1);
-const SessionStop = rule_agreement.Relation("session_stop", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff" }, 1);
+/// A command row: a Session stop's selection, and the Action an accepted action_stop request selects.
+const SessionStop = rule_agreement.Relation("command", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff", "action_id", "kind", "accepted", "resolution_position" }, 1);
 const SessionStopOwed = rule_agreement.Relation("session_stop_owed", &.{ "child_ref", "settled" }, 1);
 const ActionStop = rule_agreement.Relation("action_stop", &.{"target_action_id"}, 1);
 const OuterMessage = rule_agreement.Relation("outer_message", &.{ "admission_id", "session_ref" }, 1);
@@ -436,9 +437,18 @@ const StopWorld = rule_agreement.World(.{
     .selected = ActionOperation,
 });
 
-/// session_stop's admission_cutoff is never read by the actionStopped rule: it is always NULL in that block.
-const session_admission_domain = [_]?i64{null};
-const session_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &session_admission_domain };
+/// A stop's admission_cutoff is never read by the actionStopped rule: it is always NULL in that block. The session
+/// blocks leave a command row's action_stop columns NULL, so only the direct block selects an Action through them.
+const null_domain = [_]?i64{null};
+const session_admission_domain = null_domain;
+const session_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &session_admission_domain, &null_domain, &null_domain, &null_domain, &null_domain };
+const stop_cutoff_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &cell_domain, &null_domain, &null_domain, &null_domain, &null_domain };
+/// An action_stop request: no Session stop columns; the Action it names, its kind (a Session stop's or action_stop's),
+/// whether it was accepted, and whether it answered with the final Resolution instead of selecting the Action.
+const command_kind_domain = [_]?i64{ 3, 9 };
+const command_flag_domain = [_]?i64{ 0, 1 };
+const command_resolution_domain = [_]?i64{ null, 1 };
+const direct_command_domains = [_][]const ?i64{ &null_domain, &null_domain, &null_domain, &null_domain, &cell_domain, &command_kind_domain, &command_flag_domain, &command_resolution_domain };
 /// owed stops: child_ref from cell_domain, settled from NULL, 0 (unsettled) or 1.
 const owed_settled_domain = [_]?i64{ null, 0, 1 };
 const owed_domains = [_][]const ?i64{ &cell_domain, &owed_settled_domain };
@@ -486,7 +496,7 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         var family = [3]usize{ 0, 0, 0 };
         for (0..9) |m| for (0..82) |s| for (0..10) |w| {
             try fixture.relations.message.set(.{rule_agreement.uniformCells(2, m)});
-            try fixture.relations.session.set(.{rule_agreement.optionalUniformCells(4, s)});
+            try fixture.relations.session.set(.{rule_agreement.optionalCellsOver(&stop_cutoff_domains, s)});
             try fixture.relations.owed.set(.{rule_agreement.optionalCellsOver(&owed_domains, w)});
             const answer = try probe.answer(&fixture, null, false);
             family[@backingInt(answer)] += 1;
@@ -495,6 +505,28 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         };
         try rule_agreement.expectSplit(family);
         try std.testing.expect(owed_only > 0);
+    }
+
+    // directStop: an action_stop row targeting the Action, or an accepted action_stop request that selected it.
+    // 9 Action rows x 4 action_stop rows x 25 command rows.
+    {
+        const Probe = rule_agreement.RuleProbe("outer_action action", action_domain.directStop("action"));
+        var probe = try Probe.open(database);
+        defer probe.close();
+        try fixture.clear();
+        var family = [3]usize{ 0, 0, 0 };
+        var by_command: usize = 0;
+        for (0..9) |a| for (0..4) |d| for (0..rule_agreement.cellCount(&direct_command_domains) + 1) |k| {
+            try fixture.relations.action.set(.{rule_agreement.uniformCells(2, a)});
+            try fixture.relations.direct.set(.{rule_agreement.optionalUniformCells(1, d)});
+            try fixture.relations.session.set(.{rule_agreement.optionalCellsOver(&direct_command_domains, k)});
+            const answer = try probe.answer(&fixture, null, false);
+            family[@backingInt(answer)] += 1;
+            if (answer == .yes and d == 0) by_command += 1;
+            worlds += 1;
+        };
+        try rule_agreement.expectSplit(family);
+        try std.testing.expect(by_command > 0);
     }
 
     // stopCompleted with the NULL literal and with ?1 (NULL, 1 or 2): 27 stops x 4 turns x 28 selected Actions, times 4 ends.
@@ -521,8 +553,8 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         try rule_agreement.expectSplit(family);
     }
 
-    // 40320 actionStopped + 7380 admission sessionStopped + 12096 stopCompleted worlds.
-    try std.testing.expectEqual(@as(usize, 59796), worlds);
+    // 40320 actionStopped + 7380 admission sessionStopped + 900 directStop + 12096 stopCompleted worlds.
+    try std.testing.expectEqual(@as(usize, 60696), worlds);
 }
 
 // SH-180: the consistent-input rule, over the outer Message row and the Operation and action-value rows it reads.
@@ -771,7 +803,7 @@ test "SH-180 a CASE rule answers every small world as SQLite does" {
     try std.testing.expectEqual(@as(usize, 126), worlds);
 }
 
-// SH-180: a scalar subquery, over the outer Message row and a table of up to two session_stop rows.
+// SH-180: a scalar subquery, over the outer Message row and a table of up to two stop rows.
 
 const scalar_admission_domain = [_]?i64{ null, 2 };
 const scalar_outer_domains = [_][]const ?i64{ &scalar_admission_domain, &consistent_ref_domain };
@@ -779,7 +811,7 @@ const scalar_stop_domains = [_][]const ?i64{ &cell_domain, &cell_domain };
 
 const ScalarWorld = rule_agreement.World(.{
     .message = OuterMessage,
-    .stops = rule_agreement.Relation("session_stop", &.{ "session_ref", "admission_cutoff" }, 2),
+    .stops = rule_agreement.Relation("command", &.{ "session_ref", "admission_cutoff" }, 2),
 });
 
 /// Whether a stop row belongs to the Message's Session: its session_ref is the Message's, and NULL matches nothing.
@@ -801,7 +833,7 @@ test "SH-180 a scalar-subquery rule answers every small world as SQLite does" {
     var world = try ScalarWorld.open(database);
     defer world.close();
     // The Message's admission_id must exceed the Session's newest stop cutoff, or 0 when it has no stop.
-    const beyond_newest = comptime rules.of("m.admission_id>coalesce((SELECT s.admission_cutoff FROM session_stop s WHERE s.session_ref=m.session_ref ORDER BY s.admission_cutoff DESC LIMIT 1),0)", .{});
+    const beyond_newest = comptime rules.of("m.admission_id>coalesce((SELECT s.admission_cutoff FROM command s WHERE s.session_ref=m.session_ref ORDER BY s.admission_cutoff DESC LIMIT 1),0)", .{});
     const Probe = rule_agreement.RuleProbe("outer_message m", beyond_newest);
     var probe = try Probe.open(database);
     defer probe.close();

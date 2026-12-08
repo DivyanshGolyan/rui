@@ -211,6 +211,8 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		try {
 			if (child && child.exitCode === null && child.signalCode === null) {
 				const exited = exitOf(child);
+				// Hold the event loop until the unref'd child is reaped (see attempt's kill).
+				child.ref();
 				child.stdin?.end();
 				if (this.#launch.detached) child.kill("SIGTERM");
 				const timer = setTimeout(() => child.kill("SIGKILL"), CLOSE_GRACE_MS);
@@ -554,6 +556,9 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 		while (ended === undefined) {
 			const info = readyInstance === undefined ? undefined : await probe(launch, readyInstance).catch(async (error: unknown) => {
 				if (error instanceof ConnectionError) return undefined;
+				// The child is unref'd so a live Host never holds the caller's event loop. Awaiting its exit
+				// needs the loop held again, or the loop drains and this rejection never settles.
+				child.ref();
 				child.kill("SIGKILL");
 				throw new AttemptFailed(error as Error, await exited);
 			});

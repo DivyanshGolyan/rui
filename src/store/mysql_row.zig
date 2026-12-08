@@ -94,6 +94,16 @@ fn readCount(kind: Kind, len: ?u32, source: anytype) !u64 {
     return value;
 }
 
+fn readSigned(kind: Kind, len: ?u32, source: anytype) !i64 {
+    const n = len orelse return error.CorruptStore;
+    const max_bytes = comptime std.fmt.count("{d}", .{std.math.minInt(i64)});
+    if (kind != .integer or n == 0 or n > max_bytes) return error.CorruptStore;
+    var text: [max_bytes]u8 = undefined;
+    try readBytes(source, text[0..n]);
+    if (text[0] == '+') return error.CorruptStore;
+    return std.fmt.parseInt(i64, text[0..n], 10) catch error.CorruptStore;
+}
+
 fn readPositive(kind: Kind, len: ?u32, source: anytype) !rsql.Positive {
     const value = try readCount(kind, len, source);
     if (value == 0) return error.CorruptStore;
@@ -166,7 +176,7 @@ fn decodeValue(comptime T: type, kind: Kind, len: ?u32, source: anytype, out: *T
             1 => true,
             else => return error.CorruptStore,
         },
-        .int => out.* = std.math.cast(T, try readCount(kind, len, source)) orelse return error.CorruptStore,
+        .int => |info| out.* = std.math.cast(T, if (info.signedness == .signed) try readSigned(kind, len, source) else try readCount(kind, len, source)) orelse return error.CorruptStore,
         .@"enum" => {
             var tag: [maxTagBytes(T)]u8 = undefined;
             out.* = std.meta.stringToEnum(T, try readText(len, source, &tag)) orelse return error.CorruptStore;

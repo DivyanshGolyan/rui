@@ -164,7 +164,7 @@ pub fn dbConfig(database: *c.sqlite3, operation: c_int, value: c_int) !void {
 
 pub const touch_oracle_tables = .{
     "session_compaction_choice", "session",           "session_revision", "message_admission",               "turn",
-    "session_stop",              "session_pin",       "model_operation",  "action_operation",                "conversation_entry",
+    "command",                   "session_pin",       "model_operation",  "action_operation",                "conversation_entry",
     "model_output_item",         "model_tool_call",   "session_change",   "session_skill_catalog",           "session_change_report",
     "agents_md_capture",         "session_admission", "history_import",   "session_compaction_instructions", "session_metadata",
 };
@@ -383,7 +383,7 @@ fn bindValue(statement: *c.sqlite3_stmt, index: c_int, comptime T: type, value: 
             if (c.sqlite3_bind_null(statement, index) != c.SQLITE_OK) return error.BindFailed;
         },
         .bool => try bindI64(statement, index, @as(i64, @intFromBool(value))),
-        .int => try bindU64(statement, index, value),
+        .int => |info| if (info.signedness == .signed) try bindI64(statement, index, value) else try bindU64(statement, index, value),
         .@"enum" => try bindText(statement, index, @tagName(value)),
         .array => |array| {
             if (array.child != u8 or array.len > max_copied_bytes) @compileError("rsql: an Args array is [n]u8 of at most max_copied_bytes, bound by value");
@@ -453,7 +453,10 @@ fn decodeValue(comptime T: type, statement: *c.sqlite3_stmt, column: c_int, out:
             1 => true,
             else => return error.CorruptStore,
         },
-        .int => out.* = std.math.cast(T, try readCount(statement, column)) orelse return error.CorruptStore,
+        .int => |info| out.* = if (info.signedness == .signed) signed: {
+            if (c.sqlite3_column_type(statement, column) != c.SQLITE_INTEGER) return error.CorruptStore;
+            break :signed std.math.cast(T, c.sqlite3_column_int64(statement, column)) orelse return error.CorruptStore;
+        } else std.math.cast(T, try readCount(statement, column)) orelse return error.CorruptStore,
         .@"enum" => out.* = std.meta.stringToEnum(T, try columnText(statement, column)) orelse return error.CorruptStore,
         .array => |array| {
             comptime std.debug.assert(array.child == u8);

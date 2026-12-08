@@ -38,21 +38,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const look: Dialog.Look = .of(self.props.caps);
     const frame: vxfw.Size = if (Dialog.framed(size)) .{ .width = 2 * Dialog.inset.width, .height = 2 * Dialog.inset.height } else .{};
     const room: vxfw.Size = .{ .width = size.width -| frame.width, .height = size.height -| frame.height };
-    const content = try vxfw.Surface.init(ctx.cell_arena, self.widget(), room);
-    @memset(content.buffer, .{ .style = look.ground });
-    const label = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{self.props.at + 1});
-    if (room.width != 0 and room.height != 0) {
-        if (self.props.image != null and ctx.cell_size.width != 0 and ctx.cell_size.height != 0) {
-            const image = self.props.image.?;
-            const fit = tile_layout.fitted(image.width, image.height, ctx.cell_size, room);
-            const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
-            placement.* = .{ .img_id = image.id, .options = .{ .size = .{ .cols = fit.width, .rows = fit.height } } };
-            content.writeCell((room.width - fit.width) / 2, (room.height - fit.height) / 2, .{ .image = placement, .style = look.ground });
-        } else {
-            const cells: u16 = @intCast(@min(label.len, room.width));
-            _ = @import("Chip.zig").print(content, .unicode, (room.width - cells) / 2, room.height / 2, label, look.quiet, room.width);
-        }
-    }
     const title = try std.fmt.allocPrint(ctx.arena, "Image {d} of {d}", .{ self.props.at + 1, self.props.count });
     const arrows = if (self.props.caps.unicode) "← →" else "< >";
     const remove = if (self.props.caps.unicode) "⌫ remove" else "backspace remove";
@@ -64,6 +49,23 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         else
             try std.fmt.allocPrint(ctx.arena, "{s}{s}esc", .{ remove, dot }),
     };
+    const label = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{self.props.at + 1});
+    const image = if (self.props.image != null and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and room.width != 0 and room.height != 0) self.props.image.? else null;
+    const shown: vxfw.Size = if (image) |picture| tile_layout.fitted(picture.width, picture.height, ctx.cell_size, room) else .{ .width = @intCast(@min(label.len, room.width)), .height = @min(1, room.height) };
+    // The box wraps what it shows, widened only so its edges keep the title and keys whole.
+    const edges = @max(ctx.stringWidth(title) + 2, ctx.stringWidth(leave));
+    const content = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = @intCast(@min(room.width, @max(shown.width, edges))), .height = shown.height });
+    @memset(content.buffer, .{ .style = look.ground });
+    if (content.size.width != 0 and content.size.height != 0) {
+        const col = (content.size.width - shown.width) / 2;
+        if (image) |picture| {
+            const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
+            placement.* = .{ .img_id = picture.id, .options = .{ .size = .{ .cols = shown.width, .rows = shown.height } } };
+            content.writeCell(col, 0, .{ .image = placement, .style = look.ground });
+        } else {
+            _ = @import("Chip.zig").print(content, .unicode, col, 0, label, look.quiet, content.size.width);
+        }
+    }
     return Dialog.lay(ctx, self.widget(), look, content, size, .{ .title = title, .leave = leave });
 }
 

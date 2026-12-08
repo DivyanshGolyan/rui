@@ -177,12 +177,14 @@ def main():
         ], [row_kind(row) for row in resumed_rows]
         assert [content(socket_path, store, resumed, row) for row in resumed_rows[2:4]] == ["the notes", "the plan"], resumed_rows
 
+        # Counted before the message below, which is the one request that does reach the provider.
+        assert endpoint.counts()[0] == 0, "an import asks no provider for anything"
+
         # A Session the import did not bind refuses one: imported history comes first or not at all.
         used = configure(state, store, "import-used-config")
         message(state, store, "import-used-message", used, "hello")
         assert refusal(begin(socket_path, store, used, source={**SOURCE, "id": "maps/conversation-2"})) == "session_not_fresh"
         assert refusal(begin(socket_path, store, used)) == "source_in_other_session"
-        assert endpoint.counts()[0] == 0, "an import asks no provider for anything"
     finally:
         dispose_all(endpoint.release.set,
                     lambda: dispose_endpoint(process, endpoint, thread, 3),

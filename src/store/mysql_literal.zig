@@ -114,7 +114,7 @@ fn valueLength(comptime T: type, value: T) Error!usize {
     return switch (@typeInfo(T)) {
         .optional => |optional| if (value) |present| valueLength(optional.child, present) else null_text.len,
         .bool => 1,
-        .int => if (value > std.math.maxInt(i64)) error.IntegerOutOfRange else std.fmt.count("{d}", .{value}),
+        .int => if (value > std.math.maxInt(i64) or value < std.math.minInt(i64)) error.IntegerOutOfRange else std.fmt.count("{d}", .{value}),
         .@"enum" => textLength(@tagName(value).len),
         .array => |array| if (array.child == u8) bytesLength(array.len) else @compileError("rsql: an Args array is [n]u8"),
         else => @compileError("rsql: " ++ @typeName(T) ++ " is not a typed statement value"),
@@ -132,7 +132,7 @@ fn writeValue(comptime T: type, value: T, w: *std.Io.Writer) std.Io.Writer.Error
         .optional => |optional| if (value) |present| try writeValue(optional.child, present, w) else try w.writeAll(null_text),
         .bool => try w.writeByte(if (value) '1' else '0'),
         .int => {
-            std.debug.assert(value <= std.math.maxInt(i64));
+            std.debug.assert(value <= std.math.maxInt(i64) and value >= std.math.minInt(i64));
             try w.print("{d}", .{value});
         },
         .@"enum" => try writeText(@tagName(value), w),

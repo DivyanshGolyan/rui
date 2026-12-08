@@ -72,6 +72,11 @@ pub const Props = struct {
     centered_heading: bool = false,
     top_rule: bool = true,
     natural_height: bool = false,
+    /// The panel is as wide as its widest row rather than the room it is given, so a box drawn around it ends where the
+    /// rows end. An open custom choice takes the whole room, since its widget sizes to what it is given.
+    natural_width: bool = false,
+    /// A naturally tall panel keeps a blank row under its last row. A dialog turns it off, since its box already leaves one.
+    bottom_gap: bool = true,
     unicode: bool = true,
     action_gap: u16 = 0,
     stacked_actions: bool = false,
@@ -288,7 +293,8 @@ fn activeRow(self: *const Self) usize {
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const available = ctx.max.size();
+    const room = ctx.max.size();
+    const available: vxfw.Size = .{ .width = if (self.props.natural_width) @intCast(@min(room.width, @max(ctx.min.width, try self.naturalWidth(ctx)))) else room.width, .height = room.height };
     if (self.props.custom_choice) |choice| if (choice.reset_draw) |reset| reset(choice.widget.userdata);
     self.targets = &.{};
     self.body = .{};
@@ -297,7 +303,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.hover.targets = &.{};
     const title_row: u16 = @intFromBool(self.props.top_rule);
     const base_header: u16 = title_row + @as(u16, @intFromBool(self.props.show_title));
-    const bottom_padding: u16 = @intFromBool(self.props.natural_height and available.height > 3);
+    const bottom_padding: u16 = @intFromBool(self.props.natural_height and self.props.bottom_gap and available.height > 3);
     var subtitle_surface: ?vxfw.Surface = null;
     if (self.props.subtitle) |text| if (available.width > 3 and available.height > base_header + 2 + bottom_padding) {
         const subtitle = try ctx.arena.create(vxfw.Text);
@@ -391,6 +397,37 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     try self.bindTargets(ctx.arena, targets.items);
     surface.children = children.items;
     return surface;
+}
+
+/// The width every row fits in whole: the heading, each visible field's label column, value, tail and a caret cell, an open value list,
+/// and the actions, each with the right inset the rows keep.
+fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!usize {
+    if (self.props.custom_choice != null or self.props.title_widget != null) return std.math.maxInt(u16);
+    const unicode = self.props.unicode;
+    const text = struct {
+        fn width(c: vxfw.DrawContext, value: []const u8, u: bool) std.mem.Allocator.Error!usize {
+            return c.stringWidth(try displayText(c.arena, value, u));
+        }
+    }.width;
+    var widest: usize = 0;
+    if (self.props.show_title) widest = 2 + try text(ctx, self.props.title, unicode);
+    if (self.props.subtitle) |subtitle| widest = @max(widest, 4 + try text(ctx, subtitle, unicode));
+    for (self.props.fields) |field| {
+        if (!field.visible) continue;
+        const value = try text(ctx, field.value, unicode) + try text(ctx, field.tail orelse "", unicode);
+        // One cell past the value stays in the row, so a caret after an edited value sits inside it.
+        widest = @max(widest, if (value == 0) 3 + try text(ctx, field.label, unicode) + RowInset.right else value_column + value + 1 + RowInset.right);
+    }
+    if (self.cursor.choice) |choice| for (choice.list.labels) |label| {
+        widest = @max(widest, 7 + try text(ctx, label, unicode) + RowInset.right);
+    };
+    var actions: usize = 3;
+    for (self.props.actions, 0..) |action, at| {
+        const own = try text(ctx, action, unicode);
+        actions = if (self.props.stacked_actions) @max(actions, 3 + own) else actions + own + if (at == 0) @as(usize, 0) else 5;
+    }
+    if (self.props.actions.len > 0) widest = @max(widest, actions + RowInset.right);
+    return widest;
 }
 
 fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, index: usize, row: u16, start: u16, cell_style: vaxis.Style, children: *std.array_list.Managed(vxfw.SubSurface), targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
@@ -1030,9 +1067,7 @@ pub const KeyList = struct {
 
     fn drawReference(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *KeyList = @ptrCast(@alignCast(raw));
-        const size = ctx.max.size();
-        const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
-        @memset(surface.buffer, .{ .style = self.style.ground });
+        const available = ctx.max.size();
         var key_widths = [_]usize{ 0, 0 };
         var value_widths = [_]usize{ 0, 0 };
         for (self.fields, 0..) |field, index| {
@@ -1045,10 +1080,21 @@ pub const KeyList = struct {
         const column_gap = 2;
         const left_width = margin + key_widths[0] + key_gap + value_widths[0];
         const right_width = margin + key_widths[1] + key_gap + value_widths[1];
-        const columns: usize = if (!self.single_column and self.blocks.len == 0 and self.fields.len > 1 and left_width + column_gap + right_width <= size.width) 2 else 1;
+        const columns: usize = if (!self.single_column and self.blocks.len == 0 and self.fields.len > 1 and left_width + column_gap + right_width <= available.width) 2 else 1;
         if (columns == 1) key_widths[0] = @max(key_widths[0], key_widths[1]);
         if (self.single_column) key_widths = .{ 0, 0 };
         self.total_rows = (self.fields.len + columns - 1) / columns;
+        // The list is as large as its rows, so a box around it ends where the rows end; it scrolls only when they overflow.
+        var natural: usize = if (columns == 2) left_width + column_gap + right_width else 0;
+        if (columns == 1) for (self.fields) |field| {
+            const key = if (self.single_column) ctx.stringWidth(field.label) else key_widths[0];
+            const gap: usize = if (self.single_column and field.label.len == 0) 0 else key_gap;
+            const right: usize = if (field.right) |text| 2 + ctx.stringWidth(text) else 0;
+            natural = @max(natural, margin + key + gap + ctx.stringWidth(field.value) + right);
+        };
+        const size: vxfw.Size = .{ .width = @intCast(@min(available.width, @max(natural, ctx.min.width))), .height = @intCast(@min(available.height, @max(self.total_rows, ctx.min.height))) };
+        const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
+        @memset(surface.buffer, .{ .style = self.style.ground });
         self.viewport_height = size.height;
         const at = key_list_step.settle(self.shape(), .{ .selected = self.selected, .row_offset = self.row_offset });
         self.selected = at.selected;
@@ -1629,4 +1675,30 @@ test "SUI-184 a Panel keeps its selection and open choice fitted to its inputs, 
     panel.present(.{});
     try std.testing.expectEqual(@as(usize, 0), panel.selectedIndex());
     try std.testing.expectEqual(@as(usize, 0), panel.props.fields.len);
+}
+
+test "a naturally sized panel is as wide as its widest row and as tall as its rows, and never wider than its room" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = struct { fields: []const Field, actions: []const []const u8 = &.{}, stacked: bool = false, want: u16 };
+    const cases = [_]Case{
+        // The widest row is the field whose value ends furthest right: the value column, the value, a caret cell, then the inset.
+        .{ .fields = &.{ .{ .label = "Model", .value = "gpt" }, .{ .label = "Folder", .value = "/home/someone" } }, .want = value_column + 13 + 1 + RowInset.right },
+        // A hidden row takes no width, and a value's tail counts with it.
+        .{ .fields = &.{ .{ .label = "Model", .value = "gpt", .tail = " · high" }, .{ .label = "Hidden", .value = "a very long hidden value", .visible = false } }, .want = value_column + 10 + 1 + RowInset.right },
+        // Actions on one row are as wide as all of them with their gaps; stacked, as wide as the widest.
+        .{ .fields = &.{}, .actions = &.{ "Rename chat", "Archive" }, .want = 3 + 11 + 5 + 7 + RowInset.right },
+        .{ .fields = &.{}, .actions = &.{ "Rename chat", "Archive" }, .stacked = true, .want = 3 + 11 + RowInset.right },
+    };
+    for (cases) |case| for ([_]u16{ 20, 72, 200 }) |room| {
+        var panel: Self = .{ .props = .{ .title = "Rui", .top_rule = false, .natural_height = true, .natural_width = true, .fields = case.fields, .actions = case.actions, .stacked_actions = case.stacked, .action_gap = 1 } };
+        const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = room, .height = 30 }, .cell_size = .{} };
+        const surface = try panel.widget().draw(ctx);
+        try std.testing.expectEqual(@min(room, case.want), surface.size.width);
+        try std.testing.expect(surface.size.height < 30);
+        // Without the bottom gap the panel ends on its last row: the heading row, a gap row, then the rows themselves.
+        panel.props.bottom_gap = false;
+        const tight = try panel.widget().draw(ctx);
+        try std.testing.expectEqual(surface.size.height - 1, tight.size.height);
+    };
 }
