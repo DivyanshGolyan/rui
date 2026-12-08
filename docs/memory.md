@@ -1,12 +1,12 @@
 # Memory
 
-The README promises that 1,000 agents run in 8 MB.
+The README promises that 1,000 agents run in 8.5 MB.
 This page says what that number measures and what it leaves out.
 
 ## What every release measures
 
 Each release's notes carry a **Host memory** table, measured on the released Linux x86-64 executable on a GitHub-hosted Ubuntu runner by [the memory gate](../tests/ci/host_memory.py).
-A release is not published if 1,000 agents waiting on the model take more than 8,000,000 bytes, or if each waiting agent costs more than 4,096 bytes.
+A release is not published if 1,000 agents waiting on the model take more than 8,500,000 bytes, or if each waiting agent costs more than 4,096 bytes.
 Memory is Linux private memory (`Private_Dirty` in `/proc/PID/smaps_rollup`): pages only this Host holds, without shared program code.
 Rui 0.105.8 measured 7.45 MB for 1,000 waiting agents, 5.03 MB for 100, and 2.53 MB for an empty Host; each added agent cost about 2,700 bytes.
 

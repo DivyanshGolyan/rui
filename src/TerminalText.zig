@@ -21,6 +21,8 @@ pub const session_link = @import("session_id.zig").link_prefix;
 pub const user_message_on = "\x1b[202m";
 pub const user_message_off = "\x1b[203m";
 
+pub const tiles_on = "\x1b[206m";
+
 pub const full_width_on = "\x1b[204m";
 pub const full_width_off = "\x1b[205m";
 

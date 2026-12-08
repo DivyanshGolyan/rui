@@ -25,6 +25,7 @@ const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
 const import_open = @import("domain/import_open.zig");
+const import_result = @import("domain/import_result.zig");
 const app_call_domain = @import("domain/app_call.zig");
 const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
@@ -1472,7 +1473,7 @@ pub const Store = struct {
         const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
         const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation);
         if (preparation.phase == .weighing) return null;
-        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, if (preparation.pending()) outcome else idleUnlessAdmitted(&entry, outcome)) catch |err| {
+        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
                 mapped.value.deinit();
@@ -1533,13 +1534,6 @@ pub const Store = struct {
             return err;
         };
         ready.settle(queued, store.servedSet());
-    }
-
-    noinline fn idleUnlessAdmitted(entry: *const Entry, outcome: anytype) !?AttemptAdmission {
-        if (try outcome) |selected| return selected;
-        var checks: model_admission_domain.CheckIdle = .{};
-        try transition.run(entry, model_admission_domain.CheckIdle, &checks, .{});
-        return null;
     }
 
     noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
@@ -1695,7 +1689,27 @@ pub const Store = struct {
     }
 
     /// An Action's result: text, or parts captured on the Host.
-    pub const ActionValue = union(enum) { text: []const u8, parts: @import("../InputCapture.zig").Loan };
+    pub const ActionValue = union(enum) {
+        text: []const u8,
+        parts: @import("../InputCapture.zig").Loan,
+
+        /// Start saving this result in `saving`; an empty text result is refused.
+        fn save(value: ActionValue, saving: *content_parts.Saving) !void {
+            saving.* = try .init(switch (value) {
+                .text => |text| .{ .text = .{ .slice = text } },
+                .parts => |captured| .{ .captured = captured },
+            });
+            if (saving.reference == .bytes and saving.reference.bytes.length == 0) return error.InvalidActionResult;
+        }
+    };
+
+    /// What the source of an imported history recorded for a call: its result, or that it stopped
+    /// before the call returned.
+    pub const ImportedResult = union(import_result.Outcome) {
+        succeeded: ActionValue,
+        failed: ActionValue,
+        lost,
+    };
 
     /// What an Action Attempt settles with: its result, and the AGENTS.md files the call reached, which commit with it.
     pub const AttemptResult = struct {
@@ -1721,11 +1735,7 @@ pub const Store = struct {
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
         defer self.scratch_use = .none;
-        saving.* = try .init(switch (result.value) {
-            .text => |text| .{ .text = .{ .slice = text } },
-            .parts => |captured| .{ .captured = captured },
-        });
-        if (saving.reference == .bytes and saving.reference.bytes.length == 0) return error.InvalidActionResult;
+        try result.value.save(saving);
         const text = switch (result.value) {
             .text => |text| text,
             .parts => &.{},
@@ -1772,6 +1782,22 @@ pub const Store = struct {
 
     fn openImportedOperationHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
         return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
+    }
+
+    /// Resolve the imported call `call_id` with what the source recorded for it, as part of the
+    /// next item of import `step.import_id`; see `import_result.ResolveImported`.
+    pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
+        return self.queue().write(resolveImportedCallHeld, .{ self, session, step, call_id, recorded, faults });
+    }
+
+    fn resolveImportedCallHeld(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
+        const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
+        defer self.scratch_use = .none;
+        switch (recorded) {
+            .succeeded, .failed => |value| try value.save(saving),
+            .lost => {},
+        }
+        return transition.apply(self, import_result.ResolveImported, .{ .session = session, .step = &step, .call_id = call_id, .outcome = recorded, .saving = saving, .io = self.io }, faults);
     }
 
     /// Land a user item of import `step.import_id` as the Session's next Message. Its key must
@@ -2377,7 +2403,7 @@ pub const Store = struct {
     }
 
     /// Settle the Operation `openImportedOperation` opened for an imported assistant item, from
-    /// `output` the Host framed from the item, and count the item as landed.
+    /// `output` the Host framed from the item; an item without calls counts as landed here.
     pub fn settleImportedOperation(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, item: model_settlement_domain.ImportedItem, faults: Faults) !void {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
         return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, item), faults });
@@ -2851,11 +2877,13 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (surveyed) survey.queue(&reads, self.idleScope(&through));
     const ready = &self.identities().ready;
     const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
+    // The oracle's full reads would crowd a batching engine's tail, which must stay the size production sends.
+    const checked = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();
-    if (@import("builtin").is_test) if (surveyed and ready.trusted()) oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
+    if (@import("builtin").is_test) if (checked) oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
+    // A tail with no room is dropped: the set keeps `through`, and the next survey catches up from the ring.
     if (reads.failure != null) {
-        ready.distrust();
         self.engine.dropTail();
         return writer.passCommit(null);
     }
@@ -2870,7 +2898,7 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (!surveyed) return;
     if (ready.trusted()) ready.settle(queued, self.servedSet());
     const answered = self.readyKept(kept.asked == .paused, kept.capacity);
-    if (ready.trusted()) {
+    if (checked and ready.trusted()) {
         if (@import("builtin").is_test)
             oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
     }
