@@ -2091,18 +2091,40 @@ pub const State = struct {
     /// whose status the terminal has not yet cleared stays until it has, so the list can stay
     /// over by those for a while.
     fn forgetSeen(self: *State, room: usize) void {
-        var over = (self.seen.items.len + room) -| max_seen;
-        while (over != 0) : (over -= 1) {
-            var oldest: ?usize = null;
-            for (self.seen.items, 0..) |*entry, i| {
-                if (entry.status != null or entry.delivered != .none) continue;
-                if (lookupKey(self.by_reference.items, entry.key) != null) continue;
-                if (oldest == null or entry.listed_ms < self.seen.items[oldest.?].listed_ms) oldest = i;
-            }
-            const at = oldest orelse return;
-            std.mem.copyForwards(Seen, self.seen.items[at .. self.seen.items.len - 1], self.seen.items[at + 1 ..]);
-            self.seen.items.len -= 1;
+        const over = (self.seen.items.len + room) -| max_seen;
+        if (over == 0) return;
+        // The latest listing time that still forgets no more than `over`: everything listed before
+        // it leaves, and those listed at it leave in key order until `over` have.
+        var low: u64 = 0;
+        var high: u64 = std.math.maxInt(u64);
+        while (low < high) {
+            const middle = low + (high - low) / 2 + 1;
+            if (self.forgettable(middle) <= over) low = middle else high = middle - 1;
         }
+        var at_cutoff = over - self.forgettable(low);
+        var kept: usize = 0;
+        for (self.seen.items) |entry| {
+            const leaves = self.canForget(&entry) and (entry.listed_ms < low or (entry.listed_ms == low and at_cutoff != 0));
+            if (leaves) {
+                if (entry.listed_ms == low) at_cutoff -= 1;
+                continue;
+            }
+            self.seen.items[kept] = entry;
+            kept += 1;
+        }
+        self.seen.items.len = kept;
+    }
+
+    /// How many entries the overview could forget that were last listed before `before`.
+    fn forgettable(self: *const State, before: u64) usize {
+        var count: usize = 0;
+        for (self.seen.items) |*entry| count += @intFromBool(entry.listed_ms < before and self.canForget(entry));
+        return count;
+    }
+
+    /// Nothing of the chat is on the terminal and the overview no longer holds it.
+    fn canForget(self: *const State, entry: *const Seen) bool {
+        return entry.status == null and entry.delivered == .none and lookupKey(self.by_reference.items, entry.key) == null;
     }
 
     fn entryOf(self: *State, ref: Reference) ?*Seen {
