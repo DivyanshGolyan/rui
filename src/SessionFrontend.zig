@@ -595,7 +595,7 @@ fn closeStandaloneChoice(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn openFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
     const field = self.footer.update(.{ .settle = .{
-        .info_read = self.prospective != null or self.app_info.ready,
+        .info_read = self.prospective != null or self.app_info.hasRead(),
         .busy = self.firstPending(),
         .models_ready = if (self.lender.models) |snapshot| snapshot(self.lender.context).ready else true,
     } }) orelse return;
