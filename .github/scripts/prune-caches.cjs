@@ -57,7 +57,26 @@ module.exports = async function pruneCaches({github, context, core}) {
       core.info(`Cache ${cache.id} was already removed`);
     }
   }
+  // GitHub evicts least-recently-used caches past the repository's limit, and only a push that
+  // changes build inputs warms the baseline again, so PRs compiled cold for 36 h on 6-7 Dec.
+  // A completed main run rewarms any platform whose baseline is gone.
+  const missing = BASELINES.filter(group => !(group in bytes));
+  if (missing.length && context.eventName === 'workflow_run') {
+    const warming = await Promise.all(['queued', 'in_progress'].map(status => actions.listWorkflowRuns({
+      ...context.repo, workflow_id: 'cache-maintenance.yml', event: 'workflow_dispatch', status, per_page: 1,
+    })));
+    if (warming.some(({data}) => data.total_count > 0)) {
+      core.info(`No ${missing.join(', ')} snapshot; a warmup is already running`);
+      return;
+    }
+    core.info(`No ${missing.join(', ')} snapshot; dispatching a baseline warmup`);
+    await actions.createWorkflowDispatch({
+      ...context.repo, workflow_id: 'cache-maintenance.yml', ref: 'main', inputs: {baseline_only: 'true'},
+    });
+  }
 };
+
+const BASELINES = ['build/Linux-X64/baseline', 'build/macOS-ARM64/baseline'];
 
 // The native tool identity that build and build-runner keys carry after the
 // compiler version (.github/actions/setup/caches/action.yml).
