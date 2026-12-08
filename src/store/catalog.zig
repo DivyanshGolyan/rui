@@ -820,9 +820,15 @@ pub const tables = blk: {
                 // than the call's content rows, so a kind-3 item carries no ordinal until that batch lands. A
                 // reader that needs the whole proposal set waits for `reads.callsWrittenSql` (#2369).
                 r.of("call_ordinal IS NULL OR item_kind=3", .{}),
-                r.of("(call_ordinal IS NULL AND name_content_id IS NULL AND call_id_content_id IS NULL AND arguments_content_id IS NULL AND call_label IS NULL AND call_subject IS NULL AND field_metadata IS NULL AND rejection_code IS NULL AND rejection_content_id IS NULL AND acceptance_position IS NULL AND action_kind IS NULL) OR " ++
-                    "(call_ordinal IS NOT NULL AND name_content_id IS NOT NULL AND call_id_content_id IS NOT NULL AND arguments_content_id IS NOT NULL AND field_metadata IS NOT NULL AND " ++
-                    "((rejection_code IS NULL AND rejection_content_id IS NULL AND acceptance_position IS NULL AND @same(action_kind,1)) OR (rejection_code IS NOT NULL AND rejection_content_id IS NOT NULL AND acceptance_position IS NOT NULL AND action_kind IS NULL)))", .{}),
+                // A call's fields are set together: its four parts with its ordinal, the rest only beside them, and
+                // exactly one of an Action or a refusal. Kept as small rules so each one's whole row domain is checked.
+                r.of("(call_ordinal IS NULL)=(name_content_id IS NULL)", .{}),
+                r.of("(call_ordinal IS NULL)=(call_id_content_id IS NULL)", .{}),
+                r.of("(call_ordinal IS NULL)=(arguments_content_id IS NULL)", .{}),
+                r.of("(call_ordinal IS NULL)=(field_metadata IS NULL)", .{}),
+                r.of("call_ordinal IS NOT NULL OR (call_label IS NULL AND call_subject IS NULL AND rejection_code IS NULL AND rejection_content_id IS NULL AND acceptance_position IS NULL AND action_kind IS NULL)", .{}),
+                r.of("call_ordinal IS NULL OR (rejection_code IS NULL AND rejection_content_id IS NULL AND acceptance_position IS NULL AND @same(action_kind,1)) OR " ++
+                    "(rejection_code IS NOT NULL AND rejection_content_id IS NOT NULL AND acceptance_position IS NOT NULL AND action_kind IS NULL)", .{}),
             },
             .without_rowid = true,
         },
