@@ -9,10 +9,11 @@ const command_input = @import("../../command_input.zig");
 const session_id = @import("../../session_id.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const rsql = @import("../rsql.zig");
+const rules = @import("../rules/rule.zig");
 
 const target = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,a.parent_operation_id,op.turn_id,a.attempt_ordinal,a.acceptance_position," ++
-        "EXISTS(SELECT 1 FROM action_stop stop WHERE stop.target_action_id=a.action_id) AS selected " ++
+        rules.render(action.directStop("a")) ++ " AS selected " ++
         "FROM action_operation a JOIN model_operation op ON op.operation_id=a.parent_operation_id " ++
         "JOIN session s ON s.session_ref=a.session_ref WHERE a.action_id=?1",
     .Args = struct { action_id: u64 },
@@ -28,8 +29,8 @@ const target = rsql.Read(.{
 });
 
 const save = rsql.Write(.{
-    .sql = "INSERT INTO action_stop(stop_key,source_action_id,source_command_key,target_action_id) VALUES(?1,?2,?3,?4)",
-    .Args = struct { key: []const u8, model: ?u64, command: ?[]const u8, target: u64 },
+    .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES(?1,?2,?3)",
+    .Args = struct { key: []const u8, model: u64, target: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
 const receiver = rsql.Read(.{
@@ -38,20 +39,15 @@ const receiver = rsql.Read(.{
     .Row = struct { session_ref: Bounded(session_id.max_reference_bytes) },
     .cardinality = .optional,
 });
-const save_request = rsql.Write(.{
-    .sql = "INSERT INTO action_stop_command(command_key,action_id,resolution_position) VALUES(?1,?2,?3)",
-    .Args = struct { key: []const u8, action: []const u8, resolution: ?u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
 const saved_request = rsql.Read(.{
-    .sql = "SELECT action_id,resolution_position FROM action_stop_command WHERE command_key=?1",
+    .sql = "SELECT action_id,resolution_position FROM command WHERE command_key=?1",
     .Args = struct { key: []const u8 },
-    .Row = struct { action_id: Bounded(20), resolution_position: ?rsql.Positive },
+    .Row = struct { action_id: ?i64, resolution_position: ?rsql.Positive },
     .cardinality = .one,
 });
 pub const Observation = control.StopObservation;
 fn observation(row: saved_request.Row) !Observation {
-    return .{ .action_id = std.fmt.parseInt(u64, row.action_id.slice(), 10) catch return error.CorruptStore, .resolution = if (row.resolution_position) |p| p.get() else null };
+    return .{ .action_id = try command.requestId(row.action_id), .resolution = if (row.resolution_position) |p| p.get() else null };
 }
 pub fn readSaved(a: anytype, key: []const u8) !Observation {
     var row: saved_request.Row = undefined;
@@ -78,7 +74,7 @@ pub const Stop = struct {
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
-    pub const Scratch = struct { stop_key: [130]u8, action_text: [20]u8 };
+    pub const Scratch = struct { stop_key: [130]u8 };
     pub const Input = struct { source: Source, scratch: *Scratch };
     pub const Result = union(enum) { model: Outcome, command: Reply };
     pub const Ordinary = store.Ordinary.action_attempt;
@@ -150,17 +146,15 @@ pub const Stop = struct {
             .model => .{ .done = .{ .model = .{ .final = choice.final } } },
             .command => t.record(r, .{ .accepted = .{ .replayed = false, .action_id = id, .resolution = choice.final } }),
         };
-        const key = switch (t.input.source) {
-            .model => |m| try std.fmt.bufPrint(&t.input.scratch.stop_key, "a/{d}", .{m.binding.action_id}),
-            .command => |c| try std.fmt.bufPrint(&t.input.scratch.stop_key, "c/{s}", .{c.key.slice()}),
-        };
         switch (t.input.source) {
-            .model => t.result = .{ .model = if (choice == .pending) .pending else .selected },
-            .command => {
-                _ = try t.record(r, .{ .accepted = .{ .replayed = false, .action_id = id, .resolution = null } });
+            .model => |m| {
+                t.result = .{ .model = if (choice == .pending) .pending else .selected };
+                const key = try std.fmt.bufPrint(&t.input.scratch.stop_key, "a/{d}", .{m.binding.action_id});
+                r.write(save, .{ .key = key, .model = m.binding.action_id, .target = id });
             },
+            // An accepted stop without a final Resolution is the command's own selection of the Action.
+            .command => _ = try t.record(r, .{ .accepted = .{ .replayed = false, .action_id = id, .resolution = null } }),
         }
-        r.write(save, .{ .key = key, .model = if (t.input.source == .model) t.input.source.model.binding.action_id else null, .command = if (t.input.source == .command) t.input.source.command.key.slice() else null, .target = id });
         if (found.attempt_ordinal == 0) {
             content.lookup(r, &t.content);
             return .{ .round = .content };
@@ -173,9 +167,7 @@ pub const Stop = struct {
         const c = t.input.source.command;
         t.answer = .{ .accepted = reply == .accepted };
         if (reply == .rejected) try t.answer.code.set(@tagName(reply.rejected.code));
-        try command.queueCommand(r, c.key.slice(), .action_stop, c.session.slice(), &t.digest, null, null, &t.answer);
-        const text = try std.fmt.bufPrint(&t.input.scratch.action_text, "{d}", .{c.action_id});
-        r.write(save_request, .{ .key = c.key.slice(), .action = text, .resolution = if (reply == .accepted) reply.accepted.resolution else null });
+        try command.queueCommand(r, c.key.slice(), .action_stop, c.session.slice(), &t.digest, null, null, &t.answer, .{ .action_id = c.action_id, .resolution_position = if (reply == .accepted) reply.accepted.resolution else null });
         t.result = .{ .command = reply };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;

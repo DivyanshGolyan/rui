@@ -390,7 +390,7 @@ fn settingsField(comptime entry: session_settings.Entry) []const u8 {
 }
 
 pub const creation_hint = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM core_command WHERE command_key=?1) AS replay,coalesce((SELECT workspace FROM session WHERE session_ref=?2),'/') AS workspace",
+    .sql = "SELECT EXISTS(SELECT 1 FROM command WHERE command_key=?1) AS replay,coalesce((SELECT workspace FROM session WHERE session_ref=?2),'/') AS workspace",
     .Args = struct { key: []const u8, parent: []const u8 },
     .Row = struct { replay: bool, workspace: *Bounded(workspace_path.max_bytes) },
     .cardinality = .optional,
@@ -1522,7 +1522,7 @@ pub noinline fn queueConfiguredCommand(
     secondary_content_id: ?u64,
     answer: *const StoredAnswer,
 ) !void {
-    try command_domain.queueCommand(a, key, kind, applied.session.slice(), digest, primary_content_id, secondary_content_id, answer);
+    try command_domain.queueCommand(a, key, kind, applied.session.slice(), digest, primary_content_id, secondary_content_id, answer, .{});
     a.write(insert_revision, .{ .session = applied.head, .command_key = key, .instructions_updated = applied.instructions_updated, .effort_choice = applied.changes.contains(.model) or applied.changes.contains(.reasoning_effort), .codec = if (applied.codec) |codec| @tagName(codec) else null });
     if (applied.changes.count() == 0) return;
     const position = try (try a.positions(applied.head)).take(1);
