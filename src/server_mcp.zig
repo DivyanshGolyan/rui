@@ -291,7 +291,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
                     .expired => "the saved sign-in expired",
                     .more_scope => "it needs more access than the saved sign-in grants",
                 };
-                const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} needs a new sign-in: {s}. The person signs in again with rui host sign-in --server {s} (mcp_sign_in_required).", .{ config.name(), why, config.name() });
+                const text = try std.fmt.allocPrint(arena, "Failed, not run: MCP server {s} needs a new sign-in: {s}. The person signs in again with rui mcp sign-in {s} (mcp_sign_in_required).", .{ config.name(), why, config.name() });
                 settle(active, .spawn_failed, text);
                 return;
             },
