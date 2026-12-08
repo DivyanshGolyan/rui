@@ -258,11 +258,11 @@ fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
     if (!self.input.settingsOpen()) return .{ .session_open = session_open, .wide = self.size.width >= split_at, .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
     const page = &self.settings_page;
     return .{ .session_open = session_open, .settings = .{
-        .reference_open = page.reference_open and page.connection_editor == null,
+        .reference_open = page.referenceShown(),
         .choice_open = page.hasChoice(),
         .takes_key = if (key) |pressed| page.takesKey(pressed) else false,
         .takes_paste = page.takesPaste(),
-        .upgrade_takes_escape = page.upgradeTakesEscape() or page.connection_editor != null,
+        .upgrade_takes_escape = page.upgradeTakesEscape() or page.editingConnection(),
     } };
 }
 
@@ -841,10 +841,10 @@ test "App root opens settings in both layouts and Escape closes the choice, then
         const escape: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.escape } };
         root.settings_page.select(.keys);
         try root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(root.settings_page.reference_open);
+        try std.testing.expect(root.settings_page.shown.referenceOpen());
         ctx.phase = .capturing;
         try root.widget().captureEvent(&ctx, escape);
-        try std.testing.expect(!root.settings_page.reference_open);
+        try std.testing.expect(!root.settings_page.shown.referenceOpen());
         try std.testing.expect(root.input.layer.settingsOpen());
         try std.testing.expect(root.session == null);
         root.settings_page.select(.model);
@@ -876,11 +876,11 @@ test "App root opens settings in both layouts and Escape closes the choice, then
         try root.openSettings(&ctx);
         root.settings_page.select(.keys);
         try root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(root.settings_page.reference_open);
+        try std.testing.expect(root.settings_page.shown.referenceOpen());
         ctx.consume_event = false;
         try root.widget().captureEvent(&ctx, escape);
         try std.testing.expect(ctx.consume_event);
-        try std.testing.expect(!root.settings_page.reference_open);
+        try std.testing.expect(!root.settings_page.shown.referenceOpen());
         try std.testing.expect(root.input.layer.settingsOpen());
         try std.testing.expect(root.session.?.eql(session.widget()));
         try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(root.settings_page.widget()));
@@ -955,11 +955,11 @@ test "App root gives Escape to a cancellable Upgrade after a choice and before c
         try root.openSettings(&ctx);
         root.settings_page.select(.keys);
         try root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-        try std.testing.expect(root.settings_page.reference_open);
+        try std.testing.expect(root.settings_page.shown.referenceOpen());
         ctx.consume_event = false;
         try root.widget().captureEvent(&ctx, escape);
         try std.testing.expect(ctx.consume_event);
-        try std.testing.expect(!root.settings_page.reference_open);
+        try std.testing.expect(!root.settings_page.shown.referenceOpen());
         try std.testing.expect(root.input.layer.settingsOpen());
         try std.testing.expectEqual(@as(usize, 0), fixture.escapes);
         root.settings_page.select(.model);
@@ -1477,7 +1477,7 @@ test "SUI-240 Root closes presentations and ticks settings, open or hidden, thro
     root.closePresentations();
     try std.testing.expectEqual(@as(usize, 1), owner.closes);
     try std.testing.expect(!root.settings_page.hasChoice());
-    try std.testing.expect(root.settings_page.reference_open == false);
+    try std.testing.expect(root.settings_page.shown.referenceOpen() == false);
 }
 
 test "Root navigation closes the composed main presentation before focusing another pane" {
@@ -1669,7 +1669,7 @@ test "Root routes Keys scrolling to Settings over a retained multiline draft" {
         try std.testing.expect(events.cmds.items[events.cmds.items.len - 1].request_focus.eql(root.settings_page.widget()));
         root.settings_page.select(.keys);
         try app_events.send(&events, "\r", root.widget(), root.settings_page.widget());
-        try std.testing.expect(root.settings_page.reference_open);
+        try std.testing.expect(root.settings_page.shown.referenceOpen());
         _ = try root.widget().draw(draw_ctx);
         const page = &root.settings_page;
         const bottom = page.reference_list.total_rows -| page.reference_list.viewport_height;
