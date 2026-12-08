@@ -57,6 +57,7 @@ const per_client = .{
     .{ "ReleaseWatch.zig", @import("ReleaseWatch.zig") },
     .{ "SessionChrome.zig", @import("SessionChrome.zig") },
     .{ "SessionInput.zig", @import("SessionInput.zig") },
+    .{ "sign_in_receipts.zig", @import("sign_in_receipts.zig") },
     .{ "SessionScreen.zig", @import("SessionScreen.zig") },
     .{ "SessionSubmission.zig", @import("SessionSubmission.zig") },
     .{ "session_read_job.zig", @import("session_read_job.zig") },
