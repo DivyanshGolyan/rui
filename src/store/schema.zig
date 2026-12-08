@@ -1228,8 +1228,9 @@ fn inForm(statement: [:0]const u8, comptime form: Form) [:0]const u8 {
         @setEvalBranchQuota(4 * objects_quota);
         const other: Form = if (form == .strict) .plain else .strict;
         var result: []const Pair = &.{};
-        for (objectsIn(.sqlite, form)) |object| if (object.kind == .table) {
-            for (objectsIn(.sqlite, other)) |found| if (std.mem.eql(u8, found.name, object.name)) {
+        // Every step that creates a table comes before the stamp step, so it matches the catalog without the stamps.
+        for (unstampedObjects(.sqlite, form)) |object| if (object.kind == .table) {
+            for (unstampedObjects(.sqlite, other)) |found| if (std.mem.eql(u8, found.name, object.name)) {
                 result = result ++ .{Pair{ .other = found.sql, .sql = std.fmt.comptimePrint("{s}", .{object.sql}) }};
             };
         };
