@@ -30,8 +30,8 @@ Output directories must be fresh. `--row NAME` is repeatable.
 The default inventory covers editing, graphemes, unbound modifiers, Kitty keys,
 double ESC, marked paste, explicit fragmentation, bare ESC expiry, incomplete
 input, rejection, resize, and raw Ctrl-R recovery. Seeded-history rows cover
-PgUp/PgDn, Shift-PgUp, CSI/SS3 Up, three End forms, Esc return,
-alternate-scroll wheel Up/Down encodings, and chat info (clicking the footer opens its fields and footer; Esc returns to the feed).
+PgUp/PgDn, Shift-PgUp, Shift-Up, three End forms, Esc return, CSI/SS3 Up
+recalling the seeded message, and chat info (clicking the footer opens its fields and footer; Esc returns to the feed).
 Unsolicited SGR/X10
 wheel and split-X10 reports must leave submitted text unchanged.
 The bare ESC expiry row first sends a real `TD4 saved conversation` Message
@@ -123,7 +123,7 @@ assertion 1, setup 2, timeout 3, and other error 4. The controller exits nonzero
 for any failed row. INT, HUP, and TERM retain exits 130, 129, and 143 after cleanup.
 Controls require an intentionally wrong exact-byte expectation to fail at the
 Message assertion and prove owned Host and caller retirement after each signal.
-Wrong arrow/wheel/page distances and wheel direction must fail at the exact
+Wrong page, Shift-Up distances and overshoots must fail at the exact
 history-anchor assertion, rather than merely entering and leaving Browsing.
 They also inject setup interruption before/after provider start, after Host
 start, PTY acquisition and caller launch. The controller

@@ -22,6 +22,8 @@ Use the chat’s **Account** row to switch connections.
 
 Open **Settings › Keys** for the shortcut reference. Press End then Enter from the overview to open Settings.
 
+The page lists every shortcut, with the shortcuts that work on one screen under that screen's heading: **Connections**, **Sign-in**, and **Chat with Host stopped**. Each letter there is the key that acts on that screen, for example `c` checks a connection and `r` starts the Host on a stopped chat.
+
 ## Commands
 
 At the chat prompt, type `/` to see available commands and skills.
@@ -69,7 +71,13 @@ For CLI inspection and progress updates, see [Read an Action](scripting.md#read-
 ## Input
 
 You can edit and paste multiline text at the prompt.
-On an empty prompt, Ctrl-P brings back the last message you sent, for editing, and Ctrl-P again goes further back; Ctrl-N goes forward, and past your newest message the prompt is empty again.
+On an empty prompt, ↑ brings back the last message you sent, for editing, and ↑ again goes further back; ↓ goes forward, and past your newest message the prompt is empty again.
+In a multiline prompt, ↑ and ↓ move the caret between lines; on the first or last drawn row they bring back an earlier or later message instead, even when the prompt holds typed text.
+Typed text is set aside while you browse and comes back when ↓ passes your newest message.
+When the draft's images show as thumbnails above it, ↑ on its first row selects them first (see Images below).
+Sending a message discards the set-aside text.
+Arrow keys never scroll the chat; use PgUp, PgDn or Shift+↑/↓ for that.
+Ctrl-N starts a new chat from the overview or from an open chat.
 Messages from other Sessions never come back this way.
 When a command or skill row is highlighted above a nonempty draft, Tab accepts that drawn row through the same path as Enter.
 A complete command can run immediately; a command that needs an argument fills its name and a space.
@@ -82,11 +90,13 @@ When a failed reply offers retry, press Ctrl-R or click the hint. Rui tries the 
 The conversation uses the full terminal screen.
 When you exit, your shell's screen returns as it was, and conversation text does not stay in your terminal's scrollback.
 
-Scroll with PgUp, PgDn, the arrow keys or the mouse wheel.
+Scroll with PgUp, PgDn, Shift+↑/↓ or the mouse wheel.
 Keep scrolling up to read older conversation in the same feed.
 Rui loads rows needed for the visible feed and your scroll before fetching an optional title from the first message; it loads extra rows around the feed afterward.
 While you are scrolled up, `↓ N new` counts arriving rows; click it to return to the end.
-Esc returns to the latest messages, and from there to the overview.
+At the latest messages with text in the prompt, Esc shows "esc again to clear"; a second Esc in a row clears the prompt, and any other key cancels that.
+Otherwise Esc returns to the latest messages, and from an empty prompt there to the overview.
+← with the caret at the very start of the prompt also returns to the overview, and keeps what you typed as the chat's draft.
 Ctrl-End, or End on an empty draft, returns to the latest messages and stays in the conversation.
 
 Normal exit, Ctrl-C and SIGTERM restore the previous screen.

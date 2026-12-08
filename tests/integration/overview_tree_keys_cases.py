@@ -65,14 +65,14 @@ def tree_key_custody():
                                         "Settings owns input")
                             if owner == "Keys":
                                 screen.keys(DOWN * 10 + UP + b"\r")  # Down stops on the last row, Connections; Keys is the one above
-                                screen.wait(lambda frame: "earlier message" in frame and "tool output" in frame,
+                                screen.wait(lambda frame: "ctrl+n   new chat" in frame and "tool output" in frame,
                                             "Settings Keys panel owns input")
                             if owner != "paste":
                                 screen.keys(key)
                             screen.keys(b"\x1b")
                             if owner == "Keys":
                                 screen.wait(lambda frame: "Notifications" in frame and "Version" in frame and
-                                            "earlier message" not in frame, "Keys panel closes to Settings")
+                                            "ctrl+n   new chat" not in frame, "Keys panel closes to Settings")
                                 screen.keys(b"\x1b")
                             tree_state(folded, owner + " retains custody of one tree key")
 

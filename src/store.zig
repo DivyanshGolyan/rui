@@ -34,10 +34,12 @@ pub const mysqlMigrationFrom = store_schema.mysqlMigrationFrom;
 
 pub const ActivityTool = reads_domain.ActivityTool;
 pub const AcceptedMessageQueue = reads_domain.AcceptedMessageQueue;
+pub const SessionObservation = reads_domain.SessionObservation;
 pub const ActionAttemptBinding = action_domain.ActionAttemptBinding;
 pub const ServerTask = @import("store/domain/action_task.zig").Open;
 pub const ServerTaskHandle = @import("store/domain/action_task.zig").Handle;
 pub const HistoryImport = @import("store/domain/history_import.zig");
+pub const ImportOpen = @import("store/domain/import_open.zig");
 pub const MessageCutoff = @import("attempt.zig").MessageCutoff;
 pub const ActionValueReceipt = @import("store/domain/action_value.zig").Receipt;
 pub const ActionValueRefusal = @import("store/domain/action_value.zig").Refusal;
@@ -143,6 +145,7 @@ pub const testingContentReference = store_test_fixtures.testingContentReference;
 pub const testingCompleteSessionStop = store_test_fixtures.completeSessionStop;
 pub const ActionSettlement = action_domain.ActionSettlement;
 pub const ValidatedOutput = model_settlement_domain.ValidatedOutput;
+pub const ImportedItem = model_settlement_domain.ImportedItem;
 
 test {
     _ = @import("store/Store.zig");
