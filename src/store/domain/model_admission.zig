@@ -1701,9 +1701,14 @@ pub const Kept = struct {
     continuation: bool,
     retry: bool,
     retry_waiting: bool,
+    /// The lane whose call is oldest among the lanes open now: a declined approval or a call whose arguments are
+    /// gone is the core lane's.
+    core_call: bool,
+    mcp: bool,
+    bash: bool,
 
     /// While the set is not trusted: admission then reads the Store.
-    pub const unknown: Kept = .{ .message = true, .continuation = true, .retry = true, .retry_waiting = true };
+    pub const unknown: Kept = .{ .message = true, .continuation = true, .retry = true, .retry_waiting = true, .core_call = true, .mcp = true, .bash = true };
 };
 
 pub const DispatchSurvey = struct {
@@ -1712,8 +1717,8 @@ pub const DispatchSurvey = struct {
 
     pub const named = .{.{ blocked_operation, error.CallReadFailed }};
 
-    pub fn queue(survey: *DispatchSurvey, reader: anytype, capacity: action_domain.Capacity, scope: IdleScope) void {
-        survey.actions.queue(reader, capacity);
+    pub fn queue(survey: *DispatchSurvey, reader: anytype, scope: IdleScope) void {
+        survey.actions.queue(reader);
         survey.idle.queue(reader, scope);
     }
 
@@ -1744,9 +1749,9 @@ pub const DispatchSurvey = struct {
 
     fn found(survey: *const DispatchSurvey, kept: Kept) DispatchWork {
         return .{
-            .core = survey.actions.core(),
-            .mcp = survey.actions.mcp(),
-            .bash = survey.actions.bash(),
+            .core = survey.actions.linked() or kept.core_call,
+            .mcp = kept.mcp,
+            .bash = kept.bash,
             .message = kept.message,
             .tool_continuation = kept.continuation,
             .retry = kept.retry,
