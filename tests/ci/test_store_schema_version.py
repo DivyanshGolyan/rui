@@ -5,7 +5,7 @@ import textwrap
 import unittest
 
 from release_numbers import (BASELINE, STEPS, STEPS_OWNER, check_clause_lint, check_clause_message, format_source, git,
-                             main_base, migration_steps, quoted_check_needles, released_tag, schema_version,
+                             main_base, migration_steps, stack_bases, quoted_check_needles, released_tag, schema_version,
                              touches_mysql_migration)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,9 +47,9 @@ def locked_main_steps(edited, released):
 
 def schema_bump_error(candidate, base):
     if candidate < base:
-        return f"schema_version {candidate} goes back below main's {base}"
+        return f"schema_version {candidate} goes back below its base's {base}"
     if candidate > base + 1:
-        return f"schema_version {candidate} skips past {base + 1}, one past main's {base}"
+        return f"schema_version {candidate} skips past {base + 1}, one past its base's {base}"
     return None
 
 
@@ -177,9 +177,11 @@ class StoreSchemaVersionTest(unittest.TestCase):
         source = format_source(ROOT)
         base_source = format_source(ROOT, base_commit)
         base = schema_version(base_source)
-        error = schema_bump_error(schema_version(source), base)
-        self.assertIsNone(error, f"{error} (main at {base_commit[:12]}); each format PR appends one step at the end "
-                          f"of {STEPS_OWNER}")
+        stacked_on = stack_bases(ROOT)
+        error = schema_bump_error(schema_version(source),
+                                  max(schema_version(format_source(ROOT, commit)) for commit in stacked_on))
+        self.assertIsNone(error, f"{error} (base {', '.join(c[:12] for c in stacked_on)}); each format PR appends "
+                          f"one step at the end of {STEPS_OWNER}, past the PR it stacks on")
         tag = released_tag(ROOT)
         released = int(TAG.fullmatch(tag)[1]) if tag is not None and TAG.fullmatch(tag) else None
         steps = locked_main_steps(edited_shipped_steps(migration_steps(source), migration_steps(base_source), base), released)
