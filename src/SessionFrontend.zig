@@ -130,8 +130,6 @@ app_palette: Palette = .{ .menu = undefined },
 tools: background_list.State = .{},
 tool_rows: background_list.Rows = .{},
 app_tools: BackgroundTools = undefined,
-/// The overview's tool stops still out, copied each frame for the list to draw.
-tools_stopping: overview_view.ToolsStopping = .{},
 app_info: ChatInfo = undefined,
 /// The slash command and chat info save waiting for the reader to stop.
 pending: pending_command.Pending = .{},
@@ -1670,10 +1668,9 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .{ .full = self.app_info.bodyWidget() }
         else if (self.app_info.standaloneOpen())
             .{ .full = self.app_info.standaloneWidget() }
-        else if (self.tools.shown()) blk: {
-            self.tools_stopping = said.stopping;
-            break :blk .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, self.tools_stopping.slice()) };
-        } else if (palette) |widget_|
+        else if (self.tools.shown())
+            .{ .instead = self.app_tools.frame(caps, now_ms / std.time.ms_per_s, said.stopping) }
+        else if (palette) |widget_|
             .{ .inline_panel = widget_ }
         else
             null,
