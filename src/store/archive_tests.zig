@@ -1315,14 +1315,19 @@ fn expectNoScan(plan: []const u8, allowed: []const []const u8) !void {
     }
 }
 
+/// The first Message is a covering seek on the Session key that stops at its first row: `Limit: 1` sits right above
+/// the seek, or above the filter that skips retry rows (no source kind) inside the covering index.
 fn expectFirstMessageSeek(plan: []const u8) !void {
+    var limit: []const u8 = "";
     var previous: []const u8 = "";
     var lines = std.mem.splitScalar(u8, plan, '\n');
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "Covering index lookup on m using admission_session_id (session_ref=") != null) {
-            try std.testing.expect(std.mem.indexOf(u8, previous, "-> Limit: 1 row(s)") != null);
+            const filtered = std.mem.indexOf(u8, previous, "-> Filter: (m.source_kind is not null)") != null;
+            try std.testing.expect(std.mem.indexOf(u8, if (filtered) limit else previous, "-> Limit: 1 row(s)") != null);
             return;
         }
+        limit = previous;
         previous = line;
     }
     return error.TestUnexpectedResult;
