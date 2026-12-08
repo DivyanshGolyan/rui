@@ -31,6 +31,8 @@ JUNCTION_GLYPHS = ("┼", "┤", "+")
 LIST_TABS = "Chats  Archived"
 CARD_LEFT_GLYPHS = ("│", "╭", "╰", "|", "+")
 CARD_RIGHT_GLYPHS = ("│", "╮", "╯", "|", "+")
+# The overview tab row's New button icon on a Unicode terminal (src/overview_view.zig tabRow).
+NEW_ICON = "✚"
 
 
 def split_pane_row(row, column=None):
@@ -293,7 +295,7 @@ def chat_footer_shown(frame):
 def overview_selected(capture, label):
     """Whether the overview's selection is on `label`. A row's selection is the tint alone (never bold), so the
     label's first cell must be painted unlike the gap after the Chats tab; a control on the tab row (a tab or the
-    `+` new-chat mark) shows the keyboard cursor as an underline instead. A label on the tab row is read there; any
+    `✚` New button) shows the keyboard cursor as an underline instead. A label on the tab row is read there; any
     other label is its first drawn match."""
     for row, cells in zip(capture.completed.splitlines(), capture.completed_cells):
         start = row.find("Chats")
