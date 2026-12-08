@@ -602,6 +602,10 @@ pub const mysql_session = [_][:0]const u8{
     std.fmt.comptimePrint("SET SESSION group_concat_max_len={d}", .{tool_name.max_offered_names_bytes}),
     std.fmt.comptimePrint("SET SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}),
     "SET SESSION autocommit=1",
+    // MySQL 8.4.13 answers a dependent subquery wrongly when it runs a hash join whose build side filters on the
+    // outer row: it reuses one outer row's hash table for the next (#3264's readiness statement gave every Session
+    // the first Session's MCP call). Rui's reads are index walks, so no hash join is worth that risk.
+    "SET SESSION optimizer_switch='block_nested_loop=off'",
 };
 
 const MysqlObjects = union(enum) { refused: []const u8, objects: []const Object };

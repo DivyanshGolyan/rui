@@ -16,6 +16,12 @@ on:
       - '.github/scripts/prune-caches.cjs'
       - '.github/scripts/install-actionlint.sh'
   workflow_dispatch:
+    inputs:
+      baseline_only:
+        # prune-caches.cjs rewarms an evicted baseline without the whole matrix.
+        description: Warm only the native dependency baselines
+        type: boolean
+        default: false
   workflow_run:
     # Pull request jobs and on-demand macOS qualification only restore caches.
     workflows: [Selected checks, Promote, Renderer contracts]
@@ -24,6 +30,12 @@ on:
 
 permissions:
   contents: read
+
+# Read-only everywhere; only the R2 put step gets the write key.
+env:
+  R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_READ_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_SECRET_ACCESS_KEY }}
 
 concurrency:
   # Completion cleanups must not replace a pending push warmup.
@@ -128,6 +140,13 @@ jobs:
           save-only: 'true'
           setup-outcome: ${{ steps.setup.outcome }}
           work-outcome: ${{ steps.compile.outcome }}
+      - name: Keep the baseline in R2, which GitHub's eviction cannot reach
+        if: ${{ steps.compile.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: bash .github/scripts/r2-cache.sh put '${{ steps.setup.outputs.r2-name }}'
       # Selected checks' policy job restores this tarball from main.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: actionlint-cache
@@ -152,7 +171,7 @@ jobs:
   compiled:
     # Promote's required Linux producers publish these partitions. macOS can
     # be on the release critical path, so it still prewarms on maintenance pushes.
-    if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    if: ${{ !inputs.baseline_only && github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
@@ -202,7 +221,7 @@ jobs:
     # saves them a median 89 s, and only main saves it. Each Linux slot lands
     # on a random model of the pool and saves only a model still missing; six
     # cover about three quarters of shards per build.zig, more over pushes.
-    if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    if: ${{ !inputs.baseline_only && github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
@@ -254,7 +273,7 @@ jobs:
           work-outcome: ${{ steps.compile.outcome }}
   stock_maker_arm:
     # Release ARM64 has no shared project build to warm.
-    if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    if: ${{ !inputs.baseline_only && github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -280,7 +299,7 @@ jobs:
           retention-days: 30
   previous_release:
     # Only trusted main publishes this historical fixture executable.
-    if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    if: ${{ !inputs.baseline_only && github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
       actions: read

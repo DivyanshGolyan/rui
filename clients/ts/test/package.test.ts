@@ -52,6 +52,11 @@ test("the packed tarballs install and start a Host from the platform package", {
 		const installed = JSON.parse(readFileSync(join(app, "node_modules", "ruicode", "package.json"), "utf8"));
 		assert.deepEqual(Object.keys(installed.optionalDependencies).sort(), ["ruicode-darwin-arm64", "ruicode-linux-arm64", "ruicode-linux-x64"]);
 		assert.deepEqual(installed.os, ["linux", "darwin"]);
+		// pi-durable is a devDependency, of the conformance histories (#3117) alone: the spoke reads
+		// a `Storage` the caller hands it, so an application installing the client installs nothing
+		// of pi-durable's and none of its dependencies.
+		assert.equal(installed.dependencies, undefined, "the published package declares no runtime dependency");
+		assert.equal(existsSync(join(app, "node_modules", "@earendil-works")), false, "installing the client installed a pi-durable package");
 		// The eager pi-durable import (#2082) is a command of the installed package, and it says
 		// what it needs without a Host.
 		assert.deepEqual(installed.bin, { "ruicode-pi-durable-import": "./dist/pi-durable/cli.js" });

@@ -363,7 +363,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     if (routed == .mouse) if (try self.captureSelection(ctx, routed.mouse)) return;
     if (routed == .mouse and (routed.mouse.type == .press or routed.mouse.type == .motion)) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
     var input: app_input.Input = switch (routed) {
-        .key_press => |key| .{ .key = .{ .named = @import("keypress.zig").named(key), .enter = @import("keypress.zig").isEnter(key), .printable = @import("keypress.zig").classify(key) == .text } },
+        .key_press => |key| .{ .key = .{ .intent = @import("tui_keys.zig").intentOf(@import("keypress.zig").named(key)), .enter = @import("keypress.zig").isEnter(key), .printable = @import("keypress.zig").classify(key) == .text } },
         .paste_start => .paste_start,
         .paste_end => .paste_end,
         .mouse => |mouse| .{ .mouse = self.mouseInput(mouse) },

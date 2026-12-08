@@ -41,8 +41,11 @@ inputs:
     default: ${{ github.ref == 'refs/heads/main' }}
 outputs:
   build-match:
-    description: How the build cache restored - exact, restore-key or miss
+    description: How the build cache restored - exact, restore-key, r2 or miss
     value: ${{ steps.caches.outputs.build-match }}
+  r2-name:
+    description: Name of this platform's baseline copy in R2
+    value: ${{ steps.caches.outputs.r2-name }}
   maker-key:
     description: Verified stock command driver identity
     value: ${{ steps.maker.outputs.key }}

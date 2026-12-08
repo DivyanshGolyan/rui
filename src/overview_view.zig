@@ -10,7 +10,6 @@ const host_link = @import("host_link.zig");
 const failure_class = @import("failure_class.zig");
 const state_marks = @import("marks.zig");
 const say_text = @import("testing/say_text.zig");
-const keymap = @import("keymap.zig");
 const lit = @import("widgets/lit.zig");
 const model_capability = @import("model_capability.zig");
 const model_picker = @import("model_picker.zig");
@@ -132,38 +131,6 @@ pub const Action = enum {
     search,
     new_session,
 };
-
-pub const keys: keymap.Keymap(Action) = .init(.{
-    .escape = .clear,
-    .ctrl_c = .exit,
-    .ctrl_d = .exit,
-    .ctrl_n = .new_session,
-    .ctrl_o = null,
-    .ctrl_r = null,
-    .ctrl_s = .search,
-    .ctrl_x = .stop,
-    .alt_up = .previous_session,
-    .alt_down = .next_session,
-    .up = .previous,
-    .down = .next,
-    .left = null,
-    .right = .open_session,
-    .tab = null,
-    .shift_tab = null,
-    .shift_up = .select_previous,
-    .shift_down = .select_next,
-    .alt_left = .collapse_tree,
-    .alt_right = .expand_tree,
-    .page_up = null,
-    .page_down = null,
-    .home = .first,
-    .end = .last,
-    .ctrl_end = null,
-});
-
-test "keys list covers both screens without unbound or duplicate keys" {
-    try std.testing.expectEqual(@as(?keymap.ListError, null), keymap.listError(.{ keys, @import("session_keys.zig").keys, @import("app_input.zig").keys }));
-}
 
 pub const Input = union(enum) { action: Action, enter, left, ignored };
 
@@ -1287,6 +1254,19 @@ pub const Default = struct {
         return self.model.len == 0;
     }
 
+    /// What a new chat opens on: `binding` when given, else the first served connection with no
+    /// model chosen yet; null when the Host serves none.
+    pub fn orFirstServed(binding: ?Default, served: *const connection_names.NameSet) ?Default {
+        if (binding) |given| return given;
+        const names = served.slice();
+        return if (names.len == 0) null else .{ .provider = names[0], .model = .{} };
+    }
+
+    /// A new chat's draft on this connection and model, under the saved preferences.
+    pub fn firstCreation(self: Default, saved: *const @import("preference_document.zig").Values, store: ?[]const u8, workspace: []const u8) error{ ValueTooLong, InvalidUtf8 }!@import("chat_creation.zig").FirstCreation {
+        return .first(self.provider, self.model, saved, store, workspace);
+    }
+
     pub fn eql(self: *const Default, other: *const Default) bool {
         return self.provider.eql(other.provider) and self.model.eql(other.model.slice());
     }
@@ -1618,10 +1598,6 @@ pub const State = struct {
         self.* = .{ .gpa = gpa, .home = options.home, .cwd = 0, .login_at = options.login_at, .default = options.default };
         errdefer self.deinit();
         self.cwd = try self.intern(options.cwd);
-    }
-
-    pub fn savedProvider(self: *const State, explicit: ?[]const u8, saved: ?[]const u8) ?[]const u8 {
-        return explicit orelse saved orelse if (self.default) |*binding| binding.provider.slice() else null;
     }
 
     pub fn nextBinding(self: *const State) Binding {
@@ -12427,7 +12403,7 @@ test "overview redraw ignores roster animation while search results are visible"
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = false };
-    _ = search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
     try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
     try std.testing.expectEqual(@as(?u64, null), nextRedrawAt(&state, .{ .end = 3 }, .{}, 1000));
 }
@@ -12453,12 +12429,12 @@ test "overview search renders result lines and search control" {
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = true };
-    _ = search.step(.{ .page = .{ .generation = work.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
     try std.testing.expectEqual(@as(usize, 2), Lines.count(&state));
     try std.testing.expectEqual(@as(?usize, 0), lineOfReference(&state, "aaaaaa".*));
     _ = search.step(.{ .key = .refresh });
     const indexing = search.step(.take_work).work.?;
-    _ = search.step(.{ .page = .{ .generation = indexing.generation, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    _ = search.step(.{ .page = .{ .work = indexing, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
     try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
     try std.testing.expectEqual(@as(?usize, 1), lineOfReference(&state, "aaaaaa".*));
     const notice = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
@@ -12472,7 +12448,20 @@ test "overview search renders result lines and search control" {
     try std.testing.expect((try styleOf(second.segments, "matching excerpt")).colour == .ink);
     _ = search.step(.{ .key = .refresh });
     const empty = search.step(.take_work).work.?;
-    _ = search.step(.{ .page = .{ .generation = empty.generation, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .page = .{ .work = empty, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } });
     const empty_line = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
     try std.testing.expect((try styleOf(empty_line.segments, "No matching sessions")).colour == .quiet);
+}
+
+test "a new chat opens on the given defaults, else the first served connection, else none" {
+    const codex = connection.Name.parse("codex").?;
+    const openai = connection.Name.parse("openai").?;
+    var served: connection_names.NameSet = .{};
+    try std.testing.expectEqual(@as(?Default, null), Default.orFirstServed(null, &served));
+    try served.insert(codex);
+    try served.insert(openai);
+    const first = Default.orFirstServed(null, &served).?;
+    try std.testing.expect(first.provider.eql(codex) and first.needsModel());
+    const given = Default.of("openai", "gpt").?;
+    try std.testing.expect(std.meta.eql(given, Default.orFirstServed(given, &served).?));
 }

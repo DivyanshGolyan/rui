@@ -39,6 +39,7 @@ const test_poll = @import("test_poll");
 const app_events = @import("testing/app_events.zig");
 const view = @import("overview_view.zig");
 const overview_search = @import("overview_search.zig");
+const tui_keys = @import("tui_keys.zig");
 const SearchWorker = @import("overview_search_worker.zig");
 const configure_outcome = @import("configure_outcome.zig");
 const say_text = @import("testing/say_text.zig");
@@ -510,7 +511,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     const prepared: anyerror!void = prepare: {
         self.scratch = hooks.scratch(init) catch |err| break :prepare err;
         self.initScreen(screen) catch |err| break :prepare err;
-        self.caps.width = screen.vx.caps.unicode;
+        self.caps.measuredAt(screen.vx.caps.unicode);
     };
     prepared catch |err| return self.failed(err, options.open);
     defer if (self.screen_ready) screen.deinit();
@@ -565,7 +566,7 @@ fn stopApp(self: *Self) void {
 }
 
 fn initScreen(self: *Self, screen: *SessionScreen) !void {
-    try screen.init(self.init.io, self.init.environ_map, self.caps.depth != .none);
+    try screen.init(self.init.io, self.init.environ_map, !self.caps.colourless());
     self.screen_ready = true;
 }
 
@@ -583,7 +584,7 @@ fn listWidget(self: *Self) vxfw.Widget {
 }
 
 fn paintCursor(self: *Self) !void {
-    if (self.caps.depth == .none) return;
+    if (self.caps.colourless()) return;
     const theme = @import("theme.zig");
     const mode: theme.Mode = if (self.caps.skin() == .day) .light else .dark;
     const colour = theme.text(mode, .direct, .strong, .ground).direct;
@@ -613,7 +614,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         },
         .focus_in => try ctx.requestFocus(self.widget()),
         .color_report => |report| if (report.kind == .bg) {
-            self.caps.background = report.value;
+            self.caps.backgroundReported(report.value);
             try self.paintCursor();
             try self.paintGround();
             ctx.redraw = true;
@@ -640,7 +641,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             const revision = self.state.revision();
             const host_state = self.hostState();
-            const host_launch = self.host.launch;
+            const host_before = self.host;
             if (self.root.session != null) {
                 if (self.state.upgrading()) try self.appUpgrade(ctx) else {
                     _ = try service(self);
@@ -673,7 +674,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 _ = try self.event(.presentation_presented);
                 ctx.redraw = true;
             }
-            if (self.state.revision() != revision or self.hostState() != host_state or !std.meta.eql(self.host.launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
+            if (self.state.revision() != revision or self.hostState() != host_state or self.host.startChanged(host_before) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
         },
@@ -730,20 +731,24 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
 }
 
 /// A target carries the exact matching activity, including for the currently open Session.
+fn revealSearchMatch(frontend: *SessionFrontend, activity: overview_search.Activity) void {
+    frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
+}
+
 pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
     return self.search.step(.take_target).target;
 }
 
-pub fn acceptSearchPage(self: *Self, generation: u64, page: overview_search.Page) bool {
-    return self.search.step(.{ .page = .{ .generation = generation, .page = page } }).accepted;
+pub fn acceptSearchPage(self: *Self, asked: overview_search.Work, page: overview_search.Page) bool {
+    return self.search.step(.{ .page = .{ .work = asked, .page = page } }).accepted;
 }
 
 pub fn retrySearch(self: *Self) void {
     _ = self.search.step(.retry);
 }
 
-pub fn failSearch(self: *Self, generation: u64, status: overview_search.Status) bool {
-    return self.search.step(.{ .failure = .{ .generation = generation, .status = status, .at_ms = self.realMs() } }).accepted;
+pub fn failSearch(self: *Self, asked: overview_search.Work, status: overview_search.Status) bool {
+    return self.search.step(.{ .failure = .{ .work = asked, .status = status, .at_ms = self.realMs() } }).accepted;
 }
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -769,7 +774,7 @@ fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bo
         .edit => |command| if (command == .tab or command == .newline) return false,
         else => {},
     };
-    const outcome = self.search_editor.appEvent(overview_search.keys, input, pasted);
+    const outcome = self.search_editor.appEvent(tui_keys.search, input, pasted);
     var flat: @TypeOf(self.search_bytes) = undefined;
     const text = flat[0..self.search_editor.text().len];
     @memcpy(text, self.search_editor.text());
@@ -804,15 +809,15 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.search_worker) |*worker| if (worker.take()) |finished| {
         if (finished.outcome) |answer| {
             const accepted = switch (answer) {
-                .ready => |page| self.acceptSearchPage(finished.work.generation, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
-                .building => self.failSearch(finished.work.generation, .building),
-                .unsupported => self.failSearch(finished.work.generation, .unsupported),
-                .restart => self.search.step(.{ .restart = finished.work.generation }).accepted,
+                .ready => |page| self.acceptSearchPage(finished.work, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
+                .building => self.failSearch(finished.work, .building),
+                .unsupported => self.failSearch(finished.work, .unsupported),
+                .restart => self.search.step(.{ .restart = finished.work }).accepted,
             };
             if (accepted) ctx.redraw = true;
         } else |err| {
             if (err == error.CanonicalStoreFailure) return err;
-            if (self.failSearch(finished.work.generation, .failed)) ctx.redraw = true;
+            if (self.failSearch(finished.work, .failed)) ctx.redraw = true;
         }
     };
     const ready = if (decision.work) |request| request else self.search.step(.{ .poll = .{
@@ -823,28 +828,28 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     if (ready) |pending| {
         if (self.search_worker == null) {
             const file = self.hooks.scratch(self.init) catch {
-                _ = self.failSearch(pending.generation, .failed);
+                _ = self.failSearch(pending, .failed);
                 ctx.redraw = true;
                 return;
             };
             self.search_worker = .{ .io = self.init.io, .store = self.options.store, .file = file };
         }
         self.search_worker.?.start(pending) catch {
-            _ = self.failSearch(pending.generation, .failed);
+            _ = self.failSearch(pending, .failed);
             ctx.redraw = true;
         };
     }
     if (self.takeSearchTarget()) |target| {
         if (self.app_session) |current| if (current.frontend) |frontend| {
-            if (std.mem.eql(u8, &current.session, &target.session)) {
-                frontend.revealActivity(.{ .position = target.position, .ordinal = target.ordinal });
+            if (std.mem.eql(u8, &current.session, &target.chat())) {
+                revealSearchMatch(frontend, target.activity());
                 if (self.root.size.width < Root.split_at) try self.root.focusChat(ctx);
                 ctx.redraw = true;
                 return;
             }
         };
         _ = self.search.step(.{ .landing = target });
-        try self.appNext(ctx, try self.event(.{ .open = target.session }));
+        try self.appNext(ctx, try self.event(.{ .open = target.chat() }));
         if (self.app_session != null and self.follow.pending == null) _ = self.search.step(.abandon_landing);
     }
 }
@@ -860,9 +865,9 @@ fn listKey(input: vxfw.Event, delivery: @import("app_input.zig").Effects.Deliver
             },
             else => null,
         };
-        if (alias) |key| if (view.keys.get(key)) |action| return .{ .action = action };
+        if (alias) |key| if (tui_keys.overview.get(key)) |action| return .{ .action = action };
     }
-    return switch (keypress.selectEvent(view.keys, input, delivery.pasted)) {
+    return switch (keypress.selectEvent(tui_keys.overview, input, delivery.pasted)) {
         .action => |action| .{ .action = action },
         .enter => .enter,
         .left => .left,
@@ -1035,14 +1040,11 @@ fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
 fn openComposer(self: *Self, ctx: *vxfw.EventContext, binding: ?view.Default) !void {
     if (self.prospect) |retained| return self.attachSession(ctx, null, retained.creation);
     const served = servedConnections(self);
-    const selected = binding orelse if (served.len != 0)
-        view.Default{ .provider = served.slice()[0], .model = .{} }
-    else
-        return error.HostModelUnavailable;
+    const selected = view.Default.orFirstServed(binding, &served) orelse return error.HostModelUnavailable;
     const saved: preferences.Values = if (self.options.home.len == 0) .{} else try preferences.load(self.options.home);
     const paths = client.resolveClientPaths(self.init.io, self.options.store) catch null;
     const store: ?[]const u8 = if (paths) |*found| found.store_identity.slice() else null;
-    try self.attachSession(ctx, null, try SessionFrontend.FirstCreation.first(selected.provider, selected.model, &saved, store, self.options.workspace));
+    try self.attachSession(ctx, null, try selected.firstCreation(&saved, store, self.options.workspace));
 }
 
 fn servedConnections(raw: *anyopaque) connection_names.NameSet {
@@ -1066,7 +1068,7 @@ fn sessionCreated(raw: *anyopaque, created: SessionFrontend.Created) !void {
 
 fn defaultsRevision(raw: *anyopaque) !u64 {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return (try preferences.load(self.options.home)).defaults_revision;
+    return (try preferences.load(self.options.home)).revision();
 }
 
 fn rememberConfirmed(self: *Self, confirmed: configure_outcome.Confirmed) !void {
@@ -1225,7 +1227,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
         self.follow.return_to = null;
-        frontend.revealActivity(.{ .position = target.position, .ordinal = target.ordinal });
+        revealSearchMatch(frontend, target.activity());
     };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref });
@@ -1338,7 +1340,7 @@ fn keepUpgrade(self: *Self) !void {
     if (job.relaunchBuild()) |build| {
         self.relaunch_build = try self.init.gpa.dupe(u8, build);
         const stands = job.status();
-        const line = upgrade_status.relaunchLine(stands, &self.relaunch_line, if (self.caps.unicode) .unicode else .ascii);
+        const line = upgrade_status.relaunchLine(stands, &self.relaunch_line, if (self.caps.drawsUnicode()) .unicode else .ascii);
         self.relaunch_line_len = line.len;
     }
     if (job.reports()) {
@@ -1590,7 +1592,7 @@ const SessionRows = struct {
         const question_count = view.edgeAttention(self.state, if (side == .above) .above else .below, range.first, range.end);
         const more_count = if (side == .above) counts.above else counts.below;
         if (question_count == 0 and more_count == 0) return null;
-        const arrow = if (self.caps.unicode) if (side == .above) "↑" else "↓" else if (side == .above) "^" else "v";
+        const arrow = if (self.caps.drawsUnicode()) if (side == .above) "↑" else "↓" else if (side == .above) "^" else "v";
         if (question_count != 0) {
             const text = try std.fmt.allocPrint(arena, "{s} {d} needs you", .{ arrow, question_count });
             return .{ .line = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = .attention }) }}), .target = .next_question };
@@ -2096,7 +2098,7 @@ fn sendStatuses(self: *Self) void {
     if (self.state.hasLeft()) return;
     const out = self.attention;
     if (!self.state.statusesOwed()) return;
-    if (!(preferences.load(self.options.home) catch preferences.Values{}).notifications) {
+    if (!(preferences.load(self.options.home) catch preferences.Values{}).notifies()) {
         if (self.state.statusesShown()) out.clear() catch return;
         self.state.statusesCleared();
         return;
@@ -2399,26 +2401,11 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
     return null;
 }
 
-fn servedNames(connections: protocol.Connections) connection_names.NameSet {
-    var served: connection_names.NameSet = .{};
-    for (connections.slice()) |fact| {
-        if (fact.route != .unserved) served.insert(fact.name) catch break;
-    }
-    return served;
-}
-
 fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
-    if (edit.provider == .keep and edit.model == .keep) return null;
-    if (!self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
-    var snapshot: new_session_selection.Snapshot = .{
-        .intent = self.options.selectors,
-        .defaults = preferences.load(self.options.home) catch return null,
-    };
-    snapshot.intent.provider = self.state.savedProvider(snapshot.intent.provider, if (snapshot.defaults.provider.len != 0) snapshot.defaults.provider.slice() else null);
+    if (!edit.movesStart() or !self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
+    const defaults = preferences.load(self.options.home) catch return null;
     const served = self.state.served();
-    var usable: provider_selection.Readinesses = if (served == null) .initFill(.configured) else .{};
-    if (served) |names| for (names.slice()) |name| usable.set(name, .configured);
-    const binding = (snapshot.resolve(&usable) catch return null) orelse return null;
+    const binding = new_session_selection.afterDefaultsSaved(self.options.selectors, defaults, self.state.nextBinding().provider, if (served) |*names| names.slice() else null) orelse return null;
     return view.Default.of(binding.provider.slice(), binding.model.slice());
 }
 
@@ -2592,7 +2579,7 @@ fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     return self.event(.{ .host_seen = .{
         .ticket = ticket,
         .seen = read.observation.restartSeen(),
-        .instance = if (read.observation.facts()) |host| host.instance else null,
+        .instance = read.observation.instance(),
         .start_available = !self.hostStarting() and self.host.launchNext() != null,
     } });
 }
@@ -2668,42 +2655,26 @@ fn hostStarting(self: *const Self) bool {
     return self.commands.holds(.start_host);
 }
 
-const HostState = enum {
-    ready,
-    stopped,
-    paused,
-    incompatible,
-    unreadable,
-    starting,
+const HostState = host_facts.HostFacts.Shown;
 
-    fn line(self: HostState) struct { mark: marks.Mark, words: []const u8 } {
-        return switch (self) {
-            .ready => .{ .mark = .finished, .words = "Host ready" },
-            .stopped => .{ .mark = .stopped, .words = "Host stopped" },
-            .paused => .{ .mark = .stopped, .words = "Host paused" },
-            .incompatible => .{ .mark = .stopped, .words = "Host is a different Rui version" },
-            .unreadable => .{ .mark = .stopped, .words = "Host unreachable" },
-            .starting => .{ .mark = .active, .words = "Host starting" },
-        };
-    }
-};
+fn hostLine(state: HostState) struct { mark: marks.Mark, words: []const u8 } {
+    return switch (state) {
+        .ready => .{ .mark = .finished, .words = "Host ready" },
+        .stopped => .{ .mark = .stopped, .words = "Host stopped" },
+        .paused => .{ .mark = .stopped, .words = "Host paused" },
+        .incompatible => .{ .mark = .stopped, .words = "Host is a different Rui version" },
+        .unreadable => .{ .mark = .stopped, .words = "Host unreachable" },
+        .starting => .{ .mark = .active, .words = "Host starting" },
+    };
+}
 
 fn hostState(self: *const Self) HostState {
-    if (self.state.upgrading()) return .paused;
-    if (self.hostStarting()) return .starting;
-    return switch (self.host.observation) {
-        .unread => .ready,
-        .ready => |ready| if (ready.paused) .paused else .ready,
-        .unavailable => .paused,
-        .incompatible => .incompatible,
-        .unreadable => .unreadable,
-        .stopped => .stopped,
-    };
+    return self.host.shown(self.state.upgrading(), self.hostStarting());
 }
 
 fn hostHeld(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.host.observation.held();
+    return self.host.held();
 }
 
 /// The line says "Host paused" at once, and host_link hears the loss now: it drops any line and
@@ -2757,7 +2728,7 @@ fn requestedHostStart(self: *Self, ctx: *vxfw.EventContext, restore: bool) !void
 
 fn hostNotice(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.hostState() == .ready and self.host.launch == null) {
+    if (self.hostState() == .ready and self.host.failedStart() == null) {
         self.app_host_hover.targets = &.{};
         return null;
     }
@@ -2780,11 +2751,11 @@ fn hostNoticeEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) 
 fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const state = self.hostState();
-    const line = state.line();
-    const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else if (self.host.launch) |*launch| launch else null;
+    const line = hostLine(state);
+    const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.failedStart();
     const mark = marks.marks.get(if (detail != null and detail.?.* == .failed) .failed else line.mark);
     const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
-    const parts = .{ if (self.caps.unicode) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
+    const parts = .{ if (self.caps.drawsUnicode()) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else " · ", key };
     const display_text = @import("display_text.zig");
     const max_width = ctx.max.width.?;
     // Restore shows only beside a retry that can start, for a refusal the applied document can answer.
@@ -2870,7 +2841,7 @@ fn hostFacts(self: *Self) HostRead {
     const seen: ?@TypeOf(status.ready) = if (status == .ready) status.ready else null;
     const observation: host_facts.Observation = switch (status) {
         .ready => |host| .{ .ready = .{
-            .facts = .{ .instance = host.instance, .started_at = host.started_at, .slots = host.active_capacity, .slots_in_use = host.custody_occupied, .served = servedNames(host.capabilities.connections), .limited = @import("connection_limits.zig").limitedNames(host.capabilities.connections.slice(), @intCast(@max(std.Io.Clock.real.now(self.init.io).toSeconds(), 0))) },
+            .facts = .{ .instance = host.instance, .started_at = host.started_at, .slots = host.active_capacity, .slots_in_use = host.custody_occupied, .served = @import("connection_limits.zig").servedNames(host.capabilities.connections.slice()), .limited = @import("connection_limits.zig").limitedNames(host.capabilities.connections.slice(), @intCast(@max(std.Io.Clock.real.now(self.init.io).toSeconds(), 0))) },
             .paused = host.paused,
         } },
         .unavailable => .{ .stopped = platform.StoreLease.lastStop(self.init.io, self.options.store) },
@@ -8409,7 +8380,7 @@ fn sui4ModelKeys() !void {
         try std.testing.expect(page.hasChoice());
         const selected = overview.state.cursor.selected;
         try app_events.send(&ctx, bytes, overview.root.widget(), page.widget());
-        const action = view.keys.get(key);
+        const action = tui_keys.overview.get(key);
         try std.testing.expectEqual(action == .exit, ctx.quit);
         try std.testing.expectEqual(selected, overview.state.cursor.selected);
         try std.testing.expect(overview.root.input.layer.settingsOpen());
@@ -11460,9 +11431,9 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expectEqualStrings("needle", pending.request.start.slice());
     const first: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 1 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
     const second: overview_search.Row = .{ .target = .{ .session = "bbbbbb".*, .position = 9, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = true };
-    try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{}, .next = try overview_search.Cursor.from("empty"), .catching_up = false }));
+    try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{}, .next = try overview_search.Cursor.from("empty"), .catching_up = false }));
     try std.testing.expectEqualStrings("empty", overview.takeSearchWork().?.request.next.slice());
-    try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{ first, second }, .next = try overview_search.Cursor.from("more"), .catching_up = false }));
+    try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ first, second }, .next = try overview_search.Cursor.from("more"), .catching_up = false }));
     try std.testing.expect(overview.takeSearchWork() == null);
     try std.testing.expect(try rig.press("\x1b[B") == null);
     try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
@@ -11476,7 +11447,7 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expect(try rig.press("\x13n") == null);
     const newer = overview.takeSearchWork().?;
     try std.testing.expect(newer.generation != pending.generation);
-    try std.testing.expect(!overview.acceptSearchPage(pending.generation, .{ .rows = &.{first}, .next = null, .catching_up = false }));
+    try std.testing.expect(!overview.acceptSearchPage(pending, .{ .rows = &.{first}, .next = null, .catching_up = false }));
     overview.root.input.area = .main;
     {
         var frame = try rig.shown(46, 24);
@@ -11528,7 +11499,7 @@ test "overview search lists a chat found by its name first, its matched word bol
         const pending = overview.takeSearchWork().?;
         const name: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 7, .ordinal = 0 }, .label = try overview_search.Label.from("Schema cleanup"), .snippet = try overview_search.Snippet.from("Schema cleanup"), .highlight = .{ .offset = 0, .length = 6 }, .kind = .label, .archived = false };
         const said: overview_search.Row = .{ .target = .{ .session = "bbbbbb".*, .position = 3, .ordinal = 0 }, .label = try overview_search.Label.from("Fix login"), .snippet = try overview_search.Snippet.from("check the schema"), .highlight = .{ .offset = 10, .length = 6 }, .archived = false };
-        try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{ name, said }, .next = null, .catching_up = false }));
+        try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ name, said }, .next = null, .catching_up = false }));
         var frame = try rig.shown(width, 24);
         defer frame.deinit();
         const all = try frame.text();
@@ -11656,7 +11627,7 @@ test "overview search never acts on the hidden roster selection" {
             const request = overview.takeSearchWork().?;
             const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 0 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
             const rows: []const overview_search.Row = if (phase == .empty) &.{} else &.{row};
-            try std.testing.expect(overview.acceptSearchPage(request.generation, .{ .rows = rows, .next = null, .catching_up = false }));
+            try std.testing.expect(overview.acceptSearchPage(request, .{ .rows = rows, .next = null, .catching_up = false }));
         }
         const before = overview.state.cursor.selected;
         const notice = overview.state.notice;
@@ -11717,7 +11688,7 @@ test "search opens exact Activity and preserves a prospective composer" {
         const pending = overview.takeSearchWork().?;
         const target: overview_search.Target = .{ .session = reference, .position = 17, .ordinal = 2 };
         const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
-        try std.testing.expect(overview.acceptSearchPage(pending.generation, .{ .rows = &.{row}, .next = null, .catching_up = false }));
+        try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{row}, .next = null, .catching_up = false }));
         try std.testing.expect(try rig.press("\r") == null);
         {
             var ctx = rig.context();

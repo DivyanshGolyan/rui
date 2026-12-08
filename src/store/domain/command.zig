@@ -1220,6 +1220,9 @@ pub const Configure = struct {
         committed: ?Store.CreationCommitted,
         reply: *configuration_domain.ConfigureReply,
         receipt: ?*command_reply.CreationConfiguration,
+        /// Set when this configuration is an instructions item of the Session's own unsealed
+        /// history import.
+        import_step: ?*const history_import_domain.Step = null,
     };
     pub const Result = void;
     pub const Ordinary = error{OutOfMemory};
@@ -1229,6 +1232,8 @@ pub const Configure = struct {
     input: Input,
     reads: *configuration_domain.ConfigurationReads = undefined,
     state: *ConfigureState = undefined,
+    target: target_session.Result = null,
+    import_next: history_import_domain.Step.Next = .{ .fits = false },
     applied: ?*const configuration_domain.Applied = null,
     replay: creation_receipt_read.Row = undefined,
     receipt_found: store_access.Found = .missing,
@@ -1278,6 +1283,10 @@ pub const Configure = struct {
         t.state = &scratch.command.configure;
         lookupCommand(r, command.key.slice(), &t.state.saved);
         configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads);
+        if (command.session.len != 0) {
+            readTarget(r, command.session.slice(), &t.target);
+            if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
+        }
         return .{ .round = .facts };
     }
 
@@ -1303,6 +1312,13 @@ pub const Configure = struct {
                 return t.finishReplay();
             },
             .rejected => |code| return t.done(.{ .rejected = .{ .replayed = true, .code = code, .missing = try savedMissing(saved) } }),
+        }
+        const importing = if (t.target) |target| target.importing else false;
+        if (!history_import_domain.Step.admits(t.input.import_step, command.key.slice(), importing, t.import_next.fits)) {
+            // An import item is judged against the import's count each time it is sent, so its
+            // refusal is not saved under its key: the same item lands once it is next.
+            if (t.input.import_step != null) return t.done(.{ .rejected = .{ .replayed = false, .code = .session_importing } });
+            return t.refuse(r, .session_importing, null);
         }
         if (t.input.preset) |decision| if (decision.rejection) |code| switch (code) {
             inline else => |tag| return t.refuse(r, @field(configuration_admission.Rejection, @tagName(tag)), null),
@@ -1372,6 +1388,8 @@ pub const Configure = struct {
         const command = t.input.command;
         t.state.answer = .{ .accepted = true, .revision = applied.revision, .created = command.session.len == 0 };
         try configuration_domain.queueConfiguredCommand(r, applied, command.key.slice(), .configure, &t.state.digest, applied.instructions_id, applied.output_schema_id, &t.state.answer);
+        // An imported instructions item lands in this one commit, so it counts its step here.
+        if (t.input.import_step) |own| own.queueAdvance(r, applied.head, .{ .operation = null });
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
