@@ -396,7 +396,7 @@ AssertionError
         cases = (
             ("src/host_reply.zig", "host_reply.test.every reply renders its exact worst-case bound from the shape it writes",
              ("test-logic_tests", "unit-native-tests", ""), "test-logic-only"),
-            ("src/Root.zig", "Root.test.App root switches between overview and Session without retaining the hidden screen",
+            ("src/ReleaseWatch.zig", "ReleaseWatch.test.SH-151 settle stops a read in flight and the watch reads no more",
              ("unit-native-tests", ""), "test-native"),
         )
         pr = job("linux pr")
