@@ -731,6 +731,28 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         try oracle.expectKept(&ready.set);
     }
 
+    /// Prints what each side read, so a disagreement names its readings instead of one mismatched number.
+    pub fn report(oracle: *const Oracle, ready: *const Ready, gate: connection_pause.Gate, capacity: action_domain.Capacity) void {
+        const print = std.debug.print;
+        const work = capacity.workInput();
+        print("ready set disagreement: paused={} credit={s} mcp_open={} bash_open={}\n", .{ oracle.paused, @tagName(work.free_credit), work.mcp_open, work.bash_open });
+        if (oracle.calls.ready) |found| {
+            print("  read call: action {d} session {s} runner {s} gone={}\n", .{ found.action_id.get(), &found.session.ref, @tagName(found.runner), found.arguments_gone });
+        } else print("  read call: none\n", .{});
+        if (oracle.message) |found| print("  read message: session {s} admission {d}\n", .{ &found.session.ref, found.first_admission.get() }) else print("  read message: none\n", .{});
+        if (oracle.continuation) |found| print("  read continuation: session {s}\n", .{&found.session.ref}) else print("  read continuation: none\n", .{});
+        print("  read retry: {}\n", .{oracle.retry != null});
+        for ([_]struct { []const u8, *const ready_set.ReadySet }{ .{ "fresh", &oracle.fresh }, .{ "kept", &ready.set } }) |side| {
+            for (std.enums.values(ready_set.Lane)) |lane| {
+                if (side[1].pickAction(.initOne(lane))) |pick| print("  {s} {s} lane: action {d} session {s} gone={}\n", .{ side[0], @tagName(lane), pick.key, &pick.session, pick.gone });
+            }
+            if (side[1].pickAction(openLanes(capacity))) |pick| print("  {s} pick: action {d} session {s} lane {s}\n", .{ side[0], pick.key, &pick.session, @tagName(pick.lane) }) else print("  {s} pick: none\n", .{side[0]});
+            const kind: ready_set.ModelKind = if (oracle.paused) .open_turn_message else .message;
+            if (side[1].pickModel(kind, admitted(gate))) |pick| print("  {s} message: session {s} key {d}\n", .{ side[0], &pick.session, pick.key }) else print("  {s} message: none\n", .{side[0]});
+            print("  {s} sessions {d} retrying={} waiting={}\n", .{ side[0], side[1].len(), side[1].retrying(), side[1].retryWaiting() });
+        }
+    }
+
     fn expectPick(pick: ?ready_set.Pick, expected: ?struct { change_ring.Id, u64 }) !void {
         try std.testing.expectEqual(expected != null, pick != null);
         const want = expected orelse return;
