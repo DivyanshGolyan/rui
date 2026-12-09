@@ -51,6 +51,7 @@ test {
     _ = @import("GroupedList.zig");
     _ = @import("sign_in_handoff.zig");
     _ = @import("sign_in_browser.zig");
+    _ = @import("sign_in_receipts.zig");
     _ = @import("connection_receipts.zig");
     _ = @import("overview_options.zig");
     _ = @import("GroupedList_press_tests.zig");

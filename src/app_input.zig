@@ -129,6 +129,12 @@ pub const State = struct {
         return self.layer.signInOpen();
     }
 
+    /// The first-run sign-in: it covers the main screen while no default chat setting exists yet, so Esc cannot
+    /// leave it and the overview waits behind it.
+    pub fn firstRunSignIn(self: State, has_default: bool) bool {
+        return self.signInOpen() and !self.settingsOpen() and !has_default;
+    }
+
     /// No dialog covers the panes.
     pub fn onMain(self: State) bool {
         return self.layer == .main;
@@ -1196,4 +1202,12 @@ test "a screen shows the list beside an open chat from the split width up" {
         .{ .width = split_at, .wide = true },
         .{ .width = 140, .wide = true },
     }) |case| try std.testing.expectEqual(case.wide, sideBySide(case.width));
+}
+
+test "only a sign-in over the main screen with no default chat setting is the first run" {
+    const layers = [_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } }, .{ .sign_in = .{ .over = .settings } } };
+    for (layers, 0..) |layer, at| for ([_]bool{ false, true }) |has_default| {
+        const state: State = .{ .layer = layer };
+        try std.testing.expectEqual(at == 2 and !has_default, state.firstRunSignIn(has_default));
+    };
 }
