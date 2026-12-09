@@ -224,6 +224,7 @@ const cores = .{
     .{ "json_limits.zig", @import("json_limits.zig") },
     .{ "json_scalar.zig", @import("json_scalar.zig") },
     .{ "keymap.zig", @import("keymap.zig") },
+    .{ "launch_readiness.zig", @import("launch_readiness.zig") },
     .{ "line.zig", @import("line.zig") },
     .{ "line_wire.zig", @import("line_wire.zig") },
     .{ "markdown_link.zig", @import("markdown_link.zig") },
