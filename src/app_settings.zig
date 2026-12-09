@@ -848,7 +848,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 self.shown.update(.{ .tabbed = .{ .reverse = direction == .previous, .count = std.enums.values(Button).len, .live = self.drawn.live } });
                 return ctx.consumeAndRedraw();
             };
-            if (key.matches(vaxis.Key.enter, .{})) if (self.shown.button) |at| {
+            if (@import("keypress.zig").isEnter(key)) if (self.shown.button) |at| {
                 self.pressButton(@fromBackingInt(@intCast(at)));
                 return ctx.consumeAndRedraw();
             };
