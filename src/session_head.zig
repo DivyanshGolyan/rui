@@ -26,14 +26,10 @@ pub const Event = union(enum) {
     call_proposed: struct { operation: u64 },
     call_recorded: struct { operation: u64, rejected: bool },
     call_bound: struct { operation: u64 },
-    call_answered: struct { operation: u64, count: u64 = 1 },
+    call_answered: struct { operation: u64, background: bool, count: u64 = 1 },
     continuation_recorded: struct { turn: u64 },
     turn_selected: struct { turn: u64 },
 };
-
-pub fn answered(operation: u64, background: bool) ?Event {
-    return if (background) null else .{ .call_answered = .{ .operation = operation } };
-}
 
 pub fn proposed(operation: u64, call: bool) ?Event {
     return if (call) .{ .call_proposed = .{ .operation = operation } } else null;
@@ -94,7 +90,7 @@ pub fn transition(head: Head, event: Event) Head {
         .call_bound => |bound| if (currentOf(&next, bound.operation)) |current| {
             current.unbound -|= 1;
         },
-        .call_answered => |call| if (currentOf(&next, call.operation)) |current| {
+        .call_answered => |call| if (!call.background) if (currentOf(&next, call.operation)) |current| {
             current.unanswered -|= call.count;
         },
         .continuation_recorded => |recorded| if (next.turn) |*turn| if (turn.id == recorded.turn) {
@@ -288,7 +284,7 @@ test "events for another Turn or another Operation leave the head as it was" {
         .{ .call_proposed = .{ .operation = 41 } },
         .{ .call_recorded = .{ .operation = 41, .rejected = false } },
         .{ .call_bound = .{ .operation = 41 } },
-        .{ .call_answered = .{ .operation = 41 } },
+        .{ .call_answered = .{ .operation = 41, .background = false } },
         .{ .continuation_recorded = .{ .turn = 6 } },
         .{ .turn_selected = .{ .turn = 6 } },
     };
@@ -307,7 +303,7 @@ test "attempts, retries and resolutions move the current Operation" {
     try std.testing.expectEqual(readiness_rule.Resolution{ .resolved = null }, currentFacts(head).resolution);
 }
 
-test "proposed calls count until each is rejected, or bound and answered" {
+test "proposed calls count until each is rejected, or bound and answered in the foreground" {
     const Step = struct { event: Event, proposals: u64, calls: u64, unanswered: u64, unbound: u64 };
     const steps = [_]Step{
         .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .proposals = 1, .calls = 0, .unanswered = 1, .unbound = 1 },
@@ -315,10 +311,12 @@ test "proposed calls count until each is rejected, or bound and answered" {
         .{ .event = .{ .call_recorded = .{ .operation = 40, .rejected = true } }, .proposals = 2, .calls = 1, .unanswered = 1, .unbound = 1 },
         .{ .event = .{ .call_recorded = .{ .operation = 40, .rejected = false } }, .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 1 },
         .{ .event = .{ .call_bound = .{ .operation = 40 } }, .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 0 },
-        .{ .event = .{ .call_answered = .{ .operation = 40 } }, .proposals = 2, .calls = 2, .unanswered = 0, .unbound = 0 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = true } }, .proposals = 2, .calls = 2, .unanswered = 1, .unbound = 0 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = false } }, .proposals = 2, .calls = 2, .unanswered = 0, .unbound = 0 },
         .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .proposals = 3, .calls = 2, .unanswered = 1, .unbound = 1 },
         .{ .event = .{ .call_proposed = .{ .operation = 40 } }, .proposals = 4, .calls = 2, .unanswered = 2, .unbound = 2 },
-        .{ .event = .{ .call_answered = .{ .operation = 40, .count = 2 } }, .proposals = 4, .calls = 2, .unanswered = 0, .unbound = 2 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = true, .count = 2 } }, .proposals = 4, .calls = 2, .unanswered = 2, .unbound = 2 },
+        .{ .event = .{ .call_answered = .{ .operation = 40, .background = false, .count = 2 } }, .proposals = 4, .calls = 2, .unanswered = 0, .unbound = 2 },
     };
     var head = openHead();
     for (steps) |step| {

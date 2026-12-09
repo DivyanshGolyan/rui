@@ -1,4 +1,5 @@
 const connection = @import("../../connection.zig");
+const session_head = @import("../../session_head.zig");
 const std = @import("std");
 const required_settings = @import("../../required_settings.zig");
 const model_attempt = @import("model_attempt.zig");
@@ -1619,20 +1620,24 @@ const CancelChunk = struct {
 
     const Answered = struct {
         operation: u64 = 0,
-        count: u8 = 0,
+        counts: [2]u8 = .{ 0, 0 },
         mixed: bool = false,
 
-        fn add(answered: *Answered, operation: u64) void {
-            if (answered.count != 0 and answered.operation != operation) answered.mixed = true;
+        fn add(answered: *Answered, operation: u64, background: bool) void {
+            if (answered.counts[0] + answered.counts[1] != 0 and answered.operation != operation) answered.mixed = true;
             answered.operation = operation;
-            answered.count += 1;
+            answered.counts[@intFromBool(background)] += 1;
+        }
+
+        fn event(answered: *const Answered, background: bool) session_head.Event {
+            return .{ .call_answered = .{ .operation = answered.operation, .background = background, .count = answered.counts[@intFromBool(background)] } };
         }
     };
 
     pub fn visit(chunk: *CancelChunk, row: *const cancellable_actions.Row) bool {
         if (chunk.len == 0) chunk.answered = .{};
         chunk.action_ids[chunk.len] = row.action_id.get();
-        if (!row.background) chunk.answered.add(row.parent_operation_id.get());
+        chunk.answered.add(row.parent_operation_id.get(), row.background);
         chunk.len += 1;
         chunk.next = row.action_id.get() + 1;
         return chunk.len < cancel_chunk;
@@ -1809,7 +1814,10 @@ pub const StopSession = struct {
                     r.write(cancel_actions[n - 1], args);
                     const positions = try r.positions(t.target.?.session);
                     const answered = chunk.answered;
-                    if (answered.mixed) positions.forget() else if (answered.count != 0) positions.event(.{ .call_answered = .{ .operation = answered.operation, .count = answered.count } });
+                    if (answered.mixed) positions.forget() else {
+                        positions.event(answered.event(false));
+                        positions.event(answered.event(true));
+                    }
                 },
                 else => unreachable,
             }
@@ -2444,7 +2452,7 @@ pub const DecidePermission = struct {
                     const positions = try r.positions(head);
                     const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
                     r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = try positions.take(1), .session = head });
-                    if (!found.background) positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get() } });
+                    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
                     try t.final_input.admit(r, &found.session, command.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                     try turn_domain.queueContinuation(r, found.turn_id.get(), head);
                 },

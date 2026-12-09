@@ -1,5 +1,4 @@
 const std = @import("std");
-const session_head = @import("../../session_head.zig");
 pub const Capacity = @import("../../execution.zig").DispatchCapacity;
 const attempt = @import("../../attempt.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
@@ -802,7 +801,7 @@ pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.
         .outcome_link_session = if (outcome) |value| value.session else null,
         .outcome_completion = if (outcome) |value| @backingInt(value.completion) else null,
     });
-    if (!background) (try a.positions(session)).event(.{ .call_answered = .{ .operation = binding.parent_operation_id } });
+    (try a.positions(session)).event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background } });
     try turn_domain.queueContinuation(a, binding.turn_id, session);
 }
 
@@ -978,7 +977,7 @@ pub const SettleAttempt = struct {
                     .parent_operation_id = binding.parent_operation_id,
                     .session = found.session,
                 });
-                positions.event(session_head.answered(binding.parent_operation_id, found.background));
+                positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background } });
                 try t.final_input.admit(r, &found.session, binding.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                 try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
                 try turn_domain.queueContinuation(r, binding.turn_id, found.session);
@@ -1077,7 +1076,7 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
     const turn_id = found.turn_id.get();
     const positions = try r.positions(found.session);
     r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = try positions.take(1), .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
-    if (!found.background) positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get() } });
+    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
     try final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
     try turn_domain.queueStopCompletion(r, completion, turn_id);
     try turn_domain.queueContinuation(r, turn_id, found.session);
