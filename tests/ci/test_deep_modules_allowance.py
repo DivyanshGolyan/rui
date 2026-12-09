@@ -110,9 +110,13 @@ class GrowthTest(unittest.TestCase):
         self.assertTrue(any(failure.startswith("field-leak") for failure in failures))
         self.assertTrue(any(failure.startswith("tangle") for failure in failures))
 
-    def test_comments_blank_lines_and_duplicates_do_not_count(self):
-        self.assertEqual(allowance.entries("# header\n\ntangle a,b\n  tangle a,b  \n"), {("tangle", "a,b")})
-        self.assertEqual(allowance.growth("tangle a,b\n", "# c\n\ntangle a,b\ntangle a,b\n"), [])
+    def test_comments_and_blank_lines_do_not_count(self):
+        self.assertEqual(allowance.entries("# header\n\ntangle a,b\n  \n"), {("tangle", "a,b")})
+        self.assertEqual(allowance.growth("tangle a,b\n", "# c\n\ntangle a,b\n"), [])
+
+    def test_a_repeated_entry_names_its_second_line(self):
+        with self.assertRaisesRegex(ValueError, r"deep_modules\.allow:3: `tangle a,b` is already listed"):
+            allowance.entries("tangle a,b\n# c\n  tangle a,b  \n")
 
     def test_invalid_entry_names_its_line(self):
         with self.assertRaisesRegex(ValueError, r"deep_modules\.allow:2: expected"):
@@ -153,6 +157,69 @@ class NewLintTest(unittest.TestCase):
         known = allowance.lint_names(DIAGNOSTIC.replace("tangle,", "tangle,\n    @\"hand-set-flag\","))
         failures = allowance.growth("hand-set-flag T.a\n", "hand-set-flag T.a\nhand-set-flag T.b\n", known)
         self.assertEqual(len(failures), 1)
+
+
+ROOT_KNOWN = DIAGNOSTIC.replace("tangle,", "tangle,\n    @\"shell-decision\",\n    @\"shell-root\",")
+ROOT_UNKNOWN = DIAGNOSTIC.replace("tangle,", "tangle,\n    @\"shell-decision\",")
+
+
+class ShellRootTest(unittest.TestCase):
+    BASE = "shell-decision a.f 20\nshell-decision b.g 15\nshell-root r.s 70 wires the host\n"
+
+    def test_a_root_is_keyed_without_its_count_or_reason(self):
+        self.assertEqual(allowance.measured("shell-root r.s 70 wires the host; rules live in t\n"),
+                         {("shell-root", "r.s"): 70})
+        self.assertEqual(allowance.growth(self.BASE, self.BASE.replace("wires the host", "starts the host"),
+                                          allowance.lint_names(ROOT_KNOWN)), [])
+
+    def test_a_root_without_a_count_or_a_reason_is_refused(self):
+        for line in ("shell-root r.s 70", "shell-root r.s 70 ", "shell-root r.s why", "shell-root r.s +7 why",
+                     "shell-root r.s \u00b2 why", "shell-root 70 why"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                allowance.measured(line + "\n")
+
+    def test_a_kind_the_merge_base_lacks_may_start_at_any_count(self):
+        known = allowance.lint_names(ROOT_UNKNOWN)
+        self.assertNotIn("shell-root", known)
+        moved = "shell-decision b.g 15\nshell-root a.f 20 wires it\nshell-root r.s 70 wires the host\n"
+        self.assertEqual(allowance.growth("shell-decision a.f 20\nshell-decision b.g 15\n", moved, known), [])
+
+    def test_the_root_set_may_not_grow_once_the_merge_base_has_the_kind(self):
+        known = allowance.lint_names(ROOT_KNOWN)
+        moved = "shell-decision b.g 15\nshell-root a.f 20 wires it\nshell-root r.s 70 wires the host\n"
+        failures = allowance.growth(self.BASE, moved, known)
+        self.assertEqual(len(failures), 2)
+        self.assertTrue(any(f.startswith("shell-root: the allowance grew") and "entries 1 -> 2" in f for f in failures))
+        self.assertIn("shell-root: allowed size grew past trusted main (70 -> 90)", failures)
+
+    def test_a_root_count_only_falls(self):
+        known = allowance.lint_names(ROOT_KNOWN)
+        self.assertEqual(allowance.growth(self.BASE, self.BASE.replace("r.s 70", "r.s 64"), known), [])
+        failures = allowance.growth(self.BASE, self.BASE.replace("r.s 70", "r.s 71"), known)
+        self.assertEqual(len(failures), 2)
+        self.assertIn("shell-root r.s: grew past trusted main (70 -> 71)", failures[0])
+
+    def test_a_finding_is_listed_once_whatever_its_kind_or_count(self):
+        for text in ("shell-root a.f 70 wires\nshell-decision a.f 90\n",
+                     "shell-decision a.f 90\nshell-root a.f 70 wires\n",
+                     "shell-decision a.f 70\nshell-decision a.f 90\n",
+                     "shell-root a.f 70 wires\nshell-root a.f 60 starts\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, r":2: `shell-decision a\.f` is already listed"):
+                allowance.measured(text)
+        self.assertEqual(allowance.measured("shell-root a.f 70 wires\nshell-decision a.g 90\n"),
+                         {("shell-root", "a.f"): 70, ("shell-decision", "a.g"): 90})
+
+    def test_a_debt_line_may_not_grow_a_root_under_its_key(self):
+        trusted = "shell-root a.f 70 wires\nshell-decision b.g 90\nshell-decision c.h 15\n"
+        current = "shell-root a.f 70 wires\nshell-decision a.f 90\nshell-decision c.h 15\n"
+        with self.assertRaisesRegex(ValueError, r":2: `shell-decision a\.f` is already listed"):
+            allowance.growth(trusted, current, allowance.lint_names(ROOT_KNOWN))
+
+    def test_a_rewritten_shell_decision_rule_rewrites_the_roots_too(self):
+        owned = allowance.RULE_FILES["ShellDecision.zig"]
+        self.assertIn("shell-root", owned)
+        grown = self.BASE.replace("r.s 70", "r.s 90")
+        self.assertEqual(allowance.growth(self.BASE, grown, allowance.lint_names(ROOT_KNOWN), set(owned)), [])
 
 
 class RewrittenRuleTest(unittest.TestCase):
@@ -219,6 +286,23 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(allowance.check(self.root)[2], [])
         self.commit("field-leak T.x\nfield-leak T.y\nhand-set-flag T.a\n")
         self.assertEqual(len(allowance.check(self.root)[2]), 1)
+
+    def test_check_lets_roots_start_once_and_then_holds_the_root_set(self):
+        diagnostic = self.root / allowance.DIAGNOSTIC
+        diagnostic.parent.mkdir(parents=True, exist_ok=True)
+        diagnostic.write_text(ROOT_UNKNOWN)
+        run_git(self.root, "add", allowance.DIAGNOSTIC)
+        self.commit("shell-decision a.f 20\nshell-decision b.g 15\n")
+        self.base()
+        diagnostic.write_text(ROOT_KNOWN)
+        run_git(self.root, "add", allowance.DIAGNOSTIC)
+        self.commit("shell-decision b.g 15\nshell-root a.f 20 wires it\n")
+        self.assertEqual(allowance.check(self.root)[2], [])
+        self.base()
+        self.commit("shell-root a.f 20 wires it\nshell-root b.g 15 also wires\n")
+        failures = allowance.check(self.root)[2]
+        self.assertTrue(failures)
+        self.assertTrue(all(failure.startswith("shell-root") for failure in failures))
 
     def test_check_lets_a_change_to_a_lint_rule_grow_that_lint_only(self):
         rules = self.root / allowance.RULES
