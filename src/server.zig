@@ -199,6 +199,20 @@ const Intake = struct {
             self.state = intake_transitions.Exchange.next(self.state, event) orelse unreachable;
         }
 
+        /// Hands the exchange's next step to a worker: a complete body to receive, or a reply to fill.
+        fn handOver(self: *Exchange, job: enum { receive, fill }) void {
+            switch (job) {
+                .receive => {
+                    self.job = .receive;
+                    self.apply(.body_complete);
+                },
+                .fill => {
+                    self.job = .fill;
+                    self.apply(.fill_requested);
+                },
+            }
+        }
+
         owner: *Intake,
         fd: std.posix.fd_t,
         accepted_at_ns: u64,
@@ -456,8 +470,7 @@ const Intake = struct {
             }
             if (self.route == .configure or self.route == .message) {
                 try self.input.appendSlice(self.owner.facts.allocator, bytes[consumed..]);
-                self.job = .receive;
-                self.apply(.body_complete);
+                self.handOver(.receive);
             } else self.apply(try self.receive(bytes[consumed..]));
         }
 
@@ -686,141 +699,177 @@ const Intake = struct {
         while (true) {
             self.serveLineWake();
             applyStop(self.lifecycle);
-            if (self.lifecycle.stopping()) {
-                if (self.lifetime) |lifetime| lifetime.armShutdownDeadline();
-                for (self.exchanges.items) |exchange| exchange.retireUnhanded();
-            }
-            self.serviceWorkers();
-            if (self.lifecycle.stopping() and listener_open.*) {
-                listener.deinit(self.facts.io);
-                listener_open.* = false;
-                unbind(endpoint);
-            }
+            self.honorStop(listener, listener_open, endpoint);
             const now: i128 = nowNs(self.facts.io);
-            self.polls.clearRetainingCapacity();
-            try self.polls.append(self.facts.allocator, .{ .fd = if (listener_open.* and now >= accept_retry_at) listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 });
-            try self.polls.append(self.facts.allocator, .{ .fd = self.wake[0], .events = std.posix.POLL.IN, .revents = 0 });
-            var wake_at: i128 = now + std.time.ns_per_s;
-            if (listener_open.* and now < accept_retry_at) wake_at = @min(wake_at, accept_retry_at);
-            for (self.exchanges.items) |exchange| {
-                var fd: std.posix.fd_t = -1;
-                var events: i16 = std.posix.POLL.IN;
-                switch (exchange.state) {
-                    .header, .body => {
-                        if (now >= exchange.deadline) {
-                            exchange.fail(error.TransferInactive);
-                            wake_at = now;
-                        } else {
-                            fd = exchange.fd;
-                            wake_at = @min(wake_at, exchange.deadline);
-                        }
-                    },
-                    .ready => if (exchange.route.?.atomicOnly()) {
-                        exchange.apply(.prepare);
-                        exchange.prepare() catch |err| exchange.fail(err);
-                        wake_at = now;
-                    },
-                    .reply => {
-                        if (exchange.reply) |reply| {
-                            switch (reply.next(now)) {
-                                .retire => {
-                                    exchange.apply(.reply_done);
-                                    wake_at = now;
-                                },
-                                .fill => {
-                                    exchange.job = .fill;
-                                    exchange.apply(.fill_requested);
-                                },
-                                .write => |deadline| {
-                                    fd = exchange.fd;
-                                    events = std.posix.POLL.OUT;
-                                    wake_at = @min(wake_at, deadline);
-                                },
-                                .wait => |until| wake_at = @min(wake_at, until),
-                            }
-                        } else {
-                            exchange.apply(.reply_done);
-                            wake_at = now;
-                        }
-                    },
-                    .working, .retired, .closed => {},
-                }
-                try self.polls.append(self.facts.allocator, .{ .fd = fd, .events = events, .revents = 0 });
-            }
-            const lines_base = self.polls.items.len;
-            try self.lines.appendPolls(self.facts.allocator, &self.polls, nowNs(self.facts.io) / std.time.ns_per_ms);
-            const lines_end = self.polls.items.len;
-            self.serviceWorkers();
-            for (self.exchanges.items) |exchange| {
-                if (exchange.state == .working) continue;
-                if (exchange.cleanup_retry_at > now) {
-                    wake_at = @min(wake_at, exchange.cleanup_retry_at);
-                } else if (exchange.state == .closed) wake_at = now;
-            }
-            if (self.lines.deadline()) |at| wake_at = @min(wake_at, @as(i128, @intCast(at)) * std.time.ns_per_ms);
-            const wait_ms: c_int = @intCast(@divFloor(@max(wake_at - now, 0) + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+            const plan = try self.fillPolls(listener, listener_open.*, accept_retry_at, now);
+            const wait_ms: c_int = @intCast(@divFloor(@max(plan.wake_at - now, 0) + std.time.ns_per_ms - 1, std.time.ns_per_ms));
             const count = std.c.poll(self.polls.items.ptr, @intCast(self.polls.items.len), wait_ms);
             if (count < 0 and std.posix.errno(count) != .INTR) return error.IntakePollFailed;
-            self.lines.service(self.polls.items[lines_base..lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
-            for (self.exchanges.items, self.polls.items[2..][0..self.exchanges.items.len]) |exchange, poll| {
-                if (poll.revents == 0) continue;
-                switch (exchange.state) {
-                    .header, .body => exchange.read() catch |err| exchange.fail(err),
-                    .reply => {
-                        const reply = exchange.reply.?;
-                        const complete = reply.advance(exchange.fd) catch |err| {
-                            if (self.store.isFenced()) self.lifecycle.fenceDispatch("reply content", err);
-                            exchange.apply(.reply_done);
-                            continue;
-                        };
-                        if (complete) exchange.apply(.reply_done);
-                    },
-                    else => {},
-                }
-            }
+            self.lines.service(self.polls.items[plan.lines_base..plan.lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
+            self.serviceReady();
             self.retireExchanges();
             self.lines.reap(nowNs(self.facts.io) / std.time.ns_per_ms);
             if (self.lines.takeCloses()) self.lifecycle.wakeDispatch();
             if (!listener_open.* and self.exchanges.items.len == 0 and self.lines.count == 0) return failure orelse error.EffectAwareShutdown;
             if (!listener_open.* or self.polls.items[0].revents == 0) continue;
-            for (0..16) |_| {
-                if (self.facts.intake_capacity < product_defaults.intake_capacity and
-                    self.exchanges.items.len >= self.facts.intake_capacity + 3)
-                {
-                    for (self.exchanges.items, 0..) |peer, peer_index| {
-                        if (peer.state == .header and peer.route == null) {
-                            const destroyed = peer.destroy();
-                            std.debug.assert(destroyed);
-                            _ = self.exchanges.orderedRemove(peer_index);
-                            break;
-                        }
+            try self.acceptBurst(listener, &accept_retry_at, &failure);
+        }
+    }
+
+    /// Once the Host is stopping: arm the shutdown deadline, retire unhanded exchanges, and close the listener.
+    fn honorStop(self: *Intake, listener: *std.Io.net.Server, listener_open: *bool, endpoint: *host_endpoint.Endpoint) void {
+        if (self.lifecycle.stopping()) {
+            if (self.lifetime) |lifetime| lifetime.armShutdownDeadline();
+            for (self.exchanges.items) |exchange| exchange.retireUnhanded();
+        }
+        self.serviceWorkers();
+        if (self.lifecycle.stopping() and listener_open.*) {
+            listener.deinit(self.facts.io);
+            listener_open.* = false;
+            unbind(endpoint);
+        }
+    }
+
+    const PollPlan = struct { wake_at: i128, lines_base: usize, lines_end: usize };
+
+    /// Fills `polls` (listener, wake pipe, one per exchange, then lines) and says when the poll must wake.
+    fn fillPolls(self: *Intake, listener: *std.Io.net.Server, listener_open: bool, accept_retry_at: i128, now: i128) !PollPlan {
+        self.polls.clearRetainingCapacity();
+        try self.polls.append(self.facts.allocator, .{ .fd = if (listener_open and now >= accept_retry_at) listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 });
+        try self.polls.append(self.facts.allocator, .{ .fd = self.wake[0], .events = std.posix.POLL.IN, .revents = 0 });
+        var wake_at: i128 = now + std.time.ns_per_s;
+        if (listener_open and now < accept_retry_at) wake_at = @min(wake_at, accept_retry_at);
+        for (self.exchanges.items) |exchange| try self.polls.append(self.facts.allocator, pollFor(exchange, now, &wake_at));
+        const lines_base = self.polls.items.len;
+        try self.lines.appendPolls(self.facts.allocator, &self.polls, nowNs(self.facts.io) / std.time.ns_per_ms);
+        const lines_end = self.polls.items.len;
+        self.serviceWorkers();
+        self.cleanupWake(now, &wake_at);
+        return .{ .wake_at = wake_at, .lines_base = lines_base, .lines_end = lines_end };
+    }
+
+    /// What an exchange waits on this pass, advancing the steps that need no wait.
+    fn pollFor(exchange: *Exchange, now: i128, wake_at: *i128) std.posix.pollfd {
+        var fd: std.posix.fd_t = -1;
+        var events: i16 = std.posix.POLL.IN;
+        switch (exchange.state) {
+            .header, .body => {
+                if (now >= exchange.deadline) {
+                    exchange.fail(error.TransferInactive);
+                    wake_at.* = now;
+                } else {
+                    fd = exchange.fd;
+                    wake_at.* = @min(wake_at.*, exchange.deadline);
+                }
+            },
+            .ready => if (exchange.route.?.atomicOnly()) {
+                exchange.apply(.prepare);
+                exchange.prepare() catch |err| exchange.fail(err);
+                wake_at.* = now;
+            },
+            .reply => {
+                if (exchange.reply) |reply| {
+                    switch (reply.next(now)) {
+                        .retire => {
+                            exchange.apply(.reply_done);
+                            wake_at.* = now;
+                        },
+                        .fill => exchange.handOver(.fill),
+                        .write => |deadline| {
+                            fd = exchange.fd;
+                            events = std.posix.POLL.OUT;
+                            wake_at.* = @min(wake_at.*, deadline);
+                        },
+                        .wait => |until| wake_at.* = @min(wake_at.*, until),
                     }
-                    accept_retry_at = @as(i128, nowNs(self.facts.io)) + 100 * std.time.ns_per_ms;
-                    break;
+                } else {
+                    exchange.apply(.reply_done);
+                    wake_at.* = now;
                 }
-                const fd = self.acceptSocket(listener.socket.handle) catch |err| switch (err) {
-                    error.NoClient => break,
-                    error.AcceptCapacity => {
-                        accept_retry_at = @as(i128, nowNs(self.facts.io)) + 100 * std.time.ns_per_ms;
-                        break;
-                    },
-                    error.SocketFlagsFailed => {
-                        stderr.print("rui: intake unavailable: SocketFlagsFailed; recover original request\n", .{});
+            },
+            .working, .retired, .closed => {},
+        }
+        return .{ .fd = fd, .events = events, .revents = 0 };
+    }
+
+    /// Brings the wake forward for exchange cleanup retries, closed exchanges and line deadlines.
+    fn cleanupWake(self: *Intake, now: i128, wake_at: *i128) void {
+        for (self.exchanges.items) |exchange| {
+            if (exchange.state == .working) continue;
+            if (exchange.cleanup_retry_at > now) {
+                wake_at.* = @min(wake_at.*, exchange.cleanup_retry_at);
+            } else if (exchange.state == .closed) wake_at.* = now;
+        }
+        if (self.lines.deadline()) |at| wake_at.* = @min(wake_at.*, @as(i128, @intCast(at)) * std.time.ns_per_ms);
+    }
+
+    /// Reads or writes each exchange its poll found ready.
+    fn serviceReady(self: *Intake) void {
+        for (self.exchanges.items, self.polls.items[2..][0..self.exchanges.items.len]) |exchange, poll| {
+            if (poll.revents == 0) continue;
+            switch (exchange.state) {
+                .header, .body => exchange.read() catch |err| exchange.fail(err),
+                .reply => {
+                    const reply = exchange.reply.?;
+                    const complete = reply.advance(exchange.fd) catch |err| {
+                        if (self.store.isFenced()) self.lifecycle.fenceDispatch("reply content", err);
+                        exchange.apply(.reply_done);
                         continue;
-                    },
-                    else => return err,
-                };
-                self.accept(fd) catch |err| {
-                    _ = std.c.close(fd);
-                    stderr.print("rui: intake unavailable: {s}; recover original request\n", .{@errorName(err)});
-                };
-                if (self.probes.fails(.shutdown_after_accept)) {
-                    failure = error.InjectedListenerFailure;
-                    _ = self.lifecycle.advance(.stopping);
+                    };
+                    if (complete) exchange.apply(.reply_done);
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Accepts up to 16 waiting clients, stopping early at capacity or once the listener has none.
+    fn acceptBurst(self: *Intake, listener: *std.Io.net.Server, accept_retry_at: *i128, failure: *?anyerror) !void {
+        for (0..16) |_| {
+            if (self.overCapacity()) {
+                self.shedUnroutedPeer();
+                accept_retry_at.* = @as(i128, nowNs(self.facts.io)) + 100 * std.time.ns_per_ms;
+                break;
+            }
+            const fd = self.acceptSocket(listener.socket.handle) catch |err| switch (err) {
+                error.NoClient => break,
+                error.AcceptCapacity => {
+                    accept_retry_at.* = @as(i128, nowNs(self.facts.io)) + 100 * std.time.ns_per_ms;
                     break;
-                }
-                if (self.facts.intake_capacity < product_defaults.intake_capacity and
-                    self.exchanges.items.len >= self.facts.intake_capacity + 3) break;
+                },
+                error.SocketFlagsFailed => {
+                    stderr.print("rui: intake unavailable: SocketFlagsFailed; recover original request\n", .{});
+                    continue;
+                },
+                else => return err,
+            };
+            self.accept(fd) catch |err| {
+                _ = std.c.close(fd);
+                stderr.print("rui: intake unavailable: {s}; recover original request\n", .{@errorName(err)});
+            };
+            if (self.probes.fails(.shutdown_after_accept)) {
+                failure.* = error.InjectedListenerFailure;
+                _ = self.lifecycle.advance(.stopping);
+                break;
+            }
+            if (self.overCapacity()) break;
+        }
+    }
+
+    /// A reduced intake capacity leaves three exchanges of headroom before new clients wait.
+    fn overCapacity(self: *const Intake) bool {
+        return self.facts.intake_capacity < product_defaults.intake_capacity and
+            self.exchanges.items.len >= self.facts.intake_capacity + 3;
+    }
+
+    /// Drops the oldest exchange still reading its header with no route, to make room.
+    fn shedUnroutedPeer(self: *Intake) void {
+        for (self.exchanges.items, 0..) |peer, peer_index| {
+            if (peer.state == .header and peer.route == null) {
+                const destroyed = peer.destroy();
+                std.debug.assert(destroyed);
+                _ = self.exchanges.orderedRemove(peer_index);
+                return;
             }
         }
     }
