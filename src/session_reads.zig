@@ -3357,10 +3357,10 @@ test "an open tool row shows its input and its output as parts, each whole when 
     };
     const cases = [_]struct { open: bool, parts: tool_fold.Parts, shows: []const []const u8, hides: []const []const u8 }{
         .{ .open = false, .parts = .{}, .shows = &.{"✓ Print nine lines\n"}, .hides = &.{ "Input", "Output" } },
-        .{ .open = true, .parts = .{}, .shows = &.{ "✓ Print nine lines\n", "  Input\n  {\"cmd\":\"seq 1 9\"}\n", "▸ Output\n  1\n  2\n  ┄ 7 more lines\n" }, .hides = &.{ "  3\n", "show less" } },
+        .{ .open = true, .parts = .{}, .shows = &.{ "✓ Print nine lines\n", "  Input\n  cmd: seq 1 9\n", "▸ Output\n  1\n  2\n  ┄ 7 more lines\n" }, .hides = &.{ "  3\n", "show less" } },
         .{ .open = true, .parts = .{ .output = true }, .shows = &.{ "▾ Output\n  1\n", "  9\n  ┄ show less\n" }, .hides = &.{"more lines"} },
         // A short part shows whole whether or not it was opened.
-        .{ .open = true, .parts = .{ .input = true }, .shows = &.{ "  Input\n  {\"cmd\":\"seq 1 9\"}\n", "▸ Output\n" }, .hides = &.{"show less"} },
+        .{ .open = true, .parts = .{ .input = true }, .shows = &.{ "  Input\n  cmd: seq 1 9\n", "▸ Output\n" }, .hides = &.{"show less"} },
     };
     for (cases) |case| {
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };

@@ -3690,7 +3690,7 @@
           ]
         },
         {
-          "wait": "  stderr:"
+          "wait": "  usage: example"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -3713,10 +3713,9 @@
         "\u2713 List project files",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
-        "  Bash failed. Exit code: 1.",
-        "  stderr:",
         "  usage: example",
-        "  unknown option --help"
+        "  unknown option --help",
+        "  Bash failed. Exit code: 1."
       ],
       "sizes": [
         "46x30",
@@ -3758,7 +3757,7 @@
           ]
         },
         {
-          "wait": "  stderr:"
+          "wait": "  usage: example"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -3794,7 +3793,7 @@
           }
         },
         {
-          "wait": "  Bash succeeded. Exit code: 0."
+          "wait": "  README.md"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -3817,16 +3816,13 @@
       "expect": [
         "\u25be 3 steps",
         "\u2713 List project files",
-        "  Bash succeeded. Exit code: 0.",
-        "  stdout:",
         "  README.md",
         "  src",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
-        "  Bash failed. Exit code: 1.",
-        "  stderr:",
         "  usage: example",
-        "  unknown option --help"
+        "  unknown option --help",
+        "  Bash failed. Exit code: 1."
       ],
       "sizes": [
         "46x30",
@@ -4005,8 +4001,81 @@
       ],
       "expect": [
         "\u2713 Print thirty-two lines",
-        "  stdout:",
-        "  \u2504 32 more lines"
+        "  output line 01",
+        "  \u2504 30 more lines"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "feed-keys-part",
+      "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose ┄ line is lit; Enter opens the output in place.",
+      "open": "Feed keys part",
+      "cast": [
+        {
+          "label": "Feed keys part",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Show long tool output."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Printed thirty-two numbered lines."
+        },
+        {
+          "keys": [
+            "BTab"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Up"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "more lines"
+        },
+        {
+          "gone": "Opening tool output…"
+        },
+        {
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "sleep": 0.3
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "show less"
+        }
+      ],
+      "expect": [
+        "  output line 32",
+        "  ┄ show less"
       ],
       "sizes": [
         "140x40"
@@ -4091,10 +4160,9 @@
       ],
       "expect": [
         "\u2713 Print thirty-two lines",
-        "  Bash succeeded. Exit code: 0.",
-        "  stdout:",
         "\u25b8 Output",
-        "  \u2504 32 more lines"
+        "  output line 01",
+        "  \u2504 30 more lines"
       ],
       "sizes": [
         "46x30",
@@ -4135,7 +4203,7 @@
         },
         {
           "mouse": {
-            "at": "32 more lines",
+            "at": "30 more lines",
             "do": "click"
           }
         },
@@ -4187,7 +4255,7 @@
           ]
         },
         {
-          "wait": "  stderr:"
+          "wait": "  usage: example"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -4210,10 +4278,9 @@
         "\u2713 List project files",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
-        "  Bash failed. Exit code: 1.",
-        "  stderr:",
         "  usage: example",
-        "  unknown option --help"
+        "  unknown option --help",
+        "  Bash failed. Exit code: 1."
       ],
       "sizes": [
         "46x30",

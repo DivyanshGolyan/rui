@@ -5,24 +5,39 @@ const protocol = @import("protocol.zig");
 pub const heading_uri = "rui-tool";
 pub const row_uri = "rui-tool-row";
 pub const row_marker = Text.link_open ++ row_uri ++ Text.link_end ++ Text.link_close;
+pub const input_uri = "rui-tool-input";
 pub const output_uri = "rui-tool-output";
 pub const heading_marker = Text.link_open ++ heading_uri ++ Text.link_end ++ Text.link_close;
+pub const input_marker = Text.link_open ++ input_uri ++ Text.link_end ++ Text.link_close;
 pub const output_marker = Text.link_open ++ output_uri ++ Text.link_end ++ Text.link_close;
 pub const Marker = enum {
     heading,
     row,
+    input,
     output,
 
     pub fn of(uri: []const u8) ?Marker {
         if (std.mem.eql(u8, uri, heading_uri)) return .heading;
         if (std.mem.eql(u8, uri, row_uri)) return .row;
+        if (std.mem.eql(u8, uri, input_uri)) return .input;
         if (std.mem.eql(u8, uri, output_uri)) return .output;
         return null;
     }
 };
 
 /// The two parts an open tool row shows: what the call asked for and what came back.
-pub const Side = enum { input, output };
+pub const Side = enum {
+    input,
+    output,
+
+    /// The mark that starts each line of this part, so the band or well behind it knows which part it is.
+    pub fn marker(side: Side) []const u8 {
+        return switch (side) {
+            .input => input_marker,
+            .output => output_marker,
+        };
+    }
+};
 
 /// Which parts of an open tool row show whole; a closed part shows its first lines.
 pub const Parts = struct {

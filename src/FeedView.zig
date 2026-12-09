@@ -21,7 +21,7 @@ const Caps = @import("terminal.zig").Caps;
 const style = @import("widget_style.zig");
 const display_text = @import("display_text.zig");
 const tile_layout = @import("tile_layout.zig");
-const Reveal = @import("message_reveal.zig").Reveal(resident.Key);
+const Reveal = @import("message_reveal.zig").Reveal(resident.Key, @import("tool_fold.zig").Side);
 
 pub const Props = struct {
     caps: Caps = .{},
@@ -936,15 +936,18 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
-/// The item the feed's keys are on: the one showing its time and copy mark.
-pub fn selectedItem(self: *const Self) ?resident.Key {
-    return self.reveal.revealed();
+/// Where the feed's keys are: the item showing its time and copy mark, or one of its parts.
+pub fn selectedSpot(self: *const Self) ?Window.Spot {
+    const at = self.reveal.spot() orelse return null;
+    return .{ .key = at.key, .part = at.part };
 }
 
-/// Puts the keys on item `key` and scrolls the least that shows it whole.
-pub fn select(self: *Self, key: resident.Key) void {
-    self.reveal = Reveal.update(self.reveal, .{ .select = key }, 0).state;
-    self.anchor.show(self.window.anchored(self.anchor, self.layout(), self.presentation()), self.drawn.height, key, self.window.edges());
+/// Puts the keys on `at` and scrolls the least that shows its item whole, or its part's line when the item is taller
+/// than the view.
+pub fn select(self: *Self, at: Window.Spot) void {
+    self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = at.key, .part = at.part } }, 0).state;
+    const line: ?u32 = if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.index else null else null;
+    self.anchor.show(self.window.anchored(self.anchor, self.layout(), self.presentation()), self.drawn.height, at.key, line, self.window.edges());
 }
 
 pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
@@ -1093,13 +1096,15 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
             cell.style = Hover.underlined(cell.style);
         };
     };
-    const selected: ?resident.Key = if (self.props.keys) self.reveal.revealed() else null;
+    const selected: ?Reveal.Spot = if (self.props.keys) self.reveal.spot() else null;
+    // The line the keys light: a tool part's `┄` mark line when they are on a part.
+    const part_line: ?usize = if (selected) |at| if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.offset else null else null else null;
     for (lines.items) |line| {
         const rect = targets.items[line.target];
         // A tool or step heading lights across the feed; a message shows its time and copy mark instead, since a tint
         // across the feed would spill past its bubble.
         const heading = line.fold != null or self.window.document.toolHeading(line.offset);
-        const on_item = heading and if (selected) |key| if (self.window.pointAt(line.offset)) |point| point.key.order(key) == .eq else false else false;
+        const on_item = if (part_line) |offset| line.offset == offset else heading and if (selected) |at| if (self.window.pointAt(line.offset)) |point| point.key.order(at.key) == .eq else false else false;
         if (!on_item and (!line.lit or !self.hover.contains(rect))) continue;
         for (surface.buffer[@as(usize, @intCast(rect.row)) * surface.size.width ..][0 .. @as(usize, rect.height) * surface.size.width]) |*cell| {
             cell.style = Hover.look(cell.style, if (on_item) self.look.selected_style else self.look.hover_style);
