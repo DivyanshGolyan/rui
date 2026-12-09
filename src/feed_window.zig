@@ -573,32 +573,90 @@ pub const Window = struct {
     }
 
     pub fn positionAtWith(self: *const Window, visible: Feed.Visible, row: u32, layout: viewport.Layout, presentation: Presentation) ?viewport.Position {
-        if (row < visible.pad or visible.first >= self.count) return null;
-        var wanted = row - visible.pad;
-        for (self.entries[visible.first..self.count], visible.first..) |entry, i| {
-            const fold = self.foldFor(i, layout, presentation);
-            var offset = entry.offset;
-            var line: u32 = 0;
-            while (offset < fold.shown_end) : (line += 1) {
-                const next = self.document.lineEnd(offset) + 1;
-                if (i != visible.first or line >= visible.line) {
-                    const skip = if (i == visible.first and line == visible.line) visible.row else 0;
-                    const rows = self.lineRows(entry, &fold, layout, offset, presentation) - skip;
-                    if (wanted < rows) return .{ .offset = offset, .row = @intCast(wanted + skip) };
-                    wanted -= rows;
-                    if (next == fold.shown_end and fold.gap != 0) {
-                        if (wanted == 0) return null;
-                        wanted -= 1;
-                    }
-                }
-                offset = next;
-            }
-        }
+        // The same walk drawing reads, so a pinned row answers for the line drawn on it.
+        var rows = self.rowsWith(visible, layout, presentation);
+        var at: u32 = 0;
+        while (rows.next()) |position| : (at += 1) if (at == row) return position;
         return null;
     }
 
+    /// Lines an opened item holds over the top of the feed while its first line is scrolled away: a sent message's first
+    /// text row, marked ▾, or an open tool's heading and the label of the part the top is inside. `clicks` is what a click
+    /// on each row acts on, as the item's own controls do: the heading, or the part's or the message's `┄` mark.
+    pub const Pin = struct {
+        rows: [2]viewport.Position = undefined,
+        clicks: [2]Point = undefined,
+        count: u2 = 0,
+        mark: bool = false,
+
+        /// What a click on screen row `row` acts on, when the row is pinned.
+        pub fn clickAt(pin: Pin, row: i32) ?Point {
+            return if (row >= 0 and row < pin.count) pin.clicks[@intCast(row)] else null;
+        }
+    };
+
+    fn pinOf(self: *const Window, visible: Feed.Visible, layout: viewport.Layout, presentation: Presentation) Pin {
+        if (visible.pad != 0 or visible.first >= self.count) return .{};
+        const entry = self.entries[visible.first];
+        const fold = self.foldFor(visible.first, layout, presentation);
+        const pin = if (self.document.toolHeading(entry.offset)) self.toolPin(visible, &fold, layout) else self.messagePin(visible);
+        // Pinned lines stand over the item's own rows, and at least one of its rows still shows below them.
+        return if (pin.count != 0 and self.rowsLeft(visible, &fold, layout, presentation) > pin.count) pin else .{};
+    }
+
+    /// An open tool's heading (its own row, past a run's header) and the label of the part the top line is inside.
+    fn toolPin(self: *const Window, visible: Feed.Visible, fold: *const Fold, layout: viewport.Layout) Pin {
+        const entry = self.entries[visible.first];
+        if (!self.tools.isOpen(entry.key)) return .{};
+        var label: ?struct { offset: usize, line: u32, side: tool_fold.Side } = null;
+        var offset = entry.offset;
+        var line: u32 = 0;
+        while (line <= visible.line and offset < fold.shown_end) : (line += 1) {
+            if (self.document.partSide(offset)) |side| {
+                if (label == null or label.?.side != side) label = .{ .offset = offset, .line = line, .side = side };
+            }
+            offset = self.document.lineEnd(offset) + 1;
+        }
+        const part = label orelse return .{};
+        if (part.line == visible.line) return .{};
+        const heading_row: u16 = if (fold.prefix) |*prefix| prefix.lineRows(layout, 0) else 0;
+        const mark = if (self.partLine(entry.key, part.side)) |at| at.offset else part.offset;
+        return .{
+            .rows = .{ .{ .offset = entry.offset, .row = heading_row }, .{ .offset = part.offset, .row = 0 } },
+            .clicks = .{ .{ .key = entry.key, .offset = 0 }, .{ .key = entry.key, .offset = mark - entry.offset } },
+            .count = 2,
+        };
+    }
+
+    /// A sent message opened in place: its first text row, below the bubble's top cap.
+    fn messagePin(self: *const Window, visible: Feed.Visible) Pin {
+        const entry = self.entries[visible.first];
+        const item_act = self.itemAct(entry.key) orelse return .{};
+        if (!item_act.open or item_act.act != .message) return .{};
+        const text_row = self.document.textRow(entry.offset);
+        if (visible.line == 0 and visible.row <= text_row) return .{};
+        var mark: ?Point = null;
+        for (self.targets[0..self.target_count]) |target| {
+            if (target.point.key.order(entry.key) == .eq and target.target.part == null) mark = target.point;
+        }
+        return .{ .rows = .{ .{ .offset = entry.offset, .row = text_row }, undefined }, .clicks = .{ mark orelse return .{}, undefined }, .count = 1, .mark = true };
+    }
+
+    /// Rows of the top entry from the top of the feed to its last shown line.
+    fn rowsLeft(self: *const Window, visible: Feed.Visible, fold: *const Fold, layout: viewport.Layout, presentation: Presentation) u32 {
+        const entry = self.entries[visible.first];
+        var left: u32 = 0;
+        var offset = entry.offset;
+        var line: u32 = 0;
+        while (offset < fold.shown_end) : (line += 1) {
+            if (line >= visible.line) left += self.lineRows(entry, fold, layout, offset, presentation) - if (line == visible.line) visible.row else 0;
+            offset = self.document.lineEnd(offset) + 1;
+        }
+        return left;
+    }
+
     pub fn rowsWith(self: *const Window, visible: Feed.Visible, layout: viewport.Layout, presentation: Presentation) Rows {
-        var rows: Rows = .{ .window = self, .layout = layout, .presentation = presentation, .pad = visible.pad, .index = @min(visible.first, self.count), .row = visible.row };
+        var rows: Rows = .{ .window = self, .layout = layout, .presentation = presentation, .pad = visible.pad, .index = @min(visible.first, self.count), .row = visible.row, .pin = self.pinOf(visible, layout, presentation) };
         if (rows.index == self.count) return rows;
         rows.fold = self.foldFor(rows.index, layout, presentation);
         rows.fold_index = rows.index;
@@ -621,8 +679,18 @@ pub const Window = struct {
         used: ?u16 = null,
         fold: Fold = .{ .shown_end = 0 },
         fold_index: ?usize = null,
+        /// The opened item's lines held over the top rows; each stands in for the row it covers.
+        pin: Pin = .{},
+        pinned: u2 = 0,
 
         pub fn next(self: *Rows) ?Row {
+            const below = self.walk() orelse return null;
+            if (self.pinned == self.pin.count) return below;
+            self.pinned += 1;
+            return self.pin.rows[self.pinned - 1];
+        }
+
+        fn walk(self: *Rows) ?Row {
             if (self.pad != 0) {
                 self.pad -= 1;
                 return @as(Row, null);
@@ -665,6 +733,11 @@ pub const Window = struct {
         if (window.width == 0 or window.height == 0 or visible.first >= self.count) return;
         std.debug.assert(self.document.width_method == window.screen.width_method);
         const layout: viewport.Layout = .{ .width = window.width, .method = window.screen.width_method };
+        try self.drawRows(visible, window, layout, colour, plain, colours, presentation, arena);
+        try self.drawPin(self.pinOf(visible, layout, presentation), window, colour, plain, colours, presentation, arena);
+    }
+
+    fn drawRows(self: *const Window, visible: Feed.Visible, window: vaxis.Window, layout: viewport.Layout, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
         var row: i32 = @intCast(visible.pad);
         for (self.entries[visible.first..self.count], visible.first..) |entry, i| {
             const fold = self.foldFor(i, layout, presentation);
@@ -681,6 +754,31 @@ pub const Window = struct {
                     if (next == fold.shown_end) row += @as(i32, fold.gap);
                 }
                 offset = next;
+            }
+        }
+    }
+
+    /// Draws the pinned lines over the top rows, each as the feed draws that row; a sent message's row is marked ▾ at
+    /// its bubble's edge, which only its band reaches.
+    fn drawPin(self: *const Window, pin: Pin, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
+        for (pin.rows[0..pin.count], 0..) |at, row| {
+            if (row >= window.height) return;
+            const line = window.child(.{ .y_off = @intCast(row), .height = 1 });
+            line.fill(.{ .style = plain });
+            const point = self.pointAt(at.offset) orelse return;
+            const index = self.indexOf(point.key).?;
+            const fold = self.foldFor(index, .{ .width = window.width, .method = window.screen.width_method }, presentation);
+            _ = try self.drawLine(line, self.entries[index], &fold, at.offset, -@as(i17, @intCast(at.row)), colour, plain, colours, presentation, arena);
+            if (!pin.mark) continue;
+            for (0..line.width) |col| {
+                const cell = line.readCell(@intCast(col), 0) orelse break;
+                if (std.meta.eql(cell.style.bg, plain.bg) and cell.style.reverse == plain.reverse) continue;
+                // A bubble too narrow for its padding starts with its text: the mark never covers a character.
+                if (cell.char.grapheme.len != 0 and !std.mem.eql(u8, cell.char.grapheme, " ")) break;
+                var style = cell.style;
+                if (colour) style.fg = colours.quiet;
+                line.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = if (presentation.unicode) "▾" else "v", .width = 1 }, .style = style });
+                break;
             }
         }
     }
@@ -2634,4 +2732,110 @@ test "feed_window a step's later lines sit under its words only when its step ro
         try testing.expectEqual(@as(u16, 0), window.lineInset(entry.offset, layout, .{}));
         try testing.expectEqual(case.inset, window.lineInset(window.document.lineEnd(entry.offset) + 1, layout, .{}));
     }
+}
+
+test "feed_window pins an open tool's heading and part label over the top rows once its part runs past them" {
+    const fold = @import("tool_fold.zig");
+    const out = fold.output_marker;
+    const key: Key = .{ .position = 10 };
+    var window: Window = .{};
+    try window.append(&.{testEntry(10, "tool")});
+    var prepared: viewport.Sized(512, true) = .{};
+    try prepared.append(fold.heading_marker ++ "Run tests\n" ++ out ++ "  Output\n" ++ out ++ "  one\n" ++ out ++ "  two\n" ++ out ++ "  three\n" ++ out ++ "  four\n" ++ out ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ " show less\n");
+    try prepared.prepare();
+    const mark = std.mem.indexOf(u8, prepared.text(), "┄").?;
+    const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = .output };
+    _ = try window.showTool(key, true, .{ .output = true }, Text.fromDocument(&prepared), .{}, &.{.{ .offset = mark, .target = part }});
+    const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
+    _ = window.heights(layout);
+    const text = window.document.text();
+    // The label still on top: nothing of the part has passed it, so nothing is pinned.
+    try testing.expectEqual(@as(u2, 0), window.rowsWith(.{ .first = 0, .line = 1 }, layout, .{}).pin.count);
+    // Inside the part: the heading and the label stand over the two rows they cover, and the walk carries on below.
+    var rows = window.rowsWith(.{ .first = 0, .line = 3 }, layout, .{});
+    try testing.expectEqual(@as(u2, 2), rows.pin.count);
+    try testing.expectEqual(window.entries[0].offset, rows.next().?.?.offset);
+    const label = rows.next().?.?.offset;
+    try testing.expect(std.mem.indexOf(u8, text[label..window.document.lineEnd(label)], "Output") != null);
+    const below = rows.next().?.?.offset;
+    try testing.expect(std.mem.indexOf(u8, text[below..window.document.lineEnd(below)], "four") != null);
+    // A click on the heading acts on the tool; one on the label acts on the part's mark.
+    try testing.expectEqual(@as(?Key, key), window.toolAt(rows.pin.clicks[0]));
+    try testing.expectEqualDeep(part, window.messageAt(rows.pin.clicks[1]).?);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var screen: TestScreen = .{};
+    const target = screen.window(30, 4);
+    try window.drawWith(.{ .first = 0, .line = 3 }, target, false, .{}, .{}, .{}, arena.allocator());
+    var storage: [256]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, screen.row(0, &storage), "Run tests") != null);
+    try testing.expect(std.mem.indexOf(u8, screen.row(1, &storage), "Output") != null);
+    try testing.expect(std.mem.indexOf(u8, screen.row(2, &storage), "four") != null);
+}
+
+test "feed_window pins a sent message opened in place by its first line, marked at its bubble's edge" {
+    const TerminalText = @import("TerminalText.zig");
+    const key: Key = .{ .position = 10 };
+    var window: Window = .{};
+    var prepared: viewport.Sized(512, true) = .{};
+    try prepared.append(TerminalText.user_message_on ++ "first\nsecond\nthird\nfourth\n" ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ " show less" ++ TerminalText.user_message_off ++ "\n");
+    try prepared.prepare();
+    const mark = std.mem.indexOf(u8, prepared.text(), "┄").?;
+    const target: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = true };
+    try window.append(&.{.{ .key = key, .text = Text.fromDocument(&prepared), .messages = &.{.{ .offset = mark, .target = target }} }});
+    window.tools.setOpen(key, true);
+    const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
+    _ = window.heights(layout);
+    // The first line's text row (below the bubble's top cap) on top: nothing is pinned.
+    try testing.expectEqual(@as(u2, 0), window.rowsWith(.{ .first = 0, .line = 0, .row = 1 }, layout, .{}).pin.count);
+    var rows = window.rowsWith(.{ .first = 0, .line = 2 }, layout, .{});
+    try testing.expectEqual(@as(u2, 1), rows.pin.count);
+    try testing.expectEqual(viewport.Position{ .offset = window.entries[0].offset, .row = 1 }, rows.next().?.?);
+    try testing.expectEqualDeep(target, window.messageAt(rows.pin.clicks[0]).?);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var screen: TestScreen = .{};
+    const drawn = screen.window(30, 3);
+    try window.drawWith(.{ .first = 0, .line = 2 }, drawn, true, .{}, .{ .user_band = .{ .index = 61 }, .quiet = .{ .index = 63 } }, .{ .unicode = true }, arena.allocator());
+    var storage: [256]u8 = undefined;
+    const top = screen.row(0, &storage);
+    try testing.expect(std.mem.indexOf(u8, top, "▾") != null);
+    try testing.expect(std.mem.indexOf(u8, top, "first") != null);
+    try testing.expect(std.mem.indexOf(u8, screen.row(1, &storage), "fourth") != null);
+}
+
+test "feed_window pins the first step of an open run by its own heading row, below the run's header" {
+    const fold = @import("tool_fold.zig");
+    const out = fold.output_marker;
+    var read: viewport.Sized(512, true) = .{};
+    try read.append(fold.heading_marker ++ "Read a.zig\n" ++ out ++ "  Output\n" ++ out ++ "  one\n" ++ out ++ "  two\n" ++ out ++ "  three\n" ++ out ++ "  four\n");
+    try read.prepare();
+    var edit: viewport.Sized(256, true) = .{};
+    try edit.append(fold.heading_marker ++ "Edit b.zig\n");
+    try edit.prepare();
+    const read_key: Key = .{ .position = 20 };
+    var window: Window = .{};
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+        .{ .key = read_key, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&edit), .tight = true, .at = 125, .joins_group = true },
+    });
+    try window.toggleGroup(read_key);
+    window.tools.setOpen(read_key, true);
+    const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
+    _ = window.heights(layout);
+    const top: Feed.Visible = .{ .first = 1, .line = 3 };
+    var rows = window.rowsWith(top, layout, .{});
+    try testing.expectEqual(@as(u2, 2), rows.pin.count);
+    // Row 0 of the run's first line is the run's header; the pinned heading is the step's own row below it.
+    try testing.expectEqual(viewport.Position{ .offset = window.entries[1].offset, .row = 1 }, rows.next().?.?);
+    try testing.expect(window.toolOpenAt(rows.pin.rows[0], layout, .{}));
+    // Hit tests read the same rows as drawing.
+    var drawn = window.rowsWith(top, layout, .{});
+    var row: u32 = 0;
+    while (drawn.next()) |position| : (row += 1) try testing.expectEqualDeep(position, window.positionAtWith(top, row, layout, .{}));
+    // The top at the last line leaves no row of the step below a pin: nothing is pinned.
+    try testing.expectEqual(@as(u2, 0), window.rowsWith(.{ .first = 1, .line = 5 }, layout, .{}).pin.count);
 }
