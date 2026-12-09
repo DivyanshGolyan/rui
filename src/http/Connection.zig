@@ -175,8 +175,6 @@ pub fn open(self: *Connection, origin_index: u8, serial: u64) ?Failure {
     return null;
 }
 
-/// Takes the setup one step on from whatever its state is waiting for, and
-/// fails it once the connect deadline passes.
 pub fn advanceSetup(self: *Connection, time: u64) ?Failure {
     if (!self.settingUp()) return null;
     const stepped = switch (self.state) {
@@ -467,7 +465,6 @@ fn mark(self: *const Connection) Mark {
     return .{ .in_flight = self.inFlight(), .received = self.wire.received };
 }
 
-/// The one place that turns what the session read into Connection state.
 fn apply(self: *Connection, before: Mark, report: Env.Report) ?Failure {
     const time = self.env.clock.now();
     if (self.wire.received != before.received) {

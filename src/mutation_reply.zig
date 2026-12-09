@@ -1,5 +1,3 @@
-//! The Host's answer to one mutation the overview sent (stop, archive, pin), held until it is turned into the
-//! overview core's event. The result slot of a running request: runtime, not a person's choice.
 const std = @import("std");
 const client = @import("client.zig");
 const protocol = @import("protocol.zig");
@@ -66,7 +64,6 @@ pub fn archive(self: *const Self, request: view.ArchiveRequest) view.ArchiveResu
     } };
 }
 
-/// The pin request's outcome as the overview core takes it.
 pub fn pin(self: *const Self, request: view.PinRequest) view.PinResult {
     return .{ .request = request, .outcome = switch (self.outcome) {
         .accepted => .accepted,

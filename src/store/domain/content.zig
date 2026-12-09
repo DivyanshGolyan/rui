@@ -27,10 +27,6 @@ pub const Value = struct {
     }
 };
 
-/// Content a row names, which a database team may have deleted (#2371).
-/// A statement selects `columns` (or `textColumns`) and adds `join`; `of` or `maybe` decodes the row's
-/// `<alias>_ref`, `_length`, `_digest`, `_private` and `_form` fields.
-/// The ids of public content with these SQL expressions' digest and byte length, for an `IN`.
 pub fn publicIdsOf(comptime digest: []const u8, comptime byte_length: []const u8) []const u8 {
     return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=" ++ byte_length ++ " AND private=0)";
 }
@@ -48,27 +44,22 @@ pub const Field = union(enum) {
         }
     };
 
-    /// A LEFT JOIN, so the row stays when its content is gone.
     pub fn join(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
         return "LEFT JOIN content " ++ alias ++ " ON " ++ alias ++ ".content_id=" ++ reference ++ " ";
     }
 
-    /// An inner JOIN, for sums and counts where content a database team deleted weighs nothing: its row drops out.
     pub fn joinStored(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
         return "JOIN content " ++ alias ++ " ON " ++ alias ++ ".content_id=" ++ reference ++ " ";
     }
 
-    /// True unless `reference` names private content; a deleted row counts as not private.
     pub fn notPrivate(comptime reference: []const u8) []const u8 {
         return "NOT EXISTS(SELECT 1 FROM content private_check WHERE private_check.content_id=" ++ reference ++ " AND private_check.private=1)";
     }
 
-    /// True when `reference` names content that is still stored; false once a database team deleted it.
     pub fn stored(comptime reference: []const u8) []const u8 {
         return "EXISTS(SELECT 1 FROM content present_check WHERE present_check.content_id=" ++ reference ++ ")";
     }
 
-    /// True when `reference` names stored parts; deleted content reads as not parts, like its stand-in text.
     pub fn isParts(comptime reference: []const u8) []const u8 {
         return "EXISTS(SELECT 1 FROM content parts_check WHERE parts_check.content_id=" ++ reference ++ " AND parts_check.form<>0)";
     }
@@ -78,52 +69,40 @@ pub const Field = union(enum) {
             alias ++ ".private AS " ++ alias ++ "_private," ++ alias ++ ".form AS " ++ alias ++ "_form";
     }
 
-    /// The bytes of the content `join` brought in as `alias`: NULL when a database team deleted it (#2371).
     pub fn bytes(comptime alias: []const u8) []const u8 {
         return "@payload(" ++ alias ++ ")";
     }
 
-    /// The bytes `reference` names, as a scalar subquery: NULL once a database team deleted them.
     pub fn bytesOf(comptime reference: []const u8) []const u8 {
         return "(SELECT @payload(content) FROM content WHERE content_id=" ++ reference ++ ")";
     }
 
-    /// The first `count` bytes of `alias`'s content: NULL when it was deleted.
     pub fn head(comptime alias: []const u8, comptime count: usize) []const u8 {
         return "substr(" ++ bytes(alias) ++ ",1," ++ std.fmt.comptimePrint("{d}", .{count}) ++ ")";
     }
 
-    /// `head`, but NULL unless the content is public text.
     pub fn publicTextHead(comptime alias: []const u8, comptime count: usize) []const u8 {
         return "CASE WHEN " ++ alias ++ ".private=0 AND " ++ alias ++ ".form=0 THEN " ++ head(alias, count) ++ " END";
     }
 
-    /// A scalar subquery for the bytes `reference` names when they are at most `max_bytes` long and `condition`
-    /// holds: NULL when a database team deleted them (#2371).
     pub fn boundedBytes(comptime reference: []const u8, comptime max_bytes: usize, comptime condition: []const u8) []const u8 {
         return "(SELECT @payload(content) FROM content WHERE content_id=" ++ reference ++ " AND byte_length<=" ++
             std.fmt.comptimePrint("{d}", .{max_bytes}) ++ " AND " ++ condition ++ ")";
     }
 
-    /// Text its writer stored as bytes, such as a tool call's name, call id, arguments and rejection: a
-    /// report reads thousands, so it selects no `_form` and decodes as bytes. It still selects `_private`,
-    /// since no other read of a report certifies a call outside the active Turn, and a private row fences.
     pub fn textColumns(comptime alias: []const u8, comptime reference: []const u8) []const u8 {
         return reference ++ " AS " ++ alias ++ "_ref," ++ alias ++ ".byte_length AS " ++ alias ++ "_length," ++ alias ++ ".digest AS " ++ alias ++ "_digest," ++
             alias ++ ".private AS " ++ alias ++ "_private";
     }
 
-    /// The content `content_id` names, from its `content_field` read.
     pub fn ofMetadata(content_id: u64, metadata: content_field.Result) Field {
         return if (metadata) |row| .{ .present = .{ .content_id = content_id, .metadata = row } } else .unavailable;
     }
 
-    /// A reference column that is never NULL.
     pub fn of(row: anytype, comptime alias: []const u8) error{CorruptStore}!Field {
         return decode(@field(row, alias ++ "_ref").get(), row, alias);
     }
 
-    /// A reference column that may be NULL, which names no content.
     pub fn maybe(row: anytype, comptime alias: []const u8) error{CorruptStore}!?Field {
         const reference = @field(row, alias ++ "_ref") orelse return null;
         return try decode(reference.get(), row, alias);
@@ -315,8 +294,6 @@ pub const lookup_content = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// Every content row whose digest is in `digests`, an SQL list of parameters, for an import that checks many
-/// digests in one read. A row a database team deleted is not found, so its bytes are written again.
 pub fn byDigestsSql(comptime digests: []const u8) []const u8 {
     return "SELECT content_id,digest,byte_length,private FROM content WHERE digest IN (" ++ digests ++ ")";
 }
@@ -409,8 +386,6 @@ pub fn importBytes(a: anytype, value: *Import, bytes: []const u8) !u64 {
     return @intCast(slot.id);
 }
 
-/// Imports `bytes` without recording them among the Access's inserted rows, which hold a fixed number: for doors that save
-/// a count of files the Store does not bound.
 pub fn importSequential(a: anytype, value: *Import, bytes: []const u8) !u64 {
     std.debug.assert(bytes.len == value.length);
     const slot = try acquireSlot(a, value, .sequential);
@@ -563,7 +538,6 @@ pub const content_metadata = rsql.Read(.{
     .cardinality = .one,
 });
 
-/// `content_metadata` by id for content a database team may have deleted; `Field.ofMetadata` reads it.
 pub const content_field = rsql.Read(.{
     .sql = content_metadata_sql,
     .Args = content_metadata.Args,

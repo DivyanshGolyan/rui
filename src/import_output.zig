@@ -1,22 +1,13 @@
-//! Lowers one imported assistant item (`transcript/1`) into the response stream the Session's
-//! codec would have received for it. The importer settles that stream through the live decoder
-//! and Settlement, so an imported answer is stored exactly like a live one.
-
 const std = @import("std");
 const Codec = @import("provider_name.zig").Codec;
 const codecs = @import("codecs.zig");
 const import_transcript = @import("import_transcript.zig");
 
 pub const Framed = struct {
-    /// The provider's response stream, as `output_decode.interpret` reads it.
     bytes: []const u8,
-    /// Reasoning replies left out, because another provider or model wrote them or the bag is
-    /// not one the Session's codec knows.
     dropped_reasoning: u64,
 };
 
-/// Frames `assistant` for a Session that sends `session_model` through `codec`. Every value in
-/// the result lives in `arena`.
 pub fn frame(arena: std.mem.Allocator, codec: Codec, session_model: []const u8, assistant: *const import_transcript.Assistant) error{OutOfMemory}!Framed {
     const reasoning = count(assistant.replies);
     if (reasoning != 0 and keepsReasoning(codec, session_model, assistant)) {
@@ -42,9 +33,6 @@ pub fn frame(arena: std.mem.Allocator, codec: Codec, session_model: []const u8, 
     return .{ .bytes = dropped.written(), .dropped_reasoning = reasoning };
 }
 
-/// Frames an imported head's `summary` for a Session that sends `session_model` through `codec`:
-/// the one text reply a Host's compaction summary is, which the live decoder reads back as the
-/// plain message a Host summary settles as. A head carries no reasoning, so nothing is dropped.
 pub fn frameSummary(arena: std.mem.Allocator, codec: Codec, session_model: []const u8, summary: []const u8) error{OutOfMemory}!Framed {
     return frame(arena, codec, session_model, &.{
         .dialect = @tagName(codecs.dialect(codec)),
@@ -53,7 +41,6 @@ pub fn frameSummary(arena: std.mem.Allocator, codec: Codec, session_model: []con
     });
 }
 
-/// Reasoning replays only to the provider and model that wrote it.
 fn keepsReasoning(codec: Codec, session_model: []const u8, assistant: *const import_transcript.Assistant) bool {
     return std.mem.eql(u8, assistant.dialect, @tagName(codecs.dialect(codec))) and std.mem.eql(u8, assistant.model, session_model);
 }
@@ -68,7 +55,6 @@ const Decoded = struct {
     items: u64,
     calls: u64,
     answer: [32]u8,
-    /// Digests of each call's name, call id and arguments, in order.
     fields: [4][32]u8 = undefined,
     field_count: usize = 0,
 };
@@ -157,11 +143,9 @@ test "an imported item keeps its reasoning only for the provider and model that 
         .{ .codec = .@"openai-responses/1", .dialect = "openai_responses", .model = "model-b", .bag = responses_bag, .dropped = 1 },
         .{ .codec = .@"openai-responses/1", .dialect = "anthropic_messages", .model = "model-a", .bag = responses_bag, .dropped = 1 },
         .{ .codec = .@"anthropic-messages/1", .dialect = "openai_responses", .model = "model-a", .bag = responses_bag, .dropped = 1 },
-        // A bag laid out over lines is still the provider's own and stays.
         .{ .codec = .@"openai-responses/1", .dialect = "openai_responses", .model = "model-a", .bag = "{\"type\":\"reasoning\",\n\n\"id\":\"rs_1\",\r\n\"summary\":[],\"encrypted_content\":\"opaque\"}", .dropped = 0 },
         .{ .codec = .@"anthropic-messages/1", .dialect = "anthropic_messages", .model = "model-a", .bag = "{\"type\":\"thinking\",\n\n\"thinking\":\"plan\",\r\n\"signature\":\"sig\"}", .dropped = 0 },
         .{ .codec = .@"anthropic-messages/1", .dialect = "anthropic_messages", .model = "model-a", .bag = "{\"type\":\"redacted_thinking\",\n\n\"data\":\"sealed\"}", .dropped = 0 },
-        // Bags the Session's codec does not know are dropped even from the same model.
         .{ .codec = .@"openai-responses/1", .dialect = "openai_responses", .model = "model-a", .bag = "{\"type\":\"reasoning\",\"type\":\"reasoning\"}", .dropped = 1 },
         .{ .codec = .@"anthropic-messages/1", .dialect = "anthropic_messages", .model = "model-a", .bag = "{\"type\":\"thinking\",\"thinking\":\"t\",\"signature\":7}", .dropped = 1 },
         .{ .codec = .@"openai-responses/1", .dialect = "openai_responses", .model = "model-a", .bag = "{\"type\":\"message\",\"id\":\"m\"}", .dropped = 1 },

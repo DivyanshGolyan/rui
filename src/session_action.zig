@@ -1,6 +1,3 @@
-//! What a chat action does before its own effect runs: an Upgrade hold refuses the actions that
-//! read the chat (recover), and Escape and End go back one layer at a time.
-
 const std = @import("std");
 const session_keys = @import("session_keys.zig");
 const session_upgrade = @import("session_upgrade.zig");
@@ -9,30 +6,21 @@ const Draft = @import("slash_commands.zig").conversation.Draft;
 
 pub const Action = session_keys.Action;
 
-/// What the chat shows when the action comes; the shell reads each from its own owner.
 pub const Facts = struct {
     upgrade: session_upgrade.Phase = .active,
-    /// The Upgrade panel offers a cancel, so Escape cancels the Upgrade.
     upgrade_takes_escape: bool = false,
-    /// What the draft is to the slash menu.
     draft: Draft = .message,
-    /// The feed is followed and nothing else holds the screen (`settledView`), so Escape leaves.
     settled: bool = false,
 };
 
 pub const Plan = union(enum) {
-    /// The action's own effect.
     run,
     refused: Say,
     cancel_upgrade,
-    /// A drawn slash menu closes first, and `clears` the draft when it is a slash word or command;
-    /// with no menu drawn the chat goes `back`.
     close_menu: struct { clears: bool, back: Back },
     back: Back,
 };
 
-/// Going back drops an asked read and puts the consent row on its selector, then asks to leave when `leave`;
-/// staying, it goes to the newest.
 pub const Back = struct { leave: bool };
 
 pub fn plan(action: Action, facts: Facts) Plan {

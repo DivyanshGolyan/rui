@@ -65,8 +65,6 @@ pub const Publish = struct {
         if (at == .fault) return error.InjectedCommitFailure;
         if (at == .facts) {
             if (t.old) |*saved| {
-                // The key names a publication already accepted. Its content a database team deleted (#2371) leaves
-                // nothing to compare, so the replay answers that publication; a private row is corrupt.
                 switch (try content.Field.of(saved, "value")) {
                     .unavailable => {},
                     .present => |found| {

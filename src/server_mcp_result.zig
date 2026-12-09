@@ -1,5 +1,3 @@
-//! The one result route for an MCP call's answer, whoever settles it: the Host
-//! holding the call, or the task poller after a server held it.
 const std = @import("std");
 const store = @import("store.zig");
 const tool_result = @import("tool_result.zig");
@@ -80,8 +78,6 @@ const ResultSink = struct {
     }
 };
 
-/// One MCP result route for a call the Host holds (`*action_attempt.Attempt`) and for
-/// a task a server held (`*action_attempt.Held`): both settle a `Resolution`.
 pub noinline fn complete(results: tool_result.Results, settler: anytype, profile: @import("tool_record.zig").Profile, ended: @import("mcp/result_text.zig").Ended) void {
     const result = results.create(settler.binding.action_id, profile) catch |err| {
         _ = settler.settle(.{ .fence = .{ .phase = "MCP result creation", .fault = .{ .capture = err } } });

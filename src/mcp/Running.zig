@@ -16,8 +16,6 @@ const request_margin = 32 * 1024;
 
 pub const Target = union(enum) { http: Transport.Server, stdio: *Connection };
 
-/// A `tools/call`, or a `tasks/get` or `tasks/cancel` about a task the server holds.
-/// Only a call is a new effect: it is written under the Action dispatch handoff.
 pub const Request = union(enum) {
     call: struct {
         name: []const u8,
@@ -42,7 +40,6 @@ const State = union(enum) {
     init_failed: anyerror,
     done,
 
-    /// What happened to the call; each arm of `next` is one row of the table.
     const Event = union(enum) {
         init_ok,
         init_failed: anyerror,
@@ -50,7 +47,6 @@ const State = union(enum) {
         dropped,
     };
 
-    /// The one decision table. An event the state does not take leaves it as it is.
     fn next(state: State, event: Event) State {
         return switch (event) {
             .init_ok => if (state == .done) .active else state,
@@ -71,7 +67,6 @@ timeout_ms: u64,
 deadline_ms: u64,
 observed_ms: u64,
 state: State,
-/// Set for a task request: its answer is read as that task's state.
 task: ?Connection.TaskRequest,
 
 const Ticket = struct { connection: *Connection, id: Connection.Ticket };
@@ -97,7 +92,6 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
     try self.open(input);
 }
 
-/// The one place a channel opens: the request picks only the bytes it sends.
 fn open(self: *Running, input: Input) error{OutOfMemory}!void {
     const prepared: ?Call.Prepared = switch (input.request) {
         .task => null,
@@ -168,7 +162,6 @@ pub fn deinit(self: *Running) void {
     self.scratch = &.{};
 }
 
-/// Whether an HTTP request is still held open for this call.
 pub fn holdsRequest(self: *const Running) bool {
     return self.state == .active and self.channel == .http;
 }
@@ -195,7 +188,6 @@ fn deliveryLoss(self: *Running, cause: Cause, sent: bool, err: anyerror) Step {
     };
 }
 
-/// Only .write may send a call. The caller holds the Action dispatch handoff for that step.
 pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     self.observed_ms = now_ms;
     switch (self.state) {
@@ -207,7 +199,6 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     switch (self.channel) {
         .http => |*http| {
             if (cause != .arrival) return self.deliveryLoss(cause, http.requestSent(), error.ConnectionLost);
-            // A task request is no new effect, so it is written without the dispatch handoff.
             const may_send = trigger == .write or self.task != null;
             if (!may_send and !http.launched()) return .waiting;
             const answer = http.advance() catch |err| return if (err == error.AnswerTooLarge)

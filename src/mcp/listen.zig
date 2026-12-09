@@ -7,7 +7,6 @@ pub const State = enum {
     open,
     unsupported,
 
-    /// What one event does to a line: the state it leaves, and what the line records along the way.
     const Move = struct {
         state: State,
         ask: bool = false,
@@ -21,7 +20,6 @@ pub const State = enum {
         return self == .opening or self == .open;
     }
 
-    /// The one decision table: what `event` does to a line in this state. Reads the line, writes nothing.
     fn next(self: State, line: *const Line, event: Event, now_ms: u64) Move {
         switch (event) {
             .begin => return if (self == .off) .{ .state = .opening, .opened = true } else .{ .state = self },
@@ -120,7 +118,6 @@ pub const Line = struct {
         };
     }
 
-    /// The only writer of `state`. A backoff reads the state it leaves before the final write.
     fn apply(self: *Line, move: State.Move, now_ms: u64, seed: u64) void {
         if (move.opened) {
             self.opens += 1;
@@ -178,7 +175,6 @@ const events = [_]Event{
     .reconnect,
 };
 
-/// What a caller can see of a line after one event: whether it holds the stream, whether a timer is armed, what the step reported.
 const Seen = struct { holds: bool, armed: bool, ask: bool = false, backoff: bool = false };
 
 const waiting: Seen = .{ .holds = false, .armed = true };
@@ -188,7 +184,6 @@ const streaming: Seen = .{ .holds = true, .armed = false };
 const streaming_ask: Seen = .{ .holds = true, .armed = false, .ask = true };
 const parked: Seen = .{ .holds = false, .armed = false };
 
-/// Rows follow `all_states`; columns follow `events`.
 const table = [_][events.len]Seen{
     .{
         waiting, waiting, waiting, waiting, waiting, waiting, waiting,
@@ -216,7 +211,6 @@ const table = [_][events.len]Seen{
     },
 };
 
-/// A line in `state`, reached through the public lifecycle (begin, then the event that leads there).
 fn reach(state: State) Line {
     var line: Line = .{};
     switch (state) {

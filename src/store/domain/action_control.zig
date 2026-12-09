@@ -183,8 +183,6 @@ pub const Control = struct {
 
 pub const Live = struct { action_id: u64, turn_id: u64, session: rsql.SessionHead };
 
-/// Background a live Action: `receipt` (looked up in an earlier round) becomes the call's
-/// result for the model and its Turn continues. Returns the receipt's Session position.
 pub fn background(r: anytype, live: Live, receipt: *content_domain.Import, text: []const u8) !u64 {
     const content_id = try content_domain.importBytes(r, receipt, text);
     const position = try (try r.positions(live.session)).take(1);

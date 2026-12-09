@@ -1,11 +1,9 @@
-//! The stop request a Host or a private child process takes from INT, TERM, HUP or a closed stdin.
 const std = @import("std");
 const socket_os = @import("os").socket;
 const product_defaults = @import("product_defaults.zig");
 const host_settings = @import("host_settings.zig");
 const child_exit_wake = @import("child_exit_wake.zig");
 
-/// INT, TERM and HUP become one stop request a Host or a private child polls.
 pub const StopSignals = struct {
     pub const signals = .{ std.posix.SIG.INT, std.posix.SIG.TERM, std.posix.SIG.HUP };
 

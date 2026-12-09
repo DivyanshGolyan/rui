@@ -7,7 +7,6 @@ const protocol_reply = @import("protocol_reply.zig");
 
 pub const input_bytes = line_wire.max_frame_bytes + line_wire.prefix_bytes;
 
-/// Decides nothing: retry, timeout and reconnect belong to the core machine that owns the line.
 pub const Line = struct {
     socket: std.posix.fd_t,
     input: [input_bytes]u8 = undefined,
@@ -31,7 +30,6 @@ pub const Line = struct {
             self.close();
             return err;
         } orelse return null;
-        // The payload points into the buffer, so parse before the buffer shifts.
         const parsed = line_wire.parseServer(frame.payload) catch |err| {
             self.close();
             return err;
@@ -57,7 +55,6 @@ pub const Line = struct {
     }
 };
 
-/// What a refused upgrade means for host_link.
 pub fn refusal(failure: protocol_reply.ReadFailure) host_link.Refusal {
     if (failure.diagnostic.code.eql("line_capacity_exhausted")) return .capacity;
     if (failure.diagnostic.code.eql("host_instance_changed")) return .instance_changed;
@@ -70,7 +67,6 @@ pub const Opened = union(enum) {
     refused: protocol_reply.ReadFailure,
 };
 
-/// Opens a line; `requests`' cancellation and `until` bound the connect, the upgrade and its answer.
 pub fn open(requests: client.Requests, until: ?i128, socket: []const u8, instance: ?*const protocol.InstanceId, use: line_wire.Use) !Opened {
     const fd = try client.connectLine(requests, socket, until);
     errdefer client.closeLine(fd);

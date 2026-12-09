@@ -95,7 +95,6 @@ fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content
                 .unavailable => return error.ContentNotFound,
             };
         },
-        // A message or Resolution a database team deleted (#2371) has no parts to open.
         .action => |action| try (try action_read.readPublicResolution(a, session, action)).value() orelse return error.ContentNotFound,
     };
     if (value.reference == .bytes) return error.ContentIsText;

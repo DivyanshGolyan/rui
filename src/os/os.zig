@@ -51,8 +51,6 @@ pub const supported = current.supported;
 /// F_FULLFSYNC so a committed Store survives power loss.
 pub const full_fsync = current.full_fsync;
 
-/// Makes a file's written bytes durable the way SQLite's unix VFS does: F_FULLFSYNC
-/// where `full_fsync` (fsync when the filesystem refuses it), fdatasync elsewhere.
 pub fn syncData(fd: std.posix.fd_t) error{SyncFailed}!void {
     const failed = if (full_fsync)
         std.c.fcntl(fd, std.c.F.FULLFSYNC) != 0 and std.c.fsync(fd) != 0
@@ -61,16 +59,12 @@ pub fn syncData(fd: std.posix.fd_t) error{SyncFailed}!void {
     if (failed) return error.SyncFailed;
 }
 
-/// A directory on a read-only filesystem, which tests use as an ancestor that
-/// no privilege can write: Linux's sysfs and Darwin's sealed system volume.
 pub const read_only_directory = current.read_only_directory orelse @compileError("no read-only directory for this OS");
 
 /// glibc's malloc keeps the pages of freed chunks in every arena until
 /// malloc_trim returns them. Other C libraries have no malloc_trim.
 pub const glibc_malloc = current.glibc_possible and builtin.link_libc and builtin.target.isGnuLibC();
 
-/// Linux reports a process's memory in /proc/self/status and smaps_rollup;
-/// Darwin has no /proc.
 pub const proc_memory = current.proc_memory;
 
 pub const memory_rollup_path = "/proc/self/smaps_rollup";

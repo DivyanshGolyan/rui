@@ -31,7 +31,6 @@ pub fn bearer(value: []const u8, buffer: []u8) Error!?Challenge {
         const is_bearer = std.ascii.eqlIgnoreCase(scheme, "Bearer");
         if (reader.peek() == ' ') {
             reader.skipSpace();
-            // A credential in token68 form, not params; Bearer challenges never send one.
             if (!reader.atParam()) reader.skipToken68();
         }
         var found: Found = .{};
@@ -101,8 +100,6 @@ const Reader = struct {
         while (self.peek() == '=') self.at += 1;
     }
 
-    /// Whether an auth-param (`name = value`) starts here, rather than the next
-    /// challenge's scheme or a token68 ending in '=' padding.
     fn atParam(self: *Reader) bool {
         const start = self.at;
         defer self.at = start;
@@ -115,7 +112,6 @@ const Reader = struct {
         return next != ',' and next != '=';
     }
 
-    /// The current challenge's next auth-param, or null where it ends.
     fn param(self: *Reader) Error!?Param {
         const start = self.at;
         self.skipSeparators();

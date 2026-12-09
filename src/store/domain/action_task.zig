@@ -1,8 +1,3 @@
-//! A server task (MCP `io.modelcontextprotocol/tasks`) that holds an attempted Action.
-//! The handle is written once, when the server answers `tools/call` with a task. From then
-//! on the server, not the Host, holds the work: recovery leaves the Action alone, and the
-//! Host settles it from the task's status.
-
 const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
 const action_receipt = @import("../../action_receipt.zig");
@@ -19,8 +14,6 @@ const content = @import("content.zig");
 
 pub const max_task_id_bytes = limits.max_task_id_bytes;
 
-/// What the server said about the task when it handed it over. `task_id` is the escaped
-/// JSON string contents, sent back unchanged.
 pub const Handle = struct {
     server: []const u8,
     task_id: []const u8,
@@ -53,9 +46,6 @@ pub fn validHandle(handle: Handle) bool {
     return handle.server.len != 0 and handle.server.len <= tool_defs.max_server_bytes and handle.task_id.len != 0 and handle.task_id.len <= max_task_id_bytes;
 }
 
-/// Commit the handle before anything else happens to the Action. The Action is backgrounded
-/// in the same commit unless it already was, so the model gets its receipt and its Turn
-/// goes on. A stopped Action is refused: its stop wins and the Host cancels the task.
 pub const HandToServer = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
@@ -94,7 +84,6 @@ pub const HandToServer = struct {
     pub fn committed(_: *const HandToServer) void {}
 };
 
-/// An unresolved Action a server holds, as the Host needs it to poll and settle the task.
 pub const Open = struct {
     binding: action.ActionAttemptBinding,
     server: Bounded(tool_defs.max_server_bytes),
@@ -141,8 +130,6 @@ const Page = struct {
     }
 };
 
-/// Fill `out` with the open tasks after Action `after`, oldest first; returns how many.
-/// A full page means more may follow: ask again after the last one's Action id.
 pub fn readOpen(a: anytype, after: u64, out: []Open) !usize {
     std.debug.assert(out.len > 0);
     var page: Page = .{ .out = out };

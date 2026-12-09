@@ -1,4 +1,3 @@
-//! Linked Host entry. Always create I/O in the object that owns the Host.
 const std = @import("std");
 const caller_exit = @import("caller_exit.zig");
 const entry = @import("host_serve_entry.zig");

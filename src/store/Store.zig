@@ -100,14 +100,10 @@ const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
 const Syncer = @import("syncer.zig").Syncer;
 pub const Ticket = @import("syncer.zig").Ticket;
-/// Whether an effect waiting on a ticket may start, must wait, or never will.
 pub const TicketState = enum {
     durable,
     pending,
-    /// The Store fenced, so the ticket never lands.
     lost,
-    /// The group the ticket waited on was lost with its connection and the Store reconnected:
-    /// the launch is dropped, and the loop redoes its work from the Store.
     redone,
 };
 
@@ -125,8 +121,6 @@ pub const Store = struct {
     scratch_use: ScratchUse = .none,
     batch: write_batch.Phase = .none,
     savepoint: bool = false,
-    /// The batch's transaction outlived the drain that opened it, so the next drain writes into
-    /// it and its earlier Accesses can no longer be replayed. Only `finishBatch` moves it.
     group_outlived: bool = false,
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
@@ -135,7 +129,6 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).served;
     }
 
-    /// Rate-limit pauses that model admission's `@admits` reads beside the served set.
     pub fn connectionPauses(self: *Store) *connection_pause.Pauses {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).pauses;
     }
@@ -153,7 +146,6 @@ pub const Store = struct {
     }
 
     pub fn notModified(self: *const Store, since: change_ring.Token) bool {
-        // Only a settled generation can answer without the queue.
         return std.mem.eql(u8, &since.instance, &self.instance) and
             since.generation == self.settledGeneration() and
             since.generation == self.commitGeneration() and !self.isFenced();
@@ -196,8 +188,6 @@ pub const Store = struct {
         try self.engine.sqlite.damageOutputBagForTesting(binding.operation_id);
     }
 
-    /// Opens the engine and loads identities. The caller (opening.zig) runs the
-    /// open-time domain transitions after this returns.
     pub noinline fn openEngine(
         self: *Store,
         io: std.Io,
@@ -234,7 +224,6 @@ pub const Store = struct {
         try loadIdentities(self, .full);
     }
 
-    /// Installs the host tool set that the open sequence resolved.
     pub fn adoptHostTools(self: *Store, tools: HostTools) void {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         owned.tools = tools;
@@ -339,7 +328,6 @@ pub const Store = struct {
         };
     }
 
-    /// The tool set a model call offered, by its digest (a `model_call` row's `tools`), records in offer order.
     pub fn readToolSet(self: *Store, allocator: std.mem.Allocator, digest: [32]u8) !SavedHostToolSet {
         const head = (try self.readToolSetHead(digest)) orelse return error.ContentNotFound;
         return self.readToolSetChecked(allocator, head) catch |err| switch (err) {
@@ -416,8 +404,6 @@ pub const Store = struct {
         return saved;
     }
 
-    /// A tool record's description or input schema: stored, or the stand-in for one a database team
-    /// deleted (#2371). Private text in a tool set is corruption.
     const StoredToolText = union(enum) {
         stored: content_domain.Field.Present,
         unavailable: []const u8,
@@ -519,9 +505,6 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) !void {
-        // A group that outlived its drain commits before the connection goes, so a clean close
-        // never drops a pass of facts. A COMMIT that fails here fences, which `finishFailure`
-        // reports and `engine.close()` below then answers for.
         self.closeGroup() catch {};
         self.queue().closing();
         self.syncer().stop();
@@ -587,10 +570,7 @@ pub const Store = struct {
         return owned.settled_generation.load(.acquire);
     }
 
-    /// The execution loop calls this before waiting. One sync covers the commits of the turn;
-    /// the loop does not wait for it, and lines hear the commits once it lands.
     pub fn requestSyncForLines(self: *Store) error{StoreFenced}!void {
-        // Lines of a lost group are synced after the loop's next pass redoes them.
         if (self.redoPending()) return;
         const subscriber = self.commitSubscriber().load(.acquire) orelse return;
         const has_lines = subscriber.has_lines orelse return;
@@ -598,9 +578,6 @@ pub const Store = struct {
         _ = try self.durableTicket();
     }
 
-    /// Waits for every commit so far to be durable. A group that outlived its drain commits
-    /// first, which only the queue's owner may do, so a caller without the queue takes it; that
-    /// is also what parks this behind a drain in flight.
     pub fn settle(self: *Store) error{StoreFenced}!void {
         if (!self.queue().owned()) return self.queue().run(settleHeld, .{self});
         return settleHeld(self);
@@ -612,17 +589,12 @@ pub const Store = struct {
 
     fn settleForObservation(self: *Store) Queue.Settlement {
         self.rewindLost();
-        // The loop's own writes since its last COMMIT may be gone; it builds nothing more on them.
         if (self.redoPending() and self.queue().defers()) return .failed;
-        // A MySQL survey shares the COMMIT message, but its failure cannot undo an acknowledged COMMIT.
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
         const ticket = self.requestDurable() orelse return .failed;
         return if (self.syncer().wait(ticket)) .durable else .failed;
     }
 
-    /// What the Store knows about the transaction a writer is ending: who waits on its COMMIT,
-    /// and how much it already holds. The queue owns which jobs are in the drain, the engine
-    /// owns the bytes it sent, and `write_batch` owns what they mean.
     fn groupFacts(self: *Store) write_batch.Group {
         return .{
             .batches = self.engine.batches(),
@@ -635,20 +607,14 @@ pub const Store = struct {
         };
     }
 
-    /// Whether a lost connection was given up on and the execution loop still has to drop what
-    /// it built on the lost writes. The Lifecycle reads it too: see `redoFlag`.
     pub fn redoPending(self: *const Store) bool {
         return self.lossOf().redo.load(.acquire);
     }
 
-    /// The flag behind `redoPending`, for the Host's Lifecycle, which neither launches nor
-    /// fences while it is set.
     pub fn redoFlag(self: *const Store) *const std.atomic.Value(bool) {
         return &self.lossOf().redo;
     }
 
-    /// The execution loop has dropped every launch and preparation that rested on the lost
-    /// writes: its next pass redoes their work from the Store.
     pub fn finishRedo(self: *Store) error{StoreFenced}!void {
         return self.queue().run(finishRedoHeld, .{self});
     }
@@ -659,16 +625,10 @@ pub const Store = struct {
         self.loss().redo.store(false, .release);
     }
 
-    /// The loop says, before each pass, whether it holds any other Session's work: alone, an
-    /// Access's COMMIT rides its own writes, because nothing else in the pass would share it.
     pub fn passAlone(self: *Store, alone: bool) void {
         self.loss().loop_alone.store(alone, .release);
     }
 
-    /// Commits a group that outlived its drain, so every Access it holds becomes durable. The
-    /// execution loop calls this at a pass end that closes its group, and close calls it last; a
-    /// durability ticket and an outside thread's settle close the group first on their own.
-    /// Nothing to do when no group is open, which is always so on an engine that does not batch.
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
         return self.queue().run(closeGroupHeld, .{self});
     }
@@ -678,17 +638,11 @@ pub const Store = struct {
         self.rewindLost();
         if (!self.group_outlived) return;
         if (finishBatch(self, false)) return;
-        // A group lost with its connection is given up here, so the caller's own work goes on
-        // over the new connection; only a Store that could not reconnect stays fenced.
         self.rewindLost();
         return error.StoreFenced;
     }
 
-    /// Asks for every commit so far to become durable, and answers the ticket to wait on.
-    /// Null when a sync failed; the Store is fenced then.
     fn requestDurable(self: *Store) ?Ticket {
-        // A ticket promises that the writes it covers landed, so a held group commits first and
-        // the generation this waits on counts that COMMIT.
         closeGroupHeld(self) catch if (self.isFenced()) return null;
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
@@ -706,7 +660,6 @@ pub const Store = struct {
     fn landedDurable(context: *anyopaque, generation: u64) void {
         const self: *Store = @ptrCast(@alignCast(context));
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        // Serialize publication with a new line choosing its starting cursor and joining the waker.
         self.lockChanges();
         const moved = generation > owned.settled_generation.raw;
         if (moved) owned.settled_generation.store(generation, .release);
@@ -715,7 +668,6 @@ pub const Store = struct {
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
     }
 
-    /// A launch parked on a ticket learns from the dispatch wake that the helper thread landed or failed it.
     fn landedWoken(context: *anyopaque) void {
         const self: *Store = @ptrCast(@alignCast(context));
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
@@ -730,10 +682,6 @@ pub const Store = struct {
         _ = @errorName(fence(self, err));
     }
 
-    /// Gives up the transaction a lost connection took with it, when one was lost, and forgets
-    /// everything the Store derived from its writes. Runs only where no Access is open: before a
-    /// drain, after one, at a settle and at the loop's pass end. A Store that cannot reconnect, or
-    /// finds the owner row moved, fences.
     fn rewindLost(self: *Store) void {
         if (!self.loss().rewind_pending) return;
         std.debug.assert(self.queue().owned());
@@ -747,7 +695,6 @@ pub const Store = struct {
         self.batch = .none;
         self.savepoint = false;
         self.group_outlived = false;
-        // No commit of the lost group was announced: a group holds none (`write_batch.groups`).
         const values = self.identities();
         values.taken = .empty;
         values.second = 0;
@@ -760,13 +707,10 @@ pub const Store = struct {
             return;
         };
         self.syncer().giveUpAsked();
-        // Every reader keyed on the generation reads again, because rows it saw are gone.
         const generation = self.commit_generation.fetchAdd(1, .release) + 1;
         self.recordCommit(generation, &.{ .everything = true });
     }
 
-    /// A group's COMMIT landed: every ticket its loop's launches parked on is durable, and the
-    /// loop hears it from the dispatch wake.
     fn landGroupTickets(self: *Store) void {
         self.syncer().landAsked();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
@@ -865,8 +809,6 @@ pub const Store = struct {
 
     pub const AgentsMdCaptured = agents_md_domain.captured.Result;
 
-    /// A Host door's question before it reads AGENTS.md files: the Session's Workspace, and which of `directories`
-    /// (digests from `agentsMdDigest`) the Session already captured, `captured[i]` answering `directories[i]`.
     pub const AgentsMdQuery = struct {
         workspace: Bounded(workspace_path.max_bytes) = .{ .len = 0 },
         directories: []const [32]u8 = &.{},
@@ -899,7 +841,6 @@ pub const Store = struct {
         if (!found.get()) return error.SessionNotFound;
     }
 
-    /// Each directory the Session captured, with its latest capture, oldest first. Allocates from `arena`.
     pub fn readAgentsMdLatest(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
         return self.queue().run(readAgentsMdLatestHeld, .{ self, arena, session });
     }
@@ -1403,7 +1344,6 @@ pub const Store = struct {
         return entry.finishSessionRead(Ordinary.activity_content, reads_domain.openActivityBody(&access, request));
     }
 
-    /// A row's stored content; a model call's row has a tool set instead (`openActivityBody`) and none.
     pub fn openActivityContent(self: *Store, request: *const activity_read.ReadActivityContent) !ContentLocation {
         return switch (try self.openActivityBody(request)) {
             .content => |stored| self.contentAt(stored),
@@ -1482,7 +1422,6 @@ pub const Store = struct {
                         token.* = .{ .instance = self.instance, .generation = generation, .session = session_ref[0..session_id.bytes].* };
                         return false;
                     }
-                    // Damage in one Session's report is that Session's (#3221), as in `finishSessionRead`.
                     if (err == error.CorruptStore) return error.SessionDamaged;
                 }
                 try entry.finishCapture(watched.failed, result);
@@ -1637,9 +1576,6 @@ pub const Store = struct {
         };
     }
 
-    /// Admits from the Session the ready set picks for the kind, while it is trusted, else from the whole Store.
-    /// A pick whose Session's work ended without a commit touching it (a parent's stop owed to it) is read again,
-    /// applied, and the next pick taken; a second miss in one call forgets the set and reads the Store.
     fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
         const store = entry.store;
         const ready = &store.identities().ready;
@@ -1671,7 +1607,6 @@ pub const Store = struct {
         }
     }
 
-    /// Reads one Session's readiness again and applies it, without moving the record of applied commits.
     fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {
         const store = entry.store;
         const ready = &store.identities().ready;
@@ -1794,7 +1729,6 @@ pub const Store = struct {
         try handoff(context);
     }
 
-    /// With a ticket, launches an Action whose commits that ticket made durable; without one, syncs first.
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, context: anytype, comptime handoff: anytype) !void {
         const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket });
         defer self.queue().release();
@@ -1811,14 +1745,12 @@ pub const Store = struct {
         return watch;
     }
 
-    /// The newest generation whose touched Sessions the change ring holds; every commit through it is recorded.
     pub fn recordedGeneration(self: *Store) u64 {
         self.lockChanges();
         defer self.unlockChanges();
         return self.changes.newest;
     }
 
-    /// Whether a commit after `since`, through `through`, may have touched `session`.
     pub fn sessionChanged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
         self.lockChanges();
         defer self.unlockChanges();
@@ -1837,12 +1769,10 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, action_domain.messageAfterLaunch(&access, binding, cutoff));
     }
 
-    /// An Action's result: text, or parts captured on the Host.
     pub const ActionValue = union(enum) {
         text: []const u8,
         parts: @import("../InputCapture.zig").Loan,
 
-        /// Start saving this result in `saving`; an empty text result is refused.
         fn save(value: ActionValue, saving: *content_parts.Saving) !void {
             saving.* = try .init(switch (value) {
                 .text => |text| .{ .text = .{ .slice = text } },
@@ -1852,19 +1782,15 @@ pub const Store = struct {
         }
     };
 
-    /// What the source of an imported history recorded for a call: its result, or that it stopped
-    /// before the call returned.
     pub const ImportedResult = union(import_result.Outcome) {
         succeeded: ActionValue,
         failed: ActionValue,
         lost,
     };
 
-    /// What an Action Attempt settles with: its result, and the AGENTS.md files the call reached, which commit with it.
     pub const AttemptResult = struct {
         value: ActionValue,
         agents_md: []const agents_md_domain.Candidate = &.{},
-        /// An app's answer to a call it claimed: it settles only while this handle still holds the call.
         claimant: ?*const [app_call_domain.handle_bytes]u8 = null,
     };
 
@@ -1893,7 +1819,6 @@ pub const Store = struct {
         return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant }, faults);
     }
 
-    /// The server answered this Attempt's call with a task: from this commit on the server holds it.
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
         if (!action_task_domain.validHandle(handle)) return error.InvalidActionTask;
         return self.queue().write(handActionToServerHeld, .{ self, binding, handle, faults });
@@ -1903,8 +1828,6 @@ pub const Store = struct {
         return transition.apply(self, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
     }
 
-    /// Bind a Session that has taken no input to the foreign conversation `source`, or answer
-    /// the import already bound to it; see `history_import.Begin`.
     pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
         if (!source.valid() or transcript_version == 0) return error.InvalidHistoryImport;
         return self.queue().write(beginHistoryImportHeld, .{ self, session, source, transcript_version, faults });
@@ -1914,7 +1837,6 @@ pub const Store = struct {
         return transition.apply(self, history_import_domain.Begin, .{ .session = session, .source = source, .transcript_version = transcript_version }, faults);
     }
 
-    /// End import `import_id` once `items` items have landed; see `history_import.Seal`.
     pub fn sealHistoryImport(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
         return self.queue().write(sealHistoryImportHeld, .{ self, import_id, items, faults });
     }
@@ -1923,8 +1845,6 @@ pub const Store = struct {
         return transition.apply(self, history_import_domain.Seal, .{ .import_id = import_id, .items = items }, faults);
     }
 
-    /// Open the Operation of an assistant item of import `step.import_id`, or answer the one a
-    /// crash left open; see `import_open.OpenImported`.
     pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
         return self.queue().write(openImportedOperationHeld, .{ self, session, step, tool_set_id, faults });
     }
@@ -1933,10 +1853,6 @@ pub const Store = struct {
         return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
-    /// Open the compaction of a head item of import `step.import_id`, floored below the first row
-    /// the item `first_kept` wrote, or answer the one a crash left open. The settlement that lands
-    /// its summary makes that summary the base of the history above the floor, and the opening
-    /// places the Messages that summary replaced below it; see `import_open.OpenImported`.
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
         return self.queue().write(openImportedHeadHeld, .{ self, session, step, tool_set_id, first_kept, faults });
     }
@@ -1945,8 +1861,6 @@ pub const Store = struct {
         return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
     }
 
-    /// Resolve the imported call `call_id` with what the source recorded for it, as part of the
-    /// next item of import `step.import_id`; see `import_result.ResolveImported`.
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
         return self.queue().write(resolveImportedCallHeld, .{ self, session, step, call_id, recorded, faults });
     }
@@ -1961,9 +1875,6 @@ pub const Store = struct {
         return transition.apply(self, import_result.ResolveImported, .{ .session = session, .step = &step, .call_id = call_id, .outcome = recorded, .saving = saving, .io = self.io }, faults);
     }
 
-    /// Land an instructions item of import `step.import_id` as the Session's next instructions
-    /// revision, so the last one landed is the system prompt the Session holds. Its key must be
-    /// `step.key`; a repeated item replays the revision it already made.
     pub fn configureImported(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
         return self.queue().write(configureImportedHeld, .{ self, command, step, faults });
     }
@@ -1972,10 +1883,6 @@ pub const Store = struct {
         return configureHeld(self, command, null, null, null, std.heap.c_allocator, null, null, &step, faults);
     }
 
-    /// Land a user item of import `step.import_id` as the Session's next Message: from `loan` when
-    /// the item holds an image, so it stores the part list a live Message's parts store, and from
-    /// `command.text` otherwise. Its key must be `step.key`; a repeated item replays the Message it
-    /// already landed.
     pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, loan: ?@import("../InputCapture.zig").Loan, step: history_import_domain.Step, faults: Faults) !MessageReply {
         var saving: ?content_parts.Saving = null;
         if (loan) |captured| saving = try content_parts.Saving.init(.{ .captured = captured });
@@ -2002,7 +1909,6 @@ pub const Store = struct {
         return reply;
     }
 
-    /// The unresolved Actions servers hold after Action `after`, oldest first; see `action_task.readOpen`.
     pub fn readServerTasks(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
         return self.queue().run(readServerTasksHeld, .{ self, after, out });
     }
@@ -2015,7 +1921,6 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, action_task_domain.readOpen(&access, after, out));
     }
 
-    /// A count that moves whenever app call waits may have changed; see `nextAppCallDue`.
     pub fn appCallWaits(self: *const Store) u64 {
         return self.identities().app_call_waits.load(.acquire);
     }
@@ -2024,7 +1929,6 @@ pub const Store = struct {
         _ = self.identities().app_call_waits.fetchAdd(1, .release);
     }
 
-    /// When the earliest app call wait ends, in Unix milliseconds; null when no call waits. One indexed read.
     pub fn nextAppCallDue(self: *Store) !?u64 {
         return self.queue().run(nextAppCallDueHeld, .{self});
     }
@@ -2037,7 +1941,6 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, app_call_steps.nextDue(&access));
     }
 
-    /// The unanswered call `handle` holds, so the app's answer finds its Attempt.
     pub fn heldAppCall(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
         return self.queue().run(heldAppCallHeld, .{ self, handle });
     }
@@ -2050,7 +1953,6 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, app_call_steps.heldBy(&access, handle));
     }
 
-    /// Ends the oldest app call wait that passed by `now_ms`; see `app_call_steps.ExpireOne`. False when none had.
     pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
         return self.queue().write(expireAppCallHeld, .{ self, now_ms, faults });
     }
@@ -2118,7 +2020,6 @@ pub const Store = struct {
         return work;
     }
 
-    /// Runs a survey's reads, applies its ready reads, and answers what it found.
     fn concludeSurvey(self: *Store, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: ?readiness_domain.Ready.Queued, oracle: *const readiness_domain.Oracle, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         try model_admission_domain.DispatchSurvey.run(access);
         if (@import("builtin").is_test)
@@ -2127,15 +2028,12 @@ pub const Store = struct {
         return survey.conclude(access, self.readyKept(paused, capacity));
     }
 
-    /// What the ready set answers for a survey, or `unknown` while it is not trusted, so admission reads the Store.
     fn readyKept(self: *Store, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
         const ready = &self.identities().ready;
         if (!ready.trusted()) return .unknown;
         return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
-    /// Queues what brings the ready set up to the newest recorded commit, with this commit's touched Sessions when
-    /// `touching` (a commit's tail).
     fn catchUpReady(self: *Store, reader: anytype, touching: bool) ?readiness_domain.Ready.Queued {
         self.lockChanges();
         defer self.unlockChanges();
@@ -2152,9 +2050,6 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, readPicked(&entry, capacity, CoreWork, action_domain.nextCoreWork, .{}));
     }
 
-    /// Runs `read` on what the ready set picked for the action lanes, while it is trusted, else on every Session.
-    /// A pick whose read finds nothing (its work ended in a commit that did not touch its Session) is read again,
-    /// applied, and picked anew; a second miss forgets the set and reads the Store.
     fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime T: type, comptime read: anytype, extra: anytype) !?T {
         const store = entry.store;
         const ready = &store.identities().ready;
@@ -2290,18 +2185,14 @@ pub const Store = struct {
         return transition.apply(self, action_domain.ResolveSelected, .{ .selected = selected, .code = code, .text = text }, faults);
     }
 
-    /// Ends one attempted call whose runner is gone after a start. App calls claimed under this Host
-    /// instance's handles (`appClaimant`) are still held by their apps.
     pub fn recoverOneUncertainAction(self: *Store, active: ActiveOperationFilter) !bool {
         return self.queue().write(recoverOneUncertainActionHeld, .{ self, active });
     }
 
-    /// The claimant for `line` of this Host instance: its handles fall in the range start-up recovery spares.
     pub fn appClaimant(self: *const Store, line: u32) app_call_domain.Claimant {
         return .{ .instance = self.instance, .line = line };
     }
 
-    /// Ends one call held by a line of this Host instance that `open` no longer names; false once none is left.
     pub fn cutOffAppCall(self: *Store, open: app_call_domain.OpenLine) !bool {
         return self.queue().write(cutOffAppCallHeld, .{ self, open });
     }
@@ -2315,9 +2206,6 @@ pub const Store = struct {
         return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } }, .{});
     }
 
-    /// The first claim wins: the oldest offered call in `lane` whose record digest is in `served`
-    /// becomes attempted under `handle`; a handle that already holds a call answers it again.
-    /// Null when none waits.
     pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
         if (served.len == 0 or served.len > app_call_steps.max_served) return error.InvalidAppCallClaim;
         return self.queue().write(claimAppCallHeld, .{ self, lane, served, handle, now_ms, faults });
@@ -2418,8 +2306,6 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, model_settlement_domain.operationSupersededByControl(&access, binding));
     }
 
-    /// Launches a model request whose commits `ticket` made durable. Later commits need not be:
-    /// validation reads them only for what stops the launch.
     pub fn withDispatchHandoff(
         self: *Store,
         binding: AttemptBinding,
@@ -2439,16 +2325,12 @@ pub const Store = struct {
         if (!self.durable(ticket)) try self.settle();
     }
 
-    /// Asks for every commit so far to become durable. An effect built from those commits
-    /// starts once `durable(ticket)`; the execution loop is woken when a ticket lands.
     pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
         return self.queue().run(durableTicketHeld, .{self});
     }
 
     fn durableTicketHeld(self: *Store) error{StoreFenced}!Ticket {
         if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
-        // The loop's launch parks on its group's COMMIT, which the pass end sends with the
-        // dispatch survey; asking does not commit the group early.
         if (self.group_outlived and self.queue().defers()) return self.syncer().askUncommitted(self.commitGeneration());
         return self.requestDurable() orelse error.StoreFenced;
     }
@@ -2457,9 +2339,7 @@ pub const Store = struct {
         return self.syncer().durable(ticket);
     }
 
-    /// A fenced Store lands no more tickets.
     pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
-        // Asked before a later ticket landed, a lost group's ticket would read durable.
         if (self.syncer().givenUp(ticket)) return .redone;
         if (self.durable(ticket)) return .durable;
         return if (self.isFenced()) .lost else .pending;
@@ -2575,8 +2455,6 @@ pub const Store = struct {
         return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, null), faults });
     }
 
-    /// Settle the Operation `openImportedOperation` opened for an imported assistant item, from
-    /// `output` the Host framed from the item; an item without calls counts as landed here.
     pub fn settleImportedOperation(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, item: model_settlement_domain.ImportedItem, faults: Faults) !void {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
         return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, item), faults });
@@ -2656,9 +2534,7 @@ pub const SettlementTrace = struct {
 
 pub const AttemptBinding = attempt.AttemptBinding;
 
-/// Test-only touch oracle: the test layer's root connection and its lock, read by the MySQL engine at open.
 pub const TestingOracle = struct {
-    /// Takes and releases the test layer's lock on the shared root connection.
     lock: *const fn () void,
     unlock: *const fn () void,
     connection: *const fn () anyerror!*mysql_connection.Connection,
@@ -2673,7 +2549,6 @@ pub const OpenOptions = struct {
     identity_mismatch: ?*store_schema.IdentityMismatch = null,
     migration_notice: ?store_schema.MigrationNotice = null,
     host_tool_set: ?*const tool_record.HostToolSet = &tool_record.built_in_tool_set,
-    /// Test-only: installed into the MySQL engine at open, before any open-time write.
     testing_oracle: if (@import("builtin").is_test) ?TestingOracle else void = if (@import("builtin").is_test) null else {},
 };
 
@@ -2742,27 +2617,16 @@ const OutOfLine = struct {
     scratch: Scratch align(scratch_align),
 };
 
-/// What the Store knows about the execution loop's group and a connection it lost.
 const Loss = struct {
-    /// The execution loop holds no other Session's work, so no later Access of its pass would
-    /// share a group: each Access commits with its writes. The loop sets it before each pass.
     loop_alone: std.atomic.Value(bool) = .init(false),
-    /// A connection was lost in a way the Store gives up on instead of fencing; the rewind runs
-    /// at the next point where no Access is open (`rewindLost`). Only the queue's owner moves it.
     rewind_pending: bool = false,
-    /// Set from a loss the Store gives up on until the execution loop has dropped what it built on
-    /// the lost writes (`finishRedo`). While set, the loop's Store entries are refused, and the
-    /// Host's Lifecycle neither launches nor fences.
     redo: std.atomic.Value(bool) = .init(false),
 
-    /// Whether `enter` refuses: a fenced Store, a batch that admits no entry, a lost connection not
-    /// yet rewound, or the loop (the deferring thread) before it dropped what it built on lost writes.
     fn refusesEntry(loss: *const Loss, fenced: bool, admits: bool, loop_entry: bool) bool {
         if (fenced or !admits) return true;
         return loss.rewind_pending or (loop_entry and loss.redo.load(.acquire));
     }
 
-    /// The one place a Store fences: once nothing more is saved, no redo is pending.
     fn fence(loss: *Loss, fenced: *std.atomic.Value(bool)) void {
         loss.redo.store(false, .release);
         fenced.store(true, .release);
@@ -2819,7 +2683,6 @@ pub const Ordinary = struct {
     const public_part = public_parts || error{RangeOutOfBounds};
     pub const action = error{ActionNotFound};
     pub const action_read = action || error{InvalidCursor};
-    /// A call field a database team deleted (#2371) is not found, not corrupt.
     const action_content = action || content;
     const result = error{ ResultNotFound, ResultNotReady, ResultFailed, ResultDeleted };
     pub const attempt_binding = error{ StaleAttemptBinding, SupersededByControl };
@@ -2904,8 +2767,6 @@ pub const Entry = struct {
         };
     }
 
-    /// Ends a read of one Session. Damage it finds is that Session's (#3221): the read answers SessionDamaged
-    /// and leaves the Store unfenced, so every other Session goes on. Writes still fence on CorruptStore.
     pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         const names = @typeInfo(@typeInfo(Result).error_union.error_set).error_set.error_names;
@@ -3037,8 +2898,6 @@ const BatchExecutor = struct {
     pub fn finishCommit(executor: *BatchExecutor) !void {
         const store = executor.store;
         if (store.engine != .mysql) return store.engine.control(.commit);
-        // The dispatch survey rides the batch's COMMIT, as it rides an Access's, so the loop's
-        // next dispatch read finds it kept instead of sending its own.
         try store.engine.mysql.queueCommit();
         var closing: GroupCommit = .{ .engine = &store.engine };
         commitWithSurvey(store, &closing, null);
@@ -3057,8 +2916,6 @@ const BatchExecutor = struct {
     }
 };
 
-/// Sends a batch's queued COMMIT and the survey reads behind it as one message: the writer
-/// `commitWithSurvey` drives when no Access carries the COMMIT.
 const GroupCommit = struct {
     engine: *Engine,
     failure: ?anyerror = null,
@@ -3090,8 +2947,6 @@ pub fn commit(self: *Store) !void {
 pub fn commitsWithWrites(self: *Store) bool {
     const state = batchState(self);
     const armed = self.engine.commitArmed();
-    // The queue's lock and the engine's counters are worth reading only where the phase and the
-    // drain's arming could let this Access commit with its writes at all.
     if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
     return write_batch.commitsWithWrites(state, armed, self.groupFacts());
 }
@@ -3110,7 +2965,6 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     if (surveyed) survey.queue(&reads, false);
     const ready = &self.identities().ready;
     const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
-    // The oracle's full reads would crowd a batching engine's tail, which must stay the size production sends.
     const checked = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();
@@ -3118,7 +2972,6 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
         oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
         oracle.queueChecks(&reads, ready, queued);
     };
-    // A tail with no room is dropped: the set keeps `through`, and the next survey catches up from the ring.
     if (reads.failure != null) {
         self.engine.dropTail();
         return writer.passCommit(null);
@@ -3146,8 +2999,6 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
                 std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
             };
     }
-    // An untrusted set answers `unknown`, which only the next survey's rebuild resolves; keeping it would answer
-    // every kind of work until the next commit.
     if (!ready.trusted()) return;
     const found = survey.work(answered);
     kept.core = found.core;
@@ -3170,7 +3021,6 @@ fn startBatch(context: *anyopaque) void {
     self.rewindLost();
     var executor: BatchExecutor = .{ .store = self };
     switch (write_batch.startDecision(batchState(self), self.group_outlived)) {
-        // The group's transaction is open, so this drain writes into it under its own savepoints.
         .continue_open => {},
         .start => write_batch.executeStart(&executor, batchState(self)) catch unreachable,
         .assertion => unreachable,
@@ -3196,7 +3046,6 @@ fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     }
     var executor: BatchExecutor = .{ .store = self };
     const ok = write_batch.executeFinish(&executor, plan);
-    // A group's COMMIT makes every ticket its Accesses' launches parked on durable.
     if (ok and plan.result == .commit and self.engine.batches()) self.landGroupTickets();
     return ok;
 }
@@ -3239,8 +3088,6 @@ pub fn announce(self: *Store, announcement: Announcement) void {
 
 fn armRerun(context: *anyopaque, on: bool) void {
     const self: *Store = @ptrCast(@alignCast(context));
-    // A group that outlived a drain holds Accesses whose callers have returned, so the queue's
-    // replay would rebuild the transaction without them: it must never run again.
     if (self.engine == .mysql) self.engine.mysql.state.armed = on and !self.group_outlived;
 }
 
@@ -3302,8 +3149,6 @@ fn settleBatch(context: *anyopaque) Queue.Settlement {
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
-    // A lost connection is given up on, and its unsaved writes redone, instead of fencing: the
-    // batch-loss rule. The rewind waits until no Access is open.
     if (self.engine == .mysql and self.engine.mysql.rewinds()) {
         self.loss().rewind_pending = true;
         self.loss().redo.store(true, .release);
@@ -3344,7 +3189,6 @@ comptime {
 pub const SavedHostToolSet = struct {
     records: []tool_record.Record,
     digests: [][32]u8,
-    /// Per record, which texts a database team deleted (#2371); the record holds their stand-ins.
     unavailable: []Unavailable,
     texts: []u8,
 
@@ -3375,8 +3219,6 @@ const HostValues = struct {
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
     admitted_len: u8 = 0,
     survey: Survey = .{},
-    /// Moves whenever a transaction writes an app call's wait, so the Host rereads the next deadline only then.
-    /// Atomic: the Host's execution thread reads it outside the Store queue.
     app_call_waits: std.atomic.Value(u64) = .init(1),
     ready: readiness_domain.Ready = .{},
     hand_edits: readiness_domain.HandEdits = .{},
@@ -3423,7 +3265,6 @@ pub fn reloadIdentitiesForTesting(self: *Store) !void {
     try loadIdentities(self, .full);
 }
 
-/// Reads a column's highest row and its mark, the highest identity a committed transaction issued.
 fn IdentityCeiling(comptime column: Identity) type {
     const name = @tagName(column);
     const issued = store_schema.issued_identities[@backingInt(column)];
@@ -3435,9 +3276,6 @@ fn IdentityCeiling(comptime column: Identity) type {
     });
 }
 
-/// Saves the highest identity of each column the open transaction issued, in the transaction that wrote them. A database
-/// team may delete any row, the newest too (#2371): the rows that still name its identity must never come to name
-/// another row's, so a reload starts past the mark as well as past the table.
 pub const IdentityMarks = rsql.Write(.{
     .sql = blk: {
         var sql: []const u8 = "UPDATE store SET ";
@@ -3451,8 +3289,6 @@ pub const IdentityMarks = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// Sets each column's next identity past its table's highest row and past its mark, giving back what a rolled-back
-/// transaction took and nothing a committed one issued.
 fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     if (self.engine.batches()) {
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {

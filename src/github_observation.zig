@@ -72,7 +72,6 @@ const MergeState = watch.MergeState;
 const AutoMerge = watch.AutoMerge;
 const Base = watch.Base;
 
-/// Set slices borrow `sets`, independently of the JSON document.
 pub fn metadata(root: Value, sets: *watch.MetadataSets) Metadata {
     return .{
         .title = textDigest(root, "title"),
@@ -183,7 +182,6 @@ pub const Checks = struct {
     items: []watch.ObservedCheck,
     len: usize = 0,
 
-    /// Whether a check from `start` on names a check of the same kind already listed.
     pub fn repeatsFrom(self: *const Checks, start: usize) bool {
         for (self.items[start..self.len], start..) |item, at| for (self.items[0..at]) |previous| {
             if (std.meta.activeTag(item.data) == std.meta.activeTag(previous.data) and item.id == previous.id) return true;
@@ -201,7 +199,6 @@ pub const Reviews = struct {
     items: []watch.Review,
     len: usize = 0,
 
-    /// Whether a review from `start` on names a review already listed.
     pub fn repeatsFrom(self: *const Reviews, start: usize) bool {
         for (self.items[start..self.len], start..) |item, at| for (self.items[0..at]) |previous| {
             if (item.id == previous.id) return true;
@@ -217,11 +214,7 @@ pub const Reviews = struct {
 };
 pub const Page = struct { count: usize, total: ?u64 = null };
 
-/// Whether a paged REST listing read whole, page by page: every page states the same total, the rows
-/// never pass it, and the listing ends on a short page, or, for a listing whose pages follow one
-/// another, on its total, with no next page linked.
 pub const Paging = struct {
-    /// A listing whose pages follow one another ends once its rows reach the total.
     ends_at_total: bool,
     count: usize = 0,
     total: ?u64 = null,
@@ -303,23 +296,18 @@ test "a paged listing is whole only when it ends where its pages and stated tota
     const Step = struct { page: Page, has_next: bool = false, verdict: Paging.Verdict };
     const Case = struct { ends_at_total: bool, steps: []const Step };
     const cases = [_]Case{
-        // A short page with no next link ends a listing that states no total.
         .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3 }, .verdict = .whole }} },
         .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 0 }, .verdict = .whole }} },
         .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full }, .has_next = true, .verdict = .more }, .{ .page = .{ .count = 1 }, .verdict = .whole } } },
-        // A full page asks for the next, even with no link; a short page with a link is broken.
         .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full }, .verdict = .more }, .{ .page = .{ .count = 0 }, .verdict = .whole } } },
         .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3 }, .has_next = true, .verdict = .broken }} },
-        // A stated total must hold on every page and match the rows at the end.
         .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3, .total = 3 }, .verdict = .whole }} },
         .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3, .total = 4 }, .verdict = .broken }} },
         .{ .ends_at_total = false, .steps = &.{.{ .page = .{ .count = 3, .total = 2 }, .verdict = .broken }} },
         .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full, .total = full + 1 }, .has_next = true, .verdict = .more }, .{ .page = .{ .count = 1, .total = full + 1 }, .verdict = .whole } } },
         .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full, .total = full + 1 }, .has_next = true, .verdict = .more }, .{ .page = .{ .count = 1, .total = full + 2 }, .verdict = .broken } } },
         .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full, .total = full + 1 }, .verdict = .more }, .{ .page = .{ .count = 1 }, .verdict = .whole } } },
-        // A listing that probes past its total ends only on a short page.
         .{ .ends_at_total = false, .steps = &.{ .{ .page = .{ .count = full, .total = full }, .verdict = .more }, .{ .page = .{ .count = 0, .total = full }, .verdict = .whole } } },
-        // Pages that follow one another end once their rows reach the total, with no next page.
         .{ .ends_at_total = true, .steps = &.{.{ .page = .{ .count = full, .total = full }, .verdict = .whole }} },
         .{ .ends_at_total = true, .steps = &.{.{ .page = .{ .count = full, .total = full }, .has_next = true, .verdict = .broken }} },
         .{ .ends_at_total = true, .steps = &.{ .{ .page = .{ .count = full, .total = full + 1 }, .has_next = true, .verdict = .more }, .{ .page = .{ .count = 1, .total = full + 1 }, .verdict = .whole } } },
@@ -351,7 +339,6 @@ test "a page that names a check or review already listed repeats it" {
         // A check run and a commit status may share an id.
         .{ .items = &.{ check.run(1), check.status(1) }, .start = 1, .repeats = false },
         .{ .items = &.{ check.status(1), check.status(1) }, .start = 1, .repeats = true },
-        // Rows before `start` were judged on their own page.
         .{ .items = &.{ check.run(1), check.run(1), check.run(2) }, .start = 2, .repeats = false },
     };
     for (cases) |case| {

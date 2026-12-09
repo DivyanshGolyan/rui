@@ -75,7 +75,6 @@ pub const Unresolved = struct {
     action: u64,
     parent_operation: u64,
     call_ordinal: u64,
-    /// The tool's name, or null once a database team deleted it (#2371); the report shows it unavailable.
     tool: ?[]const u8,
     permission_revision: u64,
     authorization: Authorization,
@@ -109,21 +108,16 @@ pub const Rejected = struct {
 
 pub const Actionable = struct { action: u64, permission_revision: u64 };
 
-/// One unresolved Action in the background, in background order, whatever Turn proposed it.
 pub const Background = struct {
     action: u64,
-    /// The tool's name, or null once a database team deleted it (#2371); the report shows it unavailable.
     tool: ?[]const u8,
     server: ?[]const u8,
     presentation: tool_presentation.ToolPresentation,
-    /// Host seconds; null while it waits for a credit.
     attempted_at: ?u64,
     background_at: u64,
-    /// Values published so far; ordinals run 1 to `values`.
     values: u64,
     latest_value: ?Value,
 
-    /// `line` is the value's first line, cut to `first_line.max_line_bytes`, so a list can name it without reading the value.
     pub const Value = struct { ordinal: u64, published_at: u64, text: Available, line: Bounded(first_line.max_line_bytes) };
 };
 
@@ -143,17 +137,14 @@ pub const FullList = enum {
 
 pub const Text = struct { id: u64, length: u64, digest: [32]u8 };
 
-/// Text a row stores, or `unavailable` once a database team deleted it (#2371).
 pub const AvailableText = union(enum) { text: Text, unavailable };
 
-/// Content a row stores, or `unavailable` once a database team deleted it (#2371).
 pub const Stored = union(enum) { text: Text, parts: @import("content_value.zig").Value.Parts, unavailable };
 
 pub const RevisionField = enum { instructions, output_schema };
 
 pub const Owner = struct { revision: u64, field: RevisionField };
 
-/// A revision's own content inline, a reference to the earlier revision that owns it, or `unavailable` once deleted.
 pub const RevisionContent = union(enum) {
     text: Text,
     owned_by: struct { text: Text, owner: Owner },
