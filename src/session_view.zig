@@ -1864,9 +1864,11 @@ fn PartLines(comptime Sink: type) type {
             return self.write(bytes, true);
         }
 
+        /// The `┄` mark hangs in the margin beside `▸`, so its words start on the part's text edge.
         pub fn collapsedSummary(self: *@This(), value: Collapsed, bytes: []const u8) !void {
             try self.flush(@min(self.pending, 1));
-            try self.start();
+            if (self.line_start) try self.sink.feed(self.side.marker());
+            self.line_start = false;
             try writeCollapsed(self.sink, value, bytes);
         }
 
