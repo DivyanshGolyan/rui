@@ -637,11 +637,11 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             };
             var start: usize = 0;
             while (start < count) : (start += session_facts.batch) {
-                const end = @min(count, start + session_facts.batch);
+                const stop = @min(count, start + session_facts.batch);
                 var derived: session_facts.Derived = undefined;
-                derived.queue(a, ids[start..end]);
+                derived.queue(a, ids[start..stop]);
                 try a.stepQueued();
-                for (places[start..end], derived.heads[0 .. end - start]) |claim, head| claim.change(.{ .derived = head orelse return error.CorruptStore });
+                for (places[start..stop], derived.heads[0 .. stop - start]) |claim, head| claim.change(.{ .derived = head orelse return error.CorruptStore });
             }
         }
 
