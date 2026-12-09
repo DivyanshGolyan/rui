@@ -249,7 +249,6 @@ shell-decision store/domain/model_admission.AdmitModel.decide
 shell-decision store/domain/model_admission.AdmitRetry.step
 shell-decision store/domain/model_admission.PartsPressure.Read.step
 shell-decision store/domain/model_settlement.SettleFailure.settle
-shell-decision store/domain/model_settlement.Settlement.importItem
 shell-decision store/domain/model_settlement.Settlement.writeCalls
 shell-decision store/domain/model_settlement.Settlement.writeItems
 shell-decision store/domain/model_settlement.collectCalls
