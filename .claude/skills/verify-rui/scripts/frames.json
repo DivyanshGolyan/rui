@@ -5522,7 +5522,6 @@
             "previous focus",
             "open chat · info actions",
             "fold / expand tree",
-            "Connections",
             "Sign-in",
             "Chat with Host stopped"
           ],
@@ -5538,13 +5537,6 @@
             "ctrl\\+r[ ]+retry",
             "/[ ]+skills",
             "ctrl\\+c[ ]+leave",
-            "\\bc[ ]+check",
-            "\\bu[ ]+up",
-            "\\bd[ ]+down",
-            "\\br[ ]+restart",
-            "\\ba[ ]+add",
-            "\\be[ ]+edit",
-            "\\bx[ ]+remove",
             "\\bc[ ]+copy code",
             "\\br[ ]+start Host"
           ]
