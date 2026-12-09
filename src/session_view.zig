@@ -1680,18 +1680,12 @@ const FeedActivity = struct {
 /// One part of an open tool row: a label, then its text the way a sent message shows (a short part whole,
 /// a long one its first lines and the mark that opens it in place), each line in the row's output band.
 fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At, item: protocol.ActivityItem, side: tool_fold.Side, shown: content_value.Available, whole: bool, tiles: bool, sink: anytype) !void {
-    const label = switch (side) {
-        .input => "Input",
-        .output => "Output",
-    };
     var lines: PartLines(@TypeOf(sink)) = .{ .sink = sink };
     const value = switch (shown) {
         .value => |value| value,
         // A part a database team deleted opens to say so (#2371).
         .unavailable => {
-            try sink.feed(tool_fold.output_marker ++ "  " ++ Mark.summary);
-            try sink.feed(label);
-            try sink.feed(Mark.reset ++ "\n");
+            try partLabel(sink, side, null);
             try lines.feed(Mark.body ++ Mark.summary ++ unavailable_words ++ Mark.reset);
             return lines.finish();
         },
@@ -1700,27 +1694,56 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
         .display => |display| display,
         .failure => |failure| return reads.failRead(failure),
     };
-    var small: SmallPart = .{};
-    if (display.length <= collapse_bytes) try stream(reads, &display, &small);
-    const long = display.length > collapse_bytes or collapses(small.bytes[0..small.length]);
+    var text: PartText = .{};
+    try text.read(reads, &display);
+    const long = text.long();
     const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .row = false, .part = side };
-    try sink.feed(tool_fold.output_marker);
-    if (long) {
-        try writeCollapsed(sink, target, Mark.summary ++ (if (whole) "▾ " else "▸ ") ++ Mark.reset);
-    } else try sink.feed("  ");
-    try sink.feed(Mark.summary);
-    try sink.feed(label);
-    try sink.feed(Mark.reset ++ "\n");
+    try partLabel(sink, side, if (long) .{ .target = target, .whole = whole } else null);
     // An opened result whose images draw as tiles starts its output with the tiles mark its band reads.
     if (display.tiled) try sink.feed(Text.tiles_on);
     var body: UserBody(*PartLines(@TypeOf(sink))) = undefined;
-    try body.init(&lines, display.length, whole and long);
-    if (display.length <= collapse_bytes) try body.feed(small.bytes[0..small.length]) else try stream(reads, &display, &body);
+    try body.init(&lines, text.length, whole and long);
+    try text.feedTo(reads, &display, &body);
     _ = if (long) try body.finishMessage(target) else try body.finish();
     try lines.finish();
 }
 
-/// A short part's bytes, read once to learn whether it shows whole.
+/// A part's label line in the row's output band: `▸`/`▾` and the mark that opens or closes it when the part is long.
+fn partLabel(sink: anytype, side: tool_fold.Side, mark: ?struct { target: Collapsed, whole: bool }) !void {
+    try sink.feed(tool_fold.output_marker);
+    if (mark) |long| {
+        try writeCollapsed(sink, long.target, Mark.summary ++ (if (long.whole) "▾ " else "▸ ") ++ Mark.reset);
+    } else try sink.feed("  ");
+    try sink.feed(Mark.summary);
+    try sink.feed(switch (side) {
+        .input => "Input",
+        .output => "Output",
+    });
+    try sink.feed(Mark.reset ++ "\n");
+}
+
+/// A part's text: its length, and a short part's bytes, read once to learn whether it shows whole.
+const PartText = struct {
+    length: usize = 0,
+    small: SmallPart = .{},
+
+    fn read(self: *PartText, reads: client.SessionReads, display: *const value_reads.Display) !void {
+        self.length = display.length;
+        if (self.length <= collapse_bytes) try stream(reads, display, &self.small);
+    }
+
+    fn long(self: *const PartText) bool {
+        return self.length > collapse_bytes or collapses(self.small.bytes[0..self.small.length]);
+    }
+
+    /// The whole text into `target`: from the bytes held when short, else read again.
+    fn feedTo(self: *const PartText, reads: client.SessionReads, display: *const value_reads.Display, target: anytype) !void {
+        if (self.length <= collapse_bytes) return target.feed(self.small.bytes[0..self.small.length]);
+        try stream(reads, display, target);
+    }
+};
+
+/// A short part's bytes.
 const SmallPart = struct {
     bytes: [collapse_bytes]u8 = undefined,
     length: usize = 0,

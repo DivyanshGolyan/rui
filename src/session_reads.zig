@@ -524,17 +524,16 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
     var row = rowOf(item.*, key, offset, job.env.session);
     const pending = row.provisional;
     if (toggled != null and toggled.?.key.order(key) != .eq) return null;
-    const open = if (toggled) |one| one.open else job.request.opened.has(key);
-    const parts = if (toggled) |one| one.parts else feed_window.Tools.partsIn(job.request.parts, key);
+    const fold = foldOf(job.request, toggled, key);
     var capture: RowCapture = .{
         .task = task,
         .file = job.env.files.inspection,
         .start = offset,
         .row = &row,
         .watch_key = job.request.local_message_key,
-        .cap_target = capTarget(item, open, parts),
+        .cap_target = capTarget(item, fold),
     };
-    const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, if (open) .{ .open = parts } else .closed, job.request.tiles);
+    const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles);
     row.provisional = pending;
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
@@ -543,7 +542,7 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
     row.excluded_key = capture.excluded_key;
     if (row.length != 0 or pending) row.message_key = messageKeyOf(item);
     if (row.length == 0 and !row.provisional) return null;
-    if (job.request.tiles) collectItemImages(job, task, reads, item, open, &row);
+    if (job.request.tiles) collectItemImages(job, task, reads, item, fold != .closed, &row);
     return row;
 }
 
@@ -584,17 +583,26 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
     };
 }
 
+/// How row `key` draws: the toggled row as the toggle left it, any other row as the request's open sets hold it.
+fn foldOf(request: anytype, toggled: ?@FieldType(Target, "tool"), key: Key) View.Fold {
+    if (toggled) |one| return if (one.open) .{ .open = one.parts } else .closed;
+    return if (request.opened.has(key)) .{ .open = feed_window.Tools.partsIn(request.parts, key) } else .closed;
+}
+
 /// Where a row cut at the row limit ends in the mark that opens it whole: an answer, a sent message opened in place, or
 /// an open tool row's opened part (its output first, else its input).
-fn capTarget(item: *const activity_facts.Item, open: bool, parts: tool_fold.Parts) ?View.Collapsed {
+fn capTarget(item: *const activity_facts.Item, fold: View.Fold) ?View.Collapsed {
     var at: Key = .{ .position = item.position, .ordinal = item.ordinal };
     const content = switch (item.value) {
         .assistant => |answer| answer.content,
-        .user, .received => |message| if (open) message.content else return null,
-        .tool_result => |result| if (!open) return null else if (parts.output) result.content else if (parts.input) input: {
-            at = .{ .position = result.call, .ordinal = 0 };
-            break :input result.input;
-        } else return null,
+        .user, .received => |message| if (fold != .closed) message.content else return null,
+        .tool_result => |result| switch (fold) {
+            .open => |parts| if (parts.output) result.content else if (parts.input) input: {
+                at = .{ .position = result.call, .ordinal = 0 };
+                break :input result.input;
+            } else return null,
+            else => return null,
+        },
         else => return null,
     };
     return switch (content) {

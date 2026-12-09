@@ -255,7 +255,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null },
-        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openRows(), .parts = self.screen.feed.openParts() },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .opened = self.screen.feed.openTools().rows, .parts = self.screen.feed.openTools().parts },
     };
 
     const job = &self.job;
@@ -3610,37 +3610,33 @@ fn toggleGroup(self: *Self, key: feed_window.Key) void {
 }
 
 fn toggleTool(self: *Self, key: feed_window.Key) void {
-    self.toggleRow(key, "Opening tool output…");
+    self.toggleRow(key, null, "Opening tool output…");
 }
 
-/// Opens or closes one feed row in place: a tool's output, or a sent message's whole text.
-fn toggleRow(self: *Self, key: feed_window.Key, opening: []const u8) void {
-    const open = self.screen.feed.toolToggle(key) catch {
-        self.notice.update(.{ .post = Say.attention("64 rows are open; close one to open another.") });
+/// Opens or closes one feed row in place (a tool's detail, or a sent message's whole text), or one part of an open
+/// tool row.
+fn toggleRow(self: *Self, key: feed_window.Key, part: ?tool_fold.Side, opening: []const u8) void {
+    const shown = self.screen.feed.toggle(key, part) catch {
+        self.notice.update(.{ .post = Say.attention(if (part == null) "64 rows are open; close one to open another." else "64 parts are open; close one to open another.") });
         return;
     };
-    _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open, .parts = self.screen.feed.partsOf(key) } }, .asked = self.pageAsked() } });
-    if (open) self.notice.update(.{ .post = Say.quiet(opening) });
+    _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = shown.open, .parts = shown.parts } }, .asked = self.pageAsked() } });
+    if (if (part) |side| shown.parts.of(side) else shown.open) self.notice.update(.{ .post = Say.quiet(opening) });
 }
 
 /// Opens or closes one part of an open tool row in place, the way a sent message opens.
 fn togglePart(self: *Self, key: feed_window.Key, side: tool_fold.Side) void {
-    const parts = self.screen.feed.partToggle(key, side) catch {
-        self.notice.update(.{ .post = Say.attention("64 parts are open; close one to open another.") });
-        return;
-    };
-    _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = true, .parts = parts } }, .asked = self.pageAsked() } });
-    if (parts.of(side)) self.notice.update(.{ .post = Say.quiet(switch (side) {
+    self.toggleRow(key, side, switch (side) {
         .input => "Opening tool input…",
         .output => "Opening tool output…",
-    }) });
+    });
 }
 
 /// A collapsed sent message or tool part opens and closes in place, the way a tool row does; an answer cut at the
 /// feed's row limit still opens whole on its own page.
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
     if (target.part) |side| return self.togglePart(.{ .position = target.position, .ordinal = target.ordinal }, side);
-    if (target.row) return self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, "Opening message…");
+    if (target.row) return self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, null, "Opening message…");
     _ = self.asks.update(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
     self.notice.update(.{ .post = Say.quiet("Opening message…") });
 }

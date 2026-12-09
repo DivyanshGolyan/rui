@@ -318,26 +318,17 @@ pub const Window = struct {
         return false;
     }
 
-    pub fn toolToggle(self: *const Window, key: Key) error{OpenToolsFull}!bool {
-        return self.tools.toolToggle(key);
+    /// Opens or closes tool row `key`, or one part of it: how the row shows after.
+    pub fn toggle(self: *const Window, key: Key, part: ?tool_fold.Side) error{OpenToolsFull}!Shown {
+        if (part) |side| return .{ .open = true, .parts = try self.tools.partToggle(key, side) };
+        return .{ .open = try self.tools.toolToggle(key), .parts = self.tools.partsOf(key) };
     }
 
-    /// The tool rows the person opened, which a read renders with their detail.
-    pub fn openRows(self: *const Window) Opened {
-        return self.tools.openRows();
-    }
+    pub const Shown = struct { open: bool, parts: tool_fold.Parts };
 
-    /// The parts of open tool rows the person opened whole.
-    pub fn openParts(self: *const Window) OpenParts {
-        return self.tools.openParts();
-    }
-
-    pub fn partsOf(self: *const Window, key: Key) tool_fold.Parts {
-        return self.tools.partsOf(key);
-    }
-
-    pub fn partToggle(self: *const Window, key: Key, side: tool_fold.Side) error{OpenToolsFull}!tool_fold.Parts {
-        return self.tools.partToggle(key, side);
+    /// The tool rows the person opened, which a read renders with their detail, and the parts of them opened whole.
+    pub fn openTools(self: *const Window) struct { rows: Opened, parts: OpenParts } {
+        return .{ .rows = self.tools.openRows(), .parts = self.tools.openParts() };
     }
 
     /// Records the open state of a tool row and replaces its text when the row is resident; returns its index then.
@@ -1225,10 +1216,10 @@ test "feed_window showing a tool row keeps the marks of its new text, which open
     const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .row = false, .part = .output };
     _ = try window.showTool(.{ .position = 10 }, true, .{ .output = true }, Text.fromDocument(&prepared), .{}, &.{.{ .offset = offset, .target = part }});
     try testing.expectEqualDeep(part, window.messageAt(.{ .key = .{ .position = 10 }, .offset = offset }).?);
-    try testing.expectEqual(tool_fold.Parts{ .output = true }, window.partsOf(.{ .position = 10 }));
+    try testing.expectEqual(tool_fold.Parts{ .output = true }, Tools.partsIn(window.openTools().parts, .{ .position = 10 }));
     _ = try window.showTool(.{ .position = 10 }, false, .{}, .{ .bytes = "tool" }, .{}, &.{});
     try testing.expectEqual(@as(?View.Collapsed, null), window.messageAt(.{ .key = .{ .position = 10 }, .offset = 0 }));
-    try testing.expectEqual(tool_fold.Parts{}, window.partsOf(.{ .position = 10 }));
+    try testing.expectEqual(tool_fold.Parts{}, Tools.partsIn(window.openTools().parts, .{ .position = 10 }));
 }
 
 test "feed_window finds a row's images from any offset inside its text, as a tool row's band line inside it" {
@@ -1366,21 +1357,21 @@ test "feed_window open keys survive trimming either edge and reloading" {
     try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 30 }, false, .{}, .{ .bytes = "" }, .{}, &.{}));
     try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
     var position: u64 = 100;
-    while (window.toolToggle(.{ .position = position })) |open| : (position += 1) {
-        try testing.expect(open);
-        try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = position }, open, .{}, .{ .bytes = "" }, .{}, &.{}));
+    while (window.toggle(.{ .position = position }, null)) |shown| : (position += 1) {
+        try testing.expect(shown.open);
+        try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = position }, shown.open, .{}, .{ .bytes = "" }, .{}, &.{}));
     } else |err| try testing.expectEqual(error.OpenToolsFull, err);
     try testing.expectEqual(Opened.capacity, window.tools.openRows().count);
-    try testing.expectError(error.OpenToolsFull, window.toolToggle(.{ .position = position }));
+    try testing.expectError(error.OpenToolsFull, window.toggle(.{ .position = position }, null));
     try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
     try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 100 }, false, .{}, .{ .bytes = "" }, .{}, &.{}));
     try testing.expect(!window.tools.openFull());
-    try testing.expect(try window.toolToggle(.{ .position = position }));
+    try testing.expect((try window.toggle(.{ .position = position }, null)).open);
 }
 
 fn toolIsOpen(window: *const Window, key: Key) bool {
-    const opening = window.toolToggle(key) catch return false;
-    return !opening;
+    const shown = window.toggle(key, null) catch return false;
+    return !shown.open;
 }
 
 test "feed_window showTool leaves the open state unchanged when the text does not fit" {
