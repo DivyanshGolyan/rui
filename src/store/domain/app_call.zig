@@ -44,7 +44,7 @@ pub const Claimant = struct {
         var range: Range = .{ .low = @splat('0'), .high = @splat('0') };
         @memcpy(range.low[0..prefix.len], prefix);
         @memcpy(range.high[0..prefix.len], prefix);
-        range.high[prefix.len] = 'g';
+        range.high[prefix.len] = 'f' + 1;
         return range;
     }
 };

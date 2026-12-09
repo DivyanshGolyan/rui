@@ -68,13 +68,17 @@ pub const Next = union(enum) {
 
 pub fn after(family: Family, exit: ?u8, remaining_ns: i96) Next {
     if (exit == 0) return .{ .done = family };
-    return if (retry(family, exit, remaining_ns)) .retry_ipv4 else .failed;
+    return if (retriesOverIpv4(family, exit, remaining_ns)) .retry_ipv4 else .failed;
 }
 
-fn retry(family: Family, exit_code: ?u8, remaining_ns: i96) bool {
+fn connectBudgetLeft(remaining_ns: i96) bool {
+    return remaining_ns >= connect_timeout_ns;
+}
+
+fn retriesOverIpv4(family: Family, exit_code: ?u8, remaining_ns: i96) bool {
     const code = exit_code orelse return false;
     return family == .automatic and
-        remaining_ns >= connect_timeout_ns and
+        connectBudgetLeft(remaining_ns) and
         std.mem.indexOfScalar(u8, &retry_exit_codes, code) != null;
 }
 

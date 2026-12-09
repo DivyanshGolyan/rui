@@ -568,8 +568,13 @@ fn toggledTool(target: ?Target) ?@FieldType(Target, "tool") {
 
 fn readPageFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page) !void {
     job.result.work = facts.work;
-    const line_stale = lineStale(job.request.line_read, facts);
-    if (job.request.open_status or job.request.watch_status or line_stale or job.request.read_tools) try readCurrentFacts(job, task, reads, facts, line_stale);
+    const asked: feed_reads.CurrentTake.Asked = .{
+        .line_stale = lineStale(job.request.line_read, facts),
+        .open_status = job.request.open_status,
+        .watch_status = job.request.watch_status,
+        .read_tools = job.request.read_tools,
+    };
+    if (feed_reads.CurrentTake.of(asked)) |take| try readCurrentFacts(job, task, reads, facts, take);
     const aggregates = facts.aggregates orelse return error.InvalidActivityPage;
     job.result.calls = aggregates.call_activity;
     job.result.queued = aggregates.queued;
@@ -583,16 +588,17 @@ fn readPageFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *con
     }
 }
 
-fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page, line_stale: bool) !void {
+fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page, take: feed_reads.CurrentTake) !void {
     const current = try View.currentWith(reads, job.env.files.scratch);
-    if (line_stale or job.request.open_status) takeLine(&job.result.line, &current, .{ .revision = facts.work.revision, .end = facts.end });
-    if (line_stale or job.request.read_tools) job.result.tools = if (current.background_count == 0) .{} else try readTools(task.io, &current, job.env.files.scratch);
+    if (take.line) takeLine(&job.result.line, &current, .{ .revision = facts.work.revision, .end = facts.end });
+    if (take.tools) job.result.tools = if (current.background_count == 0) .{} else try readTools(task.io, &current, job.env.files.scratch);
     const taken = job.env.status_taken orelse return;
-    if (job.request.open_status or job.request.watch_status) {
-        job.result.status = try job.env.status(task.io, &current, job.env.files.scratch, taken, if (job.request.open_status) null else job.env.status_shown, job.env.status_actions);
-    } else {
-        try takeStatus(taken, &current);
-        job.result.status = true;
+    switch (take.status) {
+        .take => {
+            try takeStatus(taken, &current);
+            job.result.status = true;
+        },
+        .open, .watch => |read| job.result.status = try job.env.status(task.io, &current, job.env.files.scratch, taken, if (read == .open) null else job.env.status_shown, job.env.status_actions),
     }
 }
 
