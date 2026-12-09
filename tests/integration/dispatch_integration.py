@@ -791,59 +791,52 @@ def failure_correlation_cases(state, processes, endpoints, selected="all"):
 
 
 def empty_answer_cases(state, processes, endpoints):
-    for phased in (True, False):
-        label = "empty-phased" if phased else "empty-unphased"
-        texts = ["", [" ", "\t\r\n\u00a0\u2003"], [" \té", "\n "]]
-        bodies, items = [], []
-        for index, text in enumerate(texts):
-            body, reasoning, item = sse_answer(f"{label}-{index}", f"r-{index}", f"m-{index}", text)
-            if not phased:
-                del item["phase"]
-                body = encode_sse([
-                    {"type": "response.output_item.done", "output_index": 0, "item": reasoning},
-                    {"type": "response.output_item.done", "output_index": 1, "item": item},
-                    {"type": "response.completed", "response": {"id": f"{label}-{index}",
-                     "status": "completed", "output": [reasoning, item]}},
-                ])
-            bodies.append(body)
-            reasoning.pop("created_by")
-            items.extend((reasoning, item))
-        endpoint = SuccessEndpoint(bodies)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
-        store = state / label
-        url = f"http://127.0.0.1:{endpoint.server_port}/responses"
-        host = start_host(store, url)
-        processes.append(host)
-        session = configure(state, store, f"{label}-config", None, "gpt-6-sol")
-        for index, expected in enumerate((b"", b"", " \té\n ".encode())):
-            key = f"{label}-{index}"
-            message(state, store, key, session, f"input-{index}")
-            deadline = time.monotonic() + 10
-            result = wait_for(lambda: (value := observe(store, key, deadline=deadline)).get("result") and value,
-                              key, deadline=deadline)
-            assert result["result"]["status"] == "completed", result
-            assert read_result(store, key, deadline=deadline) == expected
-            report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
-            resolution = report["full"]["model_operations"][-1]["resolution"]
-            assert resolution["code"] == "answer" and resolution["content"]["text"] == expected.decode(), resolution
-            assert report["full"]["turns"][-1]["outcome"]["code"] == "completed", report
-            wait_for_execution_release(lambda remaining: command("session", "inspect", "--store", store,
-                                       "--session", session, timeout=remaining)["execution"], deadline)
-            crash_host(host, state, key)
-            processes.remove(host)
-            host = start_host(store, url)
-            processes.append(host)
-            assert read_result(store, key) == expected
-        replay = history(json.loads(endpoint.requests[2])["input"])
-        assert replay[1:3] == items[:2] and replay[4:6] == items[2:4], replay
-        assert len(endpoint.requests) == 3, "empty answers continued without new input"
-        assert failed_response_records(store) == [], "completed empty answers became failed responses"
-        stop_host(host)
-        processes.remove(host)
-        stop_endpoint(endpoint, endpoints)
-    print("empty answers: phased/unphased empty and Unicode whitespace complete; exact nonblank bytes; inspect/read-result and restart replay passed")
+    # With or without a final phase is output_decode's "completed empty assistant answers ..." test.
+    label = "empty-phased"
+    texts = ["", [" ", "\t\r\n\u00a0\u2003"], [" \té", "\n "]]
+    bodies, items = [], []
+    for index, text in enumerate(texts):
+        body, reasoning, item = sse_answer(f"{label}-{index}", f"r-{index}", f"m-{index}", text)
+        bodies.append(body)
+        reasoning.pop("created_by")
+        items.extend((reasoning, item))
+    endpoint = SuccessEndpoint(bodies)
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    endpoints[endpoint] = thread
+    thread.start()
+    store = state / label
+    url = f"http://127.0.0.1:{endpoint.server_port}/responses"
+    host = start_host(store, url)
+    processes.append(host)
+    session = configure(state, store, f"{label}-config", None, "gpt-6-sol")
+    for index, expected in enumerate((b"", b"", " \té\n ".encode())):
+        key = f"{label}-{index}"
+        message(state, store, key, session, f"input-{index}")
+        deadline = time.monotonic() + 10
+        result = wait_for(lambda: (value := observe(store, key, deadline=deadline)).get("result") and value,
+                          key, deadline=deadline)
+        assert result["result"]["status"] == "completed", result
+        assert read_result(store, key, deadline=deadline) == expected
+        report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
+        resolution = report["full"]["model_operations"][-1]["resolution"]
+        assert resolution["code"] == "answer" and resolution["content"]["text"] == expected.decode(), resolution
+        assert report["full"]["turns"][-1]["outcome"]["code"] == "completed", report
+        wait_for_execution_release(lambda remaining: command("session", "inspect", "--store", store,
+                                   "--session", session, timeout=remaining)["execution"], deadline)
+    crash_host(host, state, label)
+    processes.remove(host)
+    host = start_host(store, url)
+    processes.append(host)
+    for index, expected in enumerate((b"", b"", " \té\n ".encode())):
+        assert read_result(store, f"{label}-{index}") == expected
+    replay = history(json.loads(endpoint.requests[2])["input"])
+    assert replay[1:3] == items[:2] and replay[4:6] == items[2:4], replay
+    assert len(endpoint.requests) == 3, "empty answers continued without new input"
+    assert failed_response_records(store) == [], "completed empty answers became failed responses"
+    stop_host(host)
+    processes.remove(host)
+    stop_endpoint(endpoint, endpoints)
+    print("empty answers: empty and Unicode whitespace complete; exact nonblank bytes; inspect/read-result and restart replay passed")
 
 
 def stream_failure_cases(state, processes, endpoints):
@@ -851,30 +844,16 @@ def stream_failure_cases(state, processes, endpoints):
     partial = encode_sse([{"type": "response.output_item.done", "output_index": 0,
                            "item": {"type": "message", "id": "partial", "role": "assistant",
                                     "content": [{"type": "output_text", "text": "not accepted"}]}}], done=False)
-    cases = []
-    for event_type in ("error", "response.failed"):
-        for code, temporary, saved in (("server_is_overloaded", True, None), ("rate_limit_exceeded", True, None),
-                                       ("future_error", True, None), ("insufficient_quota", False, "provider_quota"),
-                                       ("bio_policy", False, "provider_policy")):
-            failure = {"code": code, "message": f"Words for\n{code}."}
-            event = {"type": event_type, **failure} if event_type == "error" else {
-                "type": event_type, "response": {"status": "failed", "error": failure}}
-            body = partial + encode_sse([event])
-            cases.append((event_type + "-" + code, [body, answer] if temporary else [body],
-                          "completed" if temporary else saved, 2 if temporary else 1))
+    # Which codes retry and which end the Turn is model_adapter's table ("provider interpretation ..."
+    # tests); framing, null evidence and incomplete output are output_decode's. These cases keep one
+    # of each effect: a temporary failure retries to an answer, a permanent one stops, retries run out.
     overloaded = encode_sse([{"type": "response.failed", "response": {
         "status": "failed", "error": {"code": "server_is_overloaded"}}}])
-    nullable = answer.replace(b'"model":"model-a-served"', b'"model":null').replace(
-        b'"usage":{"input_tokens":7,"output_tokens":11,"total_tokens":18}', b'"usage":null')
-    assert b'"usage":null' in nullable and b'"model":null' in nullable
-    cases += [
-        ("clean-close", [partial, answer], "completed", 2),
+    quota = encode_sse([{"type": "error", "code": "insufficient_quota", "message": "Words for\ninsufficient_quota."}])
+    cases = [
+        ("temporary", [partial + overloaded, answer], "completed", 2),
+        ("permanent", [partial + quota], "provider_quota", 1),
         ("exhausted", [overloaded] * 4, "retry_exhausted", 4),
-        ("incomplete", [encode_sse([{"type": "response.incomplete", "response": {
-            "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}}])], "malformed_provider_output", 1),
-        ("malformed-code", [encode_sse([{"type": "error", "code": 17}])], "malformed_provider_output", 1),
-        ("malformed-framing", [b'data: {"type":"response.created"}\n'], "malformed_provider_output", 1),
-        ("nullable-evidence", [nullable], "completed", 1),
     ]
     for label, bodies, code, attempts in cases:
         endpoint = SuccessEndpoint(bodies)
@@ -915,78 +894,76 @@ def stream_failure_cases(state, processes, endpoints):
         processes.remove(reopened)
         assert len(endpoint.requests) == attempts, (label, endpoint.requests)
         stop_endpoint(endpoint, endpoints)
-    print("Stream failures: retry, permanent controls, exhaustion provenance, nullable evidence and reopen passed")
+    print("Stream failures: retry, permanent stop, exhaustion provenance and reopen passed")
 
 
 def refusal_cases(state, processes, endpoints):
-    for phased in (False, True):
-        label = "refusal-phased" if phased else "refusal-unphased"
-        refusal = "I cannot help with that. é\n\x00End.\n"
-        blocks = [{"type": "refusal", "refusal": refusal, "future": {"retained": True}}]
-        if phased:
-            blocks = [{"type": "output_text", "text": "Before. "}, *blocks,
-                      {"type": "output_text", "text": "After."}]
-        expected = ("Before. " + refusal + "After." if phased else refusal).encode()
-        item = {"type": "message", "id": label, "role": "assistant", "status": "completed",
-                "content": blocks, "created_by": "provider"}
-        if phased:
-            item["phase"] = "final_answer"
-        events = [
-            {"type": "response.refusal.delta", "output_index": 0, "content_index": int(phased),
-             "delta": "Untrusted delta must not become the answer"},
-            {"type": "response.refusal.done", "output_index": 0, "content_index": int(phased),
-             "refusal": refusal},
-            {"type": "response.output_item.done", "output_index": 0, "item": item},
-            {"type": "response.completed", "response": {"id": label, "status": "completed",
-             "output": [item] if phased else []}},
-        ]
-        body = encode_sse(events)
-        endpoint = SuccessEndpoint([body, sse_answer(label + "-next", "reason", "next", "Next answer")[0]])
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
-        store = state / label
-        url = f"http://127.0.0.1:{endpoint.server_port}/responses"
-        host = start_host(store, url)
-        processes.append(host)
-        session = configure(state, store, label + "-config", None, "gpt-6-luna")
-        message(state, store, label, session, "Refuse this request")
-        result, answer, _ = wait_for_result_release(store, label, session, time.monotonic() + 10)
-        assert result["result"]["status"] == "completed", result
-        assert answer == expected, "refusal text lost in original result"
+    # Refusal text rules are output_decode's "provider refusal preserves text ..." test; the phased
+    # case keeps the refusal between answer parts through storage, restart and replay.
+    label = "refusal-phased"
+    refusal = "I cannot help with that. é\n\x00End.\n"
+    blocks = [{"type": "output_text", "text": "Before. "},
+              {"type": "refusal", "refusal": refusal, "future": {"retained": True}},
+              {"type": "output_text", "text": "After."}]
+    expected = ("Before. " + refusal + "After.").encode()
+    item = {"type": "message", "id": label, "role": "assistant", "status": "completed",
+            "content": blocks, "created_by": "provider", "phase": "final_answer"}
+    events = [
+        {"type": "response.refusal.delta", "output_index": 0, "content_index": 1,
+         "delta": "Untrusted delta must not become the answer"},
+        {"type": "response.refusal.done", "output_index": 0, "content_index": 1,
+         "refusal": refusal},
+        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.completed", "response": {"id": label, "status": "completed",
+         "output": [item]}},
+    ]
+    body = encode_sse(events)
+    endpoint = SuccessEndpoint([body, sse_answer(label + "-next", "reason", "next", "Next answer")[0]])
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    endpoints[endpoint] = thread
+    thread.start()
+    store = state / label
+    url = f"http://127.0.0.1:{endpoint.server_port}/responses"
+    host = start_host(store, url)
+    processes.append(host)
+    session = configure(state, store, label + "-config", None, "gpt-6-luna")
+    message(state, store, label, session, "Refuse this request")
+    result, answer, _ = wait_for_result_release(store, label, session, time.monotonic() + 10)
+    assert result["result"]["status"] == "completed", result
+    assert answer == expected, "refusal text lost in original result"
 
-        def assert_public_refusal():
-            assert read_result(store, label) == expected, "refusal text lost in original result"
-            report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
-            positions = [entry["position"] for entry in report["full"]["conversation"]
-                         if entry["kind"] == "assistant"]
-            assert len(positions) == 1, report
-            public = subprocess.run([str(RUI), "session", "read-content", "--store", str(store),
-                "--session", session, "--position", str(positions[0]), "--ordinal", "0"],
-                capture_output=True, timeout=10)
-            assert public.returncode == 0 and public.stdout == expected, public
+    def assert_public_refusal():
+        assert read_result(store, label) == expected, "refusal text lost in original result"
+        report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
+        positions = [entry["position"] for entry in report["full"]["conversation"]
+                     if entry["kind"] == "assistant"]
+        assert len(positions) == 1, report
+        public = subprocess.run([str(RUI), "session", "read-content", "--store", str(store),
+            "--session", session, "--position", str(positions[0]), "--ordinal", "0"],
+            capture_output=True, timeout=10)
+        assert public.returncode == 0 and public.stdout == expected, public
 
-        assert_public_refusal()
-        crash_host(host, state, label)
-        processes.remove(host)
-        host = start_host(store, url)
-        processes.append(host)
-        assert_public_refusal()
-        message(state, store, label + "-next", session, "Continue after refusal")
-        later, answer, _ = wait_for_result_release(store, label + "-next", session, time.monotonic() + 10)
-        assert later["result"]["status"] == "completed" and answer == b"Next answer", later
-        assert read_result(store, label) == expected
-        replay = history(json.loads(endpoint.requests[1])["input"])
-        assert replay[1] == {key: value for key, value in item.items() if key != "created_by"}, replay
-        stop_host(host)
-        processes.remove(host)
-        with sqlite3.connect(store / "rui.sqlite3") as database:
-            parts = stored_message_parts(database)
-        refusal_part = (2, refusal.encode(), b'"future":{"retained":true}')
-        want = [(1, b"Before. ", b""), refusal_part, (1, b"After.", b"")] if phased else [refusal_part]
-        assert parts == want, parts
-        assert not failed_response_records(store), "accepted refusal became failed-response diagnostics"
-        stop_endpoint(endpoint, endpoints)
+    assert_public_refusal()
+    crash_host(host, state, label)
+    processes.remove(host)
+    host = start_host(store, url)
+    processes.append(host)
+    assert_public_refusal()
+    message(state, store, label + "-next", session, "Continue after refusal")
+    later, answer, _ = wait_for_result_release(store, label + "-next", session, time.monotonic() + 10)
+    assert later["result"]["status"] == "completed" and answer == b"Next answer", later
+    assert read_result(store, label) == expected
+    replay = history(json.loads(endpoint.requests[1])["input"])
+    assert replay[1] == {key: value for key, value in item.items() if key != "created_by"}, replay
+    stop_host(host)
+    processes.remove(host)
+    with sqlite3.connect(store / "rui.sqlite3") as database:
+        parts = stored_message_parts(database)
+    refusal_part = (2, refusal.encode(), b'"future":{"retained":true}')
+    want = [(1, b"Before. ", b""), refusal_part, (1, b"After.", b"")]
+    assert parts == want, parts
+    assert not failed_response_records(store), "accepted refusal became failed-response diagnostics"
+    stop_endpoint(endpoint, endpoints)
     print("Refusal: public result/conversation, crash recovery and exact typed replay passed")
 
 
@@ -1034,9 +1011,9 @@ def sse_framing_cases(state, processes, endpoints):
     processes.remove(host)
     stop_endpoint(endpoint, endpoints)
 
+    # Which events are rejected and why is output_decode's table; one rejection proves the raw body
+    # and its located diagnostic are kept and never retried.
     for label, event, reason, code in (
-        ("namespace", b'{"type":"response.output_item.future"}', "UnsupportedEventType", "unsupported_provider_output"),
-        ("malformed", b'{"type":"future.notice",\ndata: "future":!}', "InvalidJsonValue", "malformed_provider_output"),
         ("known", b'{"type":"response.output_item.done",\ndata: "output_index":0}', "MissingProviderField", "malformed_provider_output"),
     ):
         prefix = b": raw-only prefix\nfuture: ignored\n" + notification
@@ -1087,102 +1064,101 @@ def phased_message_cases(state, processes, endpoints):
              "model": "gpt-6-luna", "status": "completed", "output": items}},
         ]), headers={"OpenAI-Model": "gpt-6-luna"})
 
-    for label, nonfinal in (("phased", "commentary"), ("unphased", None), ("partial", "partial_answer")):
-        phased = nonfinal is not None
-        store = state / f"{label}-store"
-        final = "final_answer" if phased else None
-        forbidden = state / f"{label}-must-not-launch"
-        calls = [
-            {"type": "function_call", "id": f"{label}-bash", "call_id": "first-call", "name": "bash",
-             "arguments": json.dumps({"cmd": f"touch {forbidden}", "timeout_ms": None,
-                                      "description": "Create forbidden marker"}, separators=(",", ":"))},
-            {"type": "function_call", "id": f"{label}-unknown", "call_id": "second-call",
-             "name": "missing-tool", "arguments": "{}"},
-        ]
-        first_items = [text_item("before", "Inspecting files", nonfinal), calls[0],
-                       text_item("between", "Checking sibling calls", nonfinal), calls[1],
-                       text_item("after", "Waiting for tool results", nonfinal)]
-        final_items = [text_item("repeated", "Inspecting files", nonfinal),
-                       text_item("summary", "Tools settled", "commentary" if phased else None),
-                       text_item("final", "Canonical answer é", final)]
-        later_items = [text_item("later", "Newer answer", final)]
-        if phased:
-            later_items.append(text_item("tail", "After final commentary", nonfinal))
-        endpoint = SuccessEndpoint([response("tools", first_items), response("answer", final_items),
-                                    response("later", later_items)])
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
-        url = f"http://127.0.0.1:{endpoint.server_port}/responses"
-        host = start_host(store, url)
-        processes.append(host)
-        session = configure(state, store, f"{label}-config", None, "gpt-6-luna")
-        key = f"{label}-request"
-        message(state, store, key, session, "Inspect the workspace")
-        report = wait_for(lambda: (value := command("session", "inspect", "--store", store,
-                          "--session", session, "--profile", "full"))["actions"]["unresolved"] and value,
-                          "interleaved Bash permission")
-        action = report["full"]["actions"][0]["action"]
-        command("action", "deny", "--store", store, "--session", session, "--action", action,
-                "--record", state / f"{label}-deny.json", "--key", f"{label}-deny")
-        deadline = time.monotonic() + 10
-        wait_for(lambda: completed_observation(store, key, deadline=deadline),
-                 "phase-selected answer", deadline=deadline)
-        assert read_result(store, key, deadline=deadline) == "Canonical answer é".encode()
-        wait_for_execution_release(lambda remaining: command("session", "inspect", "--store", store,
-                                   "--session", session, timeout=remaining)["execution"], deadline)
-        assert not forbidden.exists(), "denied Bash was launched"
-        replay = history(json.loads(endpoint.requests[1])["input"])
-        assert replay[1:6] == first_items, replay
-        assert replay[6:] == [
-            {"type": "function_call_output", "call_id": "first-call", "output": "Permission denied."},
-            {"type": "function_call_output", "call_id": "second-call", "output": "Unknown tool: missing-tool."},
-        ], replay
+    # Which phase is the answer (unphased, partial_answer, commentary) is output_decode's "message
+    # phases select one answer ..." table; one commentary stream proves order, replay and restart.
+    label, nonfinal, final = "phased", "commentary", "final_answer"
+    store = state / f"{label}-store"
+    forbidden = state / f"{label}-must-not-launch"
+    calls = [
+        {"type": "function_call", "id": f"{label}-bash", "call_id": "first-call", "name": "bash",
+         "arguments": json.dumps({"cmd": f"touch {forbidden}", "timeout_ms": None,
+                                  "description": "Create forbidden marker"}, separators=(",", ":"))},
+        {"type": "function_call", "id": f"{label}-unknown", "call_id": "second-call",
+         "name": "missing-tool", "arguments": "{}"},
+    ]
+    first_items = [text_item("before", "Inspecting files", nonfinal), calls[0],
+                   text_item("between", "Checking sibling calls", nonfinal), calls[1],
+                   text_item("after", "Waiting for tool results", nonfinal)]
+    final_items = [text_item("repeated", "Inspecting files", nonfinal),
+                   text_item("summary", "Tools settled", "commentary"),
+                   text_item("final", "Canonical answer é", final)]
+    later_items = [text_item("later", "Newer answer", final),
+                   text_item("tail", "After final commentary", nonfinal)]
+    endpoint = SuccessEndpoint([response("tools", first_items), response("answer", final_items),
+                                response("later", later_items)])
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    endpoints[endpoint] = thread
+    thread.start()
+    url = f"http://127.0.0.1:{endpoint.server_port}/responses"
+    host = start_host(store, url)
+    processes.append(host)
+    session = configure(state, store, f"{label}-config", None, "gpt-6-luna")
+    key = f"{label}-request"
+    message(state, store, key, session, "Inspect the workspace")
+    report = wait_for(lambda: (value := command("session", "inspect", "--store", store,
+                      "--session", session, "--profile", "full"))["actions"]["unresolved"] and value,
+                      "interleaved Bash permission")
+    action = report["full"]["actions"][0]["action"]
+    command("action", "deny", "--store", store, "--session", session, "--action", action,
+            "--record", state / f"{label}-deny.json", "--key", f"{label}-deny")
+    deadline = time.monotonic() + 10
+    wait_for(lambda: completed_observation(store, key, deadline=deadline),
+             "phase-selected answer", deadline=deadline)
+    assert read_result(store, key, deadline=deadline) == "Canonical answer é".encode()
+    wait_for_execution_release(lambda remaining: command("session", "inspect", "--store", store,
+                               "--session", session, timeout=remaining)["execution"], deadline)
+    assert not forbidden.exists(), "denied Bash was launched"
+    replay = history(json.loads(endpoint.requests[1])["input"])
+    assert replay[1:6] == first_items, replay
+    assert replay[6:] == [
+        {"type": "function_call_output", "call_id": "first-call", "output": "Permission denied."},
+        {"type": "function_call_output", "call_id": "second-call", "output": "Unknown tool: missing-tool."},
+    ], replay
 
-        def public_messages():
-            report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
-            positions = [int(entry["position"]) for entry in report["full"]["conversation"]
-                         if entry["kind"] == "assistant"]
-            actual = []
-            for position in positions:
-                result = subprocess.run([str(RUI), "session", "read-content", "--store", str(store),
-                    "--session", session, "--position", str(position), "--ordinal", "0"],
-                    capture_output=True, timeout=10)
-                assert result.returncode == 0, result.stderr
-                actual.append(result.stdout.decode())
-            assert actual == ["Inspecting files", "Checking sibling calls", "Waiting for tool results",
-                              "Inspecting files", "Tools settled", "Canonical answer é"], actual
-            return positions
+    def public_messages():
+        report = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")
+        positions = [int(entry["position"]) for entry in report["full"]["conversation"]
+                     if entry["kind"] == "assistant"]
+        actual = []
+        for position in positions:
+            result = subprocess.run([str(RUI), "session", "read-content", "--store", str(store),
+                "--session", session, "--position", str(position), "--ordinal", "0"],
+                capture_output=True, timeout=10)
+            assert result.returncode == 0, result.stderr
+            actual.append(result.stdout.decode())
+        assert actual == ["Inspecting files", "Checking sibling calls", "Waiting for tool results",
+                          "Inspecting files", "Tools settled", "Canonical answer é"], actual
+        return positions
 
-        positions = public_messages()
-        crash_host(host, state, f"{label}-saved")
-        processes.remove(host)
-        with sqlite3.connect(store / "rui.sqlite3") as database:
-            rows = database.execute("SELECT e.session_position,e.source_item_ordinal,i.item_ordinal "
-                "FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id "
-                "AND i.item_ordinal=e.source_item_ordinal WHERE e.entry_kind=3 ORDER BY e.session_position").fetchall()
-            call_positions = [row[0] for row in database.execute(
-                "SELECT session_position FROM model_output_item WHERE item_kind=3 ORDER BY session_position")]
-            assert rows[0][0] < call_positions[0] < rows[1][0] < call_positions[1] < rows[2][0], rows
-            assert [row[1:] for row in rows] == [(0, 0), (2, 2), (4, 4), (0, 0), (1, 1), (2, 2)], rows
-            assert [row[0] for row in rows] == positions, rows
-        host = start_host(store, url)
-        processes.append(host)
-        assert read_result(store, key) == "Canonical answer é".encode()
-        assert public_messages() == positions
-        message(state, store, f"{label}-newer", session, "Continue after restart")
-        wait_for(lambda: completed_observation(store, f"{label}-newer"), "newer answer")
-        assert read_result(store, f"{label}-newer") == b"Newer answer"
-        assert read_result(store, key) == "Canonical answer é".encode()
-        restarted = history(json.loads(endpoint.requests[2])["input"])
-        assert restarted[1:6] == first_items, restarted
-        assert restarted[6:8] == replay[6:], restarted
-        assert restarted[8:11] == final_items, restarted
-        assert restarted[11] == {"role": "user", "content": [
-            {"type": "input_text", "text": "Continue after restart"}]}, restarted
-        stop_host(host)
-        processes.remove(host)
-        stop_endpoint(endpoint, endpoints)
+    positions = public_messages()
+    crash_host(host, state, f"{label}-saved")
+    processes.remove(host)
+    with sqlite3.connect(store / "rui.sqlite3") as database:
+        rows = database.execute("SELECT e.session_position,e.source_item_ordinal,i.item_ordinal "
+            "FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id "
+            "AND i.item_ordinal=e.source_item_ordinal WHERE e.entry_kind=3 ORDER BY e.session_position").fetchall()
+        call_positions = [row[0] for row in database.execute(
+            "SELECT session_position FROM model_output_item WHERE item_kind=3 ORDER BY session_position")]
+        assert rows[0][0] < call_positions[0] < rows[1][0] < call_positions[1] < rows[2][0], rows
+        assert [row[1:] for row in rows] == [(0, 0), (2, 2), (4, 4), (0, 0), (1, 1), (2, 2)], rows
+        assert [row[0] for row in rows] == positions, rows
+    host = start_host(store, url)
+    processes.append(host)
+    assert read_result(store, key) == "Canonical answer é".encode()
+    assert public_messages() == positions
+    message(state, store, f"{label}-newer", session, "Continue after restart")
+    wait_for(lambda: completed_observation(store, f"{label}-newer"), "newer answer")
+    assert read_result(store, f"{label}-newer") == b"Newer answer"
+    assert read_result(store, key) == "Canonical answer é".encode()
+    restarted = history(json.loads(endpoint.requests[2])["input"])
+    assert restarted[1:6] == first_items, restarted
+    assert restarted[6:8] == replay[6:], restarted
+    assert restarted[8:11] == final_items, restarted
+    assert restarted[11] == {"role": "user", "content": [
+        {"type": "input_text", "text": "Continue after restart"}]}, restarted
+    stop_host(host)
+    processes.remove(host)
+    stop_endpoint(endpoint, endpoints)
     bad_items = [text_item("bad-prefix", "Never publish this prefix", "partial_answer"), calls[0],
                  text_item("bad-final-one", "First final", "final_answer"),
                  text_item("bad-final-two", "Second final", "final_answer")]
@@ -1209,7 +1185,7 @@ def phased_message_cases(state, processes, endpoints):
         assert database.execute("SELECT count(*) FROM conversation_entry WHERE entry_kind=3").fetchone() == (0,)
     assert not forbidden.exists(), "malformed candidate launched Bash"
     stop_endpoint(endpoint, endpoints)
-    print("Synthetic commentary, partial_answer and unphased streams: exact replay, visible order, final result and crash recovery passed")
+    print("Synthetic commentary stream: exact replay, visible order, final result and crash recovery passed")
 
 
 def held_message_denial_cases(state, processes, endpoints):
