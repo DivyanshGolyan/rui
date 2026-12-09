@@ -5589,6 +5589,7 @@
       "name": "settings-connections-editor-choices",
       "note": "Authentication's choices open in a box over the rows below; the form keeps its size and every row keeps its place.",
       "open": "Fix retry deadline",
+      "needs": ["start", "keys", "settings-connections"],
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
