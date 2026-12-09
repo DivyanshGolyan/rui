@@ -139,7 +139,7 @@ shell-decision client.Capture.writeInputFile 29
 shell-decision client.connectRequest 20
 shell-decision client.discoverUpgradeHosts 53
 shell-decision client.runCapture 26
-shell-decision client.writeMessageRequest 51
+shell-decision client.writeMessageRequest 42
 shell-decision codex_credentials.Owner.publishBytesObserved 13
 shell-decision command_wait.Waiter.observe 13
 shell-decision command_wait.Waiter.step 16

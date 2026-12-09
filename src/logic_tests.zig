@@ -257,6 +257,7 @@ const cores = .{
     .{ "message_admission.zig", @import("message_admission.zig") },
     .{ "message_agent_arguments.zig", @import("message_agent_arguments.zig") },
     .{ "message_observation.zig", @import("message_observation.zig") },
+    .{ "message_operands.zig", @import("message_operands.zig") },
     .{ "message_reveal.zig", @import("message_reveal.zig") },
     .{ "model_capability.zig", @import("model_capability.zig") },
     .{ "model_catalog.zig", @import("model_catalog.zig") },
