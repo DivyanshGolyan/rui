@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 ALLOWANCE = "tests/ci/deep_modules.allow"
 DIAGNOSTIC = "tests/ci/deep_modules/Diagnostic.zig"
 RULES = "tests/ci/deep_modules"
+# The code the lints measure.
+SOURCES = "src"
 # The file that holds each lint's rule. A file holding two rules rewrites both when it changes.
 RULE_FILES = {
     "ModuleCycle.zig": ("module-cycle",),
@@ -146,12 +148,29 @@ def rewritten_rules(root, base):
     return lints
 
 
+def mixed(rewritten, sources):
+    """A change that rewrites a rule lets that lint's entries grow, so it may not also change the code the lint
+    measures: then every count it moves is the rule's doing, and code changes always meet the ratchet."""
+    if not rewritten or not sources:
+        return []
+    shown = ", ".join(sources[:3]) + (f" and {len(sources) - 3} more" if len(sources) > 3 else "")
+    return [f"{', '.join(sorted(rewritten))}: a change to a lint's rule may not also change {SOURCES}/ ({shown}); "
+            "land the code change on its own so the allowance holds it"]
+
+
+def changed_sources(root, base):
+    listed = git(root, "diff", "--name-only", base, "--", SOURCES)
+    return listed.splitlines() if listed else []
+
+
 def check(root=ROOT, base=None):
     if base is None:
         base = git(root, "merge-base", "HEAD", "origin/main")
     trusted = trusted_text(root, base)
     current = (root / ALLOWANCE).read_text()
-    return base, trusted, growth(trusted, current, known_lints(root, base), rewritten_rules(root, base))
+    rewritten = rewritten_rules(root, base)
+    failures = growth(trusted, current, known_lints(root, base), rewritten)
+    return base, trusted, mixed(rewritten, changed_sources(root, base)) + failures
 
 
 def main():

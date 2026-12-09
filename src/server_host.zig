@@ -155,6 +155,7 @@ pub const Tuning = struct {
     admitted_directory: ?[]const u8 = null,
     settings_digest: ?settings_handoff.Digest = null,
     home: ?[]const u8 = null,
+    /// Where the person's MCP sign-ins are kept; null when the Host has no such directory.
     mcp_sign_ins: ?[]const u8 = null,
     github_environment: ?*const std.process.Environ.Map = null,
     limits: Limits = .{},
@@ -271,6 +272,17 @@ pub const HookProgress = struct {
 
 pub const Phase = enum(u8) { open, fenced, ending, stopping };
 
+/// What a dispatch fence reports. `error.StoreFenced` only echoes a Store fence that another
+/// reader's own failure caused, so an echo that moved the phase first leaves that reader's
+/// failure its line: the operator always sees the cause, not just whichever thread came first.
+pub const FenceLine = enum { none, first, cause };
+
+pub fn fenceLine(previous: Phase, target: Phase, echo: bool, echo_fenced: bool) FenceLine {
+    if (@backingInt(target) > @backingInt(previous)) return .first;
+    if (!echo and echo_fenced and previous == target) return .cause;
+    return .none;
+}
+
 pub const Lifecycle = struct {
     io: std.Io,
     lease: *platform.StoreLease,
@@ -282,6 +294,11 @@ pub const Lifecycle = struct {
     intake_wake: ?std.posix.fd_t = null,
     launch_mutex: std.Io.Mutex = .init,
     diagnostics: ?*HostDiagnostics = null,
+    /// Whether the fence that moved `phase` last was only a StoreFenced echo; guarded by `launch_mutex`.
+    echo_fenced: bool = false,
+    /// The Store's redo flag (`Store.redoFlag`): set while the Store has given up a lost
+    /// connection's unsaved writes and the execution loop has not yet dropped what it built on
+    /// them. Nothing launches then, and a Store failure the loop meets is the redo's, not a fence.
     store_redo: ?*const std.atomic.Value(bool) = null,
 
     pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
@@ -313,14 +330,16 @@ pub const Lifecycle = struct {
         return previous;
     }
 
-    pub fn fence(self: *Lifecycle, target: Phase, phase: []const u8, err: anyerror) Phase {
+    fn fence(self: *Lifecycle, target: Phase, phase: []const u8, err: anyerror) FenceLine {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
-        const previous = self.phase.load(.monotonic);
-        if (@backingInt(target) <= @backingInt(previous)) return previous;
-        self.phase.store(target, .release);
+        const echo = err == error.StoreFenced;
+        const line = fenceLine(self.phase.load(.monotonic), target, echo, self.echo_fenced);
+        if (line == .none) return .none;
+        if (line == .first) self.phase.store(target, .release);
+        self.echo_fenced = echo;
         if (self.diagnostics) |writer| writer.recordAs(@tagName(target), phase, @errorName(err));
-        return previous;
+        return line;
     }
 
     pub fn attachDiagnostics(self: *Lifecycle, writer: *HostDiagnostics) void {
@@ -393,9 +412,10 @@ pub const Lifecycle = struct {
 
     pub fn fenceDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
         if (self.redoing()) return;
-        if (self.fence(.stopping, phase, err) == .stopping) return;
+        const line = self.fence(.stopping, phase, err);
+        if (line == .none) return;
         stderr.print("rui: dispatch fenced after {s} failure: {s}\nHost cannot safely continue; wait for shutdown before restarting this Store. Use saved request handles; do not resubmit uncertain work.\n", .{ phase, @errorName(err) });
-        self.wakeListener();
+        if (line == .first) self.wakeListener();
     }
 
     pub fn retainDispatchFence(self: *Lifecycle, phase: []const u8, err: anyerror) void {
@@ -1493,6 +1513,30 @@ test "SH-124 Host phases only move forward and the phase readers follow them" {
             try std.testing.expectEqual(later == .ending or later == .stopping, lifecycle.executionEnding());
         }
     }
+}
+
+test "SH-129 a StoreFenced echo that fences first still leaves the cause its line, once" {
+    const rows = [_]struct { previous: Phase, target: Phase, echo: bool, echo_fenced: bool, line: FenceLine }{
+        .{ .previous = .open, .target = .stopping, .echo = false, .echo_fenced = false, .line = .first },
+        .{ .previous = .open, .target = .stopping, .echo = true, .echo_fenced = false, .line = .first },
+        .{ .previous = .fenced, .target = .stopping, .echo = true, .echo_fenced = false, .line = .first },
+        .{ .previous = .stopping, .target = .stopping, .echo = false, .echo_fenced = true, .line = .cause },
+        .{ .previous = .stopping, .target = .stopping, .echo = true, .echo_fenced = true, .line = .none },
+        .{ .previous = .stopping, .target = .stopping, .echo = false, .echo_fenced = false, .line = .none },
+        .{ .previous = .stopping, .target = .stopping, .echo = true, .echo_fenced = false, .line = .none },
+        .{ .previous = .stopping, .target = .fenced, .echo = false, .echo_fenced = true, .line = .none },
+        .{ .previous = .ending, .target = .fenced, .echo = false, .echo_fenced = false, .line = .none },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("row: {any}\n", .{row});
+        try std.testing.expectEqual(row.line, fenceLine(row.previous, row.target, row.echo, row.echo_fenced));
+    }
+    var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null, null);
+    try std.testing.expectEqual(FenceLine.first, lifecycle.fence(.stopping, "app call deadline read", error.StoreFenced));
+    try std.testing.expectEqual(FenceLine.none, lifecycle.fence(.stopping, "turn read", error.StoreFenced));
+    try std.testing.expectEqual(FenceLine.cause, lifecycle.fence(.stopping, "result observation", error.ResultReadFailed));
+    try std.testing.expectEqual(FenceLine.none, lifecycle.fence(.stopping, "result observation", error.ResultReadFailed));
+    try std.testing.expect(lifecycle.stopping());
 }
 
 test "SH-125 an effect launch runs only while open, is refused in every other phase, and releases its lock after a failed launch" {
