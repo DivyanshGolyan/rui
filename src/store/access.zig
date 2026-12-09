@@ -21,37 +21,36 @@ pub const Failure = engine.Failure;
 pub const Positions = struct {
     head: rsql.SessionHead,
     taken: u64 = 0,
-    stored: ?session_head.Head = null,
-    state: ?session_head.Head = null,
-    read: bool = false,
-    moved: bool = false,
-    forgotten: bool = false,
-    encoded: ?session_head.encoding.Bytes = null,
+    claim: session_head.Claim = .unread,
+    encoded: session_head.encoding.Bytes = undefined,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
-        const stored = if (found) |read| read.state else null;
-        return .{ .head = head, .stored = stored, .state = stored, .read = found != null };
+        return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
     }
 
-    pub fn event(self: *Positions, change: session_head.Event) void {
-        self.moved = true;
-        if (self.state) |state| self.state = session_head.transition(state, change);
+    pub fn event(self: *Positions, stated: ?session_head.Event) void {
+        self.change(.{ .stated = stated orelse return });
     }
 
     pub fn forget(self: *Positions) void {
-        self.moved = true;
-        self.forgotten = true;
+        self.change(.forget);
     }
 
-    pub const Write = enum { none, positions, head, forget_head };
+    fn change(self: *Positions, next: session_head.Claim.Change) void {
+        self.claim = self.claim.after(next);
+    }
 
-    fn writes(self: *const Positions) Write {
-        const head: Write = if (self.forgotten or !self.read) (if (self.moved) .forget_head else .none) else if (self.state) |state|
-            (if (std.meta.eql(state, self.stored.?)) .none else .head)
-        else
-            .none;
-        if (head != .none) return head;
-        return if (self.taken != 0) .positions else .none;
+    fn sessionWrite(self: *Positions) ?advance.Args {
+        if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
+        const write = self.claim.write();
+        if (self.taken == 0 and write == .keep) return null;
+        const expected = self.head.next_position.get();
+        var args: advance.Args = .{ .session = self.head, .expected = expected, .next = expected + self.taken, .head = null, .writes_head = write != .keep };
+        if (write == .set) {
+            self.encoded = session_head.encoding.encode(write.set);
+            args.head = .{ .bytes = self.encoded.slice() };
+        }
+        return args;
     }
 
     pub fn take(self: *Positions, count: u64) error{SessionPositionExhausted}!u64 {
@@ -67,14 +66,8 @@ pub const Positions = struct {
 };
 
 const advance = rsql.Write(.{
-    .sql = "UPDATE session SET next_position=?3 WHERE session_ref=@session(?1) AND next_position=?2",
-    .Args = struct { session: rsql.SessionHead, expected: u64, next: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-const advance_head = rsql.Write(.{
-    .sql = "UPDATE session SET next_position=?3,head=?4 WHERE session_ref=@session(?1) AND next_position=?2",
-    .Args = struct { session: rsql.SessionHead, expected: u64, next: u64, head: ?rsql.Bytes },
+    .sql = "UPDATE session SET next_position=?3,head=CASE WHEN ?5 THEN ?4 ELSE head END WHERE session_ref=@session(?1) AND next_position=?2",
+    .Args = struct { session: rsql.SessionHead, expected: u64, next: u64, head: ?rsql.Bytes, writes_head: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -187,6 +180,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         const Self = @This();
         pub const Error = Guards || Failure;
         const reads_only = mode == .read or mode == .survey;
+        pub const keeps_heads = !reads_only and mode != .single;
         const transacts = mode == .write or mode == .settlement;
         const max_queued = pass_plan.capacity(mode);
         const Guarded = if (max_queued > 16) u32 else u16;
@@ -244,7 +238,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         }
 
         fn headsOf(store: *Store) ?*rsql.HeadsRead {
-            if (comptime reads_only or mode == .single) return null;
+            if (comptime !keeps_heads) return null;
             const heads = store.headsRead();
             heads.* = .{};
             return heads;
@@ -524,20 +518,10 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             if (a.failure) |err| return err;
-            for (a.claims[0..a.claimed]) |*claim| {
-                const expected = claim.head.next_position.get();
-                switch (claim.writes()) {
-                    .none => {},
-                    .positions => _ = a.queueStatement(advance, &.{ .session = claim.head, .expected = expected, .next = expected + claim.taken }, runWrite(advance), .{ .none = {} }),
-                    .head, .forget_head => |kind| {
-                        if (@import("builtin").is_test and kind == .forget_head and !claim.forgotten) @panic("a write moved the head of a Session no read of its Access found");
-                        claim.encoded = if (kind == .head) session_head.encoding.encode(claim.state.?) else null;
-                        const head: ?rsql.Bytes = if (claim.encoded) |*bytes| .{ .bytes = bytes.slice() } else null;
-                        _ = a.queueStatement(advance_head, &.{ .session = claim.head, .expected = expected, .next = expected + claim.taken, .head = head }, runWrite(advance_head), .{ .none = {} });
-                    },
-                }
-            }
-            if (@import("builtin").is_test and mode != .single and !a.store.engine.batches() and a.store.testing_head_oracle) try a.checkHeads();
+            for (a.claims[0..a.claimed]) |*claim| if (claim.sessionWrite()) |args| {
+                _ = a.queueStatement(advance, &args, runWrite(advance), .{ .none = {} });
+            };
+            if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a);
             if (mode != .single and a.obligation_count != 0) {
                 try a.reconcileObligations();
             }
@@ -560,20 +544,6 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 } else |err| a.failure = err;
             }
             if (a.failure) |err| return err;
-        }
-
-        fn checkHeads(a: *Self) Error!void {
-            const touched = &a.store.touched;
-            if (touched.everything or touched.count == 0) return;
-            var ids: [change_ring.Touched.max]change_ring.Id = undefined;
-            for (touched.entries[0..touched.count], ids[0..touched.count]) |*entry, *id| id.* = entry.session;
-            const passes = a.store.testingAccessPasses().*;
-            defer a.store.testingAccessPasses().* = passes;
-            var oracle: session_facts.HeadOracle = undefined;
-            oracle.queue(a, ids[0..touched.count]);
-            a.pass();
-            if (a.failure) |err| return err;
-            oracle.check();
         }
 
         fn transactional(a: *const Self) bool {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const session_head = @import("../../session_head.zig");
 pub const Capacity = @import("../../execution.zig").DispatchCapacity;
 const attempt = @import("../../attempt.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
@@ -977,7 +978,7 @@ pub const SettleAttempt = struct {
                     .parent_operation_id = binding.parent_operation_id,
                     .session = found.session,
                 });
-                if (!found.background) positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id } });
+                positions.event(session_head.answered(binding.parent_operation_id, found.background));
                 try t.final_input.admit(r, &found.session, binding.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                 try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
                 try turn_domain.queueContinuation(r, binding.turn_id, found.session);

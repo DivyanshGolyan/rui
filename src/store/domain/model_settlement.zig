@@ -1,5 +1,6 @@
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
+const session_head = @import("../../session_head.zig");
 const model_attempt = @import("model_attempt.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
 const FieldCertificate = @import("../../activity_read.zig").FieldCertificate;
@@ -1565,7 +1566,7 @@ const Settlement = struct {
             .hosted_pattern_content_id = neutral.pattern,
             .call_failed = neutral.call_failed,
         });
-        if (record.kind == .function_call) s.positions.event(.{ .call_proposed = .{ .operation = s.binding.operation_id } });
+        s.positions.event(session_head.proposed(s.binding.operation_id, record.kind == .function_call));
         if (record.kind == .function_call or neutral.hosted_action != null)
             try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .call);
         if (neutral.hosted_action != null) try s.recordTargets(a, batch, record.ordinal, neutral.target_count, region.start, region.end);

@@ -174,6 +174,20 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     stored: [batch]?session_head.Head = @splat(null),
     encoded: [batch]bool = @splat(false),
 
+    pub fn check(a: anytype) !void {
+        if (comptime !@TypeOf(a.*).keeps_heads) return;
+        const touched = &a.store.touched;
+        if (a.store.engine.batches() or !a.store.testing_head_oracle or touched.everything or touched.count == 0) return;
+        var ids: [change_ring.Touched.max]change_ring.Id = undefined;
+        for (touched.entries[0..touched.count], ids[0..touched.count]) |*entry, *id| id.* = entry.session;
+        const passes = a.store.testingAccessPasses().*;
+        defer a.store.testingAccessPasses().* = passes;
+        var oracle: HeadOracle = undefined;
+        oracle.queue(a, ids[0..touched.count]);
+        try a.stepQueued();
+        oracle.compare();
+    }
+
     pub fn queue(oracle: *HeadOracle, reader: anytype, sessions: []const change_ring.Id) void {
         oracle.* = .{ .ids = sessions };
         reader.readEach(oracle_facts, named(sessions), batch, oracle);
@@ -195,7 +209,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         return true;
     }
 
-    pub fn check(oracle: *const HeadOracle) void {
+    fn compare(oracle: *const HeadOracle) void {
         for (oracle.ids, 0..) |*id, at| {
             if (!oracle.encoded[at]) continue;
             const derived = oracle.derived[at] orelse continue;

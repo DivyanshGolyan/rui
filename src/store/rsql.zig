@@ -286,6 +286,10 @@ pub const HeadsRead = struct {
     count: u8 = 0,
     oldest: u8 = 0,
 
+    pub fn recordInto(heads: ?*HeadsRead, ref: *const change_ring.Id, state: ?session_head.Head) void {
+        (heads orelse return).record(ref, state);
+    }
+
     pub fn record(heads: *HeadsRead, ref: *const change_ring.Id, state: ?session_head.Head) void {
         for (heads.refs[0..heads.count], heads.states[0..heads.count]) |*kept, *place| if (std.mem.eql(u8, kept, ref)) {
             place.* = state;

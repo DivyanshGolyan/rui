@@ -57,7 +57,7 @@ pub fn decodeRowSeeing(comptime Row: type, columns: *const Columns(Row), source:
     inline for (info.field_names, info.field_types) |name, Field| {
         if (Field == rsql.SessionHead) {
             const state = try decodeHead(columns.kinds[column..][0..rsql.session_head_names.len], source, &@field(row, name));
-            if (heads) |read| read.record(&@field(row, name).ref, state);
+            rsql.HeadsRead.recordInto(heads, &@field(row, name).ref, state);
             column += rsql.session_head_names.len;
         } else {
             try decodeValue(Field, columns.kinds[column], try nextValue(source), source, &@field(row, name));

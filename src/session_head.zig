@@ -31,6 +31,14 @@ pub const Event = union(enum) {
     turn_selected: struct { turn: u64 },
 };
 
+pub fn answered(operation: u64, background: bool) ?Event {
+    return if (background) null else .{ .call_answered = .{ .operation = operation } };
+}
+
+pub fn proposed(operation: u64, call: bool) ?Event {
+    return if (call) .{ .call_proposed = .{ .operation = operation } } else null;
+}
+
 pub fn transition(head: Head, event: Event) Head {
     var next = head;
     switch (event) {
@@ -71,7 +79,7 @@ pub fn transition(head: Head, event: Event) Head {
             current.resolution = .{ .resolved = resolved.code };
             current.retry_due_at_ms = null;
         },
-        .call_proposed => |proposed| if (currentOf(&next, proposed.operation)) |current| {
+        .call_proposed => |call| if (currentOf(&next, call.operation)) |current| {
             current.proposals += 1;
             current.unanswered += 1;
             current.unbound += 1;
@@ -86,8 +94,8 @@ pub fn transition(head: Head, event: Event) Head {
         .call_bound => |bound| if (currentOf(&next, bound.operation)) |current| {
             current.unbound -|= 1;
         },
-        .call_answered => |answered| if (currentOf(&next, answered.operation)) |current| {
-            current.unanswered -|= answered.count;
+        .call_answered => |call| if (currentOf(&next, call.operation)) |current| {
+            current.unanswered -|= call.count;
         },
         .continuation_recorded => |recorded| if (next.turn) |*turn| if (turn.id == recorded.turn) {
             if (turn.facts.current) |current| {
@@ -106,6 +114,45 @@ fn currentOf(head: *Head, operation: u64) ?*readiness_rule.Current {
     if (turn.facts.operation != operation) return null;
     return if (turn.facts.current) |*current| current else null;
 }
+
+pub const Claim = union(enum) {
+    unread,
+    unread_moved,
+    underived,
+    folded: Folded,
+    forgotten,
+
+    pub const Folded = struct { stored: Head, state: Head };
+
+    pub const Change = union(enum) { stated: Event, forget };
+
+    pub const Write = union(enum) { keep, set: Head, forget };
+
+    pub fn of(read: bool, stored: ?Head) Claim {
+        if (!read) return .unread;
+        const head = stored orelse return .underived;
+        return .{ .folded = .{ .stored = head, .state = head } };
+    }
+
+    pub fn after(claim: Claim, change: Change) Claim {
+        return switch (change) {
+            .forget => if (claim == .underived) .underived else .forgotten,
+            .stated => |event| switch (claim) {
+                .unread => .unread_moved,
+                .folded => |folded| .{ .folded = .{ .stored = folded.stored, .state = transition(folded.state, event) } },
+                .unread_moved, .underived, .forgotten => claim,
+            },
+        };
+    }
+
+    pub fn write(claim: Claim) Write {
+        return switch (claim) {
+            .unread, .underived => .keep,
+            .unread_moved, .forgotten => .forget,
+            .folded => |folded| if (std.meta.eql(folded.state, folded.stored)) .keep else .{ .set = folded.state },
+        };
+    }
+};
 
 pub const encoding = struct {
     pub const version: u8 = 1;
@@ -308,6 +355,28 @@ test "a continuation is recorded only when the current Operation continues witho
 
 test "a stop that selects the open Turn marks it selected" {
     try std.testing.expect(transition(openHead(), .{ .turn_selected = .{ .turn = 5 } }).turn.?.facts.selected);
+}
+
+test "a claim folds what its writes state into the head it read, and forgets a head it cannot fold" {
+    const opened = openHead();
+    const stated: Claim.Change = .{ .stated = .turn_closed };
+    const Case = struct { claim: Claim, changes: []const Claim.Change, write: Claim.Write };
+    const cases = [_]Case{
+        .{ .claim = .of(false, null), .changes = &.{}, .write = .keep },
+        .{ .claim = .of(false, null), .changes = &.{stated}, .write = .forget },
+        .{ .claim = .of(true, null), .changes = &.{ stated, .forget }, .write = .keep },
+        .{ .claim = .of(true, opened), .changes = &.{}, .write = .keep },
+        .{ .claim = .of(true, opened), .changes = &.{stated}, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, opened), .changes = &.{ stated, .{ .stated = .{ .turn_selected = .{ .turn = 7 } } } }, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, .idle), .changes = &.{.{ .stated = .turn_closed }}, .write = .keep },
+        .{ .claim = .of(true, opened), .changes = &.{.forget}, .write = .forget },
+        .{ .claim = .of(false, null), .changes = &.{ .forget, stated }, .write = .forget },
+    };
+    for (cases) |case| {
+        var claim = case.claim;
+        for (case.changes) |change| claim = claim.after(change);
+        try std.testing.expectEqual(case.write, claim.write());
+    }
 }
 
 test "every head survives its encoding, and bytes of another version or shape are not a head" {
