@@ -83,6 +83,8 @@ pub fn finish(stream: *const Stream) ?Reason {
 }
 
 pub const compacts = false;
+/// A Messages Session compacts only when it has compaction instructions.
+pub const summarizes = false;
 
 pub fn declaresTools() bool {
     return false;
