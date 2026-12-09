@@ -103,18 +103,18 @@ pub const BeginError = discovery.MetadataError || error{
     TooLong,
 };
 
-pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?[]const u8, port: u16, random: *const [2 * authorize.secret_bytes]u8, net: Net, room: *Room, pending: *Pending) BeginError!void {
-    defer room.wipe();
-    pending.* = .{
-        .port = port,
-        .state = authorize.secret(random[0..authorize.secret_bytes]),
-        .verifier = authorize.secret(random[authorize.secret_bytes..]),
-    };
-    var arena: std.heap.FixedBufferAllocator = .init(&room.arena);
+const ServerFacts = struct {
+    secret_method: ?grant.AuthMethod,
+    registration_endpoint: Url,
+    has_registration_endpoint: bool,
+    client_id_metadata: bool,
+};
+
+fn discoverResource(io: std.Io, configured: []const u8, scope: ?[]const u8, net: Net, room: *Room, arena: std.mem.Allocator, pending: *Pending) BeginError!void {
     const resource_urls = discovery.resourceMetadataUrls(configured) catch return error.InvalidUrl;
     const resource = for (0..resource_urls.len) |index| {
         const body = get(io, resource_urls.get(index), net, room) orelse continue;
-        break discovery.readResource(arena.allocator(), configured, body) catch |err| switch (err) {
+        break discovery.readResource(arena, configured, body) catch |err| switch (err) {
             error.InvalidMetadata => continue,
             else => |other| return other,
         };
@@ -125,11 +125,13 @@ pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?
     var scope_writer: std.Io.Writer = .fixed(&room.form);
     discovery.firstScope(&scope_writer, scope, resource.scopes_supported) catch return error.TooLong;
     try fill(&pending.scope, scope_writer.buffered());
+}
 
+fn discoverServer(io: std.Io, configured: []const u8, net: Net, room: *Room, arena: std.mem.Allocator, pending: *Pending) BeginError!ServerFacts {
     const server_urls = discovery.serverMetadataUrls(pending.issuer.slice()) catch return error.InvalidUrl;
     const server = for (0..server_urls.len) |index| {
         const body = get(io, server_urls.get(index), net, room) orelse continue;
-        break discovery.readServer(arena.allocator(), configured, pending.issuer.slice(), body) catch |err| switch (err) {
+        break discovery.readServer(arena, configured, pending.issuer.slice(), body) catch |err| switch (err) {
             error.InvalidMetadata => continue,
             else => |other| return other,
         };
@@ -138,16 +140,33 @@ pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?
     if (server.revocation_endpoint) |at| try fill(&pending.revocation_endpoint, at);
     try fill(&pending.authorization_endpoint, server.authorization_endpoint);
     pending.promised_iss = server.iss_in_response;
-    const secret_method = grant.authMethod(true, server.auth_methods);
-    var registration_endpoint: Url = .{};
-    if (server.registration_endpoint) |at| try fill(&registration_endpoint, at);
+    var facts: ServerFacts = .{
+        .secret_method = grant.authMethod(true, server.auth_methods),
+        .registration_endpoint = .{},
+        .has_registration_endpoint = server.registration_endpoint != null,
+        .client_id_metadata = server.client_id_metadata,
+    };
+    if (server.registration_endpoint) |at| try fill(&facts.registration_endpoint, at);
+    return facts;
+}
 
-    switch (registration.choose(client != null, .{ .client_id_metadata = server.client_id_metadata, .registration_endpoint = server.registration_endpoint != null }) orelse return error.NoRegistration) {
+pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?[]const u8, port: u16, random: *const [2 * authorize.secret_bytes]u8, net: Net, room: *Room, pending: *Pending) BeginError!void {
+    defer room.wipe();
+    pending.* = .{
+        .port = port,
+        .state = authorize.secret(random[0..authorize.secret_bytes]),
+        .verifier = authorize.secret(random[authorize.secret_bytes..]),
+    };
+    var arena: std.heap.FixedBufferAllocator = .init(&room.arena);
+    try discoverResource(io, configured, scope, net, room, arena.allocator(), pending);
+    const server = try discoverServer(io, configured, net, room, arena.allocator(), pending);
+
+    switch (registration.choose(client != null, .{ .client_id_metadata = server.client_id_metadata, .registration_endpoint = server.has_registration_endpoint }) orelse return error.NoRegistration) {
         .configured => {
             try fill(&pending.client_id, client.?.id);
             if (client.?.secret) |secret| {
                 try fill(&pending.client_secret, secret);
-                pending.auth_method = secret_method orelse return error.ClientAuthUnsupported;
+                pending.auth_method = server.secret_method orelse return error.ClientAuthUnsupported;
             }
         },
         .metadata_document => try fill(&pending.client_id, registration.document_client_id),
@@ -155,7 +174,7 @@ pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?
             var request: std.Io.Writer = .fixed(&room.form);
             registration.writeRequest(&request) catch return error.TooLong;
             const fields = [_]http.Field{.{ .name = "content-type", .value = "application/json" }};
-            const answer = send(io, .{ .url = registration_endpoint.slice(), .fields = &fields, .body = request.buffered() }, net, room) orelse return error.RegistrationRefused;
+            const answer = send(io, .{ .url = server.registration_endpoint.slice(), .fields = &fields, .body = request.buffered() }, net, room) orelse return error.RegistrationRefused;
             const registered = registration.readAnswer(arena.allocator(), answer.status, answer.body) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.RegistrationRefused,
@@ -163,7 +182,7 @@ pub fn begin(io: std.Io, configured: []const u8, client: ?grant.Client, scope: ?
             try fill(&pending.client_id, registered.client_id);
             if (registered.client_secret) |secret| {
                 try fill(&pending.client_secret, secret);
-                pending.auth_method = secret_method orelse return error.RegistrationRefused;
+                pending.auth_method = server.secret_method orelse return error.RegistrationRefused;
             }
         },
     }

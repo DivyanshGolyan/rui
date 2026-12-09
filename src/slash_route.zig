@@ -78,7 +78,7 @@ pub fn configures(text: []const u8) ?Configure {
 }
 
 pub const Line = union(enum) {
-    busy: Say,
+    awaiting_save: Say,
     run: Run,
 
     pub const Run = struct {
@@ -93,7 +93,7 @@ pub const Line = union(enum) {
 
 pub fn lineRun(text: []const u8, saving: bool, upgrade: session_upgrade.Phase) Line {
     const configure = configures(text);
-    if (configure != null and saving) return .{ .busy = .attention("Busy; try again shortly.") };
+    if (configure != null and saving) return .{ .awaiting_save = .attention("Busy; try again shortly.") };
     return .{ .run = .{ .configure = configure, .clears = upgrade == .active } };
 }
 
@@ -280,7 +280,7 @@ test "a configuring line waits for a save that awaits Current, and an Upgrade ho
         try std.testing.expectEqual(case.configure, configures(case.text));
         const ran = lineRun(case.text, saving, upgrade);
         if (case.configure != null and saving) {
-            try say_text.expect("! Busy; try again shortly.", ran.busy);
+            try say_text.expect("! Busy; try again shortly.", ran.awaiting_save);
         } else try std.testing.expectEqual(Line{ .run = .{ .configure = case.configure, .clears = upgrade == .active } }, ran);
     };
 }

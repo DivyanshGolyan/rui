@@ -10,6 +10,7 @@ const outcome_code = @import("outcome_code.zig");
 const output_format = @import("output_format.zig");
 const pages = @import("os/pages.zig");
 const protocol = @import("protocol.zig");
+const sse_staging = @import("sse_staging.zig");
 const ScratchBudget = @import("ScratchBudget.zig");
 const transport_policy = @import("transport_policy.zig");
 
@@ -486,27 +487,36 @@ const SseEvents = struct {
 
     fn end(self: *SseEvents) !void {
         if (self.lines == 0) return;
+        const staged = self.lines != 1;
+        if (!staged and self.first_line.len == 0) return error.EmptySseData;
+        const source = if (staged) self.events[@intCast(self.staged_start)..@intCast(self.event_data.length)] else self.first_line;
         var normalized: codec_abi.Normalized = .{};
-        if (self.lines == 1) {
-            if (try self.single(&normalized)) return;
-        } else try self.staged(&normalized);
+        codecs.normalize(self.stream, self.scratch, source, &normalized);
+        const event: sse_staging.Event = .{
+            .staged = staged,
+            .source_length = source.len,
+            .nothing_pending = self.whole_start == self.event_data.length,
+            .pending_from_staged = self.whole_start == self.staged_start,
+        };
+        switch (try sse_staging.place(&normalized, event)) {
+            .by_reference => return self.verbatim(),
+            .shift_down => try self.event_data.shiftDown(self.whole_start, self.staged_start),
+            .in_place => {},
+            .replace => {
+                try self.event_data.truncate(self.whole_start);
+                try appendFragments(self.event_data, self.events.len, source, &normalized);
+            },
+            .append => try appendFragments(self.event_data, self.events.len, source, &normalized),
+            .restart => {
+                self.whole_start = self.event_data.length;
+                try appendFragments(self.event_data, self.events.len, source, &normalized);
+            },
+        }
         if (normalized.whole) {
             _ = try self.grammar.event(self.stream, self.scratch, self.events[@intCast(self.whole_start)..@intCast(self.event_data.length)], self.whole_start, self.raw_start);
             self.whole_start = self.event_data.length;
         }
         self.lines = 0;
-    }
-
-    fn single(self: *SseEvents, normalized: *codec_abi.Normalized) !bool {
-        if (self.first_line.len == 0) return error.EmptySseData;
-        codecs.normalize(self.stream, self.scratch, self.first_line, normalized);
-        if (self.whole_start == self.event_data.length and normalized.whole and !normalized.discard and wholeVerbatim(normalized, self.first_line.len)) {
-            try self.verbatim();
-            return true;
-        }
-        if (normalized.discard) try self.event_data.truncate(self.whole_start);
-        try appendFragments(self.event_data, self.events.len, self.first_line, normalized);
-        return false;
     }
 
     fn verbatim(self: *SseEvents) !void {
@@ -519,21 +529,6 @@ const SseEvents = struct {
         }
         self.whole_start = self.event_data.length;
         self.lines = 0;
-    }
-
-    fn staged(self: *SseEvents, normalized: *codec_abi.Normalized) !void {
-        const staged_bytes = self.events[@intCast(self.staged_start)..@intCast(self.event_data.length)];
-        codecs.normalize(self.stream, self.scratch, staged_bytes, normalized);
-        if (normalized.discard) {
-            if (wholeVerbatim(normalized, staged_bytes.len)) return self.event_data.shiftDown(self.whole_start, self.staged_start);
-            if (copiesStaged(normalized)) return error.UnsupportedNormalizedLayout;
-            try self.event_data.truncate(self.whole_start);
-            return appendFragments(self.event_data, self.events.len, staged_bytes, normalized);
-        }
-        if (wholeVerbatim(normalized, staged_bytes.len)) return;
-        if (self.whole_start != self.staged_start) return error.UnsupportedNormalizedLayout;
-        self.whole_start = self.event_data.length;
-        try appendFragments(self.event_data, self.events.len, staged_bytes, normalized);
     }
 };
 
@@ -579,22 +574,6 @@ fn appendFragments(event_data: *EventData, limit: u64, source: []const u8, norma
     }
 }
 
-fn copiesStaged(normalized: *const codec_abi.Normalized) bool {
-    for (normalized.slice()) |fragment| switch (fragment) {
-        .copy => return true,
-        .literal => {},
-    };
-    return false;
-}
-
-fn wholeVerbatim(normalized: *const codec_abi.Normalized, length: usize) bool {
-    if (normalized.len != 1) return false;
-    return switch (normalized.items[0]) {
-        .copy => |range| range.start == 0 and range.length == length,
-        .literal => false,
-    };
-}
-
 pub fn failureCode(err: anyerror) []const u8 {
     return switch (err) {
         error.ContextOverflow => "provider_context_overflow",
@@ -637,7 +616,7 @@ const Bag = struct {
         self.* = .{ .scope = scope, .hash = protocol.contentHasher(), .length = 0, .members = 0 };
     }
 
-    noinline fn add(self: *Bag, metadata: *output_format.OutputMetadataWriter, data: []const u8, base: u64, member: codec_abi.Range, ordinal: u64, kind: output_format.OutputItemKind) !void {
+    fn add(self: *Bag, data: []const u8, base: u64, member: codec_abi.Range, ordinal: u64, kind: output_format.OutputItemKind) !output_format.OutputMetadataRecord {
         if (self.members != 0) {
             self.hash.update(",");
             self.length += 1;
@@ -645,11 +624,11 @@ const Bag = struct {
         self.hash.update(bytesOf(data, member));
         self.length = try std.math.add(u64, self.length, member.length);
         self.members += 1;
-        try metadata.append(&.{ .tag = .member, .kind = kind, .ordinal = ordinal, .start = base + member.start, .length = member.length, .scope = self.scope });
+        return .{ .tag = .member, .kind = kind, .ordinal = ordinal, .start = base + member.start, .length = member.length, .scope = self.scope };
     }
 
-    noinline fn close(self: *Bag, metadata: *output_format.OutputMetadataWriter, ordinal: u64, kind: output_format.OutputItemKind) !void {
-        try metadata.append(&.{ .tag = .extras, .kind = kind, .ordinal = ordinal, .start = 0, .length = 0, .decoded_length = self.length, .content_digest = self.hash.finalResult(), .scope = self.scope });
+    fn close(self: *Bag, ordinal: u64, kind: output_format.OutputItemKind) output_format.OutputMetadataRecord {
+        return .{ .tag = .extras, .kind = kind, .ordinal = ordinal, .start = 0, .length = 0, .decoded_length = self.length, .content_digest = self.hash.finalResult(), .scope = self.scope };
     }
 };
 
@@ -732,6 +711,193 @@ const Transcript = struct {
     }
 };
 
+const ItemRecords = struct {
+    codec: protocol.Codec,
+    data: []const u8,
+    item: *const codec_abi.OutputItem,
+    base: u64,
+    ordinal: u64,
+    kind: output_format.OutputItemKind,
+    cursor: codec_abi.Cursor,
+    bag: *Bag,
+    part_bag: *Bag,
+    in_part: bool,
+    text_hash: *Sha256,
+    text_length: u64,
+    text_digest: [32]u8,
+    non_whitespace: bool,
+    stage: Stage,
+
+    const Stage = union(enum) {
+        members,
+        fields: u8,
+        text,
+        action,
+        targets: struct { call: codec_abi.HostedCall, cursor: codec_abi.HostedCursor, stored: usize },
+        pattern: codec_abi.HostedCall,
+        done,
+    };
+
+    fn start(grammar: *Grammar, data: []const u8, item: *const codec_abi.OutputItem, ordinal: u64) ItemRecords {
+        grammar.bag.reset(.item);
+        grammar.text_hash = protocol.contentHasher();
+        return .{
+            .codec = grammar.codec,
+            .data = data,
+            .item = item,
+            .base = grammar.base,
+            .ordinal = ordinal,
+            .kind = Grammar.outputKind(item.kind),
+            .cursor = item.members,
+            .bag = &grammar.bag,
+            .part_bag = &grammar.part_bag,
+            .in_part = false,
+            .text_hash = &grammar.text_hash,
+            .text_length = 0,
+            .text_digest = undefined,
+            .non_whitespace = false,
+            .stage = .members,
+        };
+    }
+
+    fn next(self: *ItemRecords) !?output_format.OutputMetadataRecord {
+        while (true) switch (self.stage) {
+            .members => {
+                const member = codecs.nextMember(self.codec, self.data, &self.cursor) orelse return self.closeMembers();
+                switch (member) {
+                    .bag => |range| return try (if (self.in_part) self.part_bag else self.bag).add(self.data, self.base, range, self.ordinal, self.kind),
+                    .part => |opened| return try self.openPart(opened.text, opened.kind, opened.array),
+                    .part_end => {
+                        self.in_part = false;
+                        return self.part_bag.close(self.ordinal, self.kind);
+                    },
+                    .terminal, .terminal_failed => unreachable,
+                }
+            },
+            .fields => |index| {
+                const tags = [_]output_format.OutputRecordTag{ .name, .call_id, .arguments };
+                if (index == tags.len) {
+                    self.stage = .done;
+                    continue;
+                }
+                const record = self.field(tags[index], self.item.call[index]);
+                self.stage = .{ .fields = index + 1 };
+                return record;
+            },
+            .text => {
+                self.stage = .done;
+                return .{ .tag = .text, .kind = .message, .ordinal = self.ordinal, .start = 0, .length = 0, .decoded_length = self.text_length, .content_digest = self.text_digest };
+            },
+            .action => {
+                const call = codecs.hostedCall(self.codec, self.data, self.item);
+                self.stage = .{ .targets = .{ .call = call, .cursor = .{}, .stored = 0 } };
+                return .{ .tag = .action, .kind = self.kind, .ordinal = self.ordinal, .start = 0, .length = 0, .action = call.action, .call_failed = call.failed };
+            },
+            .targets => |*targets| {
+                const target = if (targets.stored < codec_abi.max_hosted_targets) codecs.nextHostedTarget(self.codec, self.data, &targets.call, &targets.cursor) else null;
+                if (target) |range| {
+                    targets.stored += 1;
+                    return self.field(.target, range);
+                }
+                const call = targets.call;
+                self.stage = .{ .pattern = call };
+            },
+            .pattern => |call| {
+                const pattern = call.pattern;
+                self.stage = .done;
+                if (pattern) |range| return self.field(.pattern, range);
+            },
+            .done => return null,
+        };
+    }
+
+    fn closeMembers(self: *ItemRecords) output_format.OutputMetadataRecord {
+        const record = self.bag.close(self.ordinal, self.kind);
+        self.text_digest = self.text_hash.finalResult();
+        self.stage = switch (self.kind) {
+            .function_call => .{ .fields = 0 },
+            .message => .text,
+            .web_search_call => .action,
+            .reasoning, .compaction => .done,
+        };
+        return record;
+    }
+
+    fn openPart(self: *ItemRecords, range: codec_abi.Range, part_kind: codec_abi.PartKind, array: codec_abi.PartArray) !output_format.OutputMetadataRecord {
+        const message = self.kind == .message;
+        const text = Decoded.of(self.data, range, if (message) self.text_hash else null, null);
+        if (message) {
+            self.text_length = try std.math.add(u64, self.text_length, text.length);
+            self.non_whitespace = self.non_whitespace or text.non_whitespace;
+        }
+        self.part_bag.reset(.part);
+        self.in_part = true;
+        return .{
+            .tag = .part,
+            .kind = self.kind,
+            .ordinal = self.ordinal,
+            .start = self.base + range.start,
+            .length = range.length,
+            .decoded_length = text.length,
+            .content_digest = text.digest,
+            .part_kind = @fromBackingInt(@backingInt(part_kind)),
+            .part_array = @fromBackingInt(@backingInt(array)),
+        };
+    }
+
+    fn field(self: *const ItemRecords, tag: output_format.OutputRecordTag, range: codec_abi.Range) output_format.OutputMetadataRecord {
+        const decoded = Decoded.of(self.data, range, null, null);
+        return .{ .tag = tag, .kind = self.kind, .ordinal = self.ordinal, .start = self.base + range.start, .length = range.length, .decoded_length = decoded.length, .content_digest = decoded.digest };
+    }
+};
+
+test "an item closes into its records: members in order, the item bag, then what its kind adds" {
+    const Tag = output_format.OutputRecordTag;
+    const many_queries = comptime blk: {
+        var text: []const u8 = "\"q\"";
+        for (0..codec_abi.max_hosted_targets) |_| text = text ++ ",\"q\"";
+        break :blk text;
+    };
+    const capped_targets: [codec_abi.max_hosted_targets]Tag = @splat(.target);
+    const Row = struct { item: []const u8, tags: []const Tag, text_length: u64 = 0, non_whitespace: bool = false, text: ?[]const u8 = null };
+    const rows = [_]Row{
+        .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"opaque\",\"summary\":[]}", .tags = &.{ .member, .member, .member, .extras } },
+        .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"opaque\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"ab\"},{\"type\":\"summary_text\",\"text\":\"c\"}]}", .tags = &.{ .member, .member, .part, .extras, .part, .extras, .extras } },
+        .{ .item = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}", .tags = &.{ .member, .part, .extras, .extras, .text }, .text_length = 2, .non_whitespace = true, .text = "ok" },
+        .{ .item = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\" \"}]}", .tags = &.{ .member, .part, .extras, .extras, .text }, .text_length = 1, .text = " " },
+        .{ .item = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"x\":1,\"content\":[{\"type\":\"output_text\",\"text\":\"o\",\"annotations\":[]},{\"type\":\"refusal\",\"refusal\":\"no\"}]}", .tags = &.{ .member, .member, .part, .member, .extras, .part, .extras, .extras, .text }, .text_length = 3, .non_whitespace = true, .text = "ono" },
+        .{ .item = "{\"type\":\"function_call\",\"id\":\"f\",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{}\"}", .tags = &.{ .member, .extras, .name, .call_id, .arguments } },
+        .{ .item = "{\"type\":\"web_search_call\",\"id\":\"ws\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"q\",\"queries\":[\"q\",\"r\"]}}", .tags = &.{ .member, .member, .member, .extras, .action, .target, .target } },
+        .{ .item = "{\"type\":\"web_search_call\",\"id\":\"ws\",\"status\":\"failed\",\"action\":{\"type\":\"find_in_page\",\"url\":\"u\",\"pattern\":\"p\"},\"encrypted_content\":null}", .tags = &.{ .member, .member, .member, .member, .extras, .action, .target, .pattern } },
+        .{ .item = "{\"type\":\"web_search_call\",\"id\":\"ws\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"q\",\"queries\":[" ++ many_queries ++ "]}}", .tags = &([_]Tag{ .member, .member, .member, .extras, .action } ++ capped_targets) },
+    };
+    var grammar: Grammar = undefined;
+    grammar.codec = pinned;
+    grammar.base = 100;
+    for (rows, 0..) |row, at| {
+        errdefer std.debug.print("row {d}\n", .{at});
+        const data = try std.mem.concat(std.testing.allocator, u8, &.{ testing_item_event, row.item, "}" });
+        defer std.testing.allocator.free(data);
+        var stream: codecs.Stream = undefined;
+        codecs.begin(&stream, pinned, .assistant_response);
+        const answer = codecs.interpretEvent(&stream, &testing_interpret.scratch, data);
+        var records: ItemRecords = .start(&grammar, data, &answer.what.item, 4);
+        var tags: [80]Tag = undefined;
+        var count: usize = 0;
+        while (try records.next()) |record| {
+            try std.testing.expectEqual(@as(u64, 4), record.ordinal);
+            try std.testing.expect(record.length == 0 or record.start >= 100);
+            tags[count] = record.tag;
+            count += 1;
+        }
+        try std.testing.expectEqualSlices(Tag, row.tags, tags[0..count]);
+        try std.testing.expectEqual(row.text_length, records.text_length);
+        try std.testing.expectEqual(row.non_whitespace, records.non_whitespace);
+        if (row.text) |text| try std.testing.expectEqualSlices(u8, &protocol.contentDigest(text), &records.text_digest);
+        try std.testing.expectEqual(null, try records.next());
+    }
+}
+
 const Grammar = struct {
     codec: protocol.Codec,
     metadata: *output_format.OutputMetadataWriter,
@@ -793,91 +959,21 @@ const Grammar = struct {
     }
 
     noinline fn closeItem(self: *Grammar, data: []const u8, item: *const codec_abi.OutputItem) !void {
-        const metadata = self.metadata;
         const kind = outputKind(item.kind);
         if (kind == .compaction and self.operation == .compaction and self.compacted) try self.supersede();
         const ordinal = self.item_count;
-        const bag = &self.bag;
-        bag.reset(.item);
-        const part_bag = &self.part_bag;
-        var in_part = false;
-        const text_hash = &self.text_hash;
-        text_hash.* = protocol.contentHasher();
-        var text_length: u64 = 0;
-        var non_whitespace = false;
-        var record: output_format.OutputMetadataRecord = undefined;
-        var cursor = item.members;
-        while (codecs.nextMember(self.codec, data, &cursor)) |member| switch (member) {
-            .bag => |range| try (if (in_part) part_bag else bag).add(metadata, data, self.base, range, ordinal, kind),
-            .part => |part| {
-                const text = Decoded.of(data, part.text, if (kind == .message) text_hash else null, null);
-                if (kind == .message) {
-                    text_length = try std.math.add(u64, text_length, text.length);
-                    non_whitespace = non_whitespace or text.non_whitespace;
-                }
-                record = .{
-                    .tag = .part,
-                    .kind = kind,
-                    .ordinal = ordinal,
-                    .start = self.base + part.text.start,
-                    .length = part.text.length,
-                    .decoded_length = text.length,
-                    .content_digest = text.digest,
-                    .part_kind = @fromBackingInt(@backingInt(part.kind)),
-                    .part_array = @fromBackingInt(@backingInt(part.array)),
-                };
-                try metadata.append(&record);
-                part_bag.reset(.part);
-                in_part = true;
-            },
-            .part_end => {
-                try part_bag.close(metadata, ordinal, kind);
-                in_part = false;
-            },
-            .terminal, .terminal_failed => unreachable,
-        };
-        try bag.close(metadata, ordinal, kind);
-        const text_digest = text_hash.finalResult();
-        switch (kind) {
-            .function_call => for ([_]output_format.OutputRecordTag{ .name, .call_id, .arguments }, item.call) |tag, range| {
-                const field = Decoded.of(data, range, null, null);
-                record = .{ .tag = tag, .kind = .function_call, .ordinal = ordinal, .start = self.base + range.start, .length = range.length, .decoded_length = field.length, .content_digest = field.digest };
-                try metadata.append(&record);
-            },
-            .message => {
-                record = .{ .tag = .text, .kind = .message, .ordinal = ordinal, .start = 0, .length = 0, .decoded_length = text_length, .content_digest = text_digest };
-                try metadata.append(&record);
-            },
-            .web_search_call => {
-                const call = codecs.hostedCall(self.codec, data, item);
-                record = .{ .tag = .action, .kind = kind, .ordinal = ordinal, .start = 0, .length = 0, .action = call.action, .call_failed = call.failed };
-                try metadata.append(&record);
-                var targets: codec_abi.HostedCursor = .{};
-                var stored: usize = 0;
-                while (stored < codec_abi.max_hosted_targets) : (stored += 1) {
-                    const target = codecs.nextHostedTarget(self.codec, data, &call, &targets) orelse break;
-                    const field = Decoded.of(data, target, null, null);
-                    record = .{ .tag = .target, .kind = kind, .ordinal = ordinal, .start = self.base + target.start, .length = target.length, .decoded_length = field.length, .content_digest = field.digest };
-                    try metadata.append(&record);
-                }
-                if (call.pattern) |pattern| {
-                    const field = Decoded.of(data, pattern, null, null);
-                    record = .{ .tag = .pattern, .kind = kind, .ordinal = ordinal, .start = self.base + pattern.start, .length = pattern.length, .decoded_length = field.length, .content_digest = field.digest };
-                    try metadata.append(&record);
-                }
-            },
-            .reasoning, .compaction => {},
-        }
+        var records: ItemRecords = .start(self, data, item, ordinal);
+        while (try records.next()) |record| try self.metadata.append(&record);
         const id_digest = Decoded.of(data, item.id, null, null).digest;
         if (self.added) |added| if (added.kind != kind or !std.mem.eql(u8, &added.id_digest, &id_digest)) return error.ContradictoryProviderOutput;
         self.added = null;
         switch (kind) {
             .compaction => self.compacted = true,
-            .message => self.answer.accept(&.{ .ordinal = ordinal, .phase = item.answer_phase, .length = text_length, .digest = text_digest, .non_whitespace = non_whitespace }),
+            .message => self.answer.accept(&.{ .ordinal = ordinal, .phase = item.answer_phase, .length = records.text_length, .digest = records.text_digest, .non_whitespace = records.non_whitespace }),
             .function_call => self.call_count += 1,
             .reasoning, .web_search_call => {},
         }
-        record = .{
+        const record: output_format.OutputMetadataRecord = .{
             .tag = .item,
             .kind = kind,
             .ordinal = ordinal,
@@ -888,7 +984,7 @@ const Grammar = struct {
             .omit_reasoning_text = item.omit_reasoning_text,
             .phase = @fromBackingInt(@backingInt(item.phase)),
         };
-        try metadata.append(&record);
+        try self.metadata.append(&record);
         self.transcript.append(kind, id_digest, if (Transcript.commitsRaw(kind)) record.content_digest else null);
         self.item_count += 1;
     }
