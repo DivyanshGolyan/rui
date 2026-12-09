@@ -266,13 +266,11 @@ def measure(rui, admin, socket, password, label):
         first, later = per_operation[0], per_operation[1:]
         measured["first_commits"] = first["commits"]
         measured["first_write_round_trips"] = first["write_round_trips"]
-        for name in ("commits", "write_round_trips"):
+        for name in ("commits", "write_round_trips", "statements", "derived_statements"):
             values = {operation[name] for operation in later}
             assert len(values) == 1, f"later operations differ in {name}: {sorted(values)}"
             measured[name] = values.pop()
         measured["round_trips"] = max(operation["round_trips"] for operation in per_operation)
-        for name in ("statements", "derived_statements"):
-            measured[name] = max(operation[name] for operation in later)
     finally:
         host_process.close_stdin(host)
         try:
