@@ -7,7 +7,6 @@ pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled:
     configureOptions(b, compile, enabled, "");
 }
 
-/// `reach_prefix` is empty except in a fixture reach build (src/fixture_reach.zig).
 fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool, reach_prefix: []const u8) void {
     const options = b.addOptions();
     options.addOption(bool, "test_pauses", enabled);
@@ -21,7 +20,6 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
 
 var wire_version: ?[]const u8 = null;
 
-/// The one `wire_identity` import src/wire_version.zig reads. Every module graph that holds the wire types needs it.
 pub fn addWireIdentity(b: *std.Build) *std.Build.Module {
     if (wire_identity) |module| return module;
     const options = b.addOptions();
@@ -32,7 +30,6 @@ pub fn addWireIdentity(b: *std.Build) *std.Build.Module {
 
 var wire_identity: ?*std.Build.Module = null;
 
-/// The wire identity (src/wire_version.zig): the first 4 bytes of SHA-256 over openapi.json, as 8 lowercase hex digits.
 fn wireVersion(b: *std.Build) []const u8 {
     if (wire_version) |known| return known;
     const contract = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "openapi.json" }), b.allocator, .limited(64 * 1024 * 1024)) catch
@@ -43,11 +40,6 @@ fn wireVersion(b: *std.Build) []const u8 {
     return wire_version.?;
 }
 
-/// The statement table's keys. `checker` digests the code the comptime statement check runs: rsql.zig,
-/// schema.zig and every file they import outside tests, less catalog.zig's `tables` and `indexes` values
-/// (each table a statement reads keys that statement itself, through rsql.tableDigest) and migrations.zig
-/// (only the schema block renders steps). `schema` digests the whole walk, for the rendered schema.
-/// Comments and tests move neither (src/code_digest.zig).
 const RsqlKeys = struct { checker: []const u8, schema: []const u8 };
 var rsql_keys: ?RsqlKeys = null;
 
@@ -61,16 +53,11 @@ fn rsqlKeys(b: *std.Build) RsqlKeys {
     return rsql_keys.?;
 }
 
-/// Digests the code of `roots` and everything they use outside tests: the `.zig` files they import, the
-/// files they embed and the named modules in `modules`, leaving out `stops` and what only they import, and
-/// the values of the top-level constants `data` names in a file. Any other named module fails the build,
-/// so a new input cannot leave the key unchanged.
 fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8, data: []const Data) []const u8 {
     const Files = struct {
         b: *std.Build,
         stops: []const []const u8,
         dir: []const u8 = "",
-        /// Each path, and whether it is Zig code (hashed by token) or bytes (hashed whole).
         paths: std.StringArrayHashMapUnmanaged(bool) = .empty,
 
         pub fn add(files: *@This(), input: code_digest.Input) !void {
@@ -110,9 +97,6 @@ fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8, 
     return b.fmt("{x}", .{digest[0..16]});
 }
 
-/// The named modules the statement table's key walk may meet: the file that stands for each (empty for the
-/// compiler's own and for build options, whose values never change a statement), and whether that file is Zig code to walk. A dependency's bindings stand as build.zig.zon,
-/// whose hash moves when the dependency does.
 const rsql_key_modules = [_]struct { []const u8, []const u8, bool }{
     .{ "std", "", false },
     .{ "builtin", "", false },
@@ -137,8 +121,6 @@ fn pathBefore(paths: []const []const u8, a: usize, b: usize) bool {
     return std.mem.lessThan(u8, paths[a], paths[b]);
 }
 
-/// The Store format number declared in src/store/schema.zig, read as text: importing schema.zig
-/// into the build script would compile its whole comptime schema there.
 pub fn schemaVersion(b: *std.Build) u32 {
     const source = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "src/store/schema.zig" }), b.allocator, .limited(64 * 1024 * 1024)) catch
         std.debug.panic("cannot read src/store/schema.zig", .{});
@@ -149,13 +131,10 @@ pub fn schemaVersion(b: *std.Build) u32 {
 }
 const store_migrations = @import("../src/store/migrations.zig");
 
-/// The Store format number: the format the last migration step reaches (src/store/schema.zig derives it alike).
-/// migrations.zig is plain data, so importing it here compiles none of the Store's comptime schema.
 pub const schema_version: u32 = store_migrations.baseline + store_migrations.steps.len;
 
 var rsql_collect: ?bool = null;
 
-/// Whether this is a collect build (-Drsql-collect=true), which exports every Store statement.
 pub fn rsqlCollect(b: *std.Build) bool {
     if (rsql_collect == null) rsql_collect = b.option(bool, "rsql-collect", "Build Store statements on the comptime path and export them for tests/ci/rsql_table.py") orelse false;
     return rsql_collect.?;
@@ -175,8 +154,6 @@ pub fn configureUnitRoot(
     configureHostLaunch(b, compile);
     configureTerminalEditor(b, compile);
     darwin.configureClipboard(b, compile.root_module, target, if (pinned) |transport| transport.output else null);
-    // Unit executables never attest a Git revision. Keep their compiler input
-    // stable across commits, tags and native CI producers on every platform.
     configureTransportWithIdentity(b, compile, target, pinned, .{ .version = "unreleased", .revision = "unit-test" });
     configureOpenApi(b, compile);
 }
@@ -204,7 +181,6 @@ pub fn addRuiBuildCheck(
     name: []const u8,
     pinned_transport: ?PinnedTransport,
 ) *std.Build.Step.Compile {
-    // These compile-only targets exercise the product build configuration.
     return addRuiWithIdentity(b, target, optimize, name, pinned_transport, .{
         .version = "unreleased",
         .revision = "compile-check",
@@ -215,7 +191,6 @@ pub fn addPauseRui(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
     return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true, optimize);
 }
 
-/// Integration products share the qualified PR backend; production builds keep Zig's default.
 pub fn addIntegrationRui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -227,8 +202,6 @@ pub fn addIntegrationRui(
     return withX86Backend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false, .ReleaseSafe), pr_ci);
 }
 
-/// The pause-enabled fixture exercises named test cuts. Native CI uses Debug
-/// on Mac and the Zig x86 backend on Linux, with optimized SQLite on both.
 pub fn addPauseIntegrationRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, pr_ci: bool, ci_mode: bool) *std.Build.Step.Compile {
     const optimize = darwin.pauseIntegrationOptimize(ci_mode, target);
     const linux_x86_ci = ci_mode and target.result.os.tag == .linux and target.result.cpu.arch == .x86_64;
@@ -248,7 +221,6 @@ const BuildIdentity = struct {
     linkage: Linkage = .direct,
 };
 
-/// Linux PR upgrade variants share one implementation and link their identities separately.
 pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport) *std.Build.Step.Compile {
     return addActorObject(b, target, pinned, .pr_core, true);
 }
@@ -368,9 +340,6 @@ fn addRuiWithIdentity(
     return executable;
 }
 
-/// The fixture reach build: LLVM edge counters in every function, and each process writes the edges it
-/// took to `directory/<name>-<pid>.pcs` (src/fixture_reach.zig). Fixtures run it under `-Dfixture-reach`;
-/// it is never shipped.
 pub fn addReachRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, directory: []const u8, test_pauses: bool) *std.Build.Step.Compile {
     const executable = b.addExecutable(.{
         .name = name,
@@ -495,8 +464,6 @@ pub fn addTestPoll(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/testing/poll.zig") });
 }
 
-/// The environment variables the transport reads (`src/tls_client/environment.zig`). A compile that
-/// links the transport shares tls_client's instance, since a file belongs to a single module.
 pub fn addTransportEnvironment(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/tls_client/environment.zig") });
 }
@@ -523,9 +490,6 @@ pub fn addHttp1Root(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.
     return module;
 }
 
-/// A module rooted at a `src/` file that reaches `host_settings.zig` outside the product build, such as an
-/// integration client. The named imports that file needs are listed here once, so every such module gains a new one
-/// together instead of each hand-listed set breaking separately.
 pub fn addSettingsReader(b: *std.Build, root: []const u8, target: std.Build.ResolvedTarget) *std.Build.Module {
     const module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = .ReleaseSafe });
     configurePosix(b, module);
@@ -540,19 +504,14 @@ pub fn configureSettingsImports(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("wire_identity", addWireIdentity(b));
 }
 
-/// The MySQL credential bounds. A named module because the `mysql_connection` module roots at
-/// `src/store/wire`, where a relative import cannot reach `src/`.
 pub fn addMysqlLimits(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/mysql_limits.zig") });
 }
 
-/// The platform owner (`src/os/os.zig`). A file belongs to a single module,
-/// so every module of one compile shares one instance.
 pub fn addOs(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/os/os.zig") });
 }
 
-/// `module`'s "os" import, added on first use.
 pub fn useOs(b: *std.Build, module: *std.Build.Module) *std.Build.Module {
     if (module.import_table.get("os")) |os| return os;
     const os = addOs(b);
@@ -560,7 +519,6 @@ pub fn useOs(b: *std.Build, module: *std.Build.Module) *std.Build.Module {
     return os;
 }
 
-/// The platform owner as the root of its own test binary.
 pub fn addOsRoot(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
     const module = addOs(b);
     module.resolved_target = target;
@@ -796,8 +754,6 @@ fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile, optimize: st
     if (link_native) module.linkLibrary(componentLibrary(b, module.resolved_target.?, optimize, .sqlite));
 }
 
-/// A fixture reach build (`-ffuzz`) maps each edge counter to the Zig pc table by index; clang keeps C
-/// pc tables in another section, so instrumenting these C files would shift every later index.
 const native_c_flags: []const []const u8 = &.{ "-std=c11", "-fno-sanitize-coverage=inline-8bit-counters,pc-table,trace-cmp" };
 
 fn configureBashPlatform(b: *std.Build, compile: *std.Build.Step.Compile) void {
@@ -845,7 +801,6 @@ fn addBindings(b: *std.Build, module: *std.Build.Module, name: []const u8, heade
 }
 
 fn addBindingsForHost(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8, host: TranslationHost) Translator {
-    // This executable runs on the build host, even for cross-compiled bindings.
     const dependency = if (host.os == .linux and host.arch == .x86_64)
         b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast, .llvm = false })
     else

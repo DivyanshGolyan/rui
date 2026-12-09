@@ -211,7 +211,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		try {
 			if (child && child.exitCode === null && child.signalCode === null) {
 				const exited = exitOf(child);
-				// Hold the event loop until the unref'd child is reaped (see attempt's kill).
 				child.ref();
 				child.stdin?.end();
 				if (this.#launch.detached) child.kill("SIGTERM");

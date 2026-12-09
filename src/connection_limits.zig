@@ -16,7 +16,6 @@ pub fn limitedNames(facts: []const protocol.ConnectionFact, now: u64) connection
     return names;
 }
 
-/// The connections the Host serves: every one whose route is not `unserved`.
 pub fn servedNames(facts: []const protocol.ConnectionFact) connection_names.NameSet {
     var names: connection_names.NameSet = .{};
     for (facts) |fact| if (fact.route != .unserved) names.insert(fact.name) catch break;

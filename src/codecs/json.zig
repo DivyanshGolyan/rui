@@ -32,8 +32,6 @@ pub const Digits = enum {
 
     pub const Event = enum { start_negative, start_plain, fraction, overflow };
 
-    /// The digit classification after `event`: a fraction or an overflow only
-    /// demotes a plain integer, and a new number starts from its own sign.
     pub fn next(digits: Digits, event: Event) Digits {
         return switch (event) {
             .start_negative => .negative,
@@ -255,12 +253,10 @@ pub const Reader = struct {
         return if (self.decoded <= max_text_bytes) self.text_bytes[0..@intCast(self.decoded)] else null;
     }
 
-    /// Whether the container holding a value at `depth` is an array.
     pub fn inArray(self: *const Reader, depth: u8) bool {
         return depth != 0 and self.arrays.isSet(depth - 1);
     }
 
-    /// The decoded text kept for the current string: all of it up to `max_text_bytes`.
     pub fn decodedPrefix(self: *const Reader) []const u8 {
         return self.text_bytes[0..@intCast(@min(self.decoded, max_text_bytes))];
     }
@@ -373,7 +369,6 @@ pub const Reader = struct {
         return if (self.depth == 0) .done else .after_value;
     }
 
-    /// The state after a string ends: a key, or a string value.
     fn endString(self: *Reader, handler: anytype) State {
         if (self.in_key) {
             handler.key(self, self.depth);

@@ -37,7 +37,6 @@ pub fn runWidth(bytes: []const u8) usize {
     return bytes.len;
 }
 
-/// Find the end of a complete code span beginning at the first byte.
 pub fn matchingEnd(bytes: []const u8) ?usize {
     var ticks: Code = .{ .run = runWidth(bytes) };
     if (ticks.run == 0) return null;

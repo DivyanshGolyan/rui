@@ -22,7 +22,6 @@ function frame(payload: object | string): Buffer {
 	return out;
 }
 
-/** A Host's line endpoint: `script` decides what each upgrade answers, and `received` records the client's frames. */
 async function scriptedHost(t: { after(fn: () => void): void }, script: (socket: Socket) => void, refuse?: { status: number; body: string }) {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-line-")));
 	const socketPath = join(directory, "rui.sock");

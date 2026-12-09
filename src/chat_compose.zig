@@ -1,21 +1,14 @@
-//! What the chat shows when a send it started has ended: accepted, rejected, failed, or nothing to
-//! report. Pure: no allocator, no I/O. The shell reports how the send ended and writes the words.
-
 const std = @import("std");
 const Kind = @import("submission_state.zig").Kind;
 const MessageRejection = @import("protocol.zig").MessageRejection;
 
-/// How a send ended, as far as the chat's answer depends on it.
 pub const Ended = union(enum) {
-    /// No send ended.
     absent,
     accepted: struct { kind: Kind, confirmed: bool, created: bool },
     rejected: struct { kind: Kind, first: bool, retry_gone: bool, unserved: bool },
     failed: struct { first_not_sent: bool, too_large: bool },
 };
 
-/// How a refused send ended, from the Host's code: `retry_unavailable` says the retry is gone, and the model capability
-/// code says the connection's provider cannot serve the message.
 pub fn refusedWith(kind: Kind, first: bool, code: []const u8) Ended {
     return .{ .rejected = .{
         .kind = kind,
@@ -26,22 +19,13 @@ pub fn refusedWith(kind: Kind, first: bool, code: []const u8) Ended {
 }
 
 pub const Show = union(enum) {
-    /// No send ended; any held failure stays.
     nothing,
-    /// The held failure, if any, is gone and nothing new shows.
     cleared,
-    /// The send went in. `attach` takes over the chat it created; `confirmed` says a Decision the
-    /// chat could not confirm went in after all.
     accepted: struct { attach: bool, confirmed: bool },
-    /// The chat's first message was refused, so the chat bar says so and the draft comes back.
     first_rejected,
-    /// The retry it sent no longer exists: drop it and read the chat again.
     retry_gone,
-    /// The rejection holds on the failure bar: the model cannot serve the message, or the Host's code.
     rejection: enum { unserved, code },
-    /// The first message could not be saved.
     first_failure,
-    /// The environment was too large to send; the failure bar points at the status page.
     too_large,
 };
 

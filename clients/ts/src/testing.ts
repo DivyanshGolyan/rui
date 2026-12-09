@@ -104,7 +104,6 @@ function answer(reply: ScriptedReply | undefined, index: number): { status: numb
 		type: "reasoning", id: `rs-${index}`,
 		summary: (reply.reasoning.summary ?? []).map((text) => ({ type: "summary_text", text })),
 		content: (reply.reasoning.text ?? []).map((text) => ({ type: "reasoning_text", text })),
-		// The Host continues a Turn only from reasoning it can hand back; a real provider seals it the same way.
 		encrypted_content: `sealed-${index}`,
 	}];
 	const output = "text" in reply

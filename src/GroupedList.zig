@@ -50,7 +50,6 @@ pub const Held = List.Held;
 pub const Props = struct {
     rows: Rows = .none,
     selected: ?u32 = null,
-    /// The selected row is a cursor kept while the keyboard is elsewhere (the sidebar's open chat while typing).
     kept: bool = false,
     edges: ?List.Edges = null,
     caps: Caps = .{},
@@ -102,7 +101,6 @@ const Frame = struct {
         const built = try owner.props.rows.rowFn(owner.props.rows.userdata, index, arena);
         const selected = owner.props.selected != null and owner.props.selected.? == index;
         std.debug.assert(!(selected and built.heading));
-        // The pointer's tint is the inner List's: it covers only the pointed region. This is the row's own look.
         const cursor: lit.Cursor = if (!selected) .none else if (owner.props.kept) .kept else .enter;
         const shown = tint(lit.row(.{ .live = .{ .cursor = cursor } }));
         const segments = try widget_style.segments(arena, owner.props.caps, built.segments, shown);
@@ -118,7 +116,6 @@ const Frame = struct {
     }
 };
 
-/// The background each look paints; a plain row keeps its segments' own.
 fn tint(look: lit.Look) ?Background {
     return switch (look) {
         .plain => null,

@@ -23,7 +23,6 @@ pub const Account = struct {
     expiry: ?struct { year: u16, month: u8, day: u8, hour: u8, minute: u8 } = null,
 };
 
-/// The account behind each local ChatGPT sign-in, read from its own credential file.
 pub const Accounts = struct { plan: ?Account = null, device: ?Account = null };
 
 pub const Reader = enum { command_line, conversation, overview };
@@ -262,7 +261,6 @@ fn chatgptLines(writer: *std.Io.Writer, plan: provider_selection.Readiness, devi
     }
 }
 
-/// Names the account a sign-in line belongs to, so two clients on one machine can be matched by email.
 fn writeAccount(writer: *std.Io.Writer, account: ?Account) !void {
     const details = account orelse return;
     if (details.email.len != 0) try writer.print(" as {s}", .{details.email});
@@ -446,7 +444,6 @@ test "CLI-30 the defaults report is a function of its facts" {
     }
 
     {
-        // Each sign-in line names its own account; the other sign-in's account never leaks onto it.
         const plan_account: Account = .{ .email = "plan@example.com" };
         const device_account: Account = .{ .email = "device@example.com" };
         const cases = [_]struct { Readiness, Readiness, Accounts, []const u8 }{

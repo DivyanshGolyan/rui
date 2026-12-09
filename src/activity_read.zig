@@ -94,7 +94,6 @@ pub const FieldCertificate = struct {
         entry[8..].* = field.digest;
     }
 
-    /// SQL for field `index`'s certified digest in the certificate column `column`, as `read` finds it.
     pub fn digestSql(comptime column: []const u8, comptime index: usize) []const u8 {
         return std.fmt.comptimePrint("substr({s},{d},32)", .{ column, index * entry_bytes + 8 + 1 });
     }
@@ -144,7 +143,6 @@ pub const ProposalMetadata = struct {
     call_ordinal: u64,
     action: ?u64,
     rejection: ?tool_proposal.Rejection,
-    /// The call's name, call id and arguments; null where a database team deleted the field's content (#2371).
     fields: [3]?ProposalFieldReference,
     description: ?CallText.Description = null,
     tool: ?CallText.Tool = null,

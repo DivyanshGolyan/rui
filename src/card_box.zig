@@ -1,13 +1,8 @@
-//! The closed rounded box the composer and the list card share: `box` draws its corners and sides, and `edge` turns a
-//! drawn label row into its top or bottom edge. Its line is indigo while the keyboard is inside the box.
-
 const std = @import("std");
 const vaxis = @import("vaxis");
 const Caps = @import("terminal.zig").Caps;
 const widget_style = @import("widget_style.zig");
 
-/// Draws a closed box with rounded corners on the outermost cells of `surface`, over whatever is there: the one box the
-/// composer and the sidebar card share. The line is indigo while `lit` (the keyboard is inside the box).
 pub fn box(surface: vaxis.vxfw.Surface, caps: Caps, lit: bool) void {
     const width = surface.size.width;
     const height = surface.size.height;
@@ -27,8 +22,6 @@ pub fn box(surface: vaxis.vxfw.Surface, caps: Caps, lit: bool) void {
     surface.writeCell(width - 1, last, widget_style.frame(caps, .bottom_right, lit));
 }
 
-/// Turns row `row` of `surface` into a box edge that carries its labels: every blank ground cell more than one cell from
-/// a label becomes the box's line, so each label keeps one cell of ground on either side, as the composer's name does.
 pub fn edge(surface: vaxis.vxfw.Surface, row: u16, caps: Caps, lit: bool) void {
     const width = surface.size.width;
     if (row >= surface.size.height) return;
@@ -105,7 +98,6 @@ test "edge keeps one ground cell around each label and draws the line everywhere
             if (std.mem.eql(u8, cell.char.grapheme, "─")) try std.testing.expectEqualDeep(widget_style.frame(caps, .horizontal, lit), cell);
         }
     };
-    // A tinted or underlined blank is part of a label (a hovered or selected control), so it stays as it is.
     const surface = try vaxis.vxfw.Surface.init(arena.allocator(), undefined, .{ .width = 5, .height = 1 });
     @memset(surface.buffer, .{ .style = widget_style.of(caps, .{}) });
     surface.buffer[2].style = widget_style.of(caps, .{ .background = .hover });

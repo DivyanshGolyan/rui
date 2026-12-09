@@ -35,8 +35,6 @@ pub fn retainedLength(self: *const Block) u16 {
     return if (self.paragraph == .retained) self.paragraph.retained else 0;
 }
 
-/// Appends raw paragraph bytes, returning the length to replay on overflow.
-/// A zero result means the paragraph already overflowed and the caller can emit the input directly.
 pub inline fn append(self: *Block, storage: *[payload_limit]u8, bytes: []const u8) ?u16 {
     if (self.paragraph == .overflow) return 0;
     const length = self.retainedLength();
@@ -53,7 +51,6 @@ pub fn release(self: *Block, reason: Release) u16 {
     return length;
 }
 
-/// The prefix was entirely whitespace. A later non-space byte makes it a continuation.
 pub fn endIndentation(self: *Block, blank: bool) void {
     if (self.container) |*container| container.after_blank = blank;
 }

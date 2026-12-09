@@ -1,12 +1,6 @@
-//! Answers Bash group checks on a thread of its own. A check proves that a finished command
-//! left no process in its group, which on Linux means reading every process's group id: about
-//! 500 system calls per check with 1,000 commands running. The execution loop asks and later
-//! takes the answers, so it never waits on a scan, and checks asked during one scan share the next.
-
 const std = @import("std");
 const bash = @import("bash.zig");
 
-/// Checks that may be outstanding at once; a full scanner refuses, and the loop answers inline.
 pub const capacity = 256;
 
 pub const Answer = struct {
@@ -22,7 +16,6 @@ const Asked = struct {
 
 pub const Scanner = struct {
     io: std.Io,
-    /// Set after each scan, so a loop waiting for work takes the answers at once.
     wake: *std.Io.Event,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
@@ -33,7 +26,6 @@ pub const Scanner = struct {
     answers_len: usize = 0,
     stopping: bool = false,
 
-    /// Queues `check` for the next scan. False when the scanner is full.
     pub fn ask(self: *Scanner, token: u32, check: bash.GroupCheck) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -44,7 +36,6 @@ pub const Scanner = struct {
         return true;
     }
 
-    /// Moves every finished answer into `into`, which holds `capacity`.
     pub fn take(self: *Scanner, into: *[capacity]Answer) []Answer {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -110,7 +101,6 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
         /// Registered while the child still runs: Darwin refuses a watch on an exited process.
         watch: c_int,
 
-        /// Forks a child that joins group `pgid` (0: its own) and waits until killed.
         fn start(pgid: c_int) !@This() {
             const pid = std.c.fork();
             if (pid < 0) return error.TestForkFailed;
