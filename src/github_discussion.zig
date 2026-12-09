@@ -103,8 +103,6 @@ fn Parent(comptime Record: type) type {
     };
 }
 
-// The path addresses the owning node under data. Only a contiguous chain of
-// valid pages from offset zero through .last can establish complete coverage.
 pub fn page(comptime Record: type, response: Value, owner_path: []const Segment, offset: usize, output: []Record) Page(Record) {
     const name = switch (Record) {
         ReviewRequest => "reviewRequests",
@@ -547,7 +545,6 @@ test "discussion root belongs to the validated REST head" {
     try std.testing.expect(!pullHeadMatches(parsed.value, @splat(0xac)));
 }
 
-/// ID equality is by content, even when the two IDs belong to different arenas.
 pub fn equal(a: anytype, b: @TypeOf(a)) bool {
     const T = @TypeOf(a);
     if (@typeInfo(T) == .@"struct" and @hasDecl(T, "entity")) return std.mem.eql(u8, a.bytes(), b.bytes());
@@ -569,8 +566,6 @@ pub fn equal(a: anytype, b: @TypeOf(a)) bool {
     };
 }
 
-/// Copies only checked Node ID bytes. A null buffer measures the same layout.
-/// Rewind `used` to roll back any attempted append.
 pub const IdBytes = struct {
     buffer: ?[]u8,
     used: usize = 0,

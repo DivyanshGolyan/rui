@@ -24,7 +24,6 @@ pub const Poll = struct {
         allocator.free(self.records);
     }
 
-    /// Borrowed until deinit.
     pub fn samples(self: Poll) []const compare.Sample {
         return self.scopes[0..self.len];
     }
@@ -53,8 +52,6 @@ const PageRows = struct {
 };
 const Workspace = struct { roots: Wave, nested: Wave, rows: PageRows };
 
-/// The caller owns the returned poll and releases its three bounded slabs with
-/// deinit. A null root yields no poll. Slab allocation failure aborts collection.
 pub fn collect(allocator: std.mem.Allocator, pull: requests.Pull, visibility: u64, schedule: *Schedule, reader: anytype) !?Poll {
     var limit: usize = max_requests;
     var root = (try read(reader, &limit, .{ .discussion = pull })) orelse return null;
@@ -72,7 +69,6 @@ pub fn collect(allocator: std.mem.Allocator, pull: requests.Pull, visibility: u6
     const id = poll.ids.copy(raw_id) catch unreachable;
     poll.add(compare.Sample.fromDecision(id, visibility, discussion.decision(root.value, &root_path), &records[0]));
 
-    // Keep one request for the pull's first reaction page and its first batch of parents.
     limit -= 1;
     var reads_available = true;
     {
@@ -174,8 +170,6 @@ const Chain = struct {
         const start = (@intFromPtr(current.records.ptr) - @intFromPtr(poll.records.ptr)) / @sizeOf(compare.Record);
         const end = start + offset;
         const tail = poll.used - end;
-        // Open space for this page in the packed slab. Read retains the owner's
-        // contiguous prefix and downgrades coverage if records or ID bytes run out.
         const room = @min(page.len, poll.records.len - poll.used);
         if (room != 0) std.mem.copyBackwards(compare.Record, poll.records[end + room ..][0..tail], poll.records[end..][0..tail]);
         const sample = self.traversal.append(tag, page, current, poll.records[start .. end + room], offset, self.cursor, rows[0..page.len], &poll.ids);
@@ -197,8 +191,6 @@ const Chain = struct {
 const Wave = struct {
     chains: [max_scopes]Chain = undefined,
     len: usize = 0,
-    // Borrow next cursors and continued thread paths from these parsed responses.
-    // One response per spent request, released at the end of this traversal phase.
     responses: [max_requests - 1]Response = undefined,
     response_count: usize = 0,
     scratch: *PageRows,
@@ -214,8 +206,6 @@ const Wave = struct {
     }
 
     noinline fn first(self: *Wave, poll: *Poll, scope: compare.Scope, visibility: u64, value: std.json.Value, path: []const discussion.Segment) void {
-        // With no sample slot, omit the owner. The owner ID is already in the
-        // poll slab, so ID exhaustion during a page still leaves a sample.
         if (poll.len == poll.scopes.len) return;
         var chain: Chain = .{ .sample_index = poll.len };
         poll.add(.{ .scope = scope, .visibility = visibility, .coverage = .unavailable, .records = poll.records[poll.used..][0..0] });
@@ -225,8 +215,6 @@ const Wave = struct {
         self.len += 1;
     }
 
-    // Select one pending cursor per owner before consuming any response. Round
-    // robin puts unserved owners ahead of the just-advanced aliases next time.
     noinline fn drain(self: *Wave, poll: *Poll, reader: anytype, limit: *usize, threads: ?*ThreadPages) !bool {
         var start: usize = 0;
         while (limit.* != 0 and self.len != 0) {
@@ -321,8 +309,6 @@ noinline fn reactions(poll: *Poll, pull: discussion.PullId, visibility: u64, rea
         }
     }
     cursor.* = if (visited == source.len) 0 else (start + visited) % source.len;
-    // Only the poll's own cap proves intentional rotation. A failed read or a
-    // full sample slab leaves all remaining parents omitted.
     if (reads_available and limit.* == 0) {
         while (visited < source.len and poll.len < poll.scopes.len) : (visited += 1) {
             const target = reactionParent(source[(start + visited) % source.len]) orelse continue;

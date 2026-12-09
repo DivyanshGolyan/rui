@@ -1,12 +1,3 @@
-//! The client's one owner of its connection to the Host's live line: whether a line is held,
-//! the Host instance it was last told, the restart allowance, and the watch set (the Sessions
-//! surfaces want kept current). Pure: no allocator, no I/O, no clock. The shell runs the
-//! Effects, posts their answers as Events and sleeps until `deadline`.
-//!
-//! A target is re-read at most once in flight. News that arrives during a read owes exactly
-//! one more read (`reading_dirty`). Answers are judged by the ticket ledger: a read is dropped
-//! only when its target left interest or the Host instance changed, never because news arrived.
-
 const std = @import("std");
 const host_restart = @import("host_restart.zig");
 const line = @import("line.zig");
@@ -58,18 +49,15 @@ pub const Target = union(enum) {
     command: line_wire.Id,
 };
 
-/// What the viewer wants kept current, derived from surface state on every update.
 pub const Interest = struct {
     list: bool = false,
     chats: Ids(max_chats) = .{},
     commands: Ids(max_commands) = .{},
 
-    /// Keeping an open chat current: re-read it whenever its Session changes.
     pub fn addChat(self: *Interest, session: line_wire.Id) void {
         self.chats.add(session);
     }
 
-    /// Following one command: re-read it whenever its Session changes.
     pub fn command(session: line_wire.Id) Interest {
         var interest: Interest = .{};
         interest.commands.add(session);
@@ -98,17 +86,11 @@ pub const Event = union(enum) {
     interest: Interest,
     frame: Arrived,
     dialed: Dialed,
-    /// The socket of this line closed (the shell reports it once, with the line's ticket).
     closed: Ticket,
-    /// A surface saw the Host gone before the line said so (a chat's read failed in transport).
-    /// The link drops any line and probes, so the read that shows the loss is the one that decides a restart.
     lost,
-    /// A re-read this machine issued finished. Failure does not change the phase.
     read_done: Ticket,
     read_failed: Ticket,
     host_read: HostRead,
-    /// The viewer learned of a change to this target itself (its own write, for one): it is
-    /// owed a read even without a line to say so.
     changed: Target,
     upgrade: enum { holds, released },
     tick,
@@ -116,11 +98,8 @@ pub const Event = union(enum) {
 
 pub const Effect = union(enum) {
     dial: struct { ticket: Ticket, instance: ?[16]u8 },
-    /// The whole watch set. A shell that cannot send it must close the line.
     send_watch: Watch,
     close_line: Ticket,
-    /// A read bound to the Host instance it is meant for: the shell sends it as
-    /// X-Rui-Host-Instance, so another instance refuses it and it comes back as `read_failed`.
     reread: struct { target: Target, ticket: Ticket, instance: [16]u8 },
     read_host: Ticket,
     start_host,
@@ -143,24 +122,16 @@ pub const Effects = struct {
 
 pub const View = enum { live, polling, reconnecting, host_lost, store_failed, idle };
 
-// `failed` owes a read that waits for `retry_ms`, so a read that keeps failing is paced.
 const Phase = enum { clean, dirty, reading, reading_dirty, failed };
 
-/// What happened to one watched target. `Watched.on` is the only writer of its fields.
 const TargetEvent = union(enum) {
-    /// Its data changed, or a resync asks for it again.
     changed,
-    /// Its poll schedule may be due while polling.
     poll_tick,
-    /// Polling began: the target is owed a read and its poll schedule restarts.
     entered_polling,
-    /// A read for it was sent.
     sent,
     read_done,
     read_failed,
-    /// Its retry instant may have passed.
     retry_due,
-    /// A new Host instance: its reads are about the old one, so it starts over.
     reset,
 };
 
@@ -176,8 +147,6 @@ const Watched = struct {
         return .{ .target = target, .poll_due_ms = now_ms + pollIntervalMs(target, 0) };
     }
 
-    /// The one decision table for a target: the only writer of its phase, polls, poll schedule,
-    /// failures and retry instant.
     fn on(watched: *Watched, event: TargetEvent, now_ms: u64) void {
         switch (event) {
             .changed => watched.phase = owedPhase(watched.phase),
@@ -200,7 +169,6 @@ const Watched = struct {
                     .clean, .dirty, .failed => watched.phase,
                 };
             },
-            // A failed read is paced by `retry_ms`, so a read that keeps failing never retries at once.
             .read_failed => {
                 watched.retry_ms = now_ms + redialDelayMs(watched.failures);
                 watched.failures +|= 1;
@@ -217,7 +185,6 @@ const Watched = struct {
     }
 };
 
-// A failed target's retry reads the latest state, so a change leaves it waiting.
 fn owedPhase(phase: Phase) Phase {
     return switch (phase) {
         .clean, .dirty => .dirty,
@@ -234,22 +201,14 @@ const Link = union(enum) {
     backoff: struct { until_ms: u64, failures: u8 },
     polling: struct { retry_line_ms: ?u64 },
     held,
-    // Null while a probe is out; otherwise when the next one goes.
     store_failed: struct { probe_at_ms: ?u64 = null },
 };
 
-/// What happened to the link. `linkAfter` is the one decision table for where it goes; `move`
-/// is the only writer of `State.link`.
 const LinkEvent = union(enum) {
-    /// A target is watched and there is no line: dial.
     wanted,
-    /// Nothing is watched any more: the link stops.
     no_targets,
-    /// A frame arrived on the open line.
     frame,
-    /// The watch set was sent on the open line.
     watch_sent: Watch,
-    /// The Host instance changed: the open line must send its watches again.
     watch_reset,
     frame_store_failed,
     frame_host_stopping,
@@ -259,12 +218,9 @@ const LinkEvent = union(enum) {
     dialed_instance_changed,
     dialed_other,
     dialed_unreachable,
-    /// The socket closed underneath the link.
     closed,
-    /// A surface reported the Host gone.
     lost,
     holds,
-    /// The open line has been silent past its grace.
     silenced,
     store_retry_due,
     backoff_due,
@@ -274,16 +230,12 @@ const LinkEvent = union(enum) {
     read_answered: ProbeAnswer,
 };
 
-/// What a Host read said, reduced to what the link decides on.
 const ProbeAnswer = struct {
     held: bool,
-    /// The Host did not answer as up, or named no instance.
     lost: bool,
-    /// The answer named a new instance.
     moved: bool,
 };
 
-/// Whether leaving a state drops the line, and whether the line still has to be closed.
 const LineExit = enum { keep, close_line, line_gone };
 
 fn lineExit(link: Link, event: LinkEvent) LineExit {
@@ -312,8 +264,6 @@ fn backoffFrom(now_ms: u64, failures: u8) Link {
     return .{ .backoff = .{ .until_ms = now_ms + redialDelayMs(failures), .failures = failures } };
 }
 
-/// The one decision table for the link: the state each event leads to. Effects are not here;
-/// `move` runs them.
 fn linkAfter(link: Link, event: LinkEvent, now_ms: u64) Link {
     return switch (event) {
         .wanted => switch (link) {
@@ -373,7 +323,6 @@ fn linkAfter(link: Link, event: LinkEvent, now_ms: u64) Link {
             .dialing => |dialing| .{ .probing = .{ .failures = dialing.failures +| 1 } },
             else => link,
         },
-        // As a closed line, and while polling as a failed read: the Host is probed at once.
         .lost => switch (link) {
             .open, .polling => .{ .probing = .{ .failures = 0 } },
             .dialing => |dialing| .{ .probing = .{ .failures = dialing.failures +| 1 } },
@@ -406,8 +355,6 @@ fn linkAfter(link: Link, event: LinkEvent, now_ms: u64) Link {
                 .{ .dialing = .{ .failures = 0 } }
             else
                 .{ .store_failed = .{ .probe_at_ms = now_ms + store_retry_ms } },
-            // Polling asked only for the instance. An answer that names no running Host is a lost
-            // Host, so it recovers exactly as a probe does.
             .polling => if (answer.held) .held else if (answer.lost) backoffFrom(now_ms, 0) else link,
             .idle, .dialing, .open, .backoff, .held => link,
         },
@@ -421,7 +368,6 @@ pub const State = struct {
     seen: host_restart.Seen = .up,
     allowance: host_restart.Allowance = .unspent,
     tickets: Ledger = .{},
-    // The Host read in flight; `settle` alone issues and retires it, from `wantsProbe`.
     probe: ?Ticket = null,
 };
 
@@ -445,7 +391,6 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
     settle(state, now_ms, out);
 }
 
-/// The next instant `update(.tick)` must run, or null when nothing is timed.
 pub fn deadline(state: *const State) ?u64 {
     const failed_due = if (reads(state)) retryDue(state) else null;
     return earliest(failed_due, switch (state.link) {
@@ -472,8 +417,6 @@ fn admits(state: *const State, ticket: Ticket) bool {
     return state.tickets.admit(ticket, .read) == .apply;
 }
 
-/// Whether the link issues reads now: over an open line, or on its polling schedule. Otherwise
-/// (dialing, held, a lost Host, a failed Store, idle) a caller that must not wait reads itself.
 pub fn reads(state: *const State) bool {
     return switch (state.link) {
         .open, .polling => true,
@@ -481,7 +424,6 @@ pub fn reads(state: *const State) bool {
     };
 }
 
-/// The one place that turns the state into effects, after every event.
 fn settle(state: *State, now_ms: u64, out: *Effects) void {
     if (targetCount(state) == 0) {
         move(state, .no_targets, now_ms, out);
@@ -500,11 +442,6 @@ fn settle(state: *State, now_ms: u64, out: *Effects) void {
     }
 }
 
-/// The link wants the Host observed while probing, while polling without a known instance
-/// (reads wait for it), or while a Store failure waits for a new instance and its next probe
-/// is due. A probe the link no longer wants (interest left,
-/// Upgrade took custody, the line came back) is retired before its answer reaches
-/// `host_restart.decide`.
 fn wantsProbe(state: *const State) bool {
     if (targetCount(state) == 0) return false;
     return switch (state.link) {
@@ -515,7 +452,6 @@ fn wantsProbe(state: *const State) bool {
     };
 }
 
-/// Test support: the Host read the link waits on, as its `read_host` effect named it.
 pub fn testProbe(state: *const State) ?Ticket {
     return state.probe;
 }
@@ -532,8 +468,6 @@ fn settleProbe(state: *State, out: *Effects) void {
     }
 }
 
-// A read is sent only once the instance is known, so no answer can come from a Host the
-// link has not identified.
 fn flushDirty(state: *State, now_ms: u64, out: *Effects) void {
     if (!reads(state)) return;
     const instance = state.instance orelse return;
@@ -621,8 +555,6 @@ fn onDialed(state: *State, outcome: DialOutcome, now_ms: u64, out: *Effects) voi
 }
 
 fn onHolds(state: *State, now_ms: u64, out: *Effects) void {
-    // Custody is itself the Host's state: on release host_restart.decide must see a change
-    // from held, not a stop recorded during custody. `settle` retires the probe sent before it.
     state.seen = .held;
     move(state, .holds, now_ms, out);
 }
@@ -656,7 +588,6 @@ fn onTick(state: *State, now_ms: u64, out: *Effects) void {
 }
 
 fn onHostRead(state: *State, read: HostRead, now_ms: u64, out: *Effects) void {
-    // One answer per probe.
     state.tickets.supersede(.host_read);
     state.probe = null;
     const decision = host_restart.decide(.{
@@ -690,15 +621,12 @@ fn readDone(state: *State, ticket: Ticket, now_ms: u64) void {
     if (state.watched[index]) |*watched| watched.on(.read_done, now_ms);
 }
 
-// While polling, a failed read is the only sign the Host went away, so it is treated like a
-// lost line. On an open line the line itself reports the loss.
 fn readFailed(state: *State, ticket: Ticket, now_ms: u64, out: *Effects) void {
     const index = targetIndex(ticket.slot) orelse return;
     if (state.watched[index]) |*watched| watched.on(.read_failed, now_ms);
     move(state, .read_failed, now_ms, out);
 }
 
-/// A new Host instance: every outstanding read is about the old one, and every watch must be sent again.
 fn changedInstance(state: *State, instance: [16]u8, now_ms: u64, out: *Effects) void {
     state.instance = instance;
     for (target_slots) |slot| state.tickets.supersede(slot);
@@ -711,7 +639,6 @@ fn instanceChanged(state: *const State, instance: [16]u8) bool {
     return !std.mem.eql(u8, &known, &instance);
 }
 
-/// Supersedes the line's ticket, so frames and answers from that line are dropped from now on.
 fn dropLine(state: *State, out: *Effects, close: bool) void {
     const ticket = state.tickets.issue(.line);
     state.tickets.supersede(.line);
@@ -724,8 +651,6 @@ fn dialLine(state: *State, out: *Effects) void {
     out.push(.{ .dial = .{ .ticket = ticket, .instance = state.instance } });
 }
 
-/// The only writer of `state.link`. It drops the line `lineExit` names, takes the link to
-/// `linkAfter`'s state, and runs the work that state owes on entry.
 fn move(state: *State, event: LinkEvent, now_ms: u64, out: *Effects) void {
     const before = state.link;
     switch (lineExit(before, event)) {
@@ -738,7 +663,6 @@ fn move(state: *State, event: LinkEvent, now_ms: u64, out: *Effects) void {
     if (std.meta.activeTag(before) != std.meta.activeTag(after)) enter(state, after, now_ms, out);
 }
 
-/// Work owed on entering a state. Staying in a state (open to open, held to held) owes nothing.
 fn enter(state: *State, link: Link, now_ms: u64, out: *Effects) void {
     switch (link) {
         .dialing => dialLine(state, out),
@@ -879,9 +803,6 @@ fn redialDelayMs(failures: u8) u64 {
     return @min(redial_max_ms, @as(u64, redial_min_ms) << @min(failures, 4));
 }
 
-// Tests. Each runs one domain whole: every Event over every Link and Phase, and the
-// properties the design depends on (one read in flight, news owed once, drops on leave or instance change).
-
 const alpha: line_wire.Id = "aaaaaa".*;
 const beta: line_wire.Id = "bbbbbb".*;
 const instance_a: [16]u8 = @splat('a');
@@ -948,13 +869,11 @@ fn expectInvariants(state: *const State, effects: Effects) !void {
         if (effect != .reread) continue;
         rereads += 1;
         try std.testing.expect(state.tickets.admit(effect.reread.ticket, .read) == .apply);
-        // Every read is bound to the instance the link knows.
         try std.testing.expectEqualSlices(u8, &(state.instance orelse return error.TestUnexpectedResult), &effect.reread.instance);
         const watched = state.watched[0] orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(Phase.reading, watched.phase);
     }
     try std.testing.expect(rereads <= 1);
-    // No dead ends: every state either waits on an answer it asked for or has a time to act.
     const waits_on_answer = switch (state.link) {
         .dialing, .probing => true,
         .store_failed => |failed| failed.probe_at_ms == null,
@@ -1304,8 +1223,6 @@ test "no read is sent before the instance is known, and each read is bound to th
         }
         if (start == .open) continue;
 
-        // Host A is replaced: A's read is refused by B, the probe finds B, and every read A
-        // still owes is dropped while the next ones are bound to B.
         var rereads: [2]Ticket = undefined;
         var n: usize = 0;
         for (learned.slice()) |effect| {
@@ -1437,12 +1354,10 @@ test "a reported loss probes the Host at once from a line, a dial or polling, an
         errdefer std.debug.print("link {any}\n", .{case.link});
         try std.testing.expectEqual(case.exit, lineExit(case.link, .lost));
         try std.testing.expectEqual(case.after, std.meta.activeTag(linkAfter(case.link, .lost, 7)));
-        // With something watched, idle dials whatever happened; the table above is its whole answer.
         if (case.link == .idle) continue;
         var state: State = .{ .link = case.link, .instance = instance_a };
         state.watched[0] = .{ .target = .list, .phase = .clean };
         const line_ticket = state.tickets.issue(.line);
-        // Settle first, so a probe the state already owes is out before the loss.
         _ = step(&state, .{ .interest = .{ .list = true } }, 0);
         const probe_before = state.probe;
         const lost = step(&state, .lost, 7);
@@ -1451,10 +1366,8 @@ test "a reported loss probes the Host at once from a line, a dial or polling, an
         try std.testing.expectEqual(@as(usize, if (entered) 1 else 0), countOf(lost, .read_host));
         try std.testing.expectEqual(@as(usize, if (case.exit == .close_line) 1 else 0), countOf(lost, .close_line));
         try std.testing.expectEqual(@as(usize, 0), countOf(lost, .start_host));
-        // A line or dial it left answers nothing more.
         if (case.exit == .close_line) try std.testing.expect(state.tickets.admit(line_ticket, .read) == .drop);
         if (entered) {
-            // The one probe out is the one it just sent.
             try std.testing.expectEqual(readHostTicket(lost), state.probe);
         } else {
             try std.testing.expectEqual(probe_before, state.probe);

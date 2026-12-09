@@ -1,15 +1,3 @@
-//! Sole owner of a Host's endpoint: the interface directory D and the
-//! `rui.sock` inside it. A Host serves from `D/rui.sock` while it holds an
-//! exclusive flock on D itself, as the inode D's path names, from before it
-//! touches the socket until after it unlinks it. D is the lock, so an endpoint
-//! holds no regular file for an OS temp cleaner to age (#2128): macOS
-//! clean-tmps and tmp_cleaner delete only regular files and empty old
-//! directories, and systemd-tmpfiles spares live sockets and, from v242,
-//! locked directories. A Host of the previous release still locks
-//! `D/rui.lock`; the one-release check in `lockVerified` keeps its socket
-//! safe, and `legacy_lock_name` goes with that check.
-//! So only the holder of D's lock unlinks a Host socket, and whoever can hold
-//! it (a starting Host, the upgrade census) may remove a dead endpoint.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("posix");
@@ -220,8 +208,6 @@ pub const Endpoint = struct {
         const address = try std.Io.net.UnixAddress.init(try self.socketPath(&buffer));
         var server = try address.listen(self.io, options);
         errdefer server.deinit(self.io);
-        // A directory descriptor names the socket the bind just made, whatever
-        // happens to the path; D is private, so the window before is too.
         if (c.fchmodat(held.dir.handle, socket_name, 0o600, 0) != 0) return error.SocketProtectionFailed;
         return server;
     }
@@ -237,10 +223,6 @@ pub const Endpoint = struct {
     }
 };
 
-/// How long a claim waits out a holder of D's lock whose socket does not
-/// answer. A census, a starting Host's neighbour sweep and an occupancy probe
-/// each hold the lock for a few system calls; this covers a loaded machine
-/// descheduling one of them, and a starting Host reaching its bind.
 const silent_holder_patience_ns = 2 * std.time.ns_per_s;
 
 pub fn claim(io: std.Io, interface: Interface) error{ RuntimeDirectoryInUse, RuntimeDirectoryUnusable }!Endpoint {
@@ -272,9 +254,6 @@ fn claimUntil(io: std.Io, interface: Interface, until: i96) error{ RuntimeDirect
     }
 }
 
-/// A held lock proves only that something holds it (docs/contracts/host.md):
-/// only a socket that answers proves another Host serves D, so any other
-/// holder, or a D a sweep just removed, is retried until `until`.
 fn afterRefusal(serving: bool, now: i96, until: i96) enum { in_use, retry } {
     return if (serving or now >= until) .in_use else .retry;
 }
@@ -522,7 +501,6 @@ fn ownershipRow(io: std.Io, derived: *const Interface, row: OwnershipRow, actor:
         try testing.expect(again == row.sighting or (row.sighting == .reclaimed and again == .vanished));
         return;
     }
-    // Its patience spent, a claim refuses every holder it cannot outwait.
     var endpoint = claimUntil(io, derived.*, 0) catch |err| {
         try testing.expectEqual(row.serves, .in_use);
         try testing.expectEqual(error.RuntimeDirectoryInUse, err);
@@ -881,7 +859,6 @@ fn applyCleaner(io: std.Io, cleaner: Cleaner, directory: []const u8) !bool {
     return true;
 }
 
-/// Sets an open node's atime and mtime to the epoch, as a claim from days ago would have left them.
 /// Its ctime is set to now by the kernel, which is why the model reads only atime and mtime.
 fn backdate(fd: std.posix.fd_t) !void {
     const epoch = [2]c.timespec{ .{ .tv_sec = 0, .tv_nsec = 0 }, .{ .tv_sec = 0, .tv_nsec = 0 } };
@@ -898,9 +875,6 @@ fn backdatePath(path: []const u8) !void {
 }
 
 test "SH-11 a claim waits out a lock holder that serves nothing and refuses one that serves" {
-    // #2831: a starting Host's neighbour sweep held a dead Host's directory
-    // lock past the claim's old 100 ms, and the Host that reopened its Store
-    // was refused as if another Host owned it.
     for ([_]struct { serving: bool, now: i96, until: i96, after: @TypeOf(afterRefusal(false, 0, 0)) }{
         .{ .serving = false, .now = 0, .until = 2, .after = .retry },
         .{ .serving = false, .now = 1, .until = 2, .after = .retry },
@@ -921,8 +895,6 @@ test "SH-11 a claim waits out a lock holder that serves nothing and refuses one 
         fn hook(stage: Stage) void {
             if (stage != .refused) return;
             refusals += 1;
-            // The sweep finishes only after the claim has seen its lock, as a
-            // descheduled sweep does: it dissolves the dead endpoint.
             var held = holder orelse return;
             holder = null;
             held.release(testing.io);
@@ -941,7 +913,6 @@ test "SH-11 a claim waits out a lock holder that serves nothing and refuses one 
     try endpoint.retire();
     try testing.expectEqual(Left{ .directory = false }, try leftIn(io, derived.path()));
 
-    // Probes nobody accepts fill a small queue; a full queue never blocks the claim.
     var first = try claim(io, derived);
     defer first.retire() catch {};
     var full = try first.listen(.{ .kernel_backlog = 1 });

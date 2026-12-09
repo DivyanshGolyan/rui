@@ -1,9 +1,3 @@
-//! Records which instrumented code a process ran, for a `-Dfixture-reach=DIR` build. That build compiles
-//! rui with LLVM's inline 8-bit edge counters (`-ffuzz`). At start each process maps `DIR/<binary>-<pid>.pcs`
-//! shared and closes it, and a thread copies the counters into the mapping five times a second and at exit,
-//! so a killed process still leaves what it ran and no descriptor stays open for a fixture to count.
-//! tests/ci/fixture_reach.py reads the nonzero counters against the binary's pc table and maps them to
-//! functions, so PR selection learns which fixtures run a function from the fixtures themselves.
 const std = @import("std");
 
 const prefix = @import("build_options").fixture_reach_prefix;
@@ -15,7 +9,6 @@ const Sections = struct {
 
 var mapped: ?[]u8 = null;
 
-/// Maps this process's record and starts the copying thread in a reach build; does nothing otherwise.
 pub fn start() void {
     if (comptime prefix.len != 0) {
         const count = @intFromPtr(&Sections.__stop___sancov_cntrs) - @intFromPtr(&Sections.__start___sancov_cntrs);
@@ -33,7 +26,6 @@ pub fn start() void {
     }
 }
 
-/// Copies the final counters; main calls it before the process exits normally.
 pub fn finish() void {
     if (comptime prefix.len != 0) copy();
 }

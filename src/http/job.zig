@@ -64,7 +64,6 @@ pub fn Job(comptime Work: type) type {
             return null;
         }
 
-        /// Applies `event` under the lock and reports whether the job left `running`.
         fn settle(self: *Self, event: State.Event) bool {
             const before = self.state;
             self.state = self.state.next(event);
