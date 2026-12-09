@@ -5,6 +5,7 @@ const provider_route = @import("provider_route.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const core = @import("sign_in.zig");
+const sign_in_keys = @import("sign_in_keys.zig");
 const sign_in_freeze = @import("sign_in_freeze.zig");
 const ClientTask = @import("ClientTask.zig");
 const api_key = @import("api_key.zig");
@@ -589,76 +590,90 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (input == .tick) return self.advance(ctx);
     defer ctx.consumeEvent();
-    const focused_action = self.layout.drawn.shown().focusedAction(self.state);
-    if (input == .focus_out and self.paste != .none) {
-        if (self.paste == .field) try self.formEvent(self.paste.field, input, false);
-        self.paste = self.paste.next(.focus_out);
-        ctx.redraw = true;
-        return;
+    if (try self.pasteEvent(ctx, input)) return;
+    switch (input) {
+        .mouse => |mouse| try self.mouseEvent(ctx, mouse),
+        .key_press => |key| try self.keyEvent(ctx, input, key),
+        else => {},
     }
-    if (input == .paste_start) {
-        const target: Paste = if (self.layout.drawn.shown().activeField(self.state, self.task.thread != null)) |field| .{ .field = field } else if (focused_action != null and focused_action.? == .callback) .callback else .ignore;
-        self.paste = self.paste.next(.{ .paste_start = target });
-        if (self.paste == .field) try self.formEvent(self.paste.field, input, true);
-        return;
+}
+
+/// A bracketed paste goes to the target focused at its start until it ends; focus loss ignores its rest.
+/// Returns whether the event belonged to a paste.
+fn pasteEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !bool {
+    switch (input) {
+        .focus_out => if (self.paste == .none) return false,
+        .paste_start => {
+            self.paste = self.paste.next(.{ .paste_start = self.layout.drawn.shown().pasteTarget(self.state, self.task.thread != null) });
+            if (self.paste == .field) try self.formEvent(self.paste.field, input, true);
+            return true;
+        },
+        .paste_end => {},
+        else => {
+            if (self.paste == .none) return false;
+            try self.pastedKey(input);
+            ctx.redraw = true;
+            return true;
+        },
     }
-    if (input == .paste_end) {
-        if (self.paste == .field) try self.formEvent(self.paste.field, input, false);
-        self.paste = self.paste.next(.paste_end);
-        ctx.redraw = true;
-        return;
-    }
-    if (self.paste != .none) {
-        if (input == .key_press) switch (self.paste) {
-            .field => |field| try self.formEvent(field, input, true),
-            .callback => if (focused_action != null and focused_action.? == .callback) {
-                if (input.key_press.text) |text| self.editAddress(.{ .append = text });
-            },
-            else => {},
-        };
-        ctx.redraw = true;
-        return;
-    }
-    if (input == .mouse) {
-        const mouse = input.mouse;
-        if (mouse.type == .press and mouse.button == .left) for (self.layout.drawn.hits) |hit| {
-            if (mouse.row == hit.row and mouse.col >= hit.start and mouse.col < hit.end) return self.activateDrawn(ctx, hit.action);
-        };
-        return;
-    }
+    if (self.paste == .field) try self.formEvent(self.paste.field, input, false);
+    self.paste = self.paste.next(if (input == .focus_out) .focus_out else .paste_end);
+    ctx.redraw = true;
+    return true;
+}
+
+/// A key inside an open paste: its text goes to the paste's field, or to the callback address while it is still focused.
+fn pastedKey(self: *Self, input: vxfw.Event) !void {
     if (input != .key_press) return;
-    const key = input.key_press;
-    if (key.matchExact('c', .{ .ctrl = true })) {
-        ctx.quit = true;
-        return;
+    switch (self.paste) {
+        .field => |field| try self.formEvent(field, input, true),
+        .callback => if (self.layout.drawn.shown().onCallback(self.state)) {
+            if (input.key_press.text) |text| self.editAddress(.{ .append = text });
+        },
+        else => {},
     }
-    if (key.matchExact(vaxis.Key.escape, .{})) return self.activateDrawn(ctx, .back);
-    if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
-        _ = self.state.step(.{ .move = !key.mods.shift });
-        ctx.redraw = true;
-        return;
+}
+
+/// A left press on a drawn control activates it.
+fn mouseEvent(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
+    if (mouse.type != .press or mouse.button != .left) return;
+    for (self.layout.drawn.hits) |hit| {
+        if (mouse.row == hit.row and mouse.col >= hit.start and mouse.col < hit.end) return self.activateDrawn(ctx, hit.action);
     }
-    if (self.layout.drawn.shown().activeField(self.state, self.task.thread != null)) |field| {
-        if (key.matchExact(vaxis.Key.enter, .{})) {
+}
+
+fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.Key) !void {
+    const shown = self.layout.drawn.shown();
+    const focus: sign_in_keys.Focus = .{
+        .field = shown.activeField(self.state, self.task.thread != null),
+        .action = shown.focusedAction(self.state),
+        .copy = self.layout.drawn.copy,
+    };
+    switch (sign_in_keys.take(@import("keypress.zig").signInPress(key), focus)) {
+        .none => {},
+        .quit => ctx.quit = true,
+        .activate => |action| try self.activateDrawn(ctx, action),
+        .move => |forward| {
+            _ = self.state.step(.{ .move = forward });
+            ctx.redraw = true;
+        },
+        .field_enter => |field| {
             const editor = (try self.ensureForm()).editor(field);
             if (@import("panel_editor.zig").event(editor, input, false, &self.issue) == .submit) _ = self.state.step(.{ .move = true });
             ctx.redraw = true;
-        } else try self.formEvent(field, input, false);
-        ctx.redraw = true;
-        return;
-    }
-    if (focused_action != null and focused_action.? == .callback) {
-        if (key.matchExact(vaxis.Key.enter, .{})) self.editAddress(.confirm) else if (key.matchExact(vaxis.Key.backspace, .{})) self.editAddress(.erase) else if (key.text) |text| self.editAddress(.{ .append = text });
-        ctx.redraw = true;
-        return;
-    }
-    if (key.matchExact(vaxis.Key.up, .{}) or key.matchExact(vaxis.Key.down, .{}) or key.matchExact(vaxis.Key.left, .{}) or key.matchExact(vaxis.Key.right, .{})) {
-        _ = self.state.step(.{ .move = key.matchExact(vaxis.Key.down, .{}) or key.matchExact(vaxis.Key.right, .{}) });
-        ctx.redraw = true;
-    } else if (key.matchExact(vaxis.Key.enter, .{})) {
-        if (focused_action) |action| try self.activateDrawn(ctx, action);
-    } else if (key.matchExact(keymap.letter(.copy_code), .{}) and self.layout.drawn.copy != null) {
-        try self.activateDrawn(ctx, .{ .copy = self.layout.drawn.copy.? });
+        },
+        .field_key => |field| {
+            try self.formEvent(field, input, false);
+            ctx.redraw = true;
+        },
+        .address => |change| {
+            self.editAddress(switch (change) {
+                .append => |text| .{ .append = text },
+                .erase => .erase,
+                .confirm => .confirm,
+            });
+            ctx.redraw = true;
+        },
     }
 }
 

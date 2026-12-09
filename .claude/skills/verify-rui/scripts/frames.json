@@ -38,7 +38,7 @@
         "Quote the deleted words back to me."
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -72,7 +72,7 @@
         "Quote the deleted words back to me."
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -108,7 +108,7 @@
         "The deadline check now runs before the backoff sleep"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -150,7 +150,7 @@
       "expect": [
         "Show long tool output.",
         "\u2713 Print thirty-two lines",
-        "    content unavailable",
+        "  content unavailable",
         "Printed thirty-two numbered lines."
       ],
       "absent": [
@@ -158,7 +158,7 @@
         "output line 01"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -494,6 +494,7 @@
       "note": "One sent multiline Message retains its interior blank row inside one user bubble that hugs its text, tinted only under the bubble, with time in the sidenote gutter",
       "theme": "day",
       "open": "Blank line witness",
+      "needs": ["chatfeed-night-blank-line"],
       "steps": [
         {
           "wait": "second line"
@@ -1093,6 +1094,7 @@
       "note": "Untinted input, plain footer and ink-wash selection; colour-only changes are asserted by style-role tests",
       "theme": "night",
       "open": "Input tint chat",
+      "needs": ["inputtint-night-empty"],
       "steps": [
         {
           "text": "\u001b[200~First draft row\nSecond draft row\nThird draft row\u001b[201~"
@@ -1123,6 +1125,7 @@
       "note": "Tab focuses the model; hold the presentation so unchanged footer text cannot capture the pre-Tab frame",
       "theme": "night",
       "open": "Input tint chat",
+      "needs": ["inputtint-night-empty"],
       "steps": [
         {
           "keys": [
@@ -1151,6 +1154,7 @@
       "note": "Home then Enter opens New Session's input; its composer uses the shared input surface",
       "theme": "night",
       "open": "overview",
+      "needs": ["inputtint-night-empty"],
       "steps": [
         {
           "wait": "Chats  Archived"
@@ -1202,6 +1206,7 @@
       "note": "Untinted input, plain footer and ink-wash selection; colour-only changes are asserted by style-role tests",
       "theme": "night",
       "open": "Input tint chat",
+      "needs": ["inputtint-night-empty"],
       "steps": [
         {
           "keys": [
@@ -1226,6 +1231,7 @@
       "note": "Untinted input, plain footer and ink-wash selection; colour-only changes are asserted by style-role tests",
       "theme": "day",
       "open": "Input tint chat",
+      "needs": ["inputtint-night-empty"],
       "steps": [],
       "expect": [
         "Surface witness",
@@ -1245,6 +1251,7 @@
       "note": "Untinted input, plain footer and ink-wash selection; colour-only changes are asserted by style-role tests",
       "theme": "day",
       "open": "Input tint chat",
+      "needs": ["inputtint-night-empty"],
       "steps": [
         {
           "text": "\u001b[200~First draft row\nSecond draft row\nThird draft row\u001b[201~"
@@ -1275,6 +1282,7 @@
       "note": "Tab focuses the model; hold the presentation so unchanged footer text cannot capture the pre-Tab frame",
       "theme": "day",
       "open": "Input tint chat",
+      "needs": ["inputtint-night-empty"],
       "steps": [
         {
           "keys": [
@@ -1303,6 +1311,7 @@
       "note": "Home then Enter opens New Session's input; its composer uses the shared input surface",
       "theme": "day",
       "open": "overview",
+      "needs": ["inputtint-night-empty"],
       "steps": [
         {
           "wait": "Chats  Archived"
@@ -1354,6 +1363,7 @@
       "note": "Untinted input, plain footer and ink-wash selection; colour-only changes are asserted by style-role tests",
       "theme": "day",
       "open": "Input tint chat",
+      "needs": ["inputtint-night-empty"],
       "steps": [
         {
           "keys": [
@@ -1410,6 +1420,7 @@
       "name": "quiet-overview",
       "note": "Whole rows, including marks, names and compact activity ages, dim only for never-written finished and working chats; approval stays loud",
       "open": "overview",
+      "needs": ["quiet-person"],
       "cast": [
         {
           "label": "Agent done",
@@ -1492,6 +1503,7 @@
       "name": "quiet-sidebar",
       "note": "The shared row owner dims the open-chat sidebar; narrow view naturally shows only the conversation",
       "open": "You wrote",
+      "needs": ["quiet-person", "quiet-overview"],
       "steps": [
         {
           "wait": "Peer message delivered."
@@ -1592,6 +1604,7 @@
       "name": "appcmds-conversation-end",
       "note": "Moving selection scrolls the bounded panel to the last command",
       "open": "App command replacements",
+      "needs": ["appcmds-conversation"],
       "steps": [
         {
           "text": "/"
@@ -1781,6 +1794,7 @@
       "name": "appcmds-model",
       "note": "Typed model opens the same Session picker as footer and info",
       "open": "New chat navigation",
+      "needs": ["appcmds-agent-commands"],
       "steps": [
         {
           "text": "/model"
@@ -1814,6 +1828,7 @@
       "name": "appcmds-new",
       "note": "The alias opens a prospective composer with no saved Session",
       "open": "New chat navigation",
+      "needs": ["appcmds-agent-commands"],
       "steps": [
         {
           "text": "/new"
@@ -1849,6 +1864,7 @@
       "name": "appcmds-clear",
       "note": "The alias opens a prospective composer with no saved Session",
       "open": "New chat navigation",
+      "needs": ["appcmds-agent-commands"],
       "steps": [
         {
           "text": "/clear"
@@ -1929,7 +1945,7 @@
       ],
       "absent": [],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -1978,6 +1994,7 @@
       "name": "archived-row",
       "note": "Sessions and Archived tabs stay below the separate New Session action",
       "open": "overview",
+      "needs": ["archive-then-left", "archive-state"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -2003,6 +2020,7 @@
       "name": "archived-row-chosen",
       "note": "Down from New Session selects Sessions; Right selects Archived, Left returns to Sessions",
       "open": "overview",
+      "needs": ["archive-then-left", "archive-state"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -2036,6 +2054,7 @@
       "name": "archived-view",
       "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
       "open": "overview",
+      "needs": ["archive-then-left", "archive-state"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -2073,6 +2092,7 @@
       "name": "archived-view-click",
       "note": "A click on Archived opens the archived view",
       "open": "overview",
+      "needs": ["archive-then-left", "archive-state"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -2107,6 +2127,7 @@
       "name": "archived-view-esc",
       "note": "Esc in the archived view returns to the usual list",
       "open": "overview",
+      "needs": ["archive-then-left", "archive-state"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -2152,6 +2173,7 @@
       "name": "transient-chat",
       "note": "A chat copy reply appears once on Footer, alongside durable archive state",
       "open": "Archive audit",
+      "needs": ["archive-state"],
       "steps": [
         {
           "text": "/copy"
@@ -2931,6 +2953,7 @@
       "name": "empty-chat-model-left",
       "note": "Picking a different model without sending a Message still leaves no empty overview row",
       "open": "overview",
+      "needs": ["empty-chat-left"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -3011,6 +3034,7 @@
       "name": "empty-chat-two-left",
       "note": "Leaving two unsent composers preserves both existing conversations in the roster",
       "open": "overview",
+      "needs": ["empty-chat-left"],
       "cast": [
         {
           "label": "Existing second conversation",
@@ -3282,6 +3306,7 @@
       "name": "list-hover",
       "note": "Pointer over Release notes for 0.60; L2 SGR motion, selection unchanged",
       "open": "overview",
+      "needs": ["start"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -3317,6 +3342,7 @@
       "name": "settings-hover",
       "note": "Pointer over Settings; L2 SGR motion, selection unchanged",
       "open": "overview",
+      "needs": ["start"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -3410,6 +3436,7 @@
       "name": "chat",
       "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
       "open": "Fix retry deadline",
+      "needs": ["start", "start-busy"],
       "steps": [
         {
           "send": {
@@ -3455,6 +3482,7 @@
       "name": "message-revealed",
       "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
       "open": "Fix retry deadline",
+      "needs": ["start", "start-busy"],
       "steps": [
         {
           "send": {
@@ -3489,13 +3517,14 @@
         "The project has a README"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
       "name": "answer-revealed",
       "note": "10b-answer-revealed: a click on an answer shows the copy mark \u29c9 in the blank row under its last line, and nothing moves",
       "open": "Fix retry deadline",
+      "needs": ["start", "start-busy"],
       "steps": [
         {
           "send": {
@@ -3529,13 +3558,14 @@
         "\u29c9"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
       "name": "chat-effort",
       "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "mouse": {
@@ -3579,6 +3609,7 @@
       "name": "fold-hover",
       "note": "Group header clicked open; pointer over Fail with an excerpt; L2 SGR motion, selection unchanged",
       "open": "Fix retry deadline",
+      "needs": ["start", "start-busy"],
       "steps": [
         {
           "send": {
@@ -3639,6 +3670,7 @@
     {
       "name": "tool-open",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "wait": "The project has a README"
@@ -3658,7 +3690,7 @@
           ]
         },
         {
-          "wait": "    stderr:"
+          "wait": "  stderr:"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -3669,7 +3701,7 @@
           ]
         },
         {
-          "wait": "    unknown option --help"
+          "wait": "  unknown option --help"
         },
         {
           "gone": "\u25b8"
@@ -3681,10 +3713,10 @@
         "\u2713 List project files",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
-        "    Bash failed. Exit code: 1.",
-        "    stderr:",
-        "    usage: example",
-        "    unknown option --help"
+        "  Bash failed. Exit code: 1.",
+        "  stderr:",
+        "  usage: example",
+        "  unknown option --help"
       ],
       "sizes": [
         "46x30",
@@ -3706,6 +3738,7 @@
     {
       "name": "tool-open-two",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "wait": "The project has a README"
@@ -3725,7 +3758,7 @@
           ]
         },
         {
-          "wait": "    stderr:"
+          "wait": "  stderr:"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -3736,7 +3769,7 @@
           ]
         },
         {
-          "wait": "    unknown option --help"
+          "wait": "  unknown option --help"
         },
         {
           "keys": [
@@ -3761,7 +3794,7 @@
           }
         },
         {
-          "wait": "    Bash succeeded. Exit code: 0."
+          "wait": "  Bash succeeded. Exit code: 0."
         },
         {
           "gone": "Opening tool output\u2026"
@@ -3774,7 +3807,7 @@
           ]
         },
         {
-          "wait": "    unknown option --help"
+          "wait": "  unknown option --help"
         },
         {
           "gone": "\u25b8"
@@ -3784,16 +3817,16 @@
       "expect": [
         "\u25be 3 steps",
         "\u2713 List project files",
-        "    Bash succeeded. Exit code: 0.",
-        "    stdout:",
-        "    README.md",
-        "    src",
+        "  Bash succeeded. Exit code: 0.",
+        "  stdout:",
+        "  README.md",
+        "  src",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
-        "    Bash failed. Exit code: 1.",
-        "    stderr:",
-        "    usage: example",
-        "    unknown option --help"
+        "  Bash failed. Exit code: 1.",
+        "  stderr:",
+        "  usage: example",
+        "  unknown option --help"
       ],
       "sizes": [
         "46x30",
@@ -3810,7 +3843,7 @@
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
       "expect_next": {
-        "    src": "\u00d7 Fail with exit 127",
+        "  src": "\u00d7 Fail with exit 127",
         "\u00d7 Fail with exit 127": "\u00d7 Fail with an excerpt"
       }
     },
@@ -3872,7 +3905,7 @@
         "140x40"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -3921,7 +3954,7 @@
         "140x40"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -3972,13 +4005,14 @@
       ],
       "expect": [
         "\u2713 Print thirty-two lines",
-        "    output line 18"
+        "  stdout:",
+        "  \u2504 32 more lines"
       ],
       "sizes": [
         "140x40"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -4023,7 +4057,7 @@
         "140x40"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -4053,30 +4087,84 @@
         },
         {
           "gone": "Opening tool output\u2026"
-        },
-        {
-          "gone": "\u25b8"
         }
       ],
       "expect": [
         "\u2713 Print thirty-two lines",
-        "    Bash succeeded. Exit code: 0.",
-        "    stdout:",
-        "    output line 18",
-        "    \u2026 14 more lines"
+        "  Bash succeeded. Exit code: 0.",
+        "  stdout:",
+        "\u25b8 Output",
+        "  \u2504 32 more lines"
       ],
       "sizes": [
         "46x30",
         "140x40"
       ],
-      "note": "10c-tool-open-long: twenty quiet stored-result rows, including status and label, then fourteen remaining lines",
+      "note": "10c-tool-open-long: the open row shows its short Input whole and its long Output as two preview lines and the mark that opens it",
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
+      "name": "tool-output-open",
+      "open": "Tool output open",
+      "cast": [
+        {
+          "label": "Tool output open",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Show long tool output."
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Printed thirty-two numbered lines."
+        },
+        {
+          "keys": [
+            "C-o"
+          ]
+        },
+        {
+          "wait": "more lines"
+        },
+        {
+          "gone": "Opening tool output\u2026"
+        },
+        {
+          "mouse": {
+            "at": "32 more lines",
+            "do": "click"
+          }
+        },
+        {
+          "wait": "show less"
+        },
+        {
+          "gone": "Opening tool output\u2026"
+        }
+      ],
+      "expect": [
+        "  output line 01",
+        "  output line 32",
+        "  \u2504 show less",
+        "Printed thirty-two numbered lines."
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+
+    {
       "name": "tool-open-nocolor",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "env": {
         "NO_COLOR": "1"
       },
@@ -4099,7 +4187,7 @@
           ]
         },
         {
-          "wait": "    stderr:"
+          "wait": "  stderr:"
         },
         {
           "gone": "Opening tool output\u2026"
@@ -4110,7 +4198,7 @@
           ]
         },
         {
-          "wait": "    unknown option --help"
+          "wait": "  unknown option --help"
         },
         {
           "gone": "\u25b8"
@@ -4122,10 +4210,10 @@
         "\u2713 List project files",
         "\u00d7 Fail with exit 127",
         "\u00d7 Fail with an excerpt",
-        "    Bash failed. Exit code: 1.",
-        "    stderr:",
-        "    usage: example",
-        "    unknown option --help"
+        "  Bash failed. Exit code: 1.",
+        "  stderr:",
+        "  usage: example",
+        "  unknown option --help"
       ],
       "sizes": [
         "46x30",
@@ -4148,6 +4236,7 @@
       "name": "chat-draft-kept",
       "note": "chat draft and caret kept after Esc and reopening",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "text": "Keep this chat draft"
@@ -4180,6 +4269,7 @@
       "name": "chat-draft-recall",
       "note": "Up in an empty chat box brings back the last message sent in this chat",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [{"wait": "Give me a tool demonstration"}, {"keys": ["Up"]}, {"sleep": 1.5}],
       "expect": ["Give me a tool demonstration"],
       "expect_regex": ["(?m)│ Give me a tool demonstration"],
@@ -4191,6 +4281,7 @@
       "name": "chat-draft-esc-clear",
       "note": "Esc with text in the chat box asks for a second Esc to clear it instead of leaving",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [{"text": "half a thought"}, {"keys": ["Esc"]}, {"wait": "esc again to clear"}],
       "expect": ["half a thought", "esc again to clear"],
       "absent_sidebar_regex": [
@@ -4201,6 +4292,7 @@
       "name": "chat-draft-multiline",
       "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "text": "First line of a multi-line draft\nsecond line long enough to wrap at forty-six columns of the narrow layout\nthird"
@@ -4226,6 +4318,7 @@
       "name": "chat-draft-row-up",
       "note": "Up from the last line of a wrapped draft moves one row on screen, to the wrapped row above, keeping the column",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "sizes": ["46x30"],
       "steps": [{"text": "First line of a multi-line draft\nsecond line long enough to wrap at forty-six columns of the narrow layout\nthird"}, {"keys": ["Up"]}, {"wait": "third"}],
       "expect": ["First line of a multi-line draft", "third"],
@@ -4237,6 +4330,7 @@
       "name": "chat-draft-row-erase",
       "note": "Ctrl+U (Cmd+Delete in Ghostty) on a wrapped row erases from that row's start to the caret, not from the line's start",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "sizes": ["46x30"],
       "steps": [{"text": "First line of a multi-line draft\nsecond line long enough to wrap at forty-six columns of the narrow layout\nthird"}, {"keys": ["Up", "C-u"]}, {"wait": "-six"}],
       "expect": ["second line long enough to wrap at", "-six", "third"],
@@ -4249,6 +4343,7 @@
       "name": "chat-draft-images",
       "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and ✕ each where they fit, +N for the rest",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "clipboard_image": true,
       "steps": [
         {
@@ -4300,13 +4395,14 @@
         "Compare these screenshots"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
       "name": "chat-image-viewer",
       "note": "a click on a draft image's tile opens it big over the cleared screen; the right arrow shows the next held image",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "clipboard_image": true,
       "sizes": ["140x40"],
       "steps": [
@@ -4354,7 +4450,7 @@
       ],
       "expect": ["Compare these history screenshots"],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -4381,13 +4477,14 @@
       "expect": ["Read an image"],
       "absent": ["[image 1", "[Image 1]"],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
       "name": "chat-image-tiles-keys",
       "note": "the caret on the first line of a draft with three pasted images: Up selects the last tile, which draws its line and strong ✕ and the key hint in the foot",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "clipboard_image": true,
       "steps": [
         {"text": "Compare these screenshots"},
@@ -4402,13 +4499,14 @@
       ],
       "expect": ["Compare these screenshots", "choose"],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
       "name": "chat-scrolled",
       "note": "11-conversation-scrolled",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "keys": [
@@ -4430,6 +4528,7 @@
       "name": "chat-top",
       "note": "12-conversation-top",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "keys": [
@@ -4455,6 +4554,7 @@
       "name": "chat-new-below",
       "note": "12a-conversation-new-below: incoming answer preserves the scrolled anchor",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "keys": [
@@ -4524,6 +4624,7 @@
       "name": "markdown-wrapped",
       "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
       "open": "Markdown retry",
+      "needs": ["markdown"],
       "sizes": [
         "46x30",
         "140x40"
@@ -5030,6 +5131,7 @@
       "name": "stopped",
       "note": "14d-stopped: one \u25aa Stopped line, without continuation advice; independently seeded with settle: stop",
       "open": "Profile the Host under load",
+      "needs": ["start"],
       "steps": [
         {
           "wait": "\u25aa Stopped"
@@ -5043,6 +5145,7 @@
       "name": "chat-failed",
       "note": "16-conversation-failed: \u00d7 The model's reply didn't come through, without a saved code or provider report",
       "open": "Flaky upload test",
+      "needs": ["start"],
       "steps": [
         {
           "wait": "\u00d7 The model's reply didn't come through \u00b7 ctrl+r retries"
@@ -5091,13 +5194,14 @@
         "asks before Bash/MCP"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
       "name": "approval",
       "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
       "open": "Schema migration",
+      "needs": ["start"],
       "steps": [
         {
           "wait": "Allow once"
@@ -5213,6 +5317,7 @@
       "name": "approval-hover",
       "note": "Pointer over Deny; L2 SGR motion, selection unchanged",
       "open": "Schema migration",
+      "needs": ["start"],
       "steps": [
         {
           "wait": "Allow once"
@@ -5244,6 +5349,7 @@
       "name": "approval-typing",
       "note": "17c-approval-typing: the retained draft does not hide request overflow",
       "open": "Schema migration",
+      "needs": ["start"],
       "steps": [
         {
           "wait": "Allow once"
@@ -5270,6 +5376,7 @@
       "name": "approval-after-esc",
       "note": "17d-approval-after-esc",
       "open": "Schema migration",
+      "needs": ["start"],
       "steps": [
         {
           "wait": "Allow once"
@@ -5464,6 +5571,7 @@
       "name": "settings-connections-editor",
       "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
       "open": "Fix retry deadline",
+      "needs": ["start", "keys", "settings-connections"],
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
@@ -5475,12 +5583,13 @@
       ],
       "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Save connection", "Test connection"],
       "absent": ["Search connections", "Route ID"],
-      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-editor-choices",
       "note": "Authentication's choices open in a box over the rows below; the form keeps its size and every row keeps its place.",
       "open": "Fix retry deadline",
+      "needs": ["start", "keys", "settings-connections"],
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
@@ -5499,6 +5608,7 @@
       "name": "settings-connections-saved",
       "note": "Saving a keyless endpoint adds its own pending row, named from what was typed, while leaving the running Host and its original connection in place.",
       "open": "Fix retry deadline",
+      "needs": ["start", "settings-connections-editor"],
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
@@ -5515,12 +5625,13 @@
         {"wait": "Connection saved."}
       ],
       "expect": ["codex", "pty-gateway", "PTY Gateway", "Saved, not active"],
-      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-edit",
       "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
       "open": "Fix retry deadline",
+      "needs": ["start", "settings-connections-saved"],
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
@@ -5541,6 +5652,7 @@
       "name": "settings-connections-remove",
       "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
       "open": "Fix retry deadline",
+      "needs": ["start", "settings-connections-saved"],
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
@@ -5561,12 +5673,13 @@
         {"wait": "Remove connection?"}
       ],
       "expect": ["Remove connection?", "Chats stay readable.", "Cancel", "PTY Gateway Revised"],
-      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-removed",
       "note": "Cancel leaves the saved edit intact. Confirmed removal updates the saved list while the running Host stays in place.",
       "open": "Fix retry deadline",
+      "needs": ["start", "settings-connections-remove"],
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
@@ -5590,7 +5703,7 @@
       ],
       "expect": ["codex", "Removal saved."],
       "absent": ["pty-gateway"],
-      "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-check",
@@ -5851,6 +5964,7 @@
       "name": "slash",
       "note": "Listed commands omit redundant descriptions; plain panel between the input rules",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "text": "/"
@@ -5885,6 +5999,7 @@
       "name": "slash-hover",
       "note": "Pointer over /effort; L2 SGR motion, selection unchanged",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "text": "/"
@@ -5915,6 +6030,7 @@
       "name": "search-open",
       "note": "Search opened from its button: the box holds the only hint, the results area is empty, and the terminal cursor sits in the box.",
       "open": "overview",
+      "needs": ["start"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -5931,6 +6047,7 @@
       "name": "search-typed",
       "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
       "open": "overview",
+      "needs": ["start"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -5950,6 +6067,7 @@
       "name": "search-names",
       "note": "A chat found by its name is listed first, its matched word bold and \"Chat name\" under it.",
       "open": "overview",
+      "needs": ["start"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -6014,6 +6132,7 @@
       "name": "slash-filter",
       "note": "22-slash-filter",
       "open": "Release notes for 0.60",
+      "needs": ["start"],
       "steps": [
         {
           "text": "/cop"
@@ -6397,6 +6516,7 @@
       "name": "misused-command",
       "note": "23-misused",
       "open": "Release notes for 0.60",
+      "needs": ["start"],
       "steps": [
         {
           "text": "/effort \"\""
@@ -6489,6 +6609,7 @@
       "name": "chat-info-model",
       "note": "Inline Model grows into feed, not input; completed feed remains above; numeric Context; one bottom footer",
       "open": "Retry deadline info",
+      "needs": ["chat-info"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -6547,6 +6668,7 @@
       "name": "chat-info-tools",
       "note": "Allowed tools is a checklist: each enabled tool's ✓ sits in the same mark column as Effort's, in quiet ink, and the cursor row is tinted, not the ticked ones",
       "open": "Retry deadline info",
+      "needs": ["chat-info"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -6955,7 +7077,7 @@
           "messages": [
             "Complete this batch job."
           ],
-          "count": 25
+          "count": 45
         }
       ],
       "expect": [
@@ -6976,6 +7098,7 @@
       "name": "many-sessions-middle",
       "note": "51a-many-sessions-middle",
       "open": "overview",
+      "needs": ["many-sessions"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -7036,6 +7159,7 @@
       "name": "many-sessions-end",
       "note": "51b-many-sessions-end",
       "open": "overview",
+      "needs": ["many-sessions"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -7078,6 +7202,7 @@
       "name": "many-sessions-pinned-end",
       "note": "51c-many-sessions-pinned-end",
       "open": "overview",
+      "needs": ["many-sessions"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -7122,6 +7247,7 @@
       "name": "chat-no-new-session",
       "note": "51d-chat-no-new-session",
       "open": "Sidebar chat",
+      "needs": ["start"],
       "steps": [
         {
           "wait": "Check this sidebar."
@@ -7162,6 +7288,7 @@
       "name": "chat-sidebar-rows",
       "note": "51e-chat-sidebar-populated",
       "open": "Sidebar chat",
+      "needs": ["start", "chat-no-new-session"],
       "steps": [
         {
           "wait": "Schema migration"
@@ -7189,6 +7316,7 @@
       "name": "sidebar-resize-start",
       "note": "The open chat starts with a 40-column sidebar.",
       "open": "Sidebar chat",
+      "needs": ["chat-no-new-session"],
       "sizes": ["140x40"],
       "steps": [{"wait": "Check this sidebar."}],
       "expect": ["Check this sidebar.", "Sidebar chat"],
@@ -7199,6 +7327,7 @@
       "name": "sidebar-resize-wide",
       "note": "Drag the gap into the chat and release at 65 columns.",
       "open": "Sidebar chat",
+      "needs": ["chat-no-new-session"],
       "sizes": ["140x40"],
       "steps": [
         {"wait": "Check this sidebar."},
@@ -7214,6 +7343,7 @@
       "name": "sidebar-resize",
       "note": "Drag the wide sidebar gap across both panes, then release at the minimum width.",
       "open": "Sidebar chat",
+      "needs": ["chat-no-new-session"],
       "sizes": ["140x40"],
       "steps": [
         {"wait": "Check this sidebar."},
@@ -7257,6 +7387,7 @@
       "name": "day-chat",
       "note": "71-light-conversation",
       "open": "Markdown retry",
+      "needs": ["markdown"],
       "steps": [
         {
           "wait": "retry policy notes"
@@ -7278,6 +7409,7 @@
       "name": "mist-chat-scrolled",
       "note": "light terminal with its own background, scrolled back",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "keys": [
@@ -7300,6 +7432,7 @@
       "name": "no-color",
       "note": "72-no-color: quiet one-line sidebar alongside the chat",
       "open": "Markdown retry",
+      "needs": ["markdown"],
       "steps": [
         {
           "wait": "retry policy notes"
@@ -7346,6 +7479,7 @@
       "name": "host-stopped-chat",
       "note": "60b-host-down-conversation",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "host": "start"
@@ -7373,6 +7507,7 @@
       "name": "host-back",
       "note": "61-host-back",
       "open": "overview",
+      "needs": ["many-sessions", "host-stopped"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -7397,6 +7532,7 @@
       "name": "exit",
       "note": "81-exit: quiescent main-screen diagnostic after Rui exits",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "keys": [
@@ -7570,6 +7706,7 @@
       "name": "left-to-list",
       "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
       "open": "Focus navigation audit",
+      "needs": ["focus-chat"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -7601,6 +7738,7 @@
         "140x40"
       ],
       "open": "Focus navigation audit",
+      "needs": ["focus-chat"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -7630,6 +7768,7 @@
       "name": "list-to-chat",
       "note": "Right on the open row returns to its retained input, without reopening the feed.",
       "open": "Focus navigation audit",
+      "needs": ["focus-chat"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -7771,6 +7910,7 @@
         "140x40"
       ],
       "open": "Current focus audit",
+      "needs": ["focus-seed-earlier"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -7818,6 +7958,7 @@
         "46x30"
       ],
       "open": "Current focus audit",
+      "needs": ["focus-seed-earlier", "focus-browse-wide"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -7856,6 +7997,7 @@
         "140x40"
       ],
       "open": "Current focus audit",
+      "needs": ["focus-seed-earlier", "focus-browse-wide"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -7889,6 +8031,7 @@
         "140x40"
       ],
       "open": "Current focus audit",
+      "needs": ["focus-seed-earlier", "focus-browse-wide"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -7927,6 +8070,7 @@
         "140x40"
       ],
       "open": "Current focus audit",
+      "needs": ["focus-seed-earlier", "focus-browse-wide"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -7966,6 +8110,7 @@
         "140x40"
       ],
       "open": "Current focus audit",
+      "needs": ["focus-seed-earlier", "focus-browse-wide"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -8006,6 +8151,7 @@
         "46x30"
       ],
       "open": "Current focus audit",
+      "needs": ["focus-seed-earlier", "focus-browse-wide"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -8033,6 +8179,7 @@
         "46x30"
       ],
       "open": "Current focus audit",
+      "needs": ["focus-seed-earlier", "focus-browse-wide"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -8065,6 +8212,7 @@
         "46x30"
       ],
       "open": "Current focus audit",
+      "needs": ["focus-seed-earlier", "focus-browse-wide"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -8249,6 +8397,7 @@
       "name": "draft-chat-misused",
       "note": "B06: conversation counterpart uses the same draft-ending rule",
       "open": "Draft lifecycle",
+      "needs": ["draft-chat-choice-escape"],
       "steps": [
         {
           "text": "/new unexpected"
@@ -8277,6 +8426,7 @@
       "name": "misused-navigation-command",
       "note": "Known navigation-command misuse stays local and takes the draft",
       "open": "Release notes for 0.60",
+      "needs": ["start"],
       "steps": [
         {
           "text": "/new unexpected"
@@ -8419,7 +8569,7 @@
         "[ Connect ]"
       ],
       "absent_sidebar_regex": [
-        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {
@@ -8497,6 +8647,7 @@
       "note": "Real user messages across a recorded minute boundary, a Bash tool row and a bottom-anchored input",
       "theme": "night",
       "open": "Chatfeed witness",
+      "needs": ["chatfeed-night-empty"],
       "steps": [
         {
           "text": "Retained chatfeed draft"
@@ -8524,6 +8675,7 @@
       "note": "Real user messages across a recorded minute boundary, a Bash tool row and a bottom-anchored input",
       "theme": "day",
       "open": "Chatfeed witness",
+      "needs": ["chatfeed-night-empty"],
       "steps": [],
       "expect": [
         "Next minute witness",
@@ -8543,6 +8695,7 @@
       "note": "Real user messages across a recorded minute boundary, a Bash tool row and a bottom-anchored input",
       "theme": "day",
       "open": "Chatfeed witness",
+      "needs": ["chatfeed-night-empty"],
       "steps": [
         {
           "text": "Retained chatfeed draft"
@@ -8569,6 +8722,7 @@
       "name": "panels-command-list",
       "note": "Panel inside the input rules on the plain background; night at both review widths",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "text": "/"
@@ -8608,6 +8762,7 @@
       "name": "panels-chat-info",
       "note": "Panel inside the input rules on the plain background; night at both review widths",
       "open": "Retry deadline info",
+      "needs": ["chat-info"],
       "steps": [
         {
           "wait": "The retry draft is ready."
@@ -8662,6 +8817,7 @@
       "name": "panels-settings",
       "note": "Settings from a chat: the Settings dialog on the raised ground above the chat faded to the thread colour; night at both review widths",
       "open": "Fix retry deadline",
+      "needs": ["start"],
       "steps": [
         {
           "keys": [
@@ -8703,6 +8859,7 @@
       "name": "drag-to-archive",
       "note": "A chat pressed and dragged onto Archived: the tab is shaded and the tabs line says drop here; L1 SGR press and drag",
       "open": "Sidebar chat",
+      "needs": ["many-sessions", "chat-no-new-session"],
       "sizes": [
         "140x40"
       ],
@@ -8742,6 +8899,7 @@
       "name": "drag-dropped",
       "note": "Releasing the carried chat on Archived archives it through the archive request",
       "open": "Sidebar chat",
+      "needs": ["many-sessions", "chat-no-new-session"],
       "sizes": [
         "140x40"
       ],
@@ -8791,6 +8949,7 @@
       "name": "host-settings-restore",
       "note": "Runs before host-settings-invalid and leaves the Store as it found it. A start refused for invalid host.json offers restore beside retry; restore puts back the applied settings and the Host starts",
       "open": "overview",
+      "needs": ["settings-connections-saved", "settings-connections-signed-in"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
@@ -8815,6 +8974,7 @@
       "name": "host-settings-invalid",
       "note": "Keep last: it leaves host.json invalid for any state after it. A start refused for invalid host.json gives the Host's reason on the Host line (short words when narrow) and offers retry",
       "open": "overview",
+      "needs": ["settings-connections-saved", "settings-connections-signed-in"],
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},

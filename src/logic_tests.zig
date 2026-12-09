@@ -337,6 +337,7 @@ const cores = .{
     .{ "settings_page.zig", @import("settings_page.zig") },
     .{ "sign_in.zig", @import("sign_in.zig") },
     .{ "sign_in_freeze.zig", @import("sign_in_freeze.zig") },
+    .{ "sign_in_keys.zig", @import("sign_in_keys.zig") },
     .{ "skill_completion.zig", @import("skill_completion.zig") },
     .{ "skill_reference.zig", @import("skill_reference.zig") },
     .{ "skill_suggestions.zig", @import("skill_suggestions.zig") },

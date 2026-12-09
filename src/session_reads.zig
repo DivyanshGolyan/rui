@@ -452,8 +452,6 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     if (plan.kinds == .all) try readPageFacts(job, task, reads, &page.facts);
     try job.env.files.inspection.setLength(task.io, 0);
     const toggled = toggledTool(job.request.target);
-    const output: ?*tool_fold.Output = if (job.request.opened.count != 0 or toggled != null) try job.env.init.gpa.create(tool_fold.Output) else null;
-    defer if (output) |held| job.env.init.gpa.destroy(held);
     const holds_queue = page.facts.work.work.state.holdsQueue();
     var offset: u64 = 0;
     for (0..page.facts.count) |index| {
@@ -461,7 +459,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
         if (job.result.low == null) job.result.low = key;
         job.result.high = key;
-        const row = try scanItem(job, task, reads, holds_queue, &item, offset, toggled, output) orelse continue;
+        const row = try scanItem(job, task, reads, holds_queue, &item, offset, toggled) orelse continue;
         job.result.rows[job.result.row_count] = row;
         job.result.row_count += 1;
         offset += row.length;
@@ -520,22 +518,22 @@ fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *
 }
 
 /// Renders one Activity item into the inspection file at `offset`, or null when it shows nothing.
-fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool"), output: ?*tool_fold.Output) !?RenderedRow {
+fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
     if (!shownItem(item)) return null;
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
     var row = rowOf(item.*, key, offset, job.env.session);
     const pending = row.provisional;
     if (toggled != null and toggled.?.key.order(key) != .eq) return null;
-    const open = if (toggled) |one| one.open else job.request.opened.has(key);
+    const fold = foldOf(job.request, toggled, key);
     var capture: RowCapture = .{
         .task = task,
         .file = job.env.files.inspection,
         .start = offset,
         .row = &row,
         .watch_key = job.request.local_message_key,
-        .cap_target = capTarget(item, open),
+        .cap_target = capTarget(item, fold),
     };
-    const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, if (open) .{ .open = output.? } else .closed, job.request.tiles);
+    const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles);
     row.provisional = pending;
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
@@ -544,7 +542,7 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
     row.excluded_key = capture.excluded_key;
     if (row.length != 0 or pending) row.message_key = messageKeyOf(item);
     if (row.length == 0 and !row.provisional) return null;
-    if (job.request.tiles) collectItemImages(job, task, reads, item, open, &row);
+    if (job.request.tiles) collectItemImages(job, task, reads, item, fold != .closed, &row);
     return row;
 }
 
@@ -585,15 +583,30 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
     };
 }
 
-/// Where a row cut at the row limit ends in the mark that opens it whole: an answer, or a sent message opened in place.
-fn capTarget(item: *const activity_facts.Item, open: bool) ?View.Collapsed {
+/// How row `key` draws: the toggled row as the toggle left it, any other row as the request's open sets hold it.
+fn foldOf(request: anytype, toggled: ?@FieldType(Target, "tool"), key: Key) View.Fold {
+    if (toggled) |one| return if (one.open) .{ .open = one.parts } else .closed;
+    return if (request.opened.has(key)) .{ .open = feed_window.Tools.partsIn(request.parts, key) } else .closed;
+}
+
+/// Where a row cut at the row limit ends in the mark that opens it whole: an answer, a sent message opened in place, or
+/// an open tool row's opened part (its output first, else its input).
+fn capTarget(item: *const activity_facts.Item, fold: View.Fold) ?View.Collapsed {
+    var at: Key = .{ .position = item.position, .ordinal = item.ordinal };
     const content = switch (item.value) {
         .assistant => |answer| answer.content,
-        .user, .received => |message| if (open) message.content else return null,
+        .user, .received => |message| if (fold != .closed) message.content else return null,
+        .tool_result => |result| switch (fold) {
+            .open => |parts| if (parts.output) result.content else if (parts.input) input: {
+                at = .{ .position = result.call, .ordinal = 0 };
+                break :input result.input;
+            } else return null,
+            else => return null,
+        },
         else => return null,
     };
     return switch (content) {
-        .value => |value| .{ .position = item.position, .ordinal = item.ordinal, .row = false, .content = value },
+        .value => |value| .{ .position = at.position, .ordinal = at.ordinal, .row = false, .content = value },
         .unavailable => null,
     };
 }
@@ -2210,7 +2223,7 @@ const TestRowSink = struct {
 
 test "SUI-126 closed tool headings defer missing, truncated and corrupt output until expansion or plain rendering" {
     const Failure = enum { missing, truncated, corrupt };
-    const padding: [tool_fold.max_bytes]u8 = @splat('x');
+    const padding: [8192]u8 = @splat('x');
     const prefix = "saved output\n" ++ padding;
     const saved = prefix ++ "A";
     const Host = struct {
@@ -2251,17 +2264,16 @@ test "SUI-126 closed tool headings defer missing, truncated and corrupt output u
                 try std.testing.expect(!try result);
                 try std.testing.expectEqualStrings(tool_fold.heading_marker ++ "✓ Read file\n", row_text.visible(writer.buffered()));
             } else {
+                // The failed read fails the whole render; the caller keeps none of the row.
                 try std.testing.expectError(switch (host.failure) {
                     .missing => error.HostInvocationFailed,
                     .truncated => error.TruncatedResponse,
                     .corrupt => error.ContentBindingMismatch,
                 }, result);
-                try std.testing.expectEqualStrings("", writer.buffered());
             }
         }
     };
-    var output: tool_fold.Output = undefined;
-    for (std.enums.values(Failure)) |failure| for ([_]View.Fold{ .closed, .{ .open = &output }, .none }) |fold| {
+    for (std.enums.values(Failure)) |failure| for ([_]View.Fold{ .closed, .{ .open = .{} }, .none }) |fold| {
         errdefer std.debug.print("failure={s} fold={s}\n", .{ @tagName(failure), @tagName(fold) });
         var host: Host = .{ .failure = failure };
         var render: Render = .{ .fold = fold };
@@ -2277,8 +2289,7 @@ test "a tool result a database team deleted keeps its row and opens to content u
         .call = 1,
         .input = .unavailable,
     } } };
-    var output: tool_fold.Output = undefined;
-    for ([_]View.Fold{ .closed, .{ .open = &output }, .none }) |fold| {
+    for ([_]View.Fold{ .closed, .{ .open = .{} }, .none }) |fold| {
         errdefer std.debug.print("fold={s}\n", .{@tagName(fold)});
         var buffer: [512]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
@@ -3305,6 +3316,100 @@ test "historical export preserves hex Store escaping and canonical Session IDs" 
     try writeExport(&sink, &long, "09azvw", 7, 2);
     const hex: [400]u8 = @bitCast(@as([200][2]u8, @splat("61".*)));
     try std.testing.expectEqualStrings("Raw export: rui session read-content --store-hex " ++ hex ++ " --session 09azvw --position 7 --ordinal 2", sink.bytes[0..sink.length]);
+}
+
+test "an open tool row shows its input and its output as parts, each whole when short and opening in place when long" {
+    const input = "{\"cmd\":\"seq 1 9\"}";
+    const output = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    const Shown = struct {
+        var storage: [4096]u8 = undefined;
+
+        /// The row's text as cells show it: escape sequences and links left out.
+        fn plain(bytes: []const u8) []const u8 {
+            var length: usize = 0;
+            var at: usize = 0;
+            while (at < bytes.len) {
+                if (bytes[at] != 0x1b or at + 1 == bytes.len) {
+                    storage[length] = bytes[at];
+                    length += 1;
+                    at += 1;
+                } else if (bytes[at + 1] == ']') {
+                    at = (std.mem.indexOfPos(u8, bytes, at, "\x1b\\") orelse bytes.len - 2) + 2;
+                } else {
+                    at += 2;
+                    while (at < bytes.len and (bytes[at] < 0x40 or bytes[at] > 0x7e)) at += 1;
+                    at += 1;
+                }
+            }
+            return storage[0..length];
+        }
+
+        fn reference(bytes: []const u8) content_value.Reference {
+            var hash = protocol.contentHasher();
+            hash.update(bytes);
+            return .{ .length = bytes.len, .digest = hash.finalResult() };
+        }
+    };
+    const line = try protocol.ToolLine.plain("Print nine lines");
+    const tail = [_]FakeHost.Tail{
+        .{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = Shown.reference(input) } }, .final = false } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = Shown.reference(output) } }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 2 }, .call = 1, .input = .{ .value = .{ .text = Shown.reference(input) } } } } },
+    };
+    const cases = [_]struct { open: bool, parts: tool_fold.Parts, shows: []const []const u8, hides: []const []const u8 }{
+        .{ .open = false, .parts = .{}, .shows = &.{"✓ Print nine lines\n"}, .hides = &.{ "Input", "Output" } },
+        .{ .open = true, .parts = .{}, .shows = &.{ "✓ Print nine lines\n", "  Input\n  {\"cmd\":\"seq 1 9\"}\n", "▸ Output\n  1\n  2\n  ┄ 7 more lines\n" }, .hides = &.{ "  3\n", "show less" } },
+        .{ .open = true, .parts = .{ .output = true }, .shows = &.{ "▾ Output\n  1\n", "  9\n  ┄ show less\n" }, .hides = &.{"more lines"} },
+        // A short part shows whole whether or not it was opened.
+        .{ .open = true, .parts = .{ .input = true }, .shows = &.{ "  Input\n  {\"cmd\":\"seq 1 9\"}\n", "▸ Output\n" }, .hides = &.{"show less"} },
+    };
+    for (cases) |case| {
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
+        var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
+        var tools: feed_window.Tools = .{};
+        tools.setOpen(.{ .position = 2, .ordinal = 1 }, case.open);
+        tools.setParts(.{ .position = 2, .ordinal = 1 }, case.parts);
+        job.request.opened = tools.openRows();
+        job.request.parts = tools.openParts();
+        try host.read(&job);
+        try std.testing.expectEqual(@as(usize, 2), job.result.row_count);
+        const row = job.result.rows[1];
+        const shown = Shown.plain(host.shown[@intCast(row.offset)..][0..@intCast(row.length)]);
+        errdefer std.debug.print("open={} parts={} shown=\n{s}\n", .{ case.open, case.parts, shown });
+        for (case.shows) |words| try std.testing.expect(std.mem.indexOf(u8, shown, words) != null);
+        for (case.hides) |words| try std.testing.expect(std.mem.indexOf(u8, shown, words) == null);
+        // The output's mark opens or closes that part of this row in place.
+        if (case.open) try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Shown.reference(output) }, .row = false, .part = .output }, row.collapsed_targets[0]);
+    }
+}
+
+test "an open tool part cut at the row limit ends in a mark that opens it on its own page" {
+    const input = "{\"cmd\":\"seq\"}";
+    const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 4096);
+    defer std.testing.allocator.free(output);
+    for (output, 0..) |*byte, at| byte.* = if (at % 64 == 63) '\n' else 'x';
+    const Ref = struct {
+        fn of(bytes: []const u8) content_value.Reference {
+            var hash = protocol.contentHasher();
+            hash.update(bytes);
+            return .{ .length = bytes.len, .digest = hash.finalResult() };
+        }
+    };
+    const line = try protocol.ToolLine.plain("Print many lines");
+    const tail = [_]FakeHost.Tail{
+        .{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = Ref.of(input) } }, .final = false } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = Ref.of(output) } }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 2 }, .call = 1, .input = .{ .value = .{ .text = Ref.of(input) } } } } },
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
+    var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
+    var tools: feed_window.Tools = .{};
+    tools.setOpen(.{ .position = 2, .ordinal = 1 }, true);
+    tools.setParts(.{ .position = 2, .ordinal = 1 }, .{ .output = true });
+    job.request.opened = tools.openRows();
+    job.request.parts = tools.openParts();
+    try host.read(&job);
+    const row = job.result.rows[1];
+    try std.testing.expect(row.length <= feed_window.row_capacity);
+    try std.testing.expectEqualDeep(View.Collapsed{ .position = 2, .ordinal = 1, .content = .{ .text = Ref.of(output) }, .row = false }, row.collapsed_targets[row.collapsed_count - 1]);
 }
 
 test "peer activity joins settled work through the feed scan" {
