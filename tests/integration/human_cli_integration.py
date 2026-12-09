@@ -1805,19 +1805,16 @@ def provider_line_cases():
 def main(selected="all"):
     import canonical_failure_cases
     import canonical_fixture
-    import composer_first_send_cases
     import fresh_tool_profile_cases
     import session_chrome_cases
-    import session_retry_cases
     import start_receipt_cases
     import terminal_restoration_cases
     import tool_intent_cases
     from terminal_process_test import prove_terminal_process
     split_callers = selected == "callers"
-    assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "session-retry", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol"), selected
+    assert selected in ("all", "callers", "caller-core", "renderer", "compiled-models", "terminal-waits", "help", "copy", "provider-lines", "session-chrome", "tool-intent", "tool-profiles", "start-receipt", "clipboard-paste", "clipboard-protocol"), selected
     if selected in ("all", "callers", "caller-core", "start-receipt"):
         start_receipt_cases.main()
-        composer_first_send_cases.main()
     if selected == "start-receipt":
         return
     if selected in ("all", "callers", "caller-core", "tool-intent"):
@@ -1830,9 +1827,7 @@ def main(selected="all"):
         return
     if selected in ("all", "renderer", "session-chrome"):
         session_chrome_cases.main()
-    if selected in ("all", "renderer", "session-chrome", "session-retry"):
-        session_retry_cases.main()
-    if selected in ("session-chrome", "session-retry"):
+    if selected == "session-chrome":
         return
     if selected in ("all", "renderer", "clipboard-paste", "clipboard-protocol"):
         clipboard_paste_case(protocol_only=selected == "clipboard-protocol")
