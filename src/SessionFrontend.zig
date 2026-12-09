@@ -1150,52 +1150,11 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     var input = keypress.sessionInput(event, clipboard_image.command_key);
     input.pasted = delivery.pasted;
     input.finishes_paste = event == .paste_end and self.input.isPasting();
-    const tab = input.key == .intent and input.key.intent == .next;
-    const how: ?slash_menu.How = if (input.pasted)
-        null
-    else if (tab)
-        (if (self.menu.drawnPick()) |pick| .{ .pick = pick } else null)
-    else if (input.key == .enter)
-        .enter
-    else
-        null;
-    const source: slash_menu.Source = if (how != null) self.menuSource() else .none;
-    const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
+    const row = self.menuRow(input);
     const previous = self.app_consent.focus();
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const tiles_shown = self.app_input.composer.tilesDrawn();
-    const facts: session_keys.Facts = .{
-        .quote_held = quote_held,
-        .tools_open = self.tools.shown(),
-        .info_open = self.panel.shown(),
-        .info_choice = self.app_info.hasChoice(),
-        .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
-        .has_effort = self.hasEffort(),
-        .saving = self.app_info.saving(),
-        .draft_empty = self.input.draftEmpty(),
-        .text_typed = self.input.textTyped(),
-        .recalled = self.input.recalled(),
-        .browsing = self.input.browsing(),
-        .settled = self.settledView(),
-        .clear_armed = clear_armed,
-        .menu_open = self.menu.drawnPick() != null,
-        .pasting = self.input.isPasting(),
-        .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
-        .shown_row = accepted != null,
-        .first_pending = self.firstPending(),
-        .image_attached = self.input.images().len != 0,
-        .caret_at_start = self.input.composition().cursor == 0,
-        .insertable = self.input.insertionTarget() != null,
-        .send = self.sendFacts(),
-        .tiles = .{
-            .shown = tiles_shown,
-            .selected = self.tiles.selected(tiles_shown),
-            // Finding the caret's row lays the draft out up to the caret, so it is asked only when tiles
-            // show, the one case the step reads it; asked on every key it made typing quadratic (#3398).
-            .first_line = tiles_shown != 0 and self.input.editor().onFirstLine(),
-            .menu_pick = self.menu.drawnPick() != null,
-        },
-    };
+    const facts = self.keyFacts(quote_held, clear_armed, row.accepted != null, tiles_shown);
     const take = session_keys.step(.{ .footer = &self.footer, .focus = self.app_hooks.root.input(), .consent = consent }, facts, input);
     switch (take) {
         .tile_enter => {
@@ -1213,6 +1172,11 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             if (take != .quote_ended) self.notice.update(.dismiss);
         },
     }
+    try self.applyKey(ctx, event, delivery, take, row, facts, previous);
+}
+
+/// Carries out what the key step decided for a key the tiles did not take.
+fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery, take: session_keys.Take, row: MenuRow, facts: session_keys.Facts, previous: @import("session_consent.zig").Row) anyerror!void {
     switch (take) {
         .tile_enter, .tile => unreachable,
         .feed => |key| self.feedKey(key),
@@ -1269,7 +1233,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
         },
         .take_row => {
             self.notice.update(.withdraw);
-            try self.takeRow(self.menu.accept(source, accepted.?));
+            try self.takeRow(self.menu.accept(row.source, row.accepted.?));
         },
         .drop_image => {
             self.notice.update(.withdraw);
@@ -1285,13 +1249,71 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             }
         },
     }
-    if (self.app_consent.asking() and previous != self.app_consent.focus()) {
-        try ctx.requestFocus(if (self.app_consent.focus() == .selector) self.app_card.widget() else self.app_input.composer.widget());
-    }
+    try self.followConsentFocus(ctx, previous);
     ctx.consumeEvent();
     ctx.redraw = true;
     try self.afterInput(ctx);
     try self.openFooterChoice(ctx);
+}
+
+/// Keyboard focus follows the consent card's row when a key moved it: the selector row is the card, any other the composer.
+fn followConsentFocus(self: *Self, ctx: *vxfw.EventContext, previous: @import("session_consent.zig").Row) !void {
+    if (!self.app_consent.asking() or previous == self.app_consent.focus()) return;
+    try ctx.requestFocus(if (self.app_consent.focus() == .selector) self.app_card.widget() else self.app_input.composer.widget());
+}
+
+/// The menu row a key would take, if any: Tab takes the drawn pick, Enter the row under it.
+const MenuRow = struct { source: slash_menu.Source, accepted: ?slash_menu.Accepted };
+
+fn menuRow(self: *Self, input: session_keys.Input) MenuRow {
+    const tab = input.key == .intent and input.key.intent == .next;
+    const how: ?slash_menu.How = if (input.pasted)
+        null
+    else if (tab)
+        (if (self.menu.drawnPick()) |pick| .{ .pick = pick } else null)
+    else if (input.key == .enter)
+        .enter
+    else
+        null;
+    const source: slash_menu.Source = if (how != null) self.menuSource() else .none;
+    const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
+    return .{ .source = source, .accepted = accepted };
+}
+
+/// What the key step reads of the chat screen, gathered before it decides.
+fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, tiles_shown: usize) session_keys.Facts {
+    return .{
+        .quote_held = quote_held,
+        .tools_open = self.tools.shown(),
+        .info_open = self.panel.shown(),
+        .info_choice = self.app_info.hasChoice(),
+        .choice = if (self.app_info.standaloneField() == null) .closed else if (self.app_info.standaloneOpen()) .shown else .pending,
+        .has_effort = self.hasEffort(),
+        .saving = self.app_info.saving(),
+        .draft_empty = self.input.draftEmpty(),
+        .text_typed = self.input.textTyped(),
+        .recalled = self.input.recalled(),
+        .browsing = self.input.browsing(),
+        .settled = self.settledView(),
+        .clear_armed = clear_armed,
+        .menu_open = self.menu.drawnPick() != null,
+        .pasting = self.input.isPasting(),
+        .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
+        .shown_row = shown_row,
+        .first_pending = self.firstPending(),
+        .image_attached = self.input.images().len != 0,
+        .caret_at_start = self.input.composition().cursor == 0,
+        .insertable = self.input.insertionTarget() != null,
+        .send = self.sendFacts(),
+        .tiles = .{
+            .shown = tiles_shown,
+            .selected = self.tiles.selected(tiles_shown),
+            // Finding the caret's row lays the draft out up to the caret, so it is asked only when tiles
+            // show, the one case the step reads it; asked on every key it made typing quadratic (#3398).
+            .first_line = tiles_shown != 0 and self.input.editor().onFirstLine(),
+            .menu_pick = self.menu.drawnPick() != null,
+        },
+    };
 }
 
 /// The image bytes one Message may carry, which the Host enforces; a clipboard image past it could never be sent.
