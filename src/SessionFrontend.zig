@@ -3648,15 +3648,23 @@ fn toggleGroup(self: *Self, key: feed_window.Key) void {
 }
 
 fn toggleTool(self: *Self, key: feed_window.Key) void {
+    self.toggleRow(key, "Opening tool output…");
+}
+
+/// Opens or closes one feed row in place: a tool's output, or a sent message's whole text.
+fn toggleRow(self: *Self, key: feed_window.Key, opening: []const u8) void {
     const open = self.screen.feed.toolToggle(key) catch {
-        self.notice.update(.{ .post = Say.attention("64 tool rows are open; close one to open another.") });
+        self.notice.update(.{ .post = Say.attention("64 rows are open; close one to open another.") });
         return;
     };
     _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } });
-    if (open) self.notice.update(.{ .post = Say.quiet("Opening tool output…") });
+    if (open) self.notice.update(.{ .post = Say.quiet(opening) });
 }
 
+/// A collapsed sent message opens and closes in place, the way a tool row does; an answer cut at the
+/// feed's row limit still opens whole on its own page.
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
+    if (target.row) return self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, "Opening message…");
     _ = self.asks.update(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
     self.notice.update(.{ .post = Say.quiet("Opening message…") });
 }
@@ -10701,16 +10709,21 @@ test "SessionFrontend summary bounds keep Ctrl-O and clicks exact across sixteen
             }.complete);
             try frontend.settleReader();
         }
+        /// A sent message's summary opens its row in place; an answer's opens the message page.
+        fn expectAsked(held: *HeldFrontend, value: View.Collapsed) !void {
+            try std.testing.expect(held.self.asks.queued == .ready);
+            const asked = held.self.asks.queued.ready.target;
+            if (value.row) {
+                try std.testing.expectEqualDeep(feed_window.Key{ .position = value.position, .ordinal = value.ordinal }, asked.tool.key);
+            } else try std.testing.expectEqualDeep(value, asked.message);
+        }
         fn ctrlO(held: *HeldFrontend, expected: ?View.Collapsed) !void {
             held.self.dropMessageRequest();
             _ = try held.draw();
             try held.keys("\x0f");
             try held.settle();
             errdefer std.debug.print("boundary Ctrl-O expected {any}, got {s}\n{s}\n", .{ expected, @tagName(held.self.asks.queued), held.shown() catch "frame unavailable" });
-            if (expected) |value| {
-                try std.testing.expect(held.self.asks.queued == .ready);
-                try std.testing.expectEqualDeep(value, held.self.asks.queued.ready.target.message);
-            } else try std.testing.expect(held.self.asks.queued == .none);
+            if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropMessageRequest();
         }
         fn click(held: *HeldFrontend, key: u64, index: usize, expected: ?View.Collapsed) !void {
@@ -10718,10 +10731,7 @@ test "SessionFrontend summary bounds keep Ctrl-O and clicks exact across sixteen
             var ctx = held.context();
             try appClick(&held.self, &ctx, .{ .key = .{ .position = key }, .offset = index * line_length });
             errdefer std.debug.print("boundary click key {d} summary {d}, expected {any}, got {s}\n", .{ key, index, expected, @tagName(held.self.asks.queued) });
-            if (expected) |value| {
-                try std.testing.expect(held.self.asks.queued == .ready);
-                try std.testing.expectEqualDeep(value, held.self.asks.queued.ready.target.message);
-            } else try std.testing.expect(held.self.asks.queued == .none);
+            if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropMessageRequest();
         }
     };
