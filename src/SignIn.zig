@@ -1407,7 +1407,8 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
         if (fault != .typed_overflow) try std.testing.expectEqualStrings(before, editor.text());
         if (!paste) {
             try std.testing.expectEqual(@as(?core.Field, null), form.refusedField());
-            try std.testing.expect(std.mem.indexOf(u8, status, " · text couldn't be entered") != null);
+            // A key with no meaning here types nothing and says nothing.
+            try std.testing.expectEqual(fault != .unbound, std.mem.indexOf(u8, status, " · text couldn't be entered") != null);
             try std.testing.expect(std.mem.indexOf(u8, status, "Paste refused") == null);
             const extra = editor.text().len - before.len;
             const deletes = try arena.allocator().alloc(u8, extra);
