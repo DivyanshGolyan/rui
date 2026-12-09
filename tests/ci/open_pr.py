@@ -159,7 +159,6 @@ def main():
     opening.add_argument("--base", default="main")
     opening.add_argument("--ready", action="store_true",
                          help="open ready for review (red-main fixes and PRs others wait on only)")
-    opening.add_argument("--frames", help="the directory verify-rui frames printed; a UI PR opens only with its screens captured")
     commands.add_parser("ready", help="mark this branch's draft ready to run its full selected suite")
     review = commands.add_parser("review", help="post the pr-reviewer agent's verdict on a PR (default: this branch's)")
     review.add_argument("--pr", type=int)
@@ -182,17 +181,13 @@ def main():
                 return 1
             paths, removed = branch_changes(f"origin/{args.base}")
             needs_screens = screens_required(paths, base=f"origin/{args.base}")
-            if refusal := shape_ready_refusal(paths, body, base=f"origin/{args.base}", frames=args.frames,
+            if refusal := shape_ready_refusal(paths, body, base=f"origin/{args.base}",
                                               needs=lambda *_, **__: needs_screens):
                 print(refusal, file=sys.stderr)
                 return 1
             report(overlaps(github, repo, branch, paths, removed))
             pr = json.loads(gh(*create_args(repo, args.title, body, args.base, branch, draft=not args.ready)))
             print(pr["html_url"])
-            if needs_screens:
-                where = args.frames or "DIR"
-                print(f"UI PR: publish its screens now with verify-rui publish {where} --pr {pr['number']}; "
-                      "admission stays red until then.")
             if not args.ready:
                 github("POST", f"repos/{repo}/issues/{pr['number']}/comments", [("body", "@codex review")])
                 print("Opened draft and requested Codex review. "

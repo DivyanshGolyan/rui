@@ -175,6 +175,7 @@
         "LANG": "C"
       },
       "open": "overview",
+      "needs": ["tree-unicode"],
       "steps": [
         {
           "wait": "Deep worker 6"
@@ -216,6 +217,7 @@
         "LANG": "C.UTF-8"
       },
       "open": "overview",
+      "needs": ["tree-unicode"],
       "steps": [
         {
           "wait": "Tree root"
@@ -265,6 +267,7 @@
         "LANG": "C"
       },
       "open": "overview",
+      "needs": ["tree-unicode"],
       "steps": [
         {
           "wait": "Tree root"
@@ -312,6 +315,7 @@
         "LANG": "C.UTF-8"
       },
       "open": "overview",
+      "needs": ["tree-unicode"],
       "steps": [
         {
           "wait": "Tree root"
@@ -362,6 +366,7 @@
         "LANG": "C.UTF-8"
       },
       "open": "overview",
+      "needs": ["tree-unicode"],
       "steps": [
         {
           "wait": "Tree root"
@@ -412,6 +417,7 @@
         "LANG": "C"
       },
       "open": "overview",
+      "needs": ["tree-unicode"],
       "steps": [
         {
           "wait": "Tree root"
@@ -462,6 +468,7 @@
         "LANG": "C.UTF-8"
       },
       "open": "Tree root",
+      "needs": ["tree-unicode"],
       "steps": [],
       "expect": [
         "Tree root"
@@ -525,6 +532,7 @@
         "LANG": "C"
       },
       "open": "Tree root",
+      "needs": ["tree-unicode"],
       "steps": [],
       "expect": [
         "Tree root"
@@ -567,6 +575,7 @@
         "LANG": "C.UTF-8"
       },
       "open": "overview",
+      "needs": ["tree-unicode"],
       "steps": [
         {
           "wait": "Tree root"
@@ -1100,6 +1109,7 @@
         "LANG": "C"
       },
       "open": "overview",
+      "needs": ["tree-unicode"],
       "steps": [
         {
           "wait": "Overflow"

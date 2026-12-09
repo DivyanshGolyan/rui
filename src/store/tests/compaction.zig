@@ -1009,6 +1009,33 @@ test "each compaction that succeeds is one compacted row, with the entries its f
     }.run);
 }
 
+test "an open-responses Session with no compaction instructions compacts with a Host summary" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "builtin-summary-config");
+            try store_testing.exec(&storage, "UPDATE session_revision SET codec='open-responses/1' WHERE session_ref=?1", .{session.slice()});
+            try submitTestMessage(&storage, &tmp, "builtin-summary-first", "builtin-summary-first", session.slice(), "first");
+            const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+            const host = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(host));
+            const summary = "the built-in summary";
+            try store_testing.settleItemsForTesting(&storage, &tmp, host, &.{"{\"type\":\"message\",\"id\":\"summary\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ summary ++ "\"}]}"}, summary);
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.compacted) };
+            try request.session.set(session.slice());
+            const page = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 1), page.count);
+            try std.testing.expectEqual(host.operation_id, page.items[0].value.compacted.operation);
+            try std.testing.expectEqual(@as(u64, summary.len), page.items[0].value.compacted.summary.?.value.text.length);
+        }
+    }.run);
+}
+
 test "a compacted row carries a Host summary that opens, reads unavailable once deleted, and null for a provider's compaction" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

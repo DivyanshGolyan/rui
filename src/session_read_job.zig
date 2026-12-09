@@ -71,6 +71,7 @@ pub const Request = struct {
     reveal: ?Key = null,
     target: ?Target = null,
     opened: feed_window.Opened = .{},
+    parts: feed_window.OpenParts = .{},
     recall: ?Input.Step = null,
     queued_line: u64 = 0,
     local_message_key: ?[36]u8 = null,

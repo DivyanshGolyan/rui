@@ -80,6 +80,16 @@ class RenderTest(unittest.TestCase):
         self.assertIn(f'| screen | ![After]({url("frame.png")})<br>![After recording]({url("recording%20one.gif")}) |', body)
         self.assertNotIn('baseline/', body)
 
+    def test_images_come_from_the_media_store_when_one_is_named(self):
+        media = 'https://pub-0123.r2.dev/pr-7/' + HEAD + '/123'
+        body = comment.render(diff(new=[pair('screen', '140x40', None, record('screen@140x40.png'))]),
+                              'o/r', 7, HEAD, '123', None, media=media)
+        self.assertIn(f'![After]({media}/screen%40140x40.png)', body)
+        self.assertNotIn('raw.githubusercontent.com', body)
+        self.assertTrue(comment.MEDIA.fullmatch(media))
+        for bad in ('http://pub.r2.dev/x', 'https://pub.r2.dev/x)![y](z', 'https://pub.r2.dev/x?a=1', 'javascript:x'):
+            self.assertIsNone(comment.MEDIA.fullmatch(bad), bad)
+
     def test_recording_without_png_is_rendered(self):
         body = comment.image({'files': {'gif': 'movie.gif'}}, 'o/r', 7, 'head', '123', 'After')
         self.assertIn('![After recording]', body)

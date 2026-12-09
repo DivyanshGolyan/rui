@@ -629,7 +629,7 @@ pub const Store = struct {
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
             .announcements = self.identities().admitted_len,
-            .alone = self.loss().loop_alone,
+            .alone = self.loss().loop_alone.load(.acquire),
         };
     }
 
@@ -660,7 +660,7 @@ pub const Store = struct {
     /// The loop says, before each pass, whether it holds any other Session's work: alone, an
     /// Access's COMMIT rides its own writes, because nothing else in the pass would share it.
     pub fn passAlone(self: *Store, alone: bool) void {
-        self.loss().loop_alone = alone;
+        self.loss().loop_alone.store(alone, .release);
     }
 
     /// Commits a group that outlived its drain, so every Access it holds becomes durable. The
@@ -738,7 +738,7 @@ pub const Store = struct {
         self.loss().rewind_pending = false;
         if (!self.engine.mysql.rewind()) {
             stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
-            fenceNow(self);
+            self.loss().fence(&self.fenced);
             return;
         }
         stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
@@ -754,7 +754,7 @@ pub const Store = struct {
         values.ready.distrust();
         loadIdentities(self, .full) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
-            fenceNow(self);
+            self.loss().fence(&self.fenced);
             return;
         };
         self.syncer().giveUpAsked();
@@ -2744,7 +2744,7 @@ const OutOfLine = struct {
 const Loss = struct {
     /// The execution loop holds no other Session's work, so no later Access of its pass would
     /// share a group: each Access commits with its writes. The loop sets it before each pass.
-    loop_alone: bool = false,
+    loop_alone: std.atomic.Value(bool) = .init(false),
     /// A connection was lost in a way the Store gives up on instead of fencing; the rewind runs
     /// at the next point where no Access is open (`rewindLost`). Only the queue's owner moves it.
     rewind_pending: bool = false,
@@ -2752,6 +2752,19 @@ const Loss = struct {
     /// the lost writes (`finishRedo`). While set, the loop's Store entries are refused, and the
     /// Host's Lifecycle neither launches nor fences.
     redo: std.atomic.Value(bool) = .init(false),
+
+    /// Whether `enter` refuses: a fenced Store, a batch that admits no entry, a lost connection not
+    /// yet rewound, or the loop (the deferring thread) before it dropped what it built on lost writes.
+    fn refusesEntry(loss: *const Loss, fenced: bool, admits: bool, loop_entry: bool) bool {
+        if (fenced or !admits) return true;
+        return loss.rewind_pending or (loop_entry and loss.redo.load(.acquire));
+    }
+
+    /// The one place a Store fences: once nothing more is saved, no redo is pending.
+    fn fence(loss: *Loss, fenced: *std.atomic.Value(bool)) void {
+        loss.redo.store(false, .release);
+        fenced.store(true, .release);
+    }
 };
 
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
@@ -2952,10 +2965,7 @@ pub const Entry = struct {
 };
 
 pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
-    if (self.isFenced() or !write_batch.admits(batchState(self))) return error.StoreFenced;
-    // Nothing reads or writes over a lost connection, and the loop acts on nothing more until it
-    // has dropped what it built on the lost writes.
-    if (self.loss().rewind_pending or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
+    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(batchState(self)), self.queue().defers())) return error.StoreFenced;
     const borrowed = if (@import("builtin").is_test) borrowed: {
         const off = !self.queue().owned();
         if (off) self.queue().borrow();
@@ -3295,14 +3305,8 @@ pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
         self.loss().redo.store(true, .release);
         return err;
     }
-    fenceNow(self);
+    self.loss().fence(&self.fenced);
     return err;
-}
-
-/// The one place a Store fences: no redo is pending once nothing more is saved.
-fn fenceNow(self: *Store) void {
-    self.loss().redo.store(false, .release);
-    self.fenced.store(true, .release);
 }
 
 pub fn readSessionForTesting(self: *Store, session_ref: []const u8) !?CurrentConfiguration {

@@ -157,11 +157,11 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn('screens_required: ${{ steps.shape.outputs.screens_required }}', plan)
         self.assertIn('- name: Require PR Shape\n        id: shape', plan)
         self.assertIn('python3 tests/ci/pr_shape.py "$BASE"', plan)
-        preflight_name = '- name: Require screen evidence before starting Linux'
+        preflight_name = '- name: Require named screens before starting Linux'
         preflight = plan.split(preflight_name, 1)[1].split('\n      - ', 1)[0]
         self.assertIn("github.event_name == 'pull_request' && !github.event.pull_request.draft", preflight)
         self.assertIn("steps.shape.outputs.screens_required == 'true'", preflight)
-        self.assertIn('run: python3 tests/ci/pr_shape.py --screens', preflight)
+        self.assertIn('run: python3 tests/ci/pr_shape.py --screens-named', preflight)
         self.assertLess(plan.index('- name: Require PR Shape'), plan.index(preflight_name))
         self.assertEqual(admission.count("if: ${{ needs.plan.result == 'success' && needs.plan.outputs.screens_required == 'true' }}"), 1)
         self.assertIn('sparse-checkout: |\n            tests/ci\n', admission)

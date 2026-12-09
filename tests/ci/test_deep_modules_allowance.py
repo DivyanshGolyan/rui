@@ -116,6 +116,27 @@ class NewLintTest(unittest.TestCase):
         self.assertEqual(len(failures), 1)
 
 
+class RewrittenRuleTest(unittest.TestCase):
+    def test_every_lint_has_one_rule_file_that_exists(self):
+        owners = [lint for owned in allowance.RULE_FILES.values() for lint in owned]
+        self.assertEqual(sorted(owners), sorted(set(owners)))
+        lints = allowance.lint_names((allowance.ROOT / allowance.DIAGNOSTIC).read_text())
+        self.assertEqual(set(owners), lints)
+        for name in allowance.RULE_FILES:
+            self.assertTrue((allowance.ROOT / allowance.RULES / name).is_file(), name)
+
+    def test_code_ignores_comment_lines_and_spacing(self):
+        self.assertEqual(allowance.code("// a\nconst x =  1;\n\n"), allowance.code("const x = 1;\n// b\n"))
+        self.assertNotEqual(allowance.code("const x = 1;\n"), allowance.code("const x = 2;\n"))
+
+    def test_a_lint_whose_rule_changed_may_grow_and_others_may_not(self):
+        known = allowance.lint_names(DIAGNOSTIC)
+        current = "field-leak T.x\nfield-leak T.y\ntangle a,b,c\n"
+        failures = allowance.growth("field-leak T.x\ntangle a,b\n", current, known, {"field-leak"})
+        self.assertEqual(len(failures), 1)
+        self.assertTrue(failures[0].startswith("tangle"))
+
+
 class CheckTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -158,6 +179,28 @@ class CheckTest(unittest.TestCase):
         self.commit("field-leak T.x\nhand-set-flag T.a\nhand-set-flag T.b\n")
         self.assertEqual(allowance.check(self.root)[2], [])
         self.commit("field-leak T.x\nfield-leak T.y\nhand-set-flag T.a\n")
+        self.assertEqual(len(allowance.check(self.root)[2]), 1)
+
+    def test_check_lets_a_change_to_a_lint_rule_grow_that_lint_only(self):
+        rules = self.root / allowance.RULES
+        rules.mkdir(parents=True, exist_ok=True)
+        (rules / "FieldLeak.zig").write_text("const rule = 1;\n")
+        (rules / "Allow.zig").write_text('const d = .{ .lint = .tangle };\n')
+        run_git(self.root, "add", "-A")
+        self.commit("field-leak T.x\ntangle a,b\n")
+        self.base()
+        grown = "field-leak T.x\nfield-leak T.y\ntangle a,b\n"
+        # Plumbing that names a lint, and a comment in the rule file, rewrite no rule.
+        (rules / "Allow.zig").write_text('const d = .{ .lint = .tangle };\nconst e = 2;\n')
+        (rules / "FieldLeak.zig").write_text("// stricter now\nconst rule = 1;\n")
+        run_git(self.root, "add", "-A")
+        self.commit(grown)
+        self.assertEqual(len(allowance.check(self.root)[2]), 1)
+        (rules / "FieldLeak.zig").write_text("const rule = 2;\n")
+        run_git(self.root, "add", "-A")
+        self.commit(grown)
+        self.assertEqual(allowance.check(self.root)[2], [])
+        self.commit("field-leak T.x\nfield-leak T.y\ntangle a,b,c\n")
         self.assertEqual(len(allowance.check(self.root)[2]), 1)
 
     def test_check_bootstraps_when_the_file_is_absent_at_the_merge_base(self):

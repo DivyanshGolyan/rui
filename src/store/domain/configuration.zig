@@ -546,26 +546,26 @@ pub const ConfigurationReads = struct {
     }
 };
 
-/// Whether a Session compacts: the Host writes the summary when it has compaction instructions (#1650), else the
-/// provider does when the pinned codec compacts.
-pub fn compactsWith(codec: provider_name.Codec, has_instructions: bool) bool {
-    return has_instructions or codecs.compacts(codec);
+/// Whether a Session compacts: the Host writes the summary when `host_compacts` (compaction_writer.hostCompacts,
+/// #1650), else the provider does when the pinned codec compacts.
+pub fn compactsWith(codec: provider_name.Codec, host_compacts: bool) bool {
+    return host_compacts or codecs.compacts(codec);
 }
 
-test "a Session compacts with its instructions on every codec, and without them only where the provider compacts" {
+test "a Session compacts with its instructions on every codec, and without them unless its codec has neither writer" {
     for (std.enums.values(provider_name.Codec)) |codec| {
-        const provider_compacts = switch (codec) {
-            .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => true,
-            .@"anthropic-messages/1", .@"open-responses/1" => false,
+        const compacts_bare = switch (codec) {
+            .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" => true,
+            .@"anthropic-messages/1" => false,
         };
-        try std.testing.expect(compactsWith(codec, true));
-        try std.testing.expectEqual(provider_compacts, compactsWith(codec, false));
+        try std.testing.expect(compactsWith(codec, compaction_writer.hostCompacts(codec, true)));
+        try std.testing.expectEqual(compacts_bare, compactsWith(codec, compaction_writer.hostCompacts(codec, false)));
     }
 }
 
 /// Whether this Session compacts at its head revision.
 pub fn compacts(current: *const CurrentConfiguration) bool {
-    return compactsWith(current.codec, current.compaction_instructions_id != null);
+    return compactsWith(current.codec, compaction_writer.hostCompacts(current.codec, current.compaction_instructions_id != null));
 }
 
 const saved_session = rsql.Read(.{

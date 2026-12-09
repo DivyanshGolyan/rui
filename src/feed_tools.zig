@@ -11,8 +11,13 @@ pub fn State(comptime Key: type) type {
         /// Open tool rows (one owner of the open-set type: tool_fold.Folds).
         pub const Opened = tool_fold.Folds(Key);
 
+        /// One part of one tool row, which opens on its own inside the open row.
+        pub const Part = struct { key: Key, side: tool_fold.Side };
+        pub const OpenParts = tool_fold.Folds(Part);
+
         opened: Opened = .{},
         folds: Opened = .{},
+        parts: OpenParts = .{},
 
         pub fn isOpen(self: *const Self, key: Key) bool {
             return self.opened.has(key);
@@ -38,6 +43,36 @@ pub fn State(comptime Key: type) type {
         pub fn setOpen(self: *Self, key: Key, open: bool) void {
             if (self.opened.has(key) == open) return;
             self.opened = self.opened.update(.{ .toggle = key }) catch unreachable;
+        }
+
+        /// The parts the read draws whole, across every tool row.
+        pub fn openParts(self: *const Self) OpenParts {
+            return self.parts;
+        }
+
+        pub fn partsOf(self: *const Self, key: Key) tool_fold.Parts {
+            return partsIn(self.parts, key);
+        }
+
+        /// The parts of one row that a set of open parts holds; a read asks this of the set it was given.
+        pub fn partsIn(parts: OpenParts, key: Key) tool_fold.Parts {
+            return .{ .input = parts.has(.{ .key = key, .side = .input }), .output = parts.has(.{ .key = key, .side = .output }) };
+        }
+
+        /// The parts a toggle of one part asks for; refuses to open a part past the open-parts cap.
+        pub fn partToggle(self: *const Self, key: Key, side: tool_fold.Side) error{OpenToolsFull}!tool_fold.Parts {
+            const parts = self.partsOf(key);
+            const open = !parts.of(side);
+            if (open and self.parts.full()) return error.OpenToolsFull;
+            return parts.with(side, open);
+        }
+
+        /// Moves the row's parts to `parts`. partToggle refuses an opening past capacity before any caller gets here.
+        pub fn setParts(self: *Self, key: Key, parts: tool_fold.Parts) void {
+            inline for (.{ tool_fold.Side.input, tool_fold.Side.output }) |side| {
+                const part: Part = .{ .key = key, .side = side };
+                if (self.parts.has(part) != parts.of(side)) self.parts = self.parts.update(.{ .toggle = part }) catch unreachable;
+            }
         }
 
         pub fn toggleGroup(self: *Self, key: Key) error{Full}!void {
@@ -125,4 +160,20 @@ test "feed tools open and fold rows independently, and refuse either past its ca
         try std.testing.expectEqual(other_before, other_after);
         if (case.set == .opened and case.answer == .opens) try std.testing.expect(state.openRows().has(key));
     }
+}
+
+test "feed tools open a tool row's input and output on their own, and refuse a part past the cap" {
+    const key: TestKey = .{ .position = 20 };
+    var state: Tools = .{};
+    try std.testing.expectEqual(tool_fold.Parts{}, state.partsOf(key));
+    const input = try state.partToggle(key, .input);
+    try std.testing.expectEqual(tool_fold.Parts{ .input = true }, input);
+    state.setParts(key, input);
+    try std.testing.expect(!state.isOpen(key));
+    try std.testing.expectEqual(tool_fold.Parts{ .input = true, .output = true }, try state.partToggle(key, .output));
+    try std.testing.expectEqual(tool_fold.Parts{}, try state.partToggle(key, .input));
+    try std.testing.expectEqual(tool_fold.Parts{}, state.partsOf(.{ .position = 21 }));
+    for (1..Tools.OpenParts.capacity) |i| state.setParts(.{ .position = 100 + i }, .{ .input = true });
+    try std.testing.expectError(error.OpenToolsFull, state.partToggle(.{ .position = 99 }, .output));
+    try std.testing.expectEqual(tool_fold.Parts{}, try state.partToggle(key, .input));
 }

@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import importlib.util
 import os
 from pathlib import Path
@@ -160,6 +161,16 @@ class ScreensCleanupTest(unittest.TestCase):
             with patch.object(subprocess, 'check_output', return_value='{"state": "unknown"}'):
                 with self.assertRaisesRegex(ValueError, 'unexpected state'):
                     cleanup.pr_state(42)
+
+    def test_a_merged_prs_captures_stay_two_weeks_and_an_unmerged_ones_go_at_close(self):
+        now = datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc)
+        for pr, expected in (({'state': 'open', 'merged_at': None}, 'open'),
+                             ({'state': 'closed', 'merged_at': None}, 'closed'),
+                             ({'state': 'closed', 'merged_at': '2026-12-19T11:33:38Z'}, 'open'),
+                             ({'state': 'closed', 'merged_at': '2026-12-06T20:00:00Z'}, 'open'),
+                             ({'state': 'closed', 'merged_at': '2026-12-06T00:00:00Z'}, 'closed')):
+            with self.subTest(pr=pr):
+                self.assertEqual(cleanup.sweep_state(pr, now), expected)
 
     def test_cleanup_workflow_runs_on_close_and_every_dispatch(self):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/screens-comment.yml').read_text()

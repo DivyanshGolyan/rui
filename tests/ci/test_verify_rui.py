@@ -783,6 +783,7 @@ class FramesTest(unittest.TestCase):
         data["states"][1]["cast"][0].update(sender="Person", settle="stop")
         data["states"][0]["cast"] = [{"label": "Person", "workspace": "code/quiet",
                                       "mode": "bypass", "messages": ["Ready"]}]
+        data["states"][1]["needs"] = ["empty"]
         with self.assertRaisesRegex(ValueError, "sender cast supports"):
             self.helper["validate_scenario"](data)
 
@@ -1599,9 +1600,9 @@ while True:
             self.assertIn(row, keys["expect_regex"])
         wide = keys["expect_viewport"]["140x40"]
         self.assertIn("open chat · info actions", wide["expect"])
-        for section in ("Connections", "Sign-in", "Chat with Host stopped"):
+        for section in ("Sign-in", "Chat with Host stopped"):
             self.assertIn(section, wide["expect"])
-        for row in (r"\bc[ ]+check", r"\bx[ ]+remove", r"\bc[ ]+copy code", r"\br[ ]+start Host"):
+        for row in (r"\bc[ ]+copy code", r"\br[ ]+start Host"):
             self.assertIn(row, wide["expect_regex"])
         self.assertIn("/help", keys["absent"])
 
@@ -1617,13 +1618,16 @@ while True:
                 keys = [key for step in state["steps"] for key in step.get("keys", [])]
                 self.assertIn("C-o", keys)
                 self.assertTrue(any(text.startswith(("✓ ", "× ")) for text in state["expect"]))
-                self.assertIn({"gone": "▸"}, state["steps"])
-                status = "    Bash succeeded. Exit code: 0." if name == "tool-open-long" else "    Bash failed. Exit code: 1."
-                label = "    stdout:" if name == "tool-open-long" else "    stderr:"
-                self.assertIn(status, state["expect"])
-                self.assertIn(label, state["expect"])
+                if name != "tool-open-long":
+                    self.assertIn({"gone": "▸"}, state["steps"])
+                printed = "  output line 01" if name == "tool-open-long" else "  usage: example"
+                self.assertIn(printed, state["expect"])
+                if name != "tool-open-long":
+                    self.assertIn("  Bash failed. Exit code: 1.", state["expect"])
+                for hidden in ("  Bash succeeded. Exit code: 0.", "  stdout:", "  stderr:"):
+                    self.assertNotIn(hidden, state["expect"])
                 self.assertFalse(any(step.get("gone", "").startswith(("Bash ", "stdout:", "stderr:")) for step in state["steps"]))
-                self.assertTrue(any(text.startswith("    ") for text in state["expect"]))
+                self.assertTrue(any(text.startswith("  ") for text in state["expect"]))
                 self.assertIn({"gone": "Opening tool output…"}, state["steps"])
         self.assertEqual(states["tool-open-nocolor"]["env"], {"NO_COLOR": "1"})
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
@@ -1631,8 +1635,8 @@ while True:
         keys = [key for step in states["tool-open-two"]["steps"] for key in step.get("keys", [])]
         self.assertEqual(keys.count("C-o"), 1)
         self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
-        self.assertIn("    output line 18", states["tool-open-long"]["expect"])
-        self.assertIn("    … 14 more lines", states["tool-open-long"]["expect"])
+        self.assertIn("▸ Output", states["tool-open-long"]["expect"])
+        self.assertIn("┄ 30 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)
         self.assertIn("✓ 3 steps", states["chat"]["expect"])
@@ -1698,21 +1702,21 @@ while True:
             {"mouse": {"at": "3 steps", "do": "click"}},
             {"wait": "✓ List project files"},
             {"keys": ["C-o"]},
-            {"wait": "    stderr:"},
+            {"wait": "  usage: example"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"]},
-            {"wait": "    unknown option --help"},
+            {"wait": "  unknown option --help"},
             {"keys": ["Up"] * 9},
             {"wait": "✓ List project files"},
             {"mouse": {"at": "List project files", "do": "click"}},
-            {"wait": "    Bash succeeded. Exit code: 0."},
+            {"wait": "  README.md"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"] * 3},
         ])
-        for text in ("✓ List project files", "    README.md", "    src",
+        for text in ("✓ List project files", "  README.md", "  src",
                      "× Fail with exit 127", "× Fail with an excerpt",
-                     "    Bash succeeded. Exit code: 0.", "    stdout:", "    Bash failed. Exit code: 1.", "    stderr:",
-                     "    usage: example", "    unknown option --help"):
+                     "  Bash failed. Exit code: 1.",
+                     "  usage: example", "  unknown option --help"):
             self.assertIn(text, state["expect"])
 
     def test_status_word_frames_reject_the_old_prose(self):
@@ -1797,7 +1801,7 @@ while True:
         data = self.scenario()
         data["states"][1]["cast"].append({"label": "Batch {n}", "count": 3, "workspace": "code/batch",
                                            "mode": "ask", "messages": ["hello"], "settle": "pending"})
-        data["states"].append({"name": "later", "open": "Batch 3", "steps": [
+        data["states"].append({"name": "later", "open": "Batch 3", "needs": ["chat"], "steps": [
             {"send": {"to": "Fix it", "text": "follow up", "wait": False}}, {"host": "pause"},
             {"host": "start"}, {"sleep": 0}, {"gone": "Working", "timeout": 0.5},
         ], "theme": "day", "sizes": ["100x30"], "env": {"NO_COLOR": "1"}})
@@ -2054,43 +2058,27 @@ while True:
                 command(args)
             self.assertEqual(err.getvalue(), "verify-rui: this build has no screen library\n")
 
-    def test_upgrade_context_never_overlaps_parent_host_and_restores_for_normal_states(self):
-        active = {"parent": True, "child": False}
+    def test_each_state_gets_a_fresh_run_and_an_upgrade_pauses_only_its_own_host(self):
         events = []
-        def pause(_run):
-            self.assertTrue(active["parent"])
-            self.assertFalse(active["child"])
-            active["parent"] = False
-            events.append("parent paused")
-        def restore(_run):
-            self.assertFalse(active["parent"])
-            self.assertFalse(active["child"])
-            active["parent"] = True
-            events.append("parent restored")
         @contextlib.contextmanager
         def context(run, state, _build):
             if state.get("upgrade"):
-                self.assertFalse(active["parent"])
-                self.assertFalse(active["child"])
-                active["child"] = True
+                self.assertEqual(events[-1], "parent paused", "the child never overlaps its parent Host")
                 events.append("child entered")
-            else:
-                self.assertTrue(active["parent"])
-            try:
-                yield run, state, None
-            finally:
-                if state.get("upgrade"):
-                    active["child"] = False
-                    events.append("child retired")
+            yield run, state, None
+            if state.get("upgrade"):
+                events.append("child retired")
         scenario = {"sizes": ["140x40"], "states": [
             {"name": "ordinary-first", "open": "overview", "steps": []},
             {"name": "upgrade-first", "upgrade": "current", "open": "overview", "steps": []},
             {"name": "upgrade-second", "upgrade": "available", "open": "overview", "steps": []},
             {"name": "ordinary-last", "open": "overview", "steps": []}]}
-        self.run_frames_scenario(scenario, hooks={"frame_upgrade_run": context, "frame_pause_owned_host": pause,
-                                                 "launch_host": restore, "upgrade_actor": lambda _build: None,
-                                                 "require_upgrade_fixture_user": lambda: None})
-        self.assertEqual(events, ["parent paused", "child entered", "child retired", "child entered", "child retired", "parent restored"])
+        calls, _records = self.run_frames_scenario(scenario, hooks={
+            "frame_upgrade_run": context, "frame_pause_owned_host": lambda _run: events.append("parent paused"),
+            "launch_host": lambda _run: events.append("parent restored"), "upgrade_actor": lambda _build: None,
+            "require_upgrade_fixture_user": lambda: None})
+        self.assertEqual(events, ["parent paused", "child entered", "child retired"] * 2)
+        self.assertEqual([call[0] for call in calls if call[0] in ("new run", "open")], ["new run", "open"] * 4)
 
     def test_single_build_frames_read_the_pinned_commits_recipe(self):
         source = self.helper["recipe_source"]
@@ -2158,8 +2146,10 @@ while True:
                     raise self.helper["FrameFailure"]("fixture state failed")
                 return False
 
-            replacements = {"Run": lambda _path: run, "cmd_new": lambda _args: print(root),
+            replacements = {"Run": lambda _path: run, "cmd_new": lambda _args: (calls.append(("new run",)), print(root)),
                             "cmd_cleanup": lambda _args: None,
+                            "seed_cast": lambda _run, cast, **_kw: cast and calls.append(
+                                ("seed", [entry["label"] for entry in cast])),
                             "frame_wait": lambda _run, target, text, *a: calls.append(("wait", target.state["name"], text)),
                             "frame_ready": lambda target, state, **kw: calls.append(("ready", state["name"])), "FrameTerminal": Terminal,
                             "load_build": lambda _sha: {"screen_library": "/test/library"},
@@ -2411,23 +2401,30 @@ while True:
     def test_frame_terminal_receives_initial_size_and_theme(self):
         scenario = {"sizes": ["100x30"], "states": [{"name": "empty", "open": "overview", "steps": [], "theme": "day"}]}
         calls, _records = self.run_frames_scenario(scenario)
-        self.assertEqual(calls[0], ("open", "empty", (100, 30), "day"))
+        self.assertEqual(calls[:2], [("new run",), ("open", "empty", (100, 30), "day")])
         self.assertNotIn("tmux", repr(calls))
 
-    def test_comma_sizes_at_both_levels_execute_two_sizes_and_cli_overrides_both(self):
+    def test_comma_sizes_at_both_levels_execute_two_sizes_and_cli_sizes_pick_among_a_states_own(self):
         scenario = {"sizes": "100x30,46x30", "states": [
             {"name": "default", "open": "overview", "steps": []},
-            {"name": "override", "open": "overview", "steps": [], "sizes": "100x30,46x30"},
+            {"name": "pinned", "open": "overview", "steps": [], "sizes": "46x30,100x30"},
         ]}
-        for override, expected in ((None, [(100, 30), (46, 30)]), ("90x20,50x15", [(90, 20), (50, 15)])):
+        # A run's --sizes replaces the scenario's sizes but only picks among a state's own; a pinned state
+        # sharing none of them keeps its own, as CI captures every state at 140x40 and 46x30.
+        # The pinned state keeps its own order: it launches at its first size whatever order --sizes names.
+        cases = ((None, [(100, 30), (46, 30)], [(46, 30), (100, 30)]),
+                 ("90x20,50x15", [(90, 20), (50, 15)], [(46, 30), (100, 30)]),
+                 ("100x30,46x30", [(100, 30), (46, 30)], [(46, 30), (100, 30)]),
+                 ("100x30,90x20", [(100, 30), (90, 20)], [(100, 30)]))
+        for override, default, pinned in cases:
             with self.subTest(override=override):
                 calls, records = self.run_frames_scenario(scenario, override)
-                self.assertEqual([c[1] for c in calls if c[0] == "capture"], expected * 2)
-                self.assertEqual([r["size"] for r in records], [self.helper["size_name"](size) for size in expected] * 2)
+                self.assertEqual([c[1] for c in calls if c[0] == "capture"], default + pinned)
+                self.assertEqual([r["size"] for r in records], [self.helper["size_name"](size) for size in default + pinned])
                 first = next(i for i, call in enumerate(calls) if call[0] == "capture")
                 self.assertEqual(calls[first - 1], ("ready", "default"))
                 second = next(i for i, call in enumerate(calls) if i > first and call[0] == "capture")
-                self.assertEqual(calls[second - 2:second + 1], [("resize", expected[1]), ("ready", "default"), ("capture", expected[1])])
+                self.assertEqual(calls[second - 2:second + 1], [("resize", default[1]), ("ready", "default"), ("capture", default[1])])
 
     def test_failed_capture_makes_the_command_fail(self):
         scenario = {"sizes": ["100x30"], "states": [{"name": "working", "open": "overview", "steps": []}]}
@@ -2435,17 +2432,17 @@ while True:
             self.run_frames_scenario(scenario, capture_ok=False)
         self.assertEqual(result.exception.code, 1)
 
-    def test_only_runs_predecessor_wait_but_does_not_capture_it(self):
+    def test_only_leaves_out_states_the_selected_one_does_not_need(self):
         scenario = {"sizes": ["100x30"], "states": [
-            {"name": "earlier", "open": "overview", "steps": [
-                {"text": "archive"}, {"wait": "archived"}]},
+            {"name": "earlier", "open": "overview", "cast": [
+                {"label": "Earlier chat", "workspace": "code/rui", "mode": "bypass", "messages": ["hello"]}],
+             "steps": [{"text": "archive"}, {"wait": "archived"}]},
             {"name": "chosen", "open": "overview", "steps": []},
         ]}
         calls, records = self.run_frames_scenario(scenario, only="chosen", real_steps=True)
-        self.assertLess(calls.index(("write", "earlier", b"archive")), calls.index(("wait", "earlier", "archived")))
-        self.assertLess(calls.index(("wait", "earlier", "archived")), calls.index(("ready", "earlier")))
+        self.assertEqual([call for call in calls if call[0] in ("seed", "new run", "open")],
+                         [("new run",), ("open", "chosen", (100, 30), "night")])
         self.assertEqual([r["name"] for r in records], ["chosen"])
-        self.assertEqual(len([c for c in calls if c[0] == "capture"]), 1)
 
     def test_only_unknown_lists_valid_states(self):
         command = self.helper["cmd_frames"]
@@ -2458,19 +2455,118 @@ while True:
                 command(args)
             self.assertIn("unknown states: bad; valid states: valid", err.getvalue())
 
-    def test_only_warns_for_failed_unselected_predecessor_and_records_selected_states(self):
+    def test_only_drives_the_states_a_selected_state_needs_without_capturing_them(self):
+        scenario = {"sizes": ["100x30"], "states": [
+            {"name": "archives", "open": "overview", "steps": []},
+            {"name": "unrelated", "open": "overview", "steps": []},
+            {"name": "chosen", "open": "overview", "needs": ["archives"], "steps": []},
+        ]}
+        calls, records = self.run_frames_scenario(scenario, only="chosen")
+        self.assertEqual([call[1] for call in calls if call[0] == "open"], ["archives", "chosen"])
+        self.assertEqual([r["name"] for r in records], ["chosen"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
+            self.run_frames_scenario(scenario, only="chosen", failing_state="archives")
+        self.assertEqual(result.exception.code, 1, "a needed state that fails fails the run")
+
+    def test_a_state_sees_only_its_own_and_its_needed_states_chats(self):
+        data = self.scenario()
+        data["states"].append({"name": "later", "open": "Fix it", "steps": []})
+        with self.assertRaisesRegex(ValueError, "later: unknown cast label in open: Fix it"):
+            self.helper["validate_scenario"](data)
+        data["states"][-1].update(open="overview", steps=[{"wait": "Fix it"}])
+        with self.assertRaisesRegex(ValueError, "later: waits for chats of states it does not need: Fix it"):
+            self.helper["validate_scenario"](data)
+        data["states"].insert(2, {"name": "between", "open": "overview", "needs": ["chat"], "steps": []})
+        data["states"][-1]["needs"] = ["between"]
+        self.helper["validate_scenario"](data)
+
+    def test_parallel_frames_keep_upgrades_together_and_merge_in_scenario_order(self):
+        scenario = {"sizes": ["100x30"], "states": [
+            {"name": "one", "open": "overview", "steps": []},
+            {"name": "up-a", "upgrade": "current", "open": "overview", "steps": []},
+            {"name": "two", "open": "overview", "steps": []},
+            {"name": "up-b", "upgrade": "available", "open": "overview", "steps": []},
+            {"name": "three", "open": "overview", "steps": []},
+        ]}
+        groups = []
+
+        class Child:
+            def __init__(self, argv, **_kwargs):
+                group = argv[argv.index("--only") + 1].split(",")
+                groups.append(group)
+                shard = Path(argv[argv.index("--out") + 1])
+                shard.mkdir(parents=True)
+                (shard / "scenario.json").write_text("{}")
+                records = [{"name": name, "size": "100x30", "files": {"txt": f"{name}@100x30.txt"}, "status": "ok",
+                            "ok": True, "reason": None, "note": ""} for name in group]
+                for record in records:
+                    (shard / record["files"]["txt"]).write_text(record["name"])
+                (shard / "frames.json").write_text(json.dumps(records))
+
+            def wait(self):
+                return 0
+
+        scenario = self.helper["validate_scenario"](scenario)
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "out"
+            args = types.SimpleNamespace(sha="a" * 40, scenario=None, sizes=None, no_png=True, record=False,
+                                         keep=False, out=str(out))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.helper["frames_in_parallel"](args, scenario, {s["name"] for s in scenario["states"]}, 2, Child)
+            self.assertEqual(groups, [["up-a", "up-b", "three"], ["one", "two"]])
+            records = json.loads((out / "frames.json").read_text())
+            self.assertEqual([r["name"] for r in records], ["one", "up-a", "two", "up-b", "three"])
+            self.assertEqual((out / "two@100x30.txt").read_text(), "two")
+            self.assertFalse(list(out.glob(".shard-*")))
+
+        class Crashed:
+            def __init__(self, argv, **_kwargs):
+                Path(argv[argv.index("--out") + 1]).mkdir(parents=True)
+
+            def wait(self):
+                return 2
+
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "out"
+            args.out = str(out)
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                self.helper["frames_in_parallel"](args, scenario, {"one", "two"}, 2, Crashed)
+            records = json.loads((out / "frames.json").read_text())
+            self.assertEqual([(r["name"], r["ok"]) for r in records], [("one", False), ("two", False)])
+            self.assertIn("exited 2 without output", records[0]["reason"])
+            self.assertFalse(list(out.glob(".shard-*")))
+
+    def test_a_recipe_from_before_needs_runs_each_state_after_every_earlier_ordinary_state(self):
+        legacy = {"sizes": ["100x30"], "states": [
+            {"name": "first", "open": "Fix it", "cast": [
+                {"label": "Fix it", "workspace": "code/rui", "mode": "bypass", "messages": ["hello"]}], "steps": []},
+            {"name": "upgrade", "upgrade": "current", "open": "overview", "steps": []},
+            {"name": "later", "open": "Fix it", "steps": [{"wait": "Fix it"}]},
+        ]}
+        data = self.helper["validate_scenario"](self.helper["ordered_needs"](legacy))
+        self.assertEqual([state["needs"] for state in data["states"]], [[], ["first"], ["first"]])
+        current = {**legacy, "states": [*legacy["states"][:2], {**legacy["states"][2], "needs": ["first"]}]}
+        self.assertIs(self.helper["ordered_needs"](current), current)
+
+    def test_needs_name_earlier_states(self):
+        for needs in (["later"], ["missing"], ["self"], "earlier"):
+            data = {"sizes": ["100x30"], "states": [
+                {"name": "earlier", "open": "overview", "steps": []},
+                {"name": "self", "open": "overview", "needs": needs, "steps": []},
+                {"name": "later", "open": "overview", "steps": []},
+            ]}
+            with self.subTest(needs=needs), self.assertRaisesRegex(ValueError, "needs must name earlier states"):
+                self.helper["validate_scenario"](data)
+
+    def test_a_failing_state_fails_the_run_only_when_selected(self):
         scenario = {"sizes": ["100x30"], "states": [
             {"name": "earlier", "open": "overview", "steps": []},
             {"name": "selected", "open": "overview", "steps": []},
         ]}
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            calls, records = self.run_frames_scenario(scenario, only="selected", failing_state="earlier")
-        self.assertIn("warning: earlier: fixture state failed", err.getvalue())
-        self.assertIn("not selected; its failure does not fail this run", err.getvalue())
+        calls, records = self.run_frames_scenario(scenario, only="selected", failing_state="earlier")
         self.assertEqual([r["name"] for r in records], ["selected"])
         self.assertTrue(records[0]["ok"])
-        self.assertEqual(calls.count(("steps",)), 2)
+        self.assertEqual(calls.count(("steps",)), 1)
         for only in (None, "earlier,selected", "earlier"):
             with self.subTest(only=only), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit) as result:
@@ -3163,6 +3259,43 @@ os.execv(os.environ['REAL_GIT'], [os.environ['REAL_GIT'], *args])
             calls = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(calls[-1], ["api", "--method", "POST", "repos/DivyanshGolyan/rui/actions/workflows/screens-comment.yml/dispatches", "-f", "ref=main", "-f", "inputs[pr]=1549", "-f", f"inputs[head]={self.head}", "-f", f"inputs[gen]={gen}"])
             self.assertIn("actions/workflows/screens-comment.yml", result.stdout)
+
+    def test_publish_with_a_media_store_uploads_images_and_commits_only_manifests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out = root / "frames"
+            self.comparison(out)
+            remote, log, env = self.publish_fixture(root)
+            curl = root / "bin" / "curl"
+            curl.write_text("#!" + sys.executable + "\n" + """import json, os, sys
+with open(os.environ['PUBLISH_LOG'], 'a') as f: f.write(json.dumps(['curl', sys.stdin.read(), *sys.argv[1:]]) + '\\n')
+""")
+            curl.chmod(0o755)
+            account = "0123456789abcdef0123456789abcdef"
+            env.update(RUI_SCREENS_MEDIA_URL="https://pub-1.r2.dev/", R2_ACCOUNT_ID=account,
+                       R2_SCREENS_ACCESS_KEY_ID="key", R2_SCREENS_SECRET_ACCESS_KEY="secret")
+            result = self.publish_run(out, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            gen = calls[-1][-1].removeprefix("inputs[gen]=")
+            prefix = f"pr-1549/{self.head}/{gen}"
+            uploads = [call for call in calls if call[0] == "curl"]
+            self.assertTrue(uploads)
+            for call in uploads:
+                self.assertEqual(call[1], 'user = "key:secret"\n')
+                self.assertNotIn("secret", " ".join(call[2:]))
+                self.assertTrue(call[-1].startswith(f"https://{account}.r2.cloudflarestorage.com/rui-screens/{prefix}/"))
+                kind = {"png": "image/png", "gif": "image/gif"}[call[-1].rsplit(".", 1)[1]]
+                self.assertIn(f"Content-Type: {kind}", call)
+            self.assertIn(f"rui-screens/{prefix}/before/changed%40140x40.png", " ".join(c[-1] for c in uploads))
+            files = subprocess.check_output(["git", "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "pr-screens"], text=True).split()
+            self.assertEqual(sorted(files), [f"{prefix}/{name}" for name in ("diff.json", "shots-meta.json", "shots.json")])
+            meta = json.loads(subprocess.check_output(["git", "--git-dir", str(remote), "show", f"pr-screens:{prefix}/shots-meta.json"], text=True))
+            self.assertEqual(meta, {"head": self.head, "base": self.base, "media": f"https://pub-1.r2.dev/{prefix}"})
+            del env["R2_SCREENS_SECRET_ACCESS_KEY"]
+            refused = self.publish_run(out, env)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("R2_SCREENS_SECRET_ACCESS_KEY", refused.stderr)
 
     def test_publish_immutable_generations_scr_2(self):
         with tempfile.TemporaryDirectory() as directory:
