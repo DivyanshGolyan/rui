@@ -12897,7 +12897,7 @@ test "overview redraw ignores roster animation while search results are visible"
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = false };
-    _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
     try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
     try std.testing.expectEqual(@as(?u64, null), nextRedrawAt(&state, .{ .end = 3 }, .{}, 1000));
 }
@@ -12923,12 +12923,12 @@ test "overview search renders result lines and search control" {
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = true };
-    _ = search.step(.{ .page = .{ .work = work, .page = .{ .rows = &.{row}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
     try std.testing.expectEqual(@as(usize, 2), Lines.count(&state));
     try std.testing.expectEqual(@as(?usize, 0), lineOfReference(&state, "aaaaaa".*));
     _ = search.step(.{ .key = .refresh });
     const indexing = search.step(.take_work).work.?;
-    _ = search.step(.{ .page = .{ .work = indexing, .page = .{ .rows = &.{row}, .next = null, .catching_up = true } } });
+    _ = search.step(.{ .answered = .{ .work = indexing, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
     try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
     try std.testing.expectEqual(@as(?usize, 1), lineOfReference(&state, "aaaaaa".*));
     const notice = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
@@ -12942,7 +12942,7 @@ test "overview search renders result lines and search control" {
     try std.testing.expect((try styleOf(second.segments, "matching excerpt")).colour == .ink);
     _ = search.step(.{ .key = .refresh });
     const empty = search.step(.take_work).work.?;
-    _ = search.step(.{ .page = .{ .work = empty, .page = .{ .rows = &.{}, .next = null, .catching_up = false } } });
+    _ = search.step(.{ .answered = .{ .work = empty, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } });
     const empty_line = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
     try std.testing.expect((try styleOf(empty_line.segments, "No matching sessions")).colour == .quiet);
 }

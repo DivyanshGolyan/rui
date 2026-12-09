@@ -90,7 +90,7 @@ shell-decision Installation.inspectBuild 12
 shell-decision Installation.prepareWithReporter 29
 shell-decision Installation.publishWithReporter 22
 shell-decision ModelLists.publishGeneration 12
-shell-decision Overview.appEvent 92
+shell-decision Overview.appEvent 84
 shell-decision Overview.appNext 18
 shell-decision Overview.deliver 39
 shell-decision Overview.drawPart 20
@@ -103,7 +103,7 @@ shell-decision SessionFrontend.appKey 19
 shell-decision SessionFrontend.freeze 15
 shell-decision SessionFrontend.runLine 12
 shell-decision SessionFrontend.settle 13
-shell-decision SessionFrontend.settleReader 87
+shell-decision SessionFrontend.settleReader 82
 shell-decision SessionFrontend.updateReaderPresentation 62
 shell-decision SessionFrontend.writeDeparture 16
 shell-decision SignIn.activateDrawn 33
@@ -285,7 +285,7 @@ shell-decision store/engine/Mysql.startPass 29
 shell-decision store/engine/Sqlite.Corpus.Indexer.content 12
 shell-decision store/engine/Sqlite.Corpus.checkpoint 11
 shell-decision store/engine/Sqlite.open 18
-shell-decision store/engine/Sqlite.searchCorpus 49
+shell-decision store/engine/Sqlite.searchCorpus 39
 shell-decision store/engine/mysql_open.open 35
 shell-decision store/mysql_testing.acquireDatabase 12
 shell-decision store/queue.Queue.drain 18

@@ -14,6 +14,7 @@ const feed_window = @import("feed_window.zig");
 const Input = @import("SessionInput.zig");
 const Submission = @import("SessionSubmission.zig");
 const ChatInfo = @import("chat_info.zig");
+const slash_commands = @import("slash_commands.zig").conversation;
 const background_list = @import("background_list.zig");
 const session_line = @import("session_line.zig");
 const queued_line = @import("queued_line.zig");
@@ -109,6 +110,20 @@ pub const Request = struct {
         };
     }
 
+    /// The read opened the chat or read its status for the info page.
+    pub fn readsStatus(self: *const Request) bool {
+        return self.opening or self.open_status or self.watch_status;
+    }
+
+    /// The read carries the typed `/reload-skills` command; a chat-info edit's text is no command.
+    pub fn reloadsSkills(self: *const Request) bool {
+        if (self.info != null) return false;
+        return switch (slash_commands.parse(self.command_text[0..self.command_text_length])) {
+            .command => |command| command.name == .@"reload-skills",
+            else => false,
+        };
+    }
+
     pub fn infoEdit(self: *const Request) ?ChatInfo.Edit {
         return switch (self.info orelse return null) {
             .value => |value| value,
@@ -172,3 +187,20 @@ pub const Job = struct {
         return if (self.result.line) |line| line.provider else self.request.provider;
     }
 };
+
+test "only a typed /reload-skills command reloads skills; other commands and a chat-info edit's text do not" {
+    const Case = struct { text: []const u8, info: bool, reloads: bool };
+    for ([_]Case{
+        .{ .text = "/reload-skills", .info = false, .reloads = true },
+        .{ .text = "/reload-tools", .info = false, .reloads = false },
+        .{ .text = "reload-skills", .info = false, .reloads = false },
+        .{ .text = "", .info = false, .reloads = false },
+        .{ .text = "/reload-skills", .info = true, .reloads = false },
+    }) |case| {
+        var request: Request = .{};
+        @memcpy(request.command_text[0..case.text.len], case.text);
+        request.command_text_length = case.text.len;
+        if (case.info) request.info = .{ .text = .{ .kind = .label, .length = case.text.len } };
+        try std.testing.expectEqual(case.reloads, request.reloadsSkills());
+    }
+}
