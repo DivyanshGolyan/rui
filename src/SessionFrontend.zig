@@ -309,6 +309,21 @@ test "Enter on a feed row naming another chat follows it, as a click does" {
     try std.testing.expectEqual(Outcome.returned, held.left.?);
 }
 
+test "Enter on a peer's collapsed message opens it in place instead of following the chat" {
+    const summary = "preview\n" ++ View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n";
+    const peer_summary = "\x1b[2;8m← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\n" ++ summary;
+    const long: View.Collapsed = .{ .position = 70, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(9) } } };
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    held.self.app_hooks.on_open = HeldFrontend.recordPeerOpen;
+    try fixture.page(.opening, &.{.{ .key = 70, .text = peer_summary, .target = long }}, true, true);
+    try held.keys("\x1b[Z");
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(usize, 0), held.peer_opened);
+    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 70 }, .open = true } }, held.self.asks.queued.ready.target);
+}
+
 pub const SkillRead = *const fn (client.ReadContext, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!skill_suggestions.Page;
 
 fn clientSkills(read: client.ReadContext, gpa: std.mem.Allocator, store: []const u8, session: []const u8, prefix: []const u8) !skill_suggestions.Page {
@@ -3588,11 +3603,14 @@ fn dropOpenRequest(self: *Self) void {
 
 /// A revealed row is the feed's selected item, its closed group opened, and the row opened in place when it opens
 /// there: a tool row or a collapsed message.
-fn landOn(self: *Self, landed: ?feed_window.Key) void {
+/// Select the row a reveal landed on, opening it in place. A row only near the asked item (which has no row of its
+/// own) is selected but left as it was, with a notice saying so.
+fn landOn(self: *Self, landed: ?feed_window.Key, near: bool) void {
     const key = landed orelse return;
     // A step of a closed group shows once its group opens.
     if (self.screen.feed.closedGroupAround(key)) |head| self.toggleGroup(head);
     self.app_content.select(.{ .key = key });
+    if (near) return self.notice.update(.{ .post = Say.quiet("That item has no row in the chat; showing where it was.") });
     const item = self.screen.feed.itemAct(key) orelse return;
     if (item.open) return;
     switch (item.act) {
@@ -3959,8 +3977,7 @@ fn settleReader(self: *Self) !void {
             if (end.failure(reader_policy.settleMode(self.upgradePhase() == .quiescing, self.inspectionQueued()))) |err| return err;
             if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
                 _ = try self.showStaged();
-                self.landOn(self.job.result.landed);
-                if (self.job.result.near) self.notice.update(.{ .post = Say.quiet("That item has no row in the chat; showing where it was.") });
+                self.landOn(self.job.result.landed, self.job.result.near);
             }
             if (reveal.unavailable) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
         },
@@ -4225,7 +4242,7 @@ test "Activity reveal of a call lands on its tool row: pinned, selected and open
     self.job.result.landed = result;
     _ = try self.showStaged();
     try std.testing.expectEqualDeep(feed_window.Feed.Anchor{ .at = .{ .key = result } }, held.screen.anchor.anchor);
-    self.landOn(result);
+    self.landOn(result, false);
     try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = result }, self.app_content.selectedSpot().?);
     // The open waits for the tool's read; until then the ask is queued.
     const asked = self.asks.queued.ready.target.tool;
@@ -4236,10 +4253,17 @@ test "Activity reveal of a call lands on its tool row: pinned, selected and open
 test "a landed reveal selects its row and opens a closed tool row or a collapsed message in place" {
     const summary = "preview\n" ++ View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n";
     const long: View.Collapsed = .{ .position = 30, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(7) } } };
-    const Case = struct { landed: ?u64, open_before: bool = false, asked: ?reads.Target };
+    const peer_summary = "\x1b[2;8m← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\n" ++ summary;
+    const peer_long: View.Collapsed = .{ .position = 70, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(9) } } };
+    const Case = struct { landed: ?u64, open_before: bool = false, near: bool = false, asked: ?reads.Target };
     const cases = [_]Case{
         .{ .landed = 10, .asked = .{ .tool = .{ .key = .{ .position = 10 }, .open = true } } },
         .{ .landed = 10, .open_before = true, .asked = null },
+        // A row only near the asked item is selected and left as it was.
+        .{ .landed = 10, .near = true, .asked = null },
+        .{ .landed = 30, .near = true, .asked = null },
+        // A peer's collapsed message opens in place rather than following the chat it names.
+        .{ .landed = 70, .asked = .{ .tool = .{ .key = .{ .position = 70 }, .open = true } } },
         // A collapsed message opens in place through the tool open set, as its row.
         .{ .landed = 30, .asked = .{ .tool = .{ .key = .{ .position = 30 }, .open = true } } },
         .{ .landed = 30, .open_before = true, .asked = null },
@@ -4255,10 +4279,11 @@ test "a landed reveal selects its row and opens a closed tool row or a collapsed
             .{ .key = 10, .text = tool_fold.heading_marker ++ "✓ List files\n" },
             .{ .key = 30, .text = summary, .target = long },
             .{ .key = 50, .text = "plain answer\n" },
+            .{ .key = 70, .text = peer_summary, .target = peer_long },
         }, true, true);
         if (case.open_before) held.screen.feed.tools.setOpen(.{ .position = case.landed.? }, true);
         const before = held.self.app_content.selectedSpot();
-        held.self.landOn(if (case.landed) |at| .{ .position = at } else null);
+        held.self.landOn(if (case.landed) |at| .{ .position = at } else null, case.near);
         if (case.landed) |at| {
             try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = at } }, held.self.app_content.selectedSpot().?);
         } else try std.testing.expectEqualDeep(before, held.self.app_content.selectedSpot());
@@ -4288,7 +4313,7 @@ test "a landed reveal on a step of a closed group opens the group, selects the s
     }
     const head = held.screen.feed.closedGroupAround(.{ .position = 30 }).?;
     try std.testing.expect(held.screen.feed.closedGroupAround(.{ .position = 40 }) == null);
-    held.self.landOn(.{ .position = 30 });
+    held.self.landOn(.{ .position = 30 }, false);
     try std.testing.expect(held.screen.feed.groupOpen(head));
     try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = 30 } }, held.self.app_content.selectedSpot().?);
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 30 }, .open = true } }, held.self.asks.queued.ready.target);

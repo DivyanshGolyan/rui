@@ -1306,14 +1306,14 @@ pub const Window = struct {
         }
         // A sent message open in place closes as a tool row does, wherever its mark is: its text may be in pieces.
         if (self.document.toolHeading(entry.offset) or self.tools.isOpen(key)) return .{ .act = .{ .tool = key }, .open = self.tools.isOpen(key) };
-        // A row that names another chat (a peer's message) opens that chat.
-        for (entry.offset..entry.offset + entry.length) |offset| if (self.document.sessionAt(offset)) |peer| if (peer.len == 6) return .{ .act = .{ .session = peer[0..6].* }, .open = false };
+        // A collapsed message opens in place, a peer's included; only a row with nothing to open follows the chat it names.
         var found: ?View.Collapsed = null;
         for (self.targets[0..self.target_count]) |target| {
             if (target.point.key.order(key) == .eq) found = target.target;
         }
-        const target = found orelse return null;
-        return .{ .act = .{ .message = target }, .open = self.tools.isOpen(key) };
+        if (found) |target| return .{ .act = .{ .message = target }, .open = self.tools.isOpen(key) };
+        for (entry.offset..entry.offset + entry.length) |offset| if (self.document.sessionAt(offset)) |peer| if (peer.len == 6) return .{ .act = .{ .session = peer[0..6].* }, .open = false };
+        return null;
     }
 
     pub fn indexOf(self: *const Window, key: Key) ?usize {
