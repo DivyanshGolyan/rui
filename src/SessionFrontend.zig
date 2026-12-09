@@ -207,7 +207,7 @@ test "a read freezes the screen's width method, borrows HOME and asks for histor
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
     self.submission = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &self.input, .environment = .empty, .core = .{ .destination = .{ .existing = "unused" } } };
     screen.setWidth(.no_zwj);
-    const job = self.freeze(.message);
+    const job = self.freeze(.tool);
     self.home = "/changed-after-freeze";
     try std.testing.expectEqual(.no_zwj, job.request.width_method);
     try std.testing.expectEqual(home.ptr, job.env.home.ptr);
@@ -294,14 +294,15 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     return job;
 }
 
-test "Ctrl-O on a Session link in view follows it on the next tick, as a click does" {
+test "Enter on a feed row naming another chat follows it, as a click does" {
     const held = try HeldFrontend.create();
     defer held.destroy();
     held.self.app_hooks.on_open = HeldFrontend.recordPeerOpen;
     try seedFeed(held.screen, "\x1b[2;8m← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "\x1b[4mPlan" ++ TerminalText.link_close ++ "\x1b[0m\n");
     _ = try held.draw();
-    try held.keys("\x0f");
-    try std.testing.expectEqual(@as(usize, 0), held.peer_opened);
+    // Shift+Tab moves the keys into the feed onto its newest row; Enter acts on it.
+    try held.keys("\x1b[Z");
+    try held.keys("\r");
     try held.settle();
     try std.testing.expectEqual(@as(usize, 1), held.peer_opened);
     try std.testing.expectEqualStrings("m3n4p5", &held.peer_id);
@@ -521,7 +522,7 @@ fn focusChanged(raw: *anyopaque) void {
 
 /// Keys that just reached the feed land on its newest item.
 fn feedEntered(self: *Self) void {
-    if (self.app_hooks.root.input().mainField() == .feed and self.app_content.selectedSpot() == null) self.feedKey(.next);
+    if (self.app_hooks.root.input().mainField() == .feed and self.app_content.selectedSpot() == null) _ = self.feedKey(.next);
 }
 
 fn modalFocus(raw: *anyopaque) bool {
@@ -945,8 +946,8 @@ fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     if (live == .feed) return self.app_content.advanceDrag(ctx, now_ms);
     if (self.app_content.cancelSelection()) ctx.redraw = true;
     switch (live) {
-        .preview => try self.app_preview.advance(ctx, now_ms, self.screen.frame().preview),
-        .document => try self.app_document.advance(ctx, now_ms, self.screen.frame().page),
+        .preview => try self.app_preview.advance(ctx, now_ms, self.screen.shownPage()),
+        .document => try self.app_document.advance(ctx, now_ms, self.screen.shownPage()),
         .feed, .none => {},
     }
 }
@@ -1104,7 +1105,7 @@ fn appPreviewClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: viewport.Positi
     const next = self.app_preview.continuation() orelse return;
     if (!std.meta.eql(at, next) or self.presence != .here) return;
     self.dropMessageRequest();
-    _ = try self.expand();
+    self.screen.continuePreview(next);
     ctx.redraw = true;
     try self.afterInput(ctx);
 }
@@ -1188,7 +1189,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
 fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery, take: session_keys.Take, row: MenuRow, facts: session_keys.Facts, previous: @import("session_consent.zig").Row) anyerror!void {
     switch (take) {
         .tile_enter, .tile => unreachable,
-        .feed => |key| self.feedKey(key),
+        .feed => |key| if (self.feedKey(key)) |peer| try self.follow(ctx, &peer),
         .quote_ended => {
             ctx.consumeEvent();
             return;
@@ -1438,10 +1439,6 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             try self.app_info.widget().handleEvent(ctx, .tick);
             if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input().invalidateClipboardDestination();
             try self.openFooterChoice(ctx);
-            if (self.asks.update(.frame_drawn) == .expand_in_view) {
-                ctx.redraw = true;
-                if (try self.expand()) |peer| try self.follow(ctx, &peer);
-            }
             if (self.notice.expire(self.nowMs())) ctx.redraw = true;
             try self.advanceViews(ctx, @intCast(@max(std.Io.Clock.awake.now(ctx.io).toMilliseconds(), 0)));
         },
@@ -1651,8 +1648,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
     self.app_screen.style = normal;
-    const pages = screen.frame();
-    self.app_preview.present(.{ .caps = caps, .document = pages.preview, .colour = self.screen.colour });
+    self.app_preview.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
     const original_presentation = session_notice.presentation(self.reading.opening.owing(), self.app_consent.asking(), self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening.owing() and screen.anchor.following());
@@ -1664,7 +1660,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         const key = self.submission.facts().message_key orelse break :note null;
         break :note if (screen.feed.holdsPlaceholder(key)) note else null;
     } else null;
-    self.app_document.present(.{ .caps = caps, .document = pages.page, .colour = self.screen.colour });
+    self.app_document.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
@@ -3137,9 +3133,9 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
             try self.launch(job, reads.reveal);
         },
         .open => |request| {
-            const job = self.freeze(if (request.target == .tool) .tool else .message);
+            const job = self.freeze(.tool);
             job.request.target = request.target;
-            try self.launch(job, if (request.target == .tool) reads.tool else reads.fullMessage);
+            try self.launch(job, reads.tool);
         },
         .recall => |step| {
             const job = self.freeze(.recall);
@@ -3475,9 +3471,6 @@ fn perform(self: *Self, action: ConversationAction) !void {
         .page_up, .page_down => try self.scroll(action == .page_down, session_chrome.halfScreen(screen.height)),
         .new_chat => try self.newChat(),
         .latest, .close => unreachable,
-        .expand => if (screen.view == .message) try screen.leaveMessage() else {
-            _ = self.asks.update(.expand_key);
-        },
         .detach => _ = try self.requestLeave(null, .detach, null),
         .recover => try self.recover(null),
         .stop => if (self.reading.opening.owing()) {
@@ -3493,7 +3486,6 @@ fn actionFacts(self: *Self) session_action.Facts {
         .upgrade_takes_escape = self.lender.upgrade(self.lender.context).takesEscape(),
         .draft = slash_commands.draftOf(self.input.composition().bytes),
         .settled = self.settledView(),
-        .message_view = self.screen.view == .message,
     };
 }
 
@@ -3501,10 +3493,7 @@ fn goBack(self: *Self, going: session_action.Back) !void {
     self.dropMessageRequest();
     self.screen.moveRow(.selector);
     if (going.leave) if (try self.requestLeave(null, .close, null)) return;
-    switch (going.to) {
-        .feed => try self.screen.leaveMessage(),
-        .latest => try self.jumpToEnd(),
-    }
+    try self.jumpToEnd();
 }
 
 fn archive(self: *Self) !overview_view.IntentAdmission {
@@ -3575,7 +3564,7 @@ const Asks = ReadSchedule.Asks;
 fn pagePlace(self: *const Self) reader_policy.Place {
     return switch (self.screen.view) {
         .feed => .feed,
-        .inspection, .details, .action, .message => .elsewhere,
+        .inspection, .details, .action => .elsewhere,
     };
 }
 
@@ -3595,34 +3584,6 @@ fn dropMessageRequest(self: *Self) void {
     _ = self.asks.update(.dropped);
 }
 
-fn expand(self: *Self) !?[session_id.bytes]u8 {
-    if (self.app_consent.asking() and self.screen.view == .action) {
-        if (self.app_preview.continuation()) |next| self.screen.continuePreview(next);
-        return null;
-    }
-    if (self.pagePlace() == .elsewhere) {
-        self.notice.update(.{ .post = Say.attention("Nothing to open in this view.") });
-        return null;
-    }
-    const target = switch (try self.app_content.openable(self.init.gpa) orelse {
-        self.notice.update(.{ .post = Say.quiet("Nothing to open in view.") });
-        return null;
-    }) {
-        .message => |target| target,
-        .session => |id| return id,
-        .tool => |key| {
-            self.toggleTool(key);
-            return null;
-        },
-        .fold => |hit| {
-            self.foldOpen(hit);
-            return null;
-        },
-    };
-    self.openCollapsed(target);
-    return null;
-}
-
 /// A revealed row is the feed's selected item, opened in place when it opens there: a tool row or a long sent message.
 fn landOn(self: *Self, landed: ?feed_window.Key) void {
     const key = landed orelse return;
@@ -3632,36 +3593,40 @@ fn landOn(self: *Self, landed: ?feed_window.Key) void {
     switch (item.act) {
         .group => {},
         .tool => |tool| self.toggleTool(tool),
-        .message => |target| if (target.row) self.openCollapsed(target),
+        .message => |target| self.openCollapsed(target),
+        .session => {},
     }
 }
 
 /// A key on the feed's items: move to the item or tool part before or after the one the keys are on (the newest item
-/// when none is), or open or close that item or part in place.
-fn feedKey(self: *Self, key: session_keys.FeedKey) void {
+/// when none is), or open or close that item or part in place. Returns the chat a row names when the key opens it.
+fn feedKey(self: *Self, key: session_keys.FeedKey) ?[session_id.bytes]u8 {
     const window = &self.screen.feed;
     const current = if (self.app_content.selectedSpot()) |at| if (window.indexOf(at.key) != null) at else null else null;
     switch (key) {
         .previous, .next => {
             const step: feed_window.Window.ItemStep = if (current == null) .newest else if (key == .previous) .previous else .next;
-            self.app_content.select(window.spot(current, step) orelse return);
+            self.app_content.select(window.spot(current, step) orelse return null);
         },
         .toggle, .open, .close => {
-            const at = current orelse return;
+            const at = current orelse return null;
             if (at.part) |side| if (window.partLine(at.key, side) != null) {
                 const open = feed_window.Tools.partsIn(window.openTools().parts, at.key).of(side);
-                if ((key == .open and open) or (key == .close and !open)) return;
-                return self.togglePart(at.key, side);
+                if ((key == .open and open) or (key == .close and !open)) return null;
+                self.togglePart(at.key, side);
+                return null;
             };
-            const item = window.itemAct(at.key) orelse return;
-            if ((key == .open and item.open) or (key == .close and !item.open)) return;
+            const item = window.itemAct(at.key) orelse return null;
+            if ((key == .open and item.open) or (key == .close and !item.open)) return null;
             switch (item.act) {
                 .group => |group| self.toggleGroup(group),
                 .tool => |tool| self.toggleTool(tool),
                 .message => |target| self.openCollapsed(target),
+                .session => |peer| return if (key == .close) null else peer,
             }
         },
     }
+    return null;
 }
 
 fn foldOpen(self: *Self, hit: feed_window.FoldHit) void {
@@ -3701,13 +3666,10 @@ fn togglePart(self: *Self, key: feed_window.Key, side: tool_fold.Side) void {
     });
 }
 
-/// A collapsed sent message or tool part opens and closes in place, the way a tool row does; an answer cut at the
-/// feed's row limit still opens whole on its own page.
+/// A collapsed message or tool part opens and closes in place, the way a tool row does.
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
     if (target.part) |side| return self.togglePart(.{ .position = target.position, .ordinal = target.ordinal }, side);
-    if (target.row) return self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, null, "Opening message…");
-    _ = self.asks.update(.{ .opened = .{ .target = .{ .message = target }, .asked = self.pageAsked() } });
-    self.notice.update(.{ .post = Say.quiet("Opening message…") });
+    self.toggleRow(.{ .position = target.position, .ordinal = target.ordinal }, null, "Opening message…");
 }
 
 fn scanCursor(self: *const Self) protocol_reply.ActivityCursor {
@@ -4001,7 +3963,6 @@ fn settleReader(self: *Self) !void {
             switch (show.shows) {
                 .none => {},
                 .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open, shown.target.tool.parts),
-                .message => if (opened != null) try self.screen.showMessage(self.init.io, self.files.inspection),
                 .recalled => try self.showRecalled(),
                 .staged => attached = try self.showStaged(),
                 .copy => try self.showCopy(if (plan.panel == .copied) .panel_copy else .other),
@@ -4265,17 +4226,16 @@ test "Activity reveal of a call lands on its tool row: pinned, selected and open
     try std.testing.expect(asked.open);
 }
 
-test "a landed reveal selects its row and opens only a closed tool row or a long sent message" {
+test "a landed reveal selects its row and opens a closed tool row or a collapsed message in place" {
     const summary = "preview\n" ++ View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n";
-    const long: View.Collapsed = .{ .position = 30, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(7) } }, .row = true };
-    const short: View.Collapsed = .{ .position = 40, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(8) } }, .row = false };
+    const long: View.Collapsed = .{ .position = 30, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(7) } } };
     const Case = struct { landed: ?u64, open_before: bool = false, asked: ?reads.Target };
     const cases = [_]Case{
         .{ .landed = 10, .asked = .{ .tool = .{ .key = .{ .position = 10 }, .open = true } } },
         .{ .landed = 10, .open_before = true, .asked = null },
-        // A long sent message opens in place through the tool open set, as its row.
+        // A collapsed message opens in place through the tool open set, as its row.
         .{ .landed = 30, .asked = .{ .tool = .{ .key = .{ .position = 30 }, .open = true } } },
-        .{ .landed = 40, .asked = null },
+        .{ .landed = 30, .open_before = true, .asked = null },
         .{ .landed = 50, .asked = null },
         .{ .landed = null, .asked = null },
     };
@@ -4287,10 +4247,9 @@ test "a landed reveal selects its row and opens only a closed tool row or a long
         try fixture.page(.opening, &.{
             .{ .key = 10, .text = tool_fold.heading_marker ++ "✓ List files\n" },
             .{ .key = 30, .text = summary, .target = long },
-            .{ .key = 40, .text = summary, .target = short },
             .{ .key = 50, .text = "plain answer\n" },
         }, true, true);
-        if (case.open_before) held.screen.feed.tools.setOpen(.{ .position = 10 }, true);
+        if (case.open_before) held.screen.feed.tools.setOpen(.{ .position = case.landed.? }, true);
         const before = held.self.app_content.selectedSpot();
         held.self.landOn(if (case.landed) |at| .{ .position = at } else null);
         if (case.landed) |at| {
@@ -4334,7 +4293,7 @@ test "Activity reveal retains the exact folded row while surrounding rows exceed
 
 test "Activity reveal leaves other pages but waits for a held permission" {
     const key: feed_window.Key = .{ .position = 20, .ordinal = 2 };
-    for ([_]Screen.ViewKind{ .feed, .message, .inspection, .details, .action }) |view| {
+    for ([_]Screen.ViewKind{ .feed, .inspection, .details, .action }) |view| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         _ = held.self.input.append("kept draft");
@@ -4417,7 +4376,7 @@ test "frontend joined read diagnostic survives a worker reset and shows as the n
         }
         fn idle(_: *anyopaque, _: *Task) !void {}
     };
-    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .job = .{ .request = .{ .phase = .message } } };
+    var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .job = .{ .request = .{ .phase = .tool } } };
     self.init.io = std.testing.io;
     self.input.init();
     try self.reader.start(std.testing.io, &self, Worker.fail);
@@ -4934,11 +4893,11 @@ const HeldFrontend = struct {
     }
 };
 
-test "App Session request overflow opens in place with Ctrl-O or a continuation click" {
+test "App Session request overflow opens in place with a continuation click" {
     // How the continuation row hovers at each depth is DocumentView's and "App Session binds the hover role ...".
-    for ([_]struct { size: vxfw.MaxSize, typing: bool, click: bool }{
-        .{ .size = .{ .width = 46, .height = 30 }, .typing = true, .click = true },
-        .{ .size = .{ .width = 140, .height = 40 }, .typing = false, .click = false },
+    for ([_]struct { size: vxfw.MaxSize, typing: bool }{
+        .{ .size = .{ .width = 46, .height = 30 }, .typing = true },
+        .{ .size = .{ .width = 140, .height = 40 }, .typing = false },
     }) |case| {
         const typing = case.typing;
         const held = try HeldFrontend.create();
@@ -4958,17 +4917,12 @@ test "App Session request overflow opens in place with Ctrl-O or a continuation 
         try std.testing.expect(std.mem.indexOf(u8, before, expected) != null);
         try std.testing.expect(std.mem.indexOf(u8, before, "row 039") == null);
         try std.testing.expectEqual(.action, held.screen.view);
-        if (case.click) {
-            var ctx = held.context();
-            const preview = &held.self.app_preview;
-            const row: i16 = @intCast(preview.drawn.height);
-            _ = try held.draw();
-            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
-                try preview.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .mods = .{}, .type = kind } });
-            }
-        } else {
-            try held.keys("\x0f");
-            try held.settle();
+        var ctx = held.context();
+        const preview = &held.self.app_preview;
+        const row: i16 = @intCast(preview.drawn.height);
+        _ = try held.draw();
+        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+            try preview.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .mods = .{}, .type = kind } });
         }
         const opened = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, opened, "row 039") != null);
@@ -5024,7 +4978,7 @@ test "App Session binds the hover role to every widget it owns with a hover styl
     }
 }
 
-test "App Session fitting request has no overflow state or open side effect" {
+test "App Session fitting request has no overflow state" {
     for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| {
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -5038,9 +4992,6 @@ test "App Session fitting request has no overflow state or open side effect" {
         try std.testing.expect(std.mem.indexOf(u8, before, "row 002") != null);
         try std.testing.expect(std.mem.indexOf(u8, before, "more lines") == null);
         try std.testing.expectEqual(null, held.self.app_preview.continuation());
-        try held.keys("\x0f");
-        try held.settle();
-        try std.testing.expectEqualStrings(before, try held.shown());
     }
 }
 
@@ -5229,9 +5180,9 @@ test "SUI-143 SessionFrontend selection routes Root targets while links and quot
         defer document.destroy();
         document.size = .{ .width = 140, .height = 25 };
         document.self.app_hooks.on_open = HeldFrontend.recordPeerOpen;
-        try document.screen.staging.append(content);
-        try document.screen.staging.prepare();
-        document.screen.view = .message;
+        try document.screen.browsing.append(content);
+        try document.screen.browsing.prepare();
+        document.screen.view = .inspection;
         const document_frame = try document.root.widget().draw(.{ .arena = document.arena.allocator(), .cell_arena = document.arena.allocator(), .min = .{}, .max = document.size, .cell_size = .{} });
         const document_link = screenTextPoint(document_frame, "Plan", 0, 0) orelse return error.MissingDocumentLink;
         var document_ctx = document.context();
@@ -9663,24 +9614,21 @@ test "SessionFrontend feed jump after high eviction keeps old rows until the ope
     try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "entry 315 line 7") != null);
 }
 
-test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a provisional suffix once" {
+test "SessionFrontend feed reload keeps a message opened in place open and replaces a provisional suffix once" {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
     const held = fixture.held;
-    const target: View.Collapsed = .{ .position = 40, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(7) } }, .row = false };
+    const target: View.Collapsed = .{ .position = 40, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(7) } } };
     const summary = "preview\n" ++ View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n";
     try fixture.page(.opening, &.{ .{ .key = 40, .text = summary, .target = target }, .{ .key = 50, .text = "settled\n" } }, true, true);
     _ = try held.draw();
-    _ = try held.self.expand();
-    try std.testing.expectEqualDeep(target, held.self.asks.queued.ready.target.message);
-    held.screen.feed.tools.setOpen(.{ .position = 40 }, true);
+    held.self.openCollapsed(target);
+    try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 40 }, .open = true } }, held.self.asks.queued.ready.target);
     held.screen.feed.trim(1, 0);
     held.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 50 } } };
     try fixture.page(.fill_above, &.{.{ .key = 40, .text = summary, .target = target }}, true, false);
     held.screen.anchor.follow();
     _ = try held.draw();
-    _ = try held.self.expand();
-    try std.testing.expectEqualDeep(target, held.self.asks.queued.ready.target.message);
     try std.testing.expect(held.screen.feed.tools.isOpen(.{ .position = 40 }));
     try fixture.page(.scan, &.{ .{ .key = 60, .text = "provisional\n", .provisional = true }, .{ .key = 61, .text = "between\n" } }, false, true);
     try fixture.page(.scan, &.{ .{ .key = 61, .text = "between\n" }, .{ .key = 62, .text = "applied\n" } }, false, true);
@@ -9876,76 +9824,6 @@ test "Session reader wake requests the next history page while draw is gated" {
     try std.testing.expect(self.reader.thread == null);
 }
 
-test "SessionFrontend capped answer Ctrl-O opens the whole authenticated source" {
-    const io = std.testing.io;
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    const self = &held.self;
-    var tmp = try @import("socket_fixture.zig").Directory.init();
-    defer tmp.cleanup();
-    const root = tmp.root[0..tmp.root_len];
-    var lease = try @import("platform.zig").StoreLease.acquire(io, root);
-    defer lease.release();
-    try lease.prepareForServing(false);
-    const paths = lease.paths;
-    var endpoint = try host_endpoint.claim(io, try .init(std.fs.path.dirname(paths.socket.slice()).?));
-    defer endpoint.retire() catch @panic("unable to retire fixture endpoint");
-    var listener = try endpoint.listen(.{});
-    defer listener.deinit(io);
-    const scratch = try held.tmp.dir.createFile(io, "message-source", .{ .read = true });
-    defer scratch.close(io);
-    const inspection = try held.tmp.dir.createFile(io, "inspection", .{ .read = true });
-    defer inspection.close(io);
-    self.files = .{ .scratch = scratch, .action = inspection, .inspection = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = inspection };
-    self.store = root;
-    self.session = "k7m2qx";
-    self.line.read = .{ .revision = 1, .end = 1 };
-    self.reading.opening.owed = true;
-    defer {
-        self.reader.cancel();
-        self.reader.join() catch |err| switch (err) {
-            error.Cancelled => {},
-            else => @panic(@errorName(err)),
-        };
-    }
-    const source = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 500);
-    defer std.testing.allocator.free(source);
-    @memset(source, 'x');
-    @memcpy(source[source.len - 12 ..], "WHOLE answer");
-    var hash = protocol.contentHasher();
-    hash.update(source);
-    const reference: content_value.Reference = .{ .length = source.len, .digest = hash.finalResult() };
-    var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .direction = .backward, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
-    try facts.work.workspace.set("/");
-    facts.items[0] = .{ .position = 1, .ordinal = 0, .at = 1, .value = .{ .assistant = .{ .content = .{ .value = .{ .text = reference } }, .final = true } } };
-    facts.count = 1;
-    var page_buffer: [4096]u8 = undefined;
-    var page = std.Io.Writer.fixed(&page_buffer);
-    try activity_reply.writePage(&page, &facts);
-    var extra_buffer: [128]u8 = undefined;
-    const extra = try std.fmt.bufPrint(&extra_buffer, "X-Rui-Content-Bytes: {d}\r\nX-Rui-Next-Offset: {d}\r\n", .{ source.len, source.len });
-    _ = try self.update(.allow_margin);
-    try FakeHost.respond(&listener, "/v1/activity-page", "application/json", "", page.buffered());
-    try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", extra, source);
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, FakeHost.completed);
-    try self.settleReader();
-    self.pace.next_ns = std.math.maxInt(i96);
-    try std.testing.expect(held.screen.feed.at_start and held.screen.feed.at_end);
-    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "More") != null);
-    try std.testing.expect(std.mem.indexOf(u8, held.screen.feed.document.text(), "WHOLE answer") == null);
-    try held.keys("\x0f");
-    try held.settle();
-    try std.testing.expect(self.asks.queued == .ready);
-    try std.testing.expectEqualDeep(content_value.Value{ .text = reference }, self.asks.queued.ready.target.message.content);
-    _ = try self.update(.allow_margin);
-    try std.testing.expectEqual(ReadPhase.message, self.job.request.phase);
-    try FakeHost.respond(&listener, "/v1/activity-content", "application/octet-stream", extra, source);
-    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(2)), self, FakeHost.completed);
-    try self.settleReader();
-    try std.testing.expectEqual(.message, held.screen.view);
-    try std.testing.expect(std.mem.indexOf(u8, held.screen.staging.text(), source) != null);
-}
-
 test "SessionFrontend steps fold: a group toggle starts no read and a step toggle queues its tool read" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -9968,7 +9846,7 @@ test "SessionFrontend steps fold: a group toggle starts no read and a step toggl
     try std.testing.expectEqual(step, opened.key);
 }
 
-test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, closes it, and reloads it open" {
+test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes it, and reloads it open" {
     const io = std.testing.io;
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -10053,8 +9931,8 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try appClick(self, &ctx, .{ .key = key, .offset = 0 });
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
     self.dropMessageRequest();
-    try held.keys("\x0f");
-    try held.settle();
+    self.app_content.select(.{ .key = key });
+    _ = self.feedKey(.toggle);
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
     try std.testing.expect(!window.tools.isOpen(key));
     const resident = try std.testing.allocator.dupe(u8, window.text(key).bytes);
@@ -10064,8 +9942,8 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = &corrupt });
     try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expectEqualStrings(resident, window.text(key).bytes);
-    try held.keys("\x0f");
-    try held.settle();
+    self.app_content.select(.{ .key = key });
+    _ = self.feedKey(.toggle);
     try Step.toggle(self, &listener, row.buffered(), .{ .extra = saved_extra, .bytes = saved });
     try std.testing.expect(window.tools.isOpen(key));
     try std.testing.expect(window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
@@ -10080,14 +9958,14 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     self.reading.opening.owed = true;
     try Step.open(self, &listener, opening.buffered(), saved_extra, answer_extra);
     try std.testing.expectEqualStrings(opened, try held.shown());
-    try held.keys("\x0f");
-    try held.settle();
+    self.app_content.select(.{ .key = key });
+    _ = self.feedKey(.toggle);
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = false } }, self.asks.queued.ready.target);
     try Step.toggle(self, &listener, row.buffered(), null);
     try std.testing.expect(!window.tools.isOpen(key));
     try std.testing.expectEqualStrings(closed, try held.shown());
-    try held.keys("\x0f");
-    try held.settle();
+    self.app_content.select(.{ .key = key });
+    _ = self.feedKey(.toggle);
     _ = try self.update(.allow_margin);
     try self.beginMessage(.{ .message = self.input.submitText("sent while the row was read") });
     _ = self.submission.send(.cancel) catch unreachable;
@@ -10103,8 +9981,8 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try std.testing.expect(!window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     var position: u64 = 100;
     while (!window.tools.openFull()) : (position += 1) window.tools.setOpen(.{ .position = position }, true);
-    try held.keys("\x0f");
-    try held.settle();
+    self.app_content.select(.{ .key = key });
+    _ = self.feedKey(.toggle);
     try std.testing.expect(self.asks.queued == .none);
     try std.testing.expect(!window.tools.isOpen(key));
 }
@@ -10244,7 +10122,7 @@ test "Ctrl-R and click submit the displayed Session retry offer and preserve the
 }
 
 test "Ctrl-R after the retry hint leaves the Session or root frame only recovers an original" {
-    const Cover = enum { message, settings, sign_in, overview, held_frame };
+    const Cover = enum { page, settings, sign_in, overview, held_frame };
     const Hold = struct {
         fn held(_: *anyopaque, _: u16) bool {
             return true;
@@ -10265,11 +10143,11 @@ test "Ctrl-R after the retry hint leaves the Session or root frame only recovers
 
         var ctx = held.context();
         switch (cover) {
-            .message => {
-                const file = try held.tmp.dir.createFile(std.testing.io, "message", .{ .read = true });
+            .page => {
+                const file = try held.tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
                 defer file.close(std.testing.io);
-                try file.writeStreamingAll(std.testing.io, "Expanded message\n");
-                try held.screen.showMessage(std.testing.io, file);
+                try file.writeStreamingAll(std.testing.io, "Inspected page\n");
+                try held.screen.showFile(std.testing.io, file, .inspection);
             },
             .settings => try held.root.openSettings(&ctx),
             .sign_in => {
@@ -10283,11 +10161,11 @@ test "Ctrl-R after the retry hint leaves the Session or root frame only recovers
             .held_frame => held.root.presentation_hold = .{ .context = held, .held = Hold.held },
         }
         const shown = try held.shownThroughRoot();
-        if (cover == .message and std.mem.indexOf(u8, shown, "Expanded message") == null) return error.ExpandedMessageMissing;
+        if (cover == .page and std.mem.indexOf(u8, shown, "Inspected page") == null) return error.InspectedPageMissing;
         try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+r retries") == null);
         // Input may return to the Session before a fresh feed has drawn.
         switch (cover) {
-            .message => {},
+            .page => {},
             .settings => try held.root.showMain(&ctx),
             .sign_in => try held.root.closeSignIn(&ctx),
             .overview => try held.root.focusChat(&ctx),
@@ -10296,7 +10174,7 @@ test "Ctrl-R after the retry hint leaves the Session or root frame only recovers
         try held.keys("\x12");
         try std.testing.expectEqual(@as(?Submission.Intent, null), self.submission.core.intent);
         try std.testing.expectEqualStrings("keep this draft", self.input.composition().bytes);
-        if (cover == .message) try held.screen.leaveMessage();
+        if (cover == .page) try held.screen.latest();
         try held.frame();
         try std.testing.expectEqual(@as(?u64, 91), self.app_content.drawnRetryOffer());
         self.submission.core.intent = .{ .session_retry = 47 };
@@ -10557,11 +10435,11 @@ test "SessionFrontend huge person source keeps the following short answer bottom
     }
 }
 
-test "SessionFrontend summary targets keep Ctrl-O and clicks exact on landed pages, and an aggregate page blocks Ctrl-O" {
+test "SessionFrontend summary targets keep clicks exact on landed pages, and an aggregate summary opens nothing" {
     const Domain = struct {
         const line_length = "┄ item 00\n".len;
         fn target(key: u64, index: usize) View.Collapsed {
-            return .{ .position = key * 1000 + index, .ordinal = index, .content = .{ .text = .{ .length = 100 + index, .digest = @splat(@intCast(index)) } }, .row = index % 2 != 0 };
+            return .{ .position = key * 1000 + index, .ordinal = index, .content = .{ .text = .{ .length = 100 + index, .digest = @splat(@intCast(index)) } } };
         }
         fn page(fixture: FeedFixture, key: u64, aggregate: bool) !void {
             const frontend = &fixture.held.self;
@@ -10590,22 +10468,11 @@ test "SessionFrontend summary targets keep Ctrl-O and clicks exact on landed pag
             }.complete);
             try frontend.settleReader();
         }
-        /// A sent message's summary opens its row in place; an answer's opens the message page.
+        /// A message's summary opens its row in place.
         fn expectAsked(held: *HeldFrontend, value: View.Collapsed) !void {
             try std.testing.expect(held.self.asks.queued == .ready);
             const asked = held.self.asks.queued.ready.target;
-            if (value.row) {
-                try std.testing.expectEqualDeep(feed_window.Key{ .position = value.position, .ordinal = value.ordinal }, asked.tool.key);
-            } else try std.testing.expectEqualDeep(value, asked.message);
-        }
-        fn ctrlO(held: *HeldFrontend, expected: ?View.Collapsed) !void {
-            held.self.dropMessageRequest();
-            _ = try held.draw();
-            try held.keys("\x0f");
-            try held.settle();
-            errdefer std.debug.print("boundary Ctrl-O expected {any}, got {s}\n{s}\n", .{ expected, @tagName(held.self.asks.queued), held.shown() catch "frame unavailable" });
-            if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
-            held.self.dropMessageRequest();
+            try std.testing.expectEqualDeep(feed_window.Key{ .position = value.position, .ordinal = value.ordinal }, asked.tool.key);
         }
         fn click(held: *HeldFrontend, key: u64, index: usize, expected: ?View.Collapsed) !void {
             held.self.dropMessageRequest();
@@ -10622,11 +10489,9 @@ test "SessionFrontend summary targets keep Ctrl-O and clicks exact on landed pag
     // How many targets the window keeps, and which it drops, is feed_window's ("target capacity admits whole entries ...").
     for (1..3) |key| try Domain.page(fixture, key, false);
     try std.testing.expectEqual(@as(usize, 32), held.screen.feed.target_count);
-    try Domain.ctrlO(held, Domain.target(2, 15));
     try Domain.click(held, 1, 0, Domain.target(1, 0));
     try Domain.click(held, 2, 15, Domain.target(2, 15));
     try Domain.page(fixture, 3, true);
-    try Domain.ctrlO(held, null);
     try Domain.click(held, 3, 16, null);
     try Domain.click(held, 3, 0, Domain.target(3, 0));
     try Domain.click(held, 3, 15, Domain.target(3, 15));
@@ -10971,22 +10836,21 @@ test "a configuring slash line ends its save at once unless its command waits" {
     }
 }
 
-test "an Upgrade hold refuses expand, and close leaves an opened message for the feed" {
-    // What each action does first is session_action's `plan`; this runs the refusal and the message exit once.
+test "an Upgrade hold refuses recover, and close leaves a page for the feed" {
+    // What each action does first is session_action's `plan`; this runs the refusal and the page exit once.
     const held = try HeldFrontend.create();
     defer held.destroy();
     const self = &held.self;
     held.upgrade = .{ .after = .blocked };
-    try self.perform(.expand);
+    try self.perform(.recover);
     try say_text.expect("! " ++ session_upgrade.recovery_words, self.notice.pending().?);
     try std.testing.expect(self.asks.queued == .none);
     held.upgrade = .{};
-    try held.screen.staging.append("an opened message");
-    try held.screen.staging.prepare();
-    held.screen.view = .message;
+    try held.screen.browsing.append("an inspected page");
+    try held.screen.browsing.prepare();
+    held.screen.view = .inspection;
     try self.perform(.close);
     try std.testing.expectEqual(.feed, held.screen.view);
-    try std.testing.expectEqualStrings("", held.screen.staging.text());
 }
 
 test "chat info typed configure completion never parses a slash line and retains definite failure" {
@@ -11193,7 +11057,7 @@ test "chat info typed configure supersedes every cancellable read without making
             return self.reader.thread == null and !self.inspectionQueued() and !self.inspection.running();
         }
     };
-    for ([_]ReadPhase{ .activity, .permission, .fill, .message }) |phase| {
+    for ([_]ReadPhase{ .activity, .permission, .fill }) |phase| {
         errdefer std.debug.print("superseded read: {s}\n", .{@tagName(phase)});
         const held = try HeldFrontend.create();
         defer held.destroy();

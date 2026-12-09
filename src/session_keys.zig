@@ -17,7 +17,6 @@ pub const Action = enum {
     scroll_down,
     latest,
     close,
-    expand,
     detach,
     recover,
     stop,
@@ -80,7 +79,7 @@ test "at the choice only the arrows and Enter act; typing moves to the draft unl
     try say_text.expect("! Action needs a decision; nothing to retry.", atChoice(.{ .action = .recover }, false).say);
     try std.testing.expectEqual(AtChoice.nothing, atChoice(.none, false));
     try std.testing.expectEqual(AtChoice.nothing, atChoice(.{ .action = .new_chat }, false));
-    for ([_]Action{ .stop, .detach, .close, .page_up, .expand }) |action| {
+    for ([_]Action{ .stop, .detach, .close, .page_up }) |action| {
         try std.testing.expectEqual(AtChoice{ .perform = action }, atChoice(.{ .action = action }, false));
     }
 }

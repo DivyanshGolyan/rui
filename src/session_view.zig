@@ -154,7 +154,6 @@ pub const Collapsed = struct {
     position: u64,
     ordinal: u64,
     content: content_value.Value,
-    row: bool,
     /// Set for a part of the tool row at position/ordinal, which opens in place inside that row.
     part: ?tool_fold.Side = null,
 
@@ -384,7 +383,7 @@ test "a long user Message opened in place shows all of its lines and ends in the
         }
     };
     const text = "1\n2\n3\n4\n5\n6";
-    const target: Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = text.len, .digest = @splat(1) } }, .row = true };
+    const target: Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = text.len, .digest = @splat(1) } } };
     for ([_]bool{ false, true }) |opened| {
         var sink: Sink = .{};
         var body: UserBody(*Sink) = undefined;
@@ -1273,12 +1272,11 @@ fn labelRow(sink: anytype, label: MessageLabel, colour: bool) !void {
     try print(sink, "{s}{s}{s}\n", .{ Style.quiet.code(colour), label.text, Style.normal.code(colour) });
 }
 
-pub fn message(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, sink: anytype, colour: bool) !void {
-    return messageWith(client.SessionReads.selected(requests, store, session), scratch, item, value, labels, tiles, false, sink, colour);
-}
+/// How a message's text shows: collapsed when long; opened in place, ending in the mark that closes it again; or whole
+/// with no mark, inside another item's row (a message a stop excluded), which has nothing of its own to open.
+const Shown = enum { collapsed, in_place, whole };
 
-/// `opened_in_place` draws the whole text of a message that would otherwise collapse, ending in a mark that closes it again.
-fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, opened_in_place: bool, sink: anytype, colour: bool) !void {
+fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, shown_as: Shown, sink: anytype, colour: bool) !void {
     if (!visibleMessage(value)) return;
     if (messageLabel(value.state, labels)) |label| try labelRow(sink, label, colour);
     switch (value.origin) {
@@ -1294,12 +1292,12 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
     try userPrefix(sink, value.admitted_at);
     switch (value.content) {
         .value => |shown| {
-            const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = shown, .row = item.value == .user };
+            const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = shown };
             const opened = display orelse unreachable;
             var body: UserBody(@TypeOf(sink)) = undefined;
-            try body.init(sink, opened.length, opened_in_place);
+            try body.init(sink, opened.length, shown_as != .collapsed);
             try stream(reads, &opened, &body);
-            if (try body.finishMessage(block)) {
+            if (try if (shown_as == .whole) body.finish() else body.finishMessage(block)) {
                 try sink.feed("\n");
             } else try Text.writeBody(sink, "\n");
         },
@@ -1701,7 +1699,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     // Arguments that were all left out (defaults, the description the heading shows) leave no Input part.
     if (text.shape == .arguments and text.length == 0) return;
     const long = text.long();
-    const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .row = false, .part = side };
+    const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .part = side };
     try partLabel(sink, side, if (long) .{ .target = target, .whole = whole } else null);
     // An opened result whose images draw as tiles starts its output with the tiles mark its band reads.
     if (display.tiled) try sink.feed(Text.tiles_on);
@@ -1999,10 +1997,10 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             _ = held;
             return row;
         },
-        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, fold == .open, sink, colour),
+        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, if (fold == .open) .in_place else .collapsed, sink, colour),
         .user => |value| {
             if (value.origin != .person) return row;
-            try messageWith(reads, scratch, item, value, .none, tiles, fold == .open, sink, colour);
+            try messageWith(reads, scratch, item, value, .none, tiles, if (fold == .open) .in_place else .collapsed, sink, colour);
         },
         .assistant => |assistant| switch (assistant.content) {
             .value => |value| {
@@ -2066,7 +2064,7 @@ fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protoc
             value.state = .excluded;
             if (wrote) try sink.feed("\n");
             wrote = true;
-            try messageWith(reads, scratch, item, value, .lasting(false), false, false, sink, colour);
+            try messageWith(reads, scratch, item, value, .lasting(false), false, .whole, sink, colour);
             if (@hasDecl(std.meta.Child(@TypeOf(sink)), "excludedMessage")) sink.excludedMessage(value.key.slice());
         }
         cursor = page.continuation() orelse return wrote;

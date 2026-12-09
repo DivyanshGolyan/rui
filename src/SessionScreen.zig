@@ -18,7 +18,6 @@ memory: Memory = .{},
 feed: feed_window.Window = .{},
 anchor: feed_window.Feed = .{},
 browsing: Document = .{},
-staging: Document = .{},
 view: ViewKind = .feed,
 action_view: ?Source = null,
 consent: ?ConsentPolicy.Pending = null,
@@ -62,9 +61,7 @@ pub fn setWidth(self: *Self, method: vaxis.gwidth.Method) void {
     if (self.vx.caps.unicode == method) return;
     self.vx.caps.unicode = method;
     self.vx.screen.width_method = method;
-    inline for (.{ &self.browsing, &self.staging }) |document| {
-        document.setWidthMethod(method);
-    }
+    self.browsing.setWidthMethod(method);
     self.vx.queueRefresh();
 }
 
@@ -93,7 +90,7 @@ pub fn liveApproval(self: *const Self, command_blocked: bool) ConsentPolicy.Appr
 
 pub fn browse(self: *Self, down: bool, page: bool) void {
     std.debug.assert(self.view != .feed);
-    self.shownPage().browse(self.textLayout(), down, if (page) self.height else 1, self.height, null);
+    self.browsing.browse(self.textLayout(), down, if (page) self.height else 1, self.height, null);
 }
 
 pub fn scrollFeed(self: *Self, rows: i32) void {
@@ -123,24 +120,9 @@ fn lineStart(document: *const Document, line: usize) ?usize {
     return offset;
 }
 
-pub fn showMessage(self: *Self, io: std.Io, file: std.Io.File) !void {
-    std.debug.assert(self.view == .feed);
-    _ = try self.load(&self.staging, io, file);
-    self.staging.top = .{};
-    try self.step(.show_message, null);
-}
-
-pub fn leaveMessage(self: *Self) !void {
-    std.debug.assert(self.view == .message);
-    self.staging.clear();
-    try self.step(.leave_message, null);
-}
-
-/// The documents a frame draws: the page is the message on the message view and the browsing document otherwise; the consent card previews the browsing document whichever view is open.
-pub const Frame = struct { page: *const Document, preview: *const Document };
-
-pub fn frame(self: *Self) Frame {
-    return .{ .page = self.shownPage(), .preview = &self.browsing };
+/// The document a page view or the consent card's preview draws.
+pub fn shownPage(self: *Self) *const Document {
+    return &self.browsing;
 }
 
 /// Continues the consent preview from `next`, where its last frame stopped.
@@ -150,11 +132,6 @@ pub fn continuePreview(self: *Self, next: Position) void {
 
 pub fn prepare(self: *Self) !void {
     try self.browsing.prepare();
-    try self.staging.prepare();
-}
-
-fn shownPage(self: *Self) *Document {
-    return if (self.view == .message) &self.staging else &self.browsing;
 }
 
 pub fn latest(self: *Self) !void {
@@ -346,7 +323,6 @@ test "SUI-177 an Action is complete when its shown text fits, however many leade
 fn reach(screen: *Self, file: std.Io.File, view: ViewKind, held: bool) !?void {
     switch (view) {
         .feed => if (held) return null,
-        .message => try screen.showMessage(std.testing.io, file),
         .inspection => try screen.showFile(std.testing.io, file, .inspection),
         .details => try screen.showFile(std.testing.io, file, .details),
         // An Action view always holds its Action.
@@ -357,8 +333,6 @@ fn reach(screen: *Self, file: std.Io.File, view: ViewKind, held: bool) !?void {
 
 fn fire(screen: *Self, file: std.Io.File, event: ViewEvent) !void {
     switch (event) {
-        .show_message => try screen.showMessage(std.testing.io, file),
-        .leave_message => try screen.leaveMessage(),
         .show_file => |view| try screen.showFile(std.testing.io, file, view),
         .latest => try screen.latest(),
         .adopt_action => try screen.prepareAction(std.testing.io, file),
@@ -375,16 +349,10 @@ test "every screen verb moves the view as the view table says, reopening a held 
     const file = try tmp.dir.createFile(std.testing.io, "view", .{ .read = true });
     defer file.close(std.testing.io);
     try file.writePositionalAll(std.testing.io, "one\ntwo\n", 0);
-    const events = [_]ViewEvent{ .show_message, .leave_message, .{ .show_file = .inspection }, .{ .show_file = .details }, .{ .show_file = .action }, .latest, .adopt_action, .release_action, .withdraw_action };
+    const events = [_]ViewEvent{ .{ .show_file = .inspection }, .{ .show_file = .details }, .{ .show_file = .action }, .latest, .adopt_action, .release_action, .withdraw_action };
     var covered: std.EnumSet(std.meta.Tag(ViewEvent)) = .empty;
     for (std.enums.values(ViewKind)) |view| for ([_]bool{ false, true }) |held| for (events) |event| {
         covered.insert(std.meta.activeTag(event));
-        // The verbs assert their own from-states: a message opens off the feed and is left from itself.
-        switch (event) {
-            .show_message => if (view != .feed) continue,
-            .leave_message => if (view != .message) continue,
-            else => {},
-        }
         const screen = try std.testing.allocator.create(Self);
         defer std.testing.allocator.destroy(screen);
         try screen.init(std.testing.io, &environ, false);
@@ -403,12 +371,8 @@ test "every screen verb moves the view as the view table says, reopening a held 
         };
         try std.testing.expectEqual(to, screen.view);
         try std.testing.expectEqual(to == .action, screen.actionVisible());
-        const pages = screen.frame();
-        try std.testing.expectEqual(if (to == .message) &screen.staging else &screen.browsing, pages.page);
-        try std.testing.expectEqual(&screen.browsing, pages.preview);
         screen.continuePreview(.{ .offset = 4 });
-        try std.testing.expectEqual(@as(usize, 4), screen.frame().preview.top.?.offset);
-        try std.testing.expectEqual(pages.page, screen.frame().page);
+        try std.testing.expectEqual(@as(usize, 4), screen.shownPage().top.?.offset);
     };
     try std.testing.expect(covered.eql(.full));
 }
