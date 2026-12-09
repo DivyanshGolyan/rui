@@ -192,7 +192,8 @@ test "a search page opens only on a current, well-formed request over a built co
         .{ .request = started(" !? ", all, 16), .at = building, .expected = .{ .failed = error.InvalidQuery } },
         // A continued search goes on from its cursor, unless the corpus was rebuilt under it.
         .{ .request = continued(current, "deploy", 12, 0, 16), .at = built, .expected = .{ .ready = .{ .catching_up = false, .before = 12, .labels_before = 0 } } },
-        .{ .request = continued(current, "deploy", 41, 7, 16), .at = behind, .expected = .{ .failed = error.InvalidCursor } },
+        // A cursor can start no further on than one past the newest indexed publication.
+        .{ .request = continued(current, "deploy", 37, 7, 16), .at = behind, .expected = .{ .failed = error.InvalidCursor } },
         .{ .request = continued(current, "deploy", 36, 7, 16), .at = behind, .expected = .{ .ready = .{ .catching_up = true, .before = 36, .labels_before = 7 } } },
         .{ .request = continued(rebuilt, "deploy", 12, 0, 16), .at = built, .expected = .restart },
         .{ .request = continued(rebuilt, " !? ", 12, 0, 16), .at = built, .expected = .restart },
