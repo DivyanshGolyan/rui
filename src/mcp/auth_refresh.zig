@@ -30,7 +30,7 @@ pub fn refresh(io: std.Io, path: []const u8, generation: u64, room: *Room, trust
     };
     const claimed = generation + 1;
     const record = (auth_file.read(path, &room.file) catch return .unknown) orelse return .unknown;
-    if (record.generation != claimed or record.state != .refresh_pending) return current(path, room);
+    if (!claimedHere(record, claimed)) return current(path, room);
     room.current = record.*;
     const sent = send(io, room, trust, proxy, timeouts) orelse
         return settle(path, room, claimed, .refresh_rolled_back, now_seconds);
@@ -88,6 +88,10 @@ fn settle(path: []const u8, room: *Room, claimed: u64, event: auth_record.Event,
         .refreshed => .{ .refreshed = loaded },
         else => .{ .unsent = loaded },
     };
+}
+
+fn claimedHere(record: *const auth_record.Record, claimed: u64) bool {
+    return record.generation == claimed and record.state == .refresh_pending;
 }
 
 fn current(path: []const u8, room: *Room) auth_machine.Ended {
