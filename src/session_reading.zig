@@ -283,17 +283,21 @@ test "a reader tick cancels for a queued inspection, settles, diagnoses, holds f
     };
 }
 
-test "a read loses the Host when fenced, or when it failed in the Host's transport, and only with a Host linked" {
+test "a read loses the Host when fenced, or when it failed in the Host's transport, and only with a Host linked; otherwise it fails with its end" {
     const failed: departure.ReadEnd = .{ .failed = .{ .err = error.ConnectionResetByPeer, .progress = .{ .phase = .fill, .rendering = false } } };
     const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .fill, .rendering = false } };
     const ends = [_]departure.ReadEnd{ .complete, .absent, cancelled, failed };
-    for (ends) |end| for ([_]bool{ false, true }) |fenced| for ([_]bool{ false, true }) |transport_failed| for ([_]bool{ false, true }) |host_linked| {
-        const ended: Ended = .{ .end = end, .phase = .activity, .fenced = fenced, .transport_failed = transport_failed, .host_linked = host_linked, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = false, .inspection_queued = false };
+    for (ends) |end| for ([_]bool{ false, true }) |fenced| for ([_]bool{ false, true }) |transport_failed| for ([_]bool{ false, true }) |host_linked| for ([_]bool{ false, true }) |quiescing| for ([_]bool{ false, true }) |inspection_queued| {
+        const ended: Ended = .{ .end = end, .phase = .activity, .fenced = fenced, .transport_failed = transport_failed, .host_linked = host_linked, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = quiescing, .inspection_queued = inspection_queued };
         const lost = host_linked and (fenced or (transport_failed and std.meta.activeTag(end) == .failed));
         const plan = settle(ended);
         try std.testing.expectEqual(lost, plan.lose_host);
         try std.testing.expectEqual(lost, plan.then == .lost);
+        try std.testing.expectEqual(if (lost) null else end.failure(settleMode(quiescing, inspection_queued)), plan.failure);
     };
+    const cancelled_on_host: Ended = .{ .end = cancelled, .phase = .activity, .fenced = false, .transport_failed = true, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = false, .inspection_queued = false };
+    try std.testing.expectEqual(@as(?anyerror, error.Cancelled), settle(cancelled_on_host).failure);
+    try std.testing.expect(!settle(cancelled_on_host).lose_host);
 }
 
 test "a settled read loses the Host, routes the panel, opens, reveals or shows by what it knew when it ended" {
