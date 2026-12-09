@@ -6,6 +6,7 @@ const isBounded = @import("../bounded.zig").isBounded;
 const model_capability = @import("../model_capability.zig");
 const provider_name = @import("../provider_name.zig");
 const rsql = @import("rsql.zig");
+const session_head = @import("../session_head.zig");
 const isBlob = rsql.isBlob;
 const store_schema = @import("schema.zig");
 const change_ring = @import("../change_ring.zig");
@@ -392,16 +393,16 @@ fn bindValue(statement: *c.sqlite3_stmt, index: c_int, comptime T: type, value: 
     }
 }
 
-pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row) error{CorruptStore}!void {
+pub fn decodeRow(comptime Row: type, statement: *c.sqlite3_stmt, row: *Row, heads: ?*rsql.HeadsRead) error{CorruptStore}!void {
     comptime var column: c_int = 0;
     const info = @typeInfo(Row).@"struct";
     inline for (info.field_names, info.field_types) |name, Field| {
-        decodeValue(Field, statement, column, &@field(row, name)) catch return error.CorruptStore;
-        column += if (Field == rsql.SessionHead) 3 else 1;
+        decodeValue(Field, statement, column, &@field(row, name), heads) catch return error.CorruptStore;
+        column += if (Field == rsql.SessionHead) rsql.session_head_names.len else 1;
     }
 }
 
-fn decodeValue(comptime T: type, statement: *c.sqlite3_stmt, column: c_int, out: *T) !void {
+fn decodeValue(comptime T: type, statement: *c.sqlite3_stmt, column: c_int, out: *T, heads: ?*rsql.HeadsRead) !void {
     if (T == rsql.SessionHead) {
         const ref = try columnText(statement, column);
         if (ref.len != @sizeOf(@FieldType(rsql.SessionHead, "ref"))) return error.CorruptStore;
@@ -410,6 +411,7 @@ fn decodeValue(comptime T: type, statement: *c.sqlite3_stmt, column: c_int, out:
             .workspace_key = .of(try readPositive(statement, column + 1)),
             .next_position = .of(try readPositive(statement, column + 2)),
         };
+        rsql.HeadsRead.recordInto(heads, &out.ref, session_head.encoding.decode(columnBytes(statement, column + 3)));
         return;
     }
     if (T == rsql.Positive) {
@@ -432,17 +434,17 @@ fn decodeValue(comptime T: type, statement: *c.sqlite3_stmt, column: c_int, out:
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
             comptime std.debug.assert(pointer.size == .one);
-            try decodeValue(pointer.child, statement, column, out.*);
+            try decodeValue(pointer.child, statement, column, out.*, heads);
         },
         .optional => |optional| {
             if (c.sqlite3_column_type(statement, column) == c.SQLITE_NULL) {
                 out.* = null;
             } else if (comptime isBounded(optional.child) or isBlob(optional.child)) {
                 out.* = optional.child{ .len = 0 };
-                try decodeValue(optional.child, statement, column, &out.*.?);
+                try decodeValue(optional.child, statement, column, &out.*.?, heads);
             } else {
                 var present: optional.child = undefined;
-                try decodeValue(optional.child, statement, column, &present);
+                try decodeValue(optional.child, statement, column, &present, heads);
                 out.* = present;
             }
         },

@@ -10,6 +10,7 @@ const readiness_rule = @import("../../readiness_rule.zig");
 const admission_rule = @import("../../admission_rule.zig");
 const turn_policy = @import("../../turn_policy.zig");
 const rules = @import("../rules/rule.zig");
+const session_head = @import("../../session_head.zig");
 
 pub const batch = 8;
 
@@ -130,6 +131,82 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
         } else null,
     };
 }
+
+pub fn headOf(row: *const SessionRow) session_head.Head {
+    const turn = sessionOf(row).turn orelse return .idle;
+    return .{ .turn = .{
+        .id = row.turn_id.?.get(),
+        .first_admission = row.first_admission_id.?.get(),
+        .input_cutoff = row.input_cutoff.?.get(),
+        .facts = turn,
+    } };
+}
+
+const oracle_facts = rsql.Read(.{
+    .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ session_facts.sql["WITH ".len..],
+    .Args = Named,
+    .Row = SessionRow,
+    .cardinality = .each,
+});
+
+const stored_heads = rsql.Read(.{
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.head FROM session touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
+    .Args = Named,
+    .Row = struct { session_ref: Ref, head: ?rsql.Blob(session_head.encoding.max_bytes) },
+    .cardinality = .each,
+});
+
+pub const HeadOracle = if (@import("builtin").is_test) struct {
+    ids: []const change_ring.Id = &.{},
+    derived: [batch]?session_head.Head = @splat(null),
+    stored: [batch]?session_head.Head = @splat(null),
+    encoded: [batch]bool = @splat(false),
+
+    pub fn check(a: anytype, batches: bool) !void {
+        if (comptime !@TypeOf(a.*).keeps_heads) return;
+        const touched = &a.store.touched;
+        if (batches or !a.store.testing_head_oracle or touched.everything or touched.count == 0) return;
+        var ids: [change_ring.Touched.max]change_ring.Id = undefined;
+        for (touched.entries[0..touched.count], ids[0..touched.count]) |*entry, *id| id.* = entry.session;
+        const passes = a.store.testingAccessPasses().*;
+        defer a.store.testingAccessPasses().* = passes;
+        var oracle: HeadOracle = undefined;
+        oracle.queue(a, ids[0..touched.count]);
+        try a.stepQueued();
+        oracle.compare();
+    }
+
+    pub fn queue(oracle: *HeadOracle, reader: anytype, sessions: []const change_ring.Id) void {
+        oracle.* = .{ .ids = sessions };
+        reader.readEach(oracle_facts, named(sessions), batch, oracle);
+        reader.readEach(stored_heads, named(sessions), batch, oracle);
+    }
+
+    pub fn visit(oracle: *HeadOracle, row: anytype) bool {
+        const at = for (oracle.ids, 0..) |*id, index| {
+            if (std.mem.eql(u8, id, row.session_ref.slice())) break index;
+        } else return true;
+        switch (@TypeOf(row.*)) {
+            SessionRow => oracle.derived[at] = headOf(row),
+            stored_heads.Row => if (row.head) |*bytes| {
+                oracle.encoded[at] = true;
+                oracle.stored[at] = session_head.encoding.decode(bytes.slice());
+            },
+            else => @compileError("the head oracle reads no " ++ @typeName(@TypeOf(row.*))),
+        }
+        return true;
+    }
+
+    fn compare(oracle: *const HeadOracle) void {
+        for (oracle.ids, 0..) |*id, at| {
+            if (!oracle.encoded[at]) continue;
+            const derived = oracle.derived[at] orelse continue;
+            if (oracle.stored[at]) |stored| if (std.meta.eql(stored, derived)) continue;
+            std.debug.print("session {x}: stored head {any}\nderived head {any}\n", .{ id, oracle.stored[at], derived });
+            @panic("a Session's stored head differs from the head its rows derive");
+        }
+    }
+} else struct {};
 
 pub const Picked = struct {
     provider: connection.Name = undefined,

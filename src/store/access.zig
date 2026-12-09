@@ -11,6 +11,8 @@ const pass_plan = @import("pass_plan.zig");
 const write_batch = @import("write_batch.zig");
 const app_tools = @import("../tool_record.zig").app_tools;
 const tool_set = @import("domain/tool_set.zig");
+const session_head = @import("../session_head.zig");
+const session_facts = @import("domain/session_facts.zig");
 
 pub const Mode = pass_plan.Mode;
 
@@ -19,6 +21,37 @@ pub const Failure = engine.Failure;
 pub const Positions = struct {
     head: rsql.SessionHead,
     taken: u64 = 0,
+    claim: session_head.Claim = .unread,
+    encoded: session_head.encoding.Bytes = undefined,
+
+    fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
+        return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
+    }
+
+    pub fn event(self: *Positions, stated: ?session_head.Event) void {
+        self.change(.{ .stated = stated orelse return });
+    }
+
+    pub fn forget(self: *Positions) void {
+        self.change(.forget);
+    }
+
+    fn change(self: *Positions, next: session_head.Claim.Change) void {
+        self.claim = self.claim.after(next);
+    }
+
+    fn sessionWrite(self: *Positions) ?advance.Args {
+        if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
+        const write = self.claim.write();
+        if (self.taken == 0 and write == .keep) return null;
+        const expected = self.head.next_position.get();
+        var args: advance.Args = .{ .session = self.head, .expected = expected, .next = expected + self.taken, .head = null, .writes_head = write != .keep };
+        if (write == .set) {
+            self.encoded = session_head.encoding.encode(write.set);
+            args.head = .{ .bytes = self.encoded.slice() };
+        }
+        return args;
+    }
 
     pub fn take(self: *Positions, count: u64) error{SessionPositionExhausted}!u64 {
         const first = self.head.next_position.get() + self.taken;
@@ -33,8 +66,8 @@ pub const Positions = struct {
 };
 
 const advance = rsql.Write(.{
-    .sql = "UPDATE session SET next_position=?3 WHERE session_ref=@session(?1) AND next_position=?2",
-    .Args = struct { session: rsql.SessionHead, expected: u64, next: u64 },
+    .sql = "UPDATE session SET next_position=?3,head=CASE WHEN ?5 THEN ?4 ELSE head END WHERE session_ref=@session(?1) AND next_position=?2",
+    .Args = struct { session: rsql.SessionHead, expected: u64, next: u64, head: ?rsql.Bytes, writes_head: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -147,6 +180,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         const Self = @This();
         pub const Error = Guards || Failure;
         const reads_only = mode == .read or mode == .survey;
+        pub const keeps_heads = !reads_only and mode != .single;
         const transacts = mode == .write or mode == .settlement;
         const max_queued = pass_plan.capacity(mode);
         const Guarded = if (max_queued > 16) u32 else u16;
@@ -170,6 +204,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         taken_count: u64 = 0,
         inserted: [if (reads_only or mode == .single) 0 else max_inserted]InsertedContent = undefined,
         inserted_count: u8 = 0,
+        heads_read: ?*rsql.HeadsRead = null,
 
         const max_inserted = app_declaration_rows + carried_rows;
         comptime {
@@ -195,11 +230,22 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         };
 
         pub fn open(entry: *const store_core.Entry) Self {
-            return .{ .store = entry.store };
+            return .{ .store = entry.store, .heads_read = headsOf(entry.store) };
         }
 
         pub fn init(a: *Self, entry: *const store_core.Entry) void {
-            a.* = .{ .store = entry.store };
+            a.* = .{ .store = entry.store, .heads_read = headsOf(entry.store) };
+        }
+
+        fn headsOf(store: *Store) ?*rsql.HeadsRead {
+            if (comptime !keeps_heads) return null;
+            const heads = store.headsRead();
+            heads.* = .{};
+            return heads;
+        }
+
+        pub fn readHeadsFor(a: *Self, writer: anytype) void {
+            a.heads_read = writer.heads_read;
         }
 
         pub fn read(a: *Self, comptime S: type, args: S.Args, destination: *S.Result) void {
@@ -282,7 +328,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.touch(head);
             for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &head.ref)) return claim;
             if (a.claimed == a.claims.len) return error.TooManyPositionClaims;
-            a.claims[a.claimed] = .{ .head = head };
+            a.claims[a.claimed] = .of(head, a.heads_read.?.find(&head.ref));
             a.claimed += 1;
             return &a.claims[a.claimed - 1];
         }
@@ -472,10 +518,10 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             if (a.failure) |err| return err;
-            for (a.claims[0..a.claimed]) |*claim| if (claim.taken != 0) {
-                const expected = claim.head.next_position.get();
-                _ = a.queueStatement(advance, &.{ .session = claim.head, .expected = expected, .next = expected + claim.taken }, runWrite(advance), .{ .none = {} });
+            for (a.claims[0..a.claimed]) |*claim| if (claim.sessionWrite()) |args| {
+                _ = a.queueStatement(advance, &args, runWrite(advance), .{ .none = {} });
             };
+            if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
             if (mode != .single and a.obligation_count != 0) {
                 try a.reconcileObligations();
             }
@@ -667,7 +713,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                     switch (S.cardinality) {
                         .one => {
                             if (!try e.nextRow(statement)) return error.CorruptStore;
-                            try e.decodeRow(S.Row, statement, destination);
+                            try e.decodeRow(S.Row, statement, destination, a.heads_read);
                             if (!S.single_row and try e.nextRow(statement)) return error.CorruptStore;
                         },
                         .optional => {
@@ -676,7 +722,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                                 return;
                             }
                             var row: S.Row = undefined;
-                            try e.decodeRow(S.Row, statement, &row);
+                            try e.decodeRow(S.Row, statement, &row, a.heads_read);
                             destination.* = row;
                             if (!S.single_row and try e.nextRow(statement)) return error.CorruptStore;
                         },
@@ -684,7 +730,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                             destination.len = 0;
                             while (try e.nextRow(statement)) {
                                 if (destination.len == max) return error.CorruptStore;
-                                try e.decodeRow(S.Row, statement, &destination.items[destination.len]);
+                                try e.decodeRow(S.Row, statement, &destination.items[destination.len], a.heads_read);
                                 destination.len += 1;
                                 if (S.single_row) break;
                             }
@@ -706,7 +752,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                         return;
                     }
                     into.found.* = .found;
-                    try e.decodeRow(S.Row, statement, @ptrCast(@alignCast(into.row)));
+                    try e.decodeRow(S.Row, statement, @ptrCast(@alignCast(into.row)), a.heads_read);
                     if (!S.single_row and try e.nextRow(statement)) return error.CorruptStore;
                 }
             }.run);
@@ -724,7 +770,7 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                     const row: *S.Row = if (owned) (if (@FieldType(Visitor, "decoded") == *S.Row) visitor.decoded else &visitor.decoded) else &local;
                     var stepped: u64 = 0;
                     while (stepped < each.limit and try e.nextRow(statement)) : (stepped += 1) {
-                        try e.decodeRow(S.Row, statement, row);
+                        try e.decodeRow(S.Row, statement, row, a.heads_read);
                         if (!visitor.visit(row)) break;
                     }
                 }

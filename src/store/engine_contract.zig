@@ -225,7 +225,7 @@ const TestingSessionPages = struct {
     pub const Result = u64;
     pub const Ordinary = error{};
     const after_ref = rsql.Read(.{
-        .sql = "SELECT session_ref,workspace_key,next_position FROM session WHERE session_ref>?1 ORDER BY session_ref",
+        .sql = "SELECT session_ref,workspace_key,next_position,head FROM session WHERE session_ref>?1 ORDER BY session_ref",
         .Args = struct { after: []const u8 },
         .Row = struct { head: rsql.SessionHead },
         .cardinality = .each,
@@ -1582,7 +1582,7 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     try mysql.bind(Head, &.{ .session_ref = session.slice() }, 0);
     try mysql.startPass();
     try std.testing.expect(try mysql.nextRow());
-    try mysql.decodeRow(Head.Row, &head);
+    try mysql.decodeRow(Head.Row, &head, null);
     try std.testing.expect(!try mysql.nextRow());
     mysql.endStatement();
     try mysql.finishPass();
