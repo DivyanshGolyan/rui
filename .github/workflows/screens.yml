@@ -98,6 +98,11 @@ jobs:
         if: ${{ steps.select.outputs.states != '' }}
         env:
           OUT: ${{ steps.frames.outputs.out }}
+          # Images go to the public rui-screens R2 bucket and are kept for good; pr-screens holds the manifests.
+          RUI_SCREENS_MEDIA_URL: ${{ vars.RUI_SCREENS_MEDIA_URL }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_SCREENS_ACCESS_KEY_ID: ${{ secrets.R2_SCREENS_ACCESS_KEY_ID }}
+          R2_SCREENS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCREENS_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
           export RUI_SCREENS_REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"

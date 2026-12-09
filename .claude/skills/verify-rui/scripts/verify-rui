@@ -4607,6 +4607,30 @@ def screens_parts(body):
     return body.rstrip() + "\n\n", "", ""
 
 
+SCREEN_MEDIA_TYPES = {".png": "image/png", ".gif": "image/gif", ".mp4": "video/mp4"}
+
+
+def upload_screens(media, prefix, files):
+    """PUT each file under PREFIX in the rui-screens R2 bucket, whose public URL is MEDIA; returns that folder's URL."""
+    account, key, secret = (os.environ.get(name, "") for name in
+                            ("R2_ACCOUNT_ID", "R2_SCREENS_ACCESS_KEY_ID", "R2_SCREENS_SECRET_ACCESS_KEY"))
+    if not (re.fullmatch(r"[0-9a-f]{32}", account) and key and secret):
+        raise ValueError("RUI_SCREENS_MEDIA_URL needs R2_ACCOUNT_ID, R2_SCREENS_ACCESS_KEY_ID and R2_SCREENS_SECRET_ACCESS_KEY")
+    for name, source in files.items():
+        kind = SCREEN_MEDIA_TYPES.get(pathlib.Path(name).suffix)
+        if kind is None:
+            raise ValueError(f"no media type for {name}")
+        url = f"https://{account}.r2.cloudflarestorage.com/rui-screens/{prefix}/{quote(name)}"
+        # The key pair goes in on stdin, never on the command line.
+        result = subprocess.run(["curl", "--fail", "--silent", "--show-error", "--retry", "3", "--config", "-",
+                                 "--aws-sigv4", "aws:amz:auto:s3", "-H", f"Content-Type: {kind}",
+                                 "--upload-file", str(source), url],
+                                input=f'user = "{key}:{secret}"\n', text=True, capture_output=True)
+        if result.returncode:
+            raise ValueError(f"upload of {name} failed: {result.stderr.strip()}")
+    return f"{media}/{prefix}"
+
+
 def cmd_publish(args):
     try:
         out = pathlib.Path(args.directory).resolve()
@@ -4629,6 +4653,11 @@ def cmd_publish(args):
             raise ValueError("capture HEAD does not match PR head")
 
         gen = str(time.time_ns())
+        # With a public media store, images go there and stay; pr-screens then carries only the manifests.
+        media = os.environ.get("RUI_SCREENS_MEDIA_URL", "").rstrip("/")
+        meta = {"head": head, "base": base}
+        if media:
+            meta["media"] = upload_screens(media, f"pr-{args.pr}/{head}/{gen}", files)
 
         diff = {"changed": [], "new": [], "removed": [], "same_count": 0, "same": [], "failed": []}
         def published_record(record):
@@ -4671,13 +4700,13 @@ def cmd_publish(args):
                     git("checkout", "-q", "--orphan", "publish")
                 target = work / f"pr-{args.pr}" / head / gen
                 target.mkdir(parents=True, exist_ok=False)
-                for name, source in files.items():
+                for name, source in ({} if media else files).items():
                     dest = target / name
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(source, dest)
                 (target / "shots.json").write_text(json.dumps(shots, indent=2) + "\n")
                 (target / "diff.json").write_text(json.dumps(diff, indent=2) + "\n")
-                (target / "shots-meta.json").write_text(json.dumps({"head": head, "base": base}, indent=2) + "\n")
+                (target / "shots-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
                 git("add", "-A")
                 git("commit", "-q", "--allow-empty", "-m", f"Publish screens for PR #{args.pr}")
                 pushed = git("push", "origin", "HEAD:refs/heads/pr-screens", check=False)
