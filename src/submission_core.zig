@@ -148,8 +148,7 @@ pub fn Core(comptime Loan: type) type {
             retire,
             /// A new send starts; `before` is the queue it was typed after.
             begin: struct { intent: Intent(Loan), before: ?queue_lifecycle.Queue },
-            /// The shell reserved the send's key in `key`.
-            reserved,
+            reserved: [36]u8,
             /// The shell started the send worker.
             launched,
             /// Starting failed: a first chat's draft goes back.
@@ -220,7 +219,8 @@ pub fn Core(comptime Loan: type) type {
                     if (start.intent.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .begin = .{ .key = self.key, .before = start.before } }).state;
                     return .{};
                 },
-                .reserved => {
+                .reserved => |key| {
+                    self.key = key;
                     if (self.intent.?.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .reserved = .{ .before = @splat(0), .key = self.key } }).state;
                     return .{};
                 },
@@ -452,7 +452,9 @@ test "a joined send ends accepted, held, rejected or failed, and hands back the 
     for ([_]bool{ false, true }) |retain| {
         var core: Test = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = retain };
         _ = try core.step(.{ .begin = .{ .intent = .{ .message = 4 }, .before = null } }, false);
-        _ = try core.step(.reserved, false);
+        _ = try core.step(.{ .reserved = @splat('R') }, false);
+        try std.testing.expectEqual(@as([36]u8, @splat('R')), core.key);
+        try std.testing.expectEqual(@as([36]u8, @splat('R')), core.queue.message.?.key);
         _ = try core.step(.launched, false);
         const effect = try core.step(.{ .joined = .{ .result = accepted, .sealed = true } }, false);
         try std.testing.expectEqual(@as(?u64, 37), effect.end.accepted.admission);

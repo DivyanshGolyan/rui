@@ -8,8 +8,7 @@ pub const Error = error{
     EventTooLarge,
 };
 
-const State = enum {
-    bom,
+const Line = enum {
     line_start,
     name,
     value_start,
@@ -17,13 +16,17 @@ const State = enum {
     skip,
 };
 
-state: State = .bom,
+const State = union(enum) {
+    bom: u2,
+    line: Line,
+};
+
+state: State = .{ .bom = 0 },
 name: [5]u8 = undefined,
 name_len: u8 = 0,
 data_field: bool = false,
 after_cr: bool = false,
 has_data: bool = false,
-bom_read: u2 = 0,
 
 pub const Step = struct {
     used: usize,
@@ -31,7 +34,7 @@ pub const Step = struct {
 };
 
 const Move = struct {
-    state: State,
+    line: Line,
     dispatched: bool = false,
 };
 
@@ -40,62 +43,60 @@ pub fn next(self: *EventStream, input: []const u8, data: *std.Io.Writer) Error!S
     while (at < input.len) {
         const byte = input[at];
         at += 1;
-        const move = try self.transition(self.state, byte, data);
-        self.state = move.state;
+        const move: Move = switch (self.state) {
+            .bom => |read| if (byte == bom[read]) {
+                self.state = if (read + 1 == bom.len) .{ .line = .line_start } else .{ .bom = read + 1 };
+                continue;
+            } else try self.afterBom(read, byte, data),
+            .line => |line| try self.transition(line, byte, data),
+        };
+        self.state = .{ .line = move.line };
         if (move.dispatched) return .{ .used = at, .dispatched = true };
     }
     return .{ .used = at, .dispatched = false };
 }
 
-fn transition(self: *EventStream, state: State, byte: u8, data: *std.Io.Writer) Error!Move {
-    if (state == .bom) return self.bomByte(byte, data);
+fn transition(self: *EventStream, line: Line, byte: u8, data: *std.Io.Writer) Error!Move {
     if (self.after_cr) {
         self.after_cr = false;
-        if (byte == '\n') return .{ .state = state };
+        if (byte == '\n') return .{ .line = line };
     }
     if (byte == '\r' or byte == '\n') {
         self.after_cr = byte == '\r';
-        return self.endLine(state, data);
+        return self.endLine(line, data);
     }
-    switch (state) {
+    switch (line) {
         .line_start => switch (byte) {
-            ':' => return .{ .state = .skip },
+            ':' => return .{ .line = .skip },
             else => {
                 self.name_len = 0;
                 self.addName(byte);
-                return .{ .state = .name };
+                return .{ .line = .name };
             },
         },
         .name => {
             if (byte != ':') {
                 self.addName(byte);
-                return .{ .state = .name };
+                return .{ .line = .name };
             }
-            return .{ .state = try self.startValue(data) };
+            return .{ .line = try self.startValue(data) };
         },
         .value_start => {
             if (byte != ' ') try self.addValue(data, byte);
-            return .{ .state = .value };
+            return .{ .line = .value };
         },
         .value => {
             try self.addValue(data, byte);
-            return .{ .state = .value };
+            return .{ .line = .value };
         },
-        .skip => return .{ .state = .skip },
-        .bom => unreachable,
+        .skip => return .{ .line = .skip },
     }
 }
 
-fn bomByte(self: *EventStream, byte: u8, data: *std.Io.Writer) Error!Move {
-    if (byte == bom[self.bom_read]) {
-        self.bom_read += 1;
-        return .{ .state = if (self.bom_read == bom.len) .line_start else .bom };
-    }
-    const after: State = if (self.bom_read == 0) .line_start else .name;
+fn afterBom(self: *EventStream, read: u2, byte: u8, data: *std.Io.Writer) Error!Move {
     self.name_len = 0;
-    for (bom[0..self.bom_read]) |mark| self.addName(mark);
-    self.bom_read = 0;
-    return self.transition(after, byte, data);
+    for (bom[0..read]) |mark| self.addName(mark);
+    return self.transition(if (read == 0) .line_start else .name, byte, data);
 }
 
 fn addName(self: *EventStream, byte: u8) void {
@@ -107,7 +108,7 @@ fn isData(self: *const EventStream) bool {
     return self.name_len == 4 and std.mem.eql(u8, self.name[0..4], "data");
 }
 
-fn startValue(self: *EventStream, data: *std.Io.Writer) Error!State {
+fn startValue(self: *EventStream, data: *std.Io.Writer) Error!Line {
     self.data_field = self.isData();
     if (!self.data_field) return .skip;
     if (self.has_data) data.writeByte('\n') catch return error.EventTooLarge;
@@ -120,19 +121,18 @@ fn addValue(self: *EventStream, data: *std.Io.Writer, byte: u8) Error!void {
     data.writeByte(byte) catch return error.EventTooLarge;
 }
 
-fn endLine(self: *EventStream, state: State, data: *std.Io.Writer) Error!Move {
-    switch (state) {
+fn endLine(self: *EventStream, line: Line, data: *std.Io.Writer) Error!Move {
+    switch (line) {
         .line_start => {
-            if (!self.has_data) return .{ .state = .line_start };
+            if (!self.has_data) return .{ .line = .line_start };
             self.has_data = false;
-            return .{ .state = .line_start, .dispatched = true };
+            return .{ .line = .line_start, .dispatched = true };
         },
         .name => _ = try self.startValue(data),
         .value_start, .value, .skip => {},
-        .bom => unreachable,
     }
     self.data_field = false;
-    return .{ .state = .line_start };
+    return .{ .line = .line_start };
 }
 
 fn collect(body: []const u8, split: usize, out: *std.Io.Writer) !void {

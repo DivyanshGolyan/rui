@@ -103,6 +103,12 @@ function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+async function closeAll(closes: readonly (Promise<unknown> | undefined)[]): Promise<unknown | undefined> {
+	const settled = await Promise.allSettled(closes);
+	const refused = settled.find((outcome) => outcome.status === "rejected");
+	return refused?.status === "rejected" ? refused.reason : undefined;
+}
+
 export async function main(argv: readonly string[], write: (text: string) => void = (text) => process.stdout.write(text)): Promise<number> {
 	const parsed = parseArguments(argv);
 	if ("usage" in parsed) {
@@ -120,10 +126,9 @@ export async function main(argv: readonly string[], write: (text: string) => voi
 		namespace, context: plan.context, session: plan.session,
 		...(plan.version === undefined ? {} : { version: plan.version }),
 	}).then((run) => ({ run }), (error: unknown) => ({ error }));
-	const closed = await Promise.allSettled([rui.close(), plan.close?.()]);
+	const closeFailure = await closeAll([rui.close(), Promise.resolve(plan.close?.())]);
 	if ("error" in outcome) throw outcome.error;
-	const refused = closed.find((settled) => settled.status === "rejected");
-	if (refused?.status === "rejected") throw refused.reason;
+	if (closeFailure !== undefined) throw closeFailure;
 	const run = outcome.run;
 	write(parsed.json ? `${JSON.stringify(run)}\n` : `${report(run).join("\n")}\n`);
 	return run.failed.length === 0 && run.conversations.every((imported) => imported.sealed) ? 0 : 1;
