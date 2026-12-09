@@ -3474,6 +3474,28 @@ test "a canonical Store failure in a listing ends the overview" {
     try std.testing.expectError(error.CanonicalStoreFailure, rig.settle());
 }
 
+test "a line whose watch set cannot be sent closes and reports the line closed" {
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "line", .data = "" });
+    const file = try tmp.dir.openFile(std.testing.io, "line", .{ .mode = .read_only });
+    const ticket: host_link.Ticket = .{ .slot = .line, .epoch = 7 };
+    overview.line = .{ .socket = file.handle };
+    overview.line_ticket = ticket;
+    overview.runLink(.{ .send_watch = .all });
+    try std.testing.expect(overview.line == null);
+    try std.testing.expectEqual(ticket, overview.line_lost.?);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try overview.pumpLine(&ctx);
+    try std.testing.expect(overview.line_lost == null);
+}
+
 test "a refused first line answers its row, and a canonical Store failure ends the overview" {
     const Refuse = struct {
         var code: []const u8 = "";

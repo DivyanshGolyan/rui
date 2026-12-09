@@ -1375,6 +1375,53 @@ test "PRW-ACTIONS superseded attempt and rerun report before a same-poll merge" 
     try std.testing.expectEqual(null, ending.change);
 }
 
+test "PRW-ACTIONS workflow coverage is complete only for a complete, attributed sample with every allocation" {
+    const finished: workflow_attempt.Attempt = .{
+        .key = .{ .run = @fromBackingInt(46859965472), .number = @fromBackingInt(2) },
+        .status = .completed,
+        .conclusion = .success,
+    };
+    const head: Digest = @splat(5);
+    for ([_]Coverage{ .complete, .partial }) |coverage| for ([_]bool{ false, true }) |incomplete| for ([_]usize{ std.math.maxInt(usize), 0, 1, 2 }) |fail_index| {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        var watcher = Watch.init(std.testing.allocator, .loopback, 0);
+        defer watcher.deinit();
+        watcher.allocator = failing.allocator();
+        const change: Change = .{ .observed_at = 7, .head = head, .detail = .{ .head_changed = {} } };
+        watcher.observeAttempts(change, .{ .coverage = coverage, .attribution_incomplete = incomplete, .current = &.{finished} }, false, false);
+        const complete = coverage == .complete and !incomplete and fail_index == std.math.maxInt(usize);
+        try std.testing.expectEqual(if (complete) Coverage.complete else Coverage.partial, watcher.workflow_coverage.?);
+    };
+}
+
+test "PRW-ACTIONS a failed attempt allocation leaves the staged changes as they were" {
+    const head: Digest = @splat(6);
+    const change: Change = .{ .observed_at = 7, .head = head, .detail = .{ .head_changed = {} } };
+    const first: workflow_attempt.Attempt = .{
+        .key = .{ .run = @fromBackingInt(46859965472), .number = @fromBackingInt(1) },
+        .status = .completed,
+        .conclusion = .failure,
+    };
+    var second = first;
+    second.key.number = @fromBackingInt(2);
+    second.conclusion = .success;
+    for (0..4) |fail_index| {
+        var watcher = Watch.init(std.testing.allocator, .loopback, 0);
+        defer watcher.deinit();
+        watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = true, .current = &.{first} }, false, false);
+        watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = true, .current = &.{second} }, true, false);
+        try std.testing.expectEqual(@as(usize, 1), watcher.staged_len);
+        const before = try std.testing.allocator.dupe(Change, watcher.staged[0..watcher.staged_len]);
+        defer std.testing.allocator.free(before);
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        watcher.allocator = failing.allocator();
+        watcher.observeAttempts(change, .{ .coverage = .complete, .attribution_incomplete = true, .current = &.{second} }, true, false);
+        watcher.allocator = std.testing.allocator;
+        try std.testing.expectEqual(before.len, watcher.staged_len);
+        try std.testing.expectEqualDeep(before, watcher.staged[0..watcher.staged_len]);
+    }
+}
+
 test "PRW-ACTIONS coverage changes report once on the same head without changing lifecycle outcomes" {
     var watcher = Watch.init(std.testing.allocator, .loopback, 0);
     defer watcher.deinit();

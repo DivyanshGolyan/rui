@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { RuiRequestError, Sessions, type SessionSearchRequest } from "../src/index.ts";
+import {
+	maxCursorBytes, maxHitsPerPage, maxPageBytes, maxSessionLabelBytes, maxSnippetBytes, maxWitnessesPerHit,
+} from "../src/session-search.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 
 const address = "9007199254740993";
@@ -103,4 +106,20 @@ test("a highlight can cover a complete multibyte character", async () => {
 	const result = await sessions.search({ query: "π" });
 	assert.equal(result.status, "ready");
 	assert.deepEqual(result.hits[0]?.highlights, [{ offset: 0, length: 2 }]);
+});
+
+test("a page built from the largest permitted hits fits the page limit and still parses", async () => {
+	const control = "\u0001".repeat(maxSnippetBytes);
+	const witness = { field: "description", part: "4294967295", byte_offset: "18446744073709551615", snippet: control,
+		highlights: [{ offset: "159", length: "1" }] };
+	const largest = { ...hit, kind: "call", archived: true, session_label: "\u0001".repeat(maxSessionLabelBytes),
+		snippet: control, highlights: [{ offset: "159", length: "1" }], witnesses: Array(maxWitnessesPerHit).fill(witness) };
+	const body = Buffer.from(JSON.stringify({ ...reply, status: "ready", hits: Array(maxHitsPerPage).fill(largest),
+		next: "\u0001".repeat(maxCursorBytes), catching_up: false }));
+	assert.ok(body.byteLength <= maxPageBytes, `page is ${body.byteLength} bytes`);
+	const sessions = new Sessions({ exchange: async () => body });
+	const result = await sessions.search({ query: "term" });
+	assert.equal(result.status, "ready");
+	assert.equal(result.hits.length, maxHitsPerPage);
+	assert.equal(result.hits[0]?.witnesses.length, maxWitnessesPerHit);
 });
