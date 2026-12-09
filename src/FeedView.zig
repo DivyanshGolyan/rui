@@ -472,9 +472,12 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     var tiles: std.ArrayList(vxfw.SubSurface) = .empty;
     for (rows, 0..) |first, r| {
         const at = first orelse continue;
-        const band = self.window.document.tileBand(at.offset, self.layout().width) orelse continue;
+        // A step's output tiles sit where its text does, inset under the step's words.
+        const inset = self.window.lineInset(at.offset, self.layout(), self.presentation());
+        const band = self.window.document.tileBand(at.offset, self.layout().width -| inset) orelse continue;
         if (at.row != band.top or !bandOnScreen(rows[r..], at.offset, band.top)) continue;
-        const text = band.text;
+        var text = band.text;
+        text.x += inset;
         const images = self.imagesAt(at.offset) orelse resident.Images{};
         const held = images.slice();
         const slots: usize = if (held.len > 0) held.len else @min(@max(images.total, 1), resident.max_row_images);
@@ -1922,7 +1925,8 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     const cases = [_]Case{
         .{ .width = 48, .from = .{ 2, 4 }, .to = .{ 2, 38 }, .text = "Read the project configuration file" },
         .{ .width = 48, .from = .{ 2, 0 }, .to = .{ 3, 16 }, .text = "Read the project configuration file\nRun zig build" },
-        .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 9 }, .text = "zig build\n  build ok" },
+        // The open step's later line sits under the step's words, four cells in.
+        .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 13 }, .text = "zig build\n  build ok" },
         .{ .width = 48, .from = .{ 1, 0 }, .to = .{ 2, 7 }, .text = "Read" },
         .{ .width = 20, .from = .{ 2, 4 }, .to = .{ 4, 7 }, .text = "Read the project configuration file" },
         .{ .width = 20, .from = .{ 3, 4 }, .to = .{ 5, 16 }, .text = "configuration file\nRun zig build" },
@@ -1970,7 +1974,7 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     anchor.anchor = .{ .at = .{ .key = .{ .position = 30 }, .line = 1 } };
     const open = try testFrame(&view, alloc, 48, 2);
     try std.testing.expectEqualStrings(" ", testCell(open, 0, 0));
-    try std.testing.expectEqualStrings("b", testCell(open, 0, 2));
+    try std.testing.expectEqualStrings("b", testCell(open, 0, 6));
     try window.toggleGroup(.{ .position = 20 });
     const closed = try testFrame(&view, alloc, 48, 2);
     try std.testing.expectEqualStrings("✓", testCell(closed, 0, 0));
