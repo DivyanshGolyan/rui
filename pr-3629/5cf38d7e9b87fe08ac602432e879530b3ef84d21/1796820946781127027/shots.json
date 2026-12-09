@@ -1,0 +1,210 @@
+[
+  {
+    "name": "settings-connections",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+    "cells_sha256": "2dd0e8a2665c01aa0acd95176382987eada1da21abf1df245b66d10b142f21df"
+  },
+  {
+    "name": "settings-connections",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+    "cells_sha256": "456770e1b00f8fe95489aa5af1d8fdefc3dfa78f61c2acfd8257d514b56453ee"
+  },
+  {
+    "name": "settings-connections-saved",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-saved@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Saving a keyless endpoint adds its own pending row, named from what was typed, while leaving the running Host and its original connection in place.",
+    "cells_sha256": "bfe1d958e060d19c2b6497996c77c412affb4f680418ccfc640332b9409121d8"
+  },
+  {
+    "name": "settings-connections-saved",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-saved@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Saving a keyless endpoint adds its own pending row, named from what was typed, while leaving the running Host and its original connection in place.",
+    "cells_sha256": "369564c96c4d8a590b3fedb50bd72f2bb7be0aec804d1ed376d82c22175be6a3"
+  },
+  {
+    "name": "settings-connections-edit",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-edit@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "509fbc700745ab9ba1a89925b17b8d1058847c2d92d483318fcd194fd97ad7b3"
+  },
+  {
+    "name": "settings-connections-edit",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-edit@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "4b0cfaa945476a6a4532cd2869785e76bc0d529aa5155e3b0f783f6f33a00856"
+  },
+  {
+    "name": "settings-connections-remove",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-remove@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+    "cells_sha256": "0004a9bd58e482a547a36b5a4205b9e560002e661289d696fbd1d9322e8df496"
+  },
+  {
+    "name": "settings-connections-remove",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-remove@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+    "cells_sha256": "d9812456da950ab639710d1716bf502d62958f086f1089400a5f069ae33222f9"
+  },
+  {
+    "name": "settings-connections-removed",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-removed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Cancel leaves the saved edit intact. Confirmed removal updates the saved list while the running Host stays in place.",
+    "cells_sha256": "e45c2eb249d25739e866243d668662c76a63be46021074a5856574c40320f06b"
+  },
+  {
+    "name": "settings-connections-removed",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-removed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Cancel leaves the saved edit intact. Confirmed removal updates the saved list while the running Host stays in place.",
+    "cells_sha256": "cc9292e99be4b49516b24073b40cb2fcf8a858e4e8492a5f6d4e3a65c9fbc509"
+  },
+  {
+    "name": "settings-connections-check",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-check@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+    "cells_sha256": "f6c75151ada1cb63d0216f4727cbd51757f06616ee65623aadea7f002f50515a"
+  },
+  {
+    "name": "settings-connections-check",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-check@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "The selected connection opened in its own dialog with Enter, after Check is clicked: the fixture's connection has no live model list, so the dialog's status reads no model list to check",
+    "cells_sha256": "5a527bfc63a174f206fe30d1f4da017bfaed3cf85a11ec6c0042c35eaa2a3d1a"
+  },
+  {
+    "name": "settings-connections-restart",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-restart@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Settings Connections reference after Restart Host is clicked: the Host group under the connections says what the restart came to, and the bottom edge names Tab",
+    "cells_sha256": "7113347561d0ade59c41abecf682326ccdd52b06e8f8b5e0ab169434c949a290"
+  },
+  {
+    "name": "settings-connections-restart",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-restart@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Settings Connections reference after Restart Host is clicked: the Host group under the connections says what the restart came to, and the bottom edge names Tab",
+    "cells_sha256": "7cf3078c25794a3517439a1ab4091e0b630af2ce7648847596c33aa9eab081e2"
+  },
+  {
+    "name": "settings-connections-signed-in",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-signed-in@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Settings Connections reference for a signed-in device-code connection: its account email, when its usage was read, and each window's part used, read from the fixture's usage endpoint",
+    "cells_sha256": "1c7d20f8f62cdc5cc7c88203d24dc597222ada305708acde25f6901a66110ac1"
+  },
+  {
+    "name": "settings-connections-signed-in",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-signed-in@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "5cf38d7e9b87fe08ac602432e879530b3ef84d21",
+    "note": "Settings Connections reference for a signed-in device-code connection: its account email, when its usage was read, and each window's part used, read from the fixture's usage endpoint",
+    "cells_sha256": "9921ab4d6a6fd379c56cd721501bc4732d585f89595cd123076f6132a2dbd7ce"
+  }
+]
