@@ -775,11 +775,31 @@ fn pasteStatus(self: *const Self, a: std.mem.Allocator) std.mem.Allocator.Error!
     const field = mapped.value.refusedField() orelse return null;
     return try std.fmt.allocPrint(a, "Paste refused in {s}. Press Enter or edit it to continue.", .{mapped.value.label(field)});
 }
+const Seen = core.Seen;
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    var seen: Seen = .{};
+    {
+        const locked = self.task.thread != null;
+        if (locked) self.exchange.lockUncancelable(self.init.?.io);
+        defer if (locked) self.exchange.unlock(self.init.?.io);
+        seen.code = self.code;
+        if (self.browser) |mapped| seen = .{
+            .code = self.code,
+            .browser_link = try ctx.arena.dupe(u8, mapped.value.link.slice()),
+            .browser_typed = mapped.value.typed(),
+            .browser_checking = mapped.value.checking,
+            .browser_stray = mapped.value.stray,
+        };
+    }
+    if (self.state.current() == .method and self.init != null and self.ready != null) seen.readiness = self.ready.?(self.init.?, self.target.slice());
+    return self.drawSeen(ctx, self.widget(), seen);
+}
+/// Lays out the page from `seen`; `owner` is this screen's widget, passed in so layout names no handler.
+fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     self.layout.drawn = .{ .attempt = self.state.attemptNumber(), .page = std.meta.activeTag(self.state.current()) };
-    if (size.width == 0 or size.height == 0) return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
+    if (size.width == 0 or size.height == 0) return .{ .size = size, .widget = owner, .buffer = &.{}, .children = &.{} };
     const look = self.palette();
     const fit = Dialog.bound(size);
     const room = fit.width;
@@ -799,23 +819,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .pending => "Saved, not active",
         .connected => "Connected",
     };
-    var code: core.Code = .{};
-    var browser_link: []const u8 = "";
-    var browser_typed: usize = 0;
-    var browser_checking = false;
-    var browser_stray = false;
-    {
-        const locked = self.task.thread != null;
-        if (locked) self.exchange.lockUncancelable(self.init.?.io);
-        defer if (locked) self.exchange.unlock(self.init.?.io);
-        code = self.code;
-        if (self.browser) |mapped| {
-            browser_link = try a.dupe(u8, mapped.value.link.slice());
-            browser_typed = mapped.value.typed();
-            browser_checking = mapped.value.checking;
-            browser_stray = mapped.value.stray;
-        }
-    }
+    const code = seen.code;
+    const browser_link = seen.browser_link;
+    const browser_typed = seen.browser_typed;
+    const browser_checking = seen.browser_checking;
+    const browser_stray = seen.browser_stray;
     const device_link = "https://auth.openai.com/codex/device";
     switch (self.state.current()) {
         .account => {
@@ -826,7 +834,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .method => {
             try append(&rows, a, "Browser", "Recommended. Paste callback if needed.", .browser, .{ .method = .browser });
             try append(&rows, a, "Device code", "Copy a code and approve in a browser.", .device, .{ .method = .device });
-            const readiness = if (self.init != null and self.ready != null) self.ready.?(self.init.?, self.target.slice()) else core.Readinesses.initFill(.missing);
+            const readiness = seen.readiness;
             const usable: ?core.Provider = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) .chatgpt else if (readiness.get(provider_route.nameOf(.codex)).usable()) .codex else null;
             try append(&rows, a, "Use saved login", if (usable != null) "Reuse this account's local sign-in" else "No usable saved ChatGPT sign-in", .reuse, if (usable) |provider| .{ .reuse = provider } else null);
             try button(&buttons, a, "Back", .back, .back);
@@ -955,7 +963,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const width = @max(panel_surface.size.width, if (footer_surface) |surface| surface.size.width + 6 else 0);
     const height = panel_surface.size.height + footer_height;
     const origin = Dialog.origin(size, .{ .width = width, .height = height });
-    var child = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height });
+    var child = try vxfw.Surface.init(ctx.cell_arena, owner, .{ .width = width, .height = height });
     @memset(child.buffer, .{ .style = look.ground });
     for (0..panel_surface.size.height) |row| @memcpy(child.buffer[row * width ..][0..panel_surface.size.width], panel_surface.buffer[row * panel_surface.size.width ..][0..panel_surface.size.width]);
     child.cursor = panel_surface.cursor;
@@ -1011,7 +1019,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     self.layout.drawn.hits = hits.items;
     if (!focused_visible) self.layout.drawn.focused = null;
-    return Dialog.lay(ctx, self.widget(), look, child, size, .{});
+    return Dialog.lay(ctx, owner, look, child, size, .{});
 }
 
 fn palette(self: *const Self) Dialog.Look {
