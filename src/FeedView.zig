@@ -804,7 +804,7 @@ fn onLead(self: *const Self, at: Cell) bool {
 fn leadGlyph(grapheme: []const u8) bool {
     if (grapheme.len == 0) return false;
     if (grapheme[0] < 0x80) return grapheme[0] > ' ' and !std.ascii.isAlphanumeric(grapheme[0]);
-    const point = std.unicode.utf8Decode(grapheme[0..std.unicode.utf8ByteSequenceLength(grapheme[0]) catch return false]) catch return false;
+    const point = std.unicode.utf8Decode(grapheme[0 .. std.unicode.utf8ByteSequenceLength(grapheme[0]) catch return false]) catch return false;
     return point == 0xd7 or (point >= 0x2000 and point < 0x2c00);
 }
 
