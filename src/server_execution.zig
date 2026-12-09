@@ -1251,7 +1251,6 @@ fn redoLostPass(run: *Run, workspace: *Workspace) bool {
     // The pass's scans and keys were read from rows that may be gone; start them over, as a new
     // loop does, so uncertain Actions and retries are scanned again.
     workspace.turn_state = .{ .capacity_was_full = run.calls.slots.items.len == 0 };
-    run.slot_changes +%= 1;
     run.shared.store.finishRedo() catch |err| {
         run.shared.lifecycle.fenceDispatch("lost Store connection", err);
         return false;
