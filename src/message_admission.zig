@@ -1,3 +1,5 @@
+const std = @import("std");
+
 pub const Rejection = enum {
     session_archiving,
     session_importing,
@@ -47,4 +49,44 @@ pub const Rejection = enum {
     skill_file_unavailable,
     skill_file_too_large,
     skill_text_invalid,
+
+    pub const Target = struct {
+        archiving: bool = false,
+        importing_admitted: bool = true,
+        served: bool = true,
+    };
+
+    pub const Facts = struct {
+        valid_reference: bool,
+        target: ?Target,
+        require_model: bool,
+    };
+
+    pub fn of(facts: Facts) ?Rejection {
+        if (!facts.valid_reference) return .invalid_session_reference;
+        const target = facts.target orelse return .unknown_session;
+        if (target.archiving) return .session_archiving;
+        if (!target.importing_admitted) return .session_importing;
+        if (facts.require_model and !target.served) return .model_capability_unavailable;
+        return null;
+    }
 };
+
+test "a Message to a Session is refused for a bad reference, then an unknown Session, then archiving, then importing, then a model it cannot serve" {
+    const Row = struct { valid_reference: bool = true, target: ?Rejection.Target = .{}, require_model: bool = false, want: ?Rejection };
+    for ([_]Row{
+        .{ .want = null },
+        .{ .require_model = true, .want = null },
+        .{ .target = .{ .served = false }, .want = null },
+        .{ .valid_reference = false, .want = .invalid_session_reference },
+        .{ .valid_reference = false, .target = null, .want = .invalid_session_reference },
+        .{ .valid_reference = false, .target = .{ .archiving = true, .importing_admitted = false, .served = false }, .require_model = true, .want = .invalid_session_reference },
+        .{ .target = null, .want = .unknown_session },
+        .{ .target = null, .require_model = true, .want = .unknown_session },
+        .{ .target = .{ .archiving = true }, .want = .session_archiving },
+        .{ .target = .{ .archiving = true, .importing_admitted = false, .served = false }, .require_model = true, .want = .session_archiving },
+        .{ .target = .{ .importing_admitted = false }, .want = .session_importing },
+        .{ .target = .{ .importing_admitted = false, .served = false }, .require_model = true, .want = .session_importing },
+        .{ .target = .{ .served = false }, .require_model = true, .want = .model_capability_unavailable },
+    }) |row| try std.testing.expectEqual(row.want, Rejection.of(.{ .valid_reference = row.valid_reference, .target = row.target, .require_model = row.require_model }));
+}

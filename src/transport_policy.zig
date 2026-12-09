@@ -158,7 +158,6 @@ pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
     } };
 }
 
-/// What a person reads after "unreachable" to learn why the provider was not reached.
 fn causeWords(cause: Cause) []const u8 {
     return switch (cause) {
         .complete => "",
@@ -182,7 +181,6 @@ fn causeWords(cause: Cause) []const u8 {
     };
 }
 
-/// Why the provider was not reached, in words; null when it answered or the transfer failed locally.
 pub fn unansweredWords(finished: TransferOutcome) ?[]const u8 {
     return switch (finished) {
         .transport_finished => |evidence| if (evidence.disposition.answered() or evidence.disposition == .success) null else causeWords(evidence.cause),

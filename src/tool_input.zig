@@ -1,9 +1,3 @@
-//! A tool call's arguments as people read them: a flat JSON object becomes one `key: value` line per member, with
-//! string values unescaped (so a command's newlines are real lines) and any other value left as its JSON text. A member
-//! set to null is left out, since it says the tool took its default. A call's description is left out too, since the
-//! row's heading already shows it: the member Rui adds to every app and MCP call, always, and a Bash `description`
-//! when its words are the heading's.
-//! Anything that is not a JSON object is refused, so the caller shows the arguments as they were sent.
 const std = @import("std");
 const call_classification = @import("call_classification.zig");
 const saved_label = @import("saved_label.zig");
@@ -11,43 +5,29 @@ const tool_schema = @import("tool_schema.zig");
 
 pub const Error = error{NotObject};
 
-/// Longer keys are not arguments a person wrote: the input shows as sent.
 const max_key = 128;
-/// A description is held this far to compare with the heading, whose words come from its first 100 bytes.
 const max_held = 1024;
-/// The key of the description a Bash call's heading shows.
 const bash_description = "description";
 
-/// Streams `key: value` lines into `Sink` (anything with `feed([]const u8)`), a piece of JSON at a time.
 pub fn Lines(comptime Sink: type) type {
     return struct {
         const Self = @This();
 
         sink: Sink,
-        /// The words the row's heading shows; a Bash description saying the same is left out.
         heading: []const u8 = "",
         state: State = .start,
-        /// Inside a string: the escape being read, if any.
         escape: Escape = .none,
-        /// Hex digits of a `\u` escape read so far, and their value.
         hex: u5 = 0,
         unit: u16 = 0,
-        /// A high surrogate waiting for its low half.
         high: ?u16 = null,
-        /// Nesting depth and string state of a raw (non-string) value.
         depth: u32 = 0,
         raw_string: bool = false,
         raw_escape: bool = false,
-        /// A member was read, so a `}` right after a `,` is a stray comma.
         seen: bool = false,
-        /// Members written so far; a member is written once its value is known not to be null.
         members: u32 = 0,
-        /// The current member's key, held until its value starts.
         key: [max_key]u8 = undefined,
         key_length: usize = 0,
-        /// The current raw value is `null`: its member is left out.
         skip: bool = false,
-        /// A string value held while it may still repeat the heading; once it cannot, it was written out.
         held: [max_held]u8 = undefined,
         held_length: usize = 0,
         released: bool = false,
@@ -59,8 +39,6 @@ pub fn Lines(comptime Sink: type) type {
             for (bytes) |c| try self.step(c);
         }
 
-        /// Ends the arguments: refused unless they closed one object. An object whose members were all left out shows
-        /// no lines.
         pub fn finish(self: *Self) !void {
             if (self.state != .done) return Error.NotObject;
         }
@@ -124,7 +102,6 @@ pub fn Lines(comptime Sink: type) type {
             }
         }
 
-        /// One byte of a raw value; at depth 0 a `,` or `}` ends it, and so does a space: the state that follows then.
         fn rawByte(self: *Self, c: u8) !?State {
             if (self.raw_string) {
                 if (self.raw_escape) {
@@ -155,7 +132,6 @@ pub fn Lines(comptime Sink: type) type {
             if (!self.skip) try self.sink.feed(&.{c});
         }
 
-        /// One byte inside a string, written unescaped; true at the closing quote.
         fn stringByte(self: *Self, c: u8) !bool {
             switch (self.escape) {
                 .backslash => {
@@ -220,7 +196,6 @@ pub fn Lines(comptime Sink: type) type {
             try self.point(if (unit >= 0xdc00 and unit <= 0xdfff) 0xfffd else unit);
         }
 
-        /// A high surrogate with no low half after it shows as the replacement character.
         fn lone(self: *Self) !void {
             if (self.high == null) return;
             self.high = null;
@@ -230,12 +205,10 @@ pub fn Lines(comptime Sink: type) type {
         fn point(self: *Self, value: u21) !void {
             var buffer: [4]u8 = undefined;
             const length = std.unicode.utf8Encode(value, &buffer) catch return Error.NotObject;
-            // Control characters other than tab and newline are left out, as a sent message's are.
             if (value < 0x20 and value != '\t' and value != '\n') return;
             try self.out(buffer[0..length]);
         }
 
-        /// Unescaped string bytes: a key's go to the held key, a held value's are held, any other's go to the sink.
         fn out(self: *Self, bytes: []const u8) !void {
             switch (self.state) {
                 .key => {
@@ -245,7 +218,6 @@ pub fn Lines(comptime Sink: type) type {
                 },
                 .held => {
                     if (self.skip) return;
-                    // Past what is held, the heading's words are settled: a description that says them goes whole.
                     if (!self.released and bytes.len > max_held - self.held_length) {
                         if (self.repeatsHeading()) {
                             self.skip = true;
@@ -261,7 +233,6 @@ pub fn Lines(comptime Sink: type) type {
             }
         }
 
-        /// Starts writing the current member: a line break after the last one, then its key.
         fn begin(self: *Self) !void {
             if (self.members != 0) try self.sink.feed("\n");
             self.members += 1;
@@ -269,14 +240,12 @@ pub fn Lines(comptime Sink: type) type {
             try self.sink.feed(": ");
         }
 
-        /// Writes the held value's member and what was held; the rest of the value then goes straight out.
         fn release(self: *Self) !void {
             try self.begin();
             try self.sink.feed(self.held[0..self.held_length]);
             self.released = true;
         }
 
-        /// Whether the held value says what the heading says, as a Bash call's heading reads its description.
         fn repeatsHeading(self: *const Self) bool {
             const words = saved_label.readWords(call_classification.max_bash_description_bytes, self.held[0..self.held_length]) orelse return false;
             return std.mem.eql(u8, words.slice(), self.heading);
@@ -288,7 +257,6 @@ fn space(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
 }
 
-/// Counts the bytes `Lines` writes.
 const Count = struct {
     bytes: usize = 0,
 

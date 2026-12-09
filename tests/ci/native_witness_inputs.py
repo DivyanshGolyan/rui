@@ -49,7 +49,6 @@ def restore(run_id, destination, *, observer_required=True):
     release, observer, attempt = select_artifacts(compiled.api(f"{run_path}/artifacts?per_page=100"), run["run_attempt"],
                                                  observer_required=observer_required)
     destination.mkdir()
-    # The standalone restore uses the producer's run as the existing verifier's boundary.
     os.environ["GITHUB_RUN_ID"] = run_id
     if observer is not None:
         compiled.restore_compiled_executable(str(observer["id"]), observer["name"], attempt,

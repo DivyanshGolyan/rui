@@ -23,7 +23,6 @@ pub const Expr = union(enum) {
     call: Call,
     param: u8,
 
-    /// The searched form only: `CASE WHEN when THEN then ... [ELSE otherwise] END`; the first arm whose `when` is true gives its value.
     pub const Case = struct { arms: []const Arm, otherwise: ?*const Expr };
     pub const Arm = struct { when: Expr, then: Expr };
     pub const Between = struct { value: *const Expr, low: *const Expr, high: *const Expr };
@@ -74,8 +73,6 @@ pub const Join = struct {
     kind: Kind = .left,
 };
 
-/// `alias` is empty when the FROM table has none; then the table's own columns read as bare names.
-/// `index` is the base table's hint, written `@index(name)` after its alias; the rules read it not at all.
 pub const Select = struct {
     table: []const u8,
     alias: []const u8,
@@ -84,8 +81,6 @@ pub const Select = struct {
     where: Expr,
 };
 
-/// `(SELECT value FROM ... WHERE ... [ORDER BY term [DESC],...] [LIMIT 1])`: the first row's `value`, NULL when no row matches.
-/// Without an ORDER BY two matching rows are refused, since SQL would pick either one.
 pub const Scalar = struct {
     value: Expr,
     query: Select,
@@ -93,12 +88,8 @@ pub const Scalar = struct {
     limit: bool = false,
 };
 
-/// An ORDER BY term: a column, ascending unless `desc`.
 pub const Order = struct { column: Expr.Col, desc: bool = false };
 
-/// The rule value written as `text`, the Rui SQL `render` gives back byte for byte. A `{name}` hole takes `holes.name`:
-/// a rule value is spliced as a subtree, an integer is a literal, a string is a table alias (`{alias}.column`), and a list of
-/// strings is the set after `IN`, and `@index({name})` takes a string or a null (no hint). The text is refused at compile time unless it is written exactly as `render` writes it.
 pub fn of(comptime text: []const u8, comptime holes: anytype) Expr {
     comptime {
         @setEvalBranchQuota(20_000_000);
@@ -194,7 +185,6 @@ fn Parser(comptime Holes: type) type {
             return left;
         }
 
-        /// Comma-separated operands up to the closing parenthesis.
         fn list(self: *Self) []const Expr {
             var items: []const Expr = &.{self.operand()};
             while (self.eat(",")) items = items ++ &[_]Expr{self.operand()};
@@ -269,7 +259,6 @@ fn Parser(comptime Holes: type) type {
             return .{ .col = .{ .alias = "", .name = name } };
         }
 
-        /// The arms after `CASE`, then the optional ELSE, then `END`; the `CASE` word is already read.
         fn case(self: *Self) Expr {
             var arms: []const Expr.Arm = &.{};
             while (self.eat(" WHEN ")) {
@@ -295,7 +284,6 @@ fn Parser(comptime Holes: type) type {
             return std.fmt.parseInt(T, self.text[start..self.at], 10) catch self.fail("expected a number");
         }
 
-        /// The hole whose name follows `{`: a rule value, an integer literal, or a table alias before `.column`.
         fn spliced(self: *Self) Expr {
             const name = self.word();
             self.expect("}");
@@ -313,7 +301,6 @@ fn Parser(comptime Holes: type) type {
             }
         }
 
-        /// The name inside `@index(`: a word, or a `{hole}` whose value is the name (a null value writes no hint).
         fn indexHint(self: *Self) ?[]const u8 {
             const name: ?[]const u8 = if (self.eat("{")) blk: {
                 const hole = self.word();
@@ -325,7 +312,6 @@ fn Parser(comptime Holes: type) type {
             return name;
         }
 
-        /// True when the next word after a space is a table alias rather than a clause keyword, so a FROM table may have none.
         fn aliasAhead(self: *Self) bool {
             if (!std.mem.startsWith(u8, self.text[self.at..], " ")) return false;
             const saved = self.at;
@@ -341,7 +327,6 @@ fn Parser(comptime Holes: type) type {
             return self.text[self.at..end];
         }
 
-        /// The optional ` ORDER BY term [DESC],...` of a scalar subquery; empty when absent.
         fn orderBy(self: *Self) []const Order {
             if (!self.eat(" ORDER BY ")) return &.{};
             var terms: []const Order = &.{self.orderTerm()};
@@ -349,8 +334,6 @@ fn Parser(comptime Holes: type) type {
             return terms;
         }
 
-        /// One ORDER BY term: a column. SQL reads an integer, bare or in parentheses, as a projected column's position, and the
-        /// Store orders only by columns, so the grammar takes nothing else.
         fn orderTerm(self: *Self) Order {
             const value = self.operand();
             if (value != .col) self.fail("an ORDER BY term is a column");
@@ -374,7 +357,6 @@ fn Parser(comptime Holes: type) type {
                 joins = joins ++ &[_]Join{.{ .table = joined_table, .alias = joined_alias, .on = self.disjunction(), .kind = kind }};
             }
             self.expect(" WHERE ");
-            // A bare column reads an unaliased table, so that table stands alone: beside a join a bare name could mean either.
             if (alias.len == 0 and joins.len != 0) self.fail("a FROM table without an alias takes no JOIN");
             return .{ .table = table, .alias = alias, .index = index, .joins = joins, .where = self.disjunction() };
         }
@@ -441,7 +423,6 @@ fn operand(comptime expr: Expr) []const u8 {
     };
 }
 
-/// The parts joined by `separator`; a disjunction inside a conjunction keeps its parentheses.
 fn joined(comptime parts: []const Expr, comptime separator: []const u8) []const u8 {
     comptime {
         if (parts.len == 0) @compileError("rule: a list of operands needs a member");
@@ -487,7 +468,6 @@ fn identifierOk(comptime name: []const u8) void {
     for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') @compileError("rule: a name is letters, digits and underscores: " ++ name);
 }
 
-/// The SELECT with its FROM table, hint, joins and WHERE clause; `tail` is the text after the WHERE (ORDER BY, LIMIT 1).
 fn selectText(comptime projection: []const u8, comptime query: Select, comptime tail: []const u8) []const u8 {
     comptime {
         identifierOk(query.table);

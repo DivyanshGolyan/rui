@@ -100,9 +100,6 @@ class TerminalProcessTest(unittest.TestCase):
                                      VERTICAL_DIVIDER, chat_footer_row, composer_box, composer_bounds, composer_line,
                                      footer_text, pane_content)
 
-        # The closed line box sits right of the list divider: a top rule from ╭ to ╮, a text row with │ on both edges
-        # (the text two cells in), and a bottom rule from ╰ to ╯ that carries the footer inline (left facts, right stop
-        # chip, ─ gaps).
         left = " " * 40
 
         def line(pane):
@@ -121,7 +118,6 @@ class TerminalProcessTest(unittest.TestCase):
         self.assertEqual(composer_line(screen, 2).rstrip(), text)
         self.assertEqual(composer_box(screen), (1, 3, 43, ("literal │ and +",), True))
         self.assertEqual(chat_footer_row(screen), 3)
-        # The 7-cell gap reads as spaces: one from the lead's trailing space, seven from the gap, one from the chip's lead.
         self.assertEqual(footer_text(screen), "model · low" + " " * 9 + "▪ stop")
         self.assertEqual(footer_click(screen, marker="model"), b"\x1b[<0;45;4M\x1b[<0;45;4m")
         self.assertEqual(footer_click(screen, column=70), b"\x1b[<0;71;4M\x1b[<0;71;4m")
@@ -148,23 +144,18 @@ class TerminalProcessTest(unittest.TestCase):
         ascii_box = str.maketrans("─╭╮│╰╯", "-++|++")
         sidebar = "   Settings".ljust(40) + "│"
         for name, lines, expected in (
-                # Narrow: the box spans the screen; its text reads two cells in, title and footer on the rules.
                 ("narrow", composer_drawing(30, ["first", "  indented second"], "low"),
                  (0, 3, 2, ("first", "  indented second"), True)),
                 ("title", [("╭" + "─" * 16 + " Fix retry ─╮"), *composer_drawing(30, ["draft"], "low")[1:]],
                  (0, 2, 2, ("draft",), True)),
-                # Too narrow for the lead: the padded name starts the top rule and the bottom rule marks the edge.
                 ("name over the lead", ["╭ emp…─╮", "│      │", "╰─ ‹ ──╯"], (0, 2, 2, ("",), True)),
                 ("ascii", [line.translate(ascii_box) for line in composer_drawing(30, ["a | b"], "gpt-6-sol . low")],
                  (0, 2, 2, ("a | b",), True)),
-                # Wide: the box sits on the chat column, inset from the divider; the sidebar rule may join its top.
                 ("wide", ["─" * 40 + "│" + "       " + composer_drawing(30)[0],
                           *(sidebar + "       " + line for line in composer_drawing(30, ["中 draft"], "low")[1:])],
                  (0, 2, 50, ("中 draft",), True)),
-                # The lowest box is the composer; a box-like block in the feed above it is not.
                 ("lowest", [*composer_drawing(30, ["quoted"]), *composer_drawing(30, ["draft"], "low")],
                  (3, 5, 2, ("draft",), True)),
-                # Before the box closed: open on the left, text from the edge, in Unicode, ASCII and beside the list.
                 ("open left", ["─" * 29 + "╮", "draft".ljust(29) + "│", "── low " + "─" * 22 + "╯"],
                  (0, 2, 0, ("draft",), True)),
                 ("open left ascii", ["-" * 29 + "+", "a | b".ljust(29) + "|", "-- low " + "-" * 22 + "+"],
@@ -172,7 +163,6 @@ class TerminalProcessTest(unittest.TestCase):
                 ("open left wide", [sidebar + "  " + "─" * 29 + "╮", sidebar + "  " + "中 draft".ljust(28) + "│",
                                     sidebar + "  " + "── low " + "─" * 22 + "╯"],
                  (0, 2, 43, ("中 draft",), True)),
-                # Before the box: plain rules, the footer below, and a › prompt before the draft.
                 ("legacy", ["feed", " " + "─" * 29, " › draft", "   more", " " + "─" * 29, " model · low"],
                  (1, 4, 0, ("draft", "more"), False))):
             with self.subTest(name=name):
@@ -183,7 +173,6 @@ class TerminalProcessTest(unittest.TestCase):
         for name, lines in (("ragged side", [broken[0], "│ draft".ljust(28) + "│", broken[2]]),
                             ("no side", [broken[0], "draft", broken[2]]),
                             ("no top", broken[1:]),
-                            # The row's left side sits at column 2, while the rules' ╭ and ╰ sit at column 0.
                             ("text before the edge", [broken[0], "x " + broken[1], broken[2]])):
             with self.subTest(name=name):
                 self.assertIsNone(composer_box("\n".join(lines)))
@@ -205,7 +194,6 @@ class TerminalProcessTest(unittest.TestCase):
                 self.assertEqual(split_pane_row(left + glyph + " pane", column), (left, glyph, " pane"))
                 self.assertEqual(split_pane_row(left + glyph + " pane", column - 1), ("", "", left + glyph + " pane"))
         self.assertEqual(split_pane_row("中" + " " * 38 + "| pane"), ("中" + " " * 38, "|", " pane"))
-        # Beside the sidebar card: its right edge and the ground after it separate the card from the chat pane.
         for left, right in (("╭", "╮"), ("│", "│"), ("╰", "╯"), ("+", "+"), ("|", "|")):
             card = left + "─ Chats ".ljust(38) + right
             for split in (None, 39):
@@ -237,8 +225,6 @@ class TerminalProcessTest(unittest.TestCase):
         from terminal_screen import BOX_TEXT_INSET, PLACEHOLDER, Cell, composer_drawing
 
         def capture(prefix, text, caret, *, quiet=False, colour=8, faint=False):
-            # `prefix` is the cells left of the box: none when narrow, else the list, its divider and the ground.
-            # Typing starts BOX_TEXT_INSET cells in from the box's left edge, after the │ and one cell of ground.
             top, row, bottom = composer_drawing(30, [text])
             lead = "".join(prefix)
             typed = len(prefix) + BOX_TEXT_INSET
@@ -330,7 +316,6 @@ class TerminalProcessTest(unittest.TestCase):
         predicate = keyed.call_args.args[2]
         listed = "     Chats  Archived\n     Settings"
         self.assertTrue(predicate(listed, 0, 0))
-        # The list card is a closed box like the composer's, every row as wide, with or without memory on its bottom edge.
         for bottom in ("╰──── Settings ──────── 14 MB ─╯", "╰──── Settings ────────────────╯", "╰──── Settings ───────── 14 MB ╯"):
             card = ["╭──── Chats  Archived ───── + ─╮", "│   ● Asks before running  now │", bottom]
             self.assertEqual({len(row) for row in card}, {32})
@@ -485,7 +470,6 @@ class TerminalProcessTest(unittest.TestCase):
 
         self.allocation = patch("terminal_process.pty.openpty", side_effect=allocate)
         self.allocation.start()
-        # Cleanups run last-in first-out, so a test's own cleanups stop its processes before their terminal hangs up.
         self.addCleanup(self.close_descriptors)
 
     def close_descriptors(self):
@@ -764,7 +748,6 @@ class TerminalProcessTest(unittest.TestCase):
             human.read_terminal(master, "already visible", timeout=.05, fresh=True)
         from terminal_screen import BOX_TEXT_INSET, composer_drawing
         box = "\r\n".join(composer_drawing(20))
-        # The cursor sits where the box's typing row starts, inside its │ and one cell of ground.
         os.write(slave, f"\x1b[?2026h\x1b[H\x1b[2Janswer\r\n{box}\x1b[3;{BOX_TEXT_INSET + 1}H\x1b[?2026l".encode())
         wait_for(lambda: "answer" in human.current_screen(master), "drained composer")
         self.assertIn("answer", human.read_terminal(master, "answer", timeout=.1, composer=True))

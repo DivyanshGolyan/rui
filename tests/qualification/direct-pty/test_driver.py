@@ -70,8 +70,6 @@ class NavigationTests(unittest.TestCase):
                     for right in ("details", "! Unknown command /nosuch"):
                         with self.subTest(persistent=persistent, draft=draft, split=split, right=right):
                             feed = 24 - len(persistent) - 3
-                            # The open line box: a top rule ending in ╮, the text row with │ at the right edge, and the
-                            # bottom rule carrying the footer inline and closing with ─╯.
                             bottom = "── ‹ Archived " + "─" * (46 - 14 - len(right) - 4) + " " + right + " ─╯"
                             lines = (["history"] * feed + ["─" * 45 + "╮", draft.ljust(45) + "│", bottom]
                                      + persistent)
@@ -100,7 +98,6 @@ class NavigationTests(unittest.TestCase):
             def wait(self, predicate, *, label):
                 assert predicate(), label
 
-        # The panel sits inside the composer box above the empty typing row; the footer is on the bottom rule.
         lines = ["History line 099", "TD4 history end", *composer_drawing(80, [
                  "   Effort          low", "   Permissions     run without asking",
                  "   Allowed tools   bash", "   Folder          …/long-parent/specimen",
@@ -194,7 +191,6 @@ class OverviewTests(unittest.TestCase):
             order.attach_mock(chunked, "chunks")
             order.attach_mock(tty.marker, "marker")
             scenarios.editor(fixture, row)
-        # The notice proves the Esc arrived alone, so it must be seen before any Left is sent.
         esc_steps = [step for step in order.mock_calls if step != call.marker("TD4 saved conversation answer")][:3]
         self.assertEqual(esc_steps, [call.chunks(tty, row["chunks"]), call.marker("esc again to clear"),
                                      call.chunks(tty, row["leave_chunks"])])

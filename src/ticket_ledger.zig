@@ -2,14 +2,9 @@ const std = @import("std");
 
 pub const Slot = enum { clipboard_paste };
 
-/// What a request is, for the decisions made about it: whether a stale reply applies, and whether
-/// a viewer that quiesces (for an upgrade) cancels it or waits for it.
 pub const Class = enum {
-    /// A read: a stale reply drops, and quiescence cancels a running one.
     read,
-    /// A mutation: it always settles, so a stale reply settles and quiescence waits for it.
     mutation,
-    /// A mutation the Host has committed: its reply applies even when stale.
     committed,
 };
 

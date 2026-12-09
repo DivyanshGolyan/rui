@@ -87,7 +87,6 @@ test "closed value columns accept exactly their values" {
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]TestingCall{
         .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"one\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"one\",\"timeout_ms\":null}" },
-        // A rejected call keeps no Action, so its item is the one whose kind the probe may move (#2369).
         .{ .item_id = "item-2", .name = "other", .encoded_call_id = "call-2", .decoded_call_id = "call-2", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "values-metadata", &calls);
@@ -98,7 +97,6 @@ test "closed value columns accept exactly their values" {
     const columns = [_]Column{
         .{ .update = "UPDATE command SET kind={s}", .accepted = &.{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" }, .rejected = &.{ "0", "11" } },
         .{
-            // Only a kind-3 item holds a call, so the probe takes the call off the item it moves (#2369).
             .update = "UPDATE model_output_item SET item_kind=v.k,message_content_id=CASE WHEN v.k=2 THEN extras_content_id END," ++
                 "hosted_action=CASE WHEN v.k=5 THEN 0 END," ++ store_testing.unwritten_call_set ++ " FROM (SELECT {s} AS k) v WHERE call_ordinal=1",
             .accepted = &.{ "1", "2", "3", "4", "5" },

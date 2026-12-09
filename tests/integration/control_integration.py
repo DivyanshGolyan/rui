@@ -406,7 +406,6 @@ def check_schema(database_path):
         operation_columns = [
             row[1] for row in database.execute("PRAGMA table_info(model_call)")
         ]
-        # One command row per request: an interruption names its Turn and Operation, a stop carries its selection.
         assert [
             column
             for column in command_columns

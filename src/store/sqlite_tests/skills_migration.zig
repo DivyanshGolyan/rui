@@ -95,7 +95,6 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
             const archive_digest = archive.semanticDigest();
             const refusal_digest = refused.semanticDigest();
             if (archive_column) {
-                // The current Store keeps the archive request, its stop and the refusal as command rows.
                 try store_testing.sqliteExec(raw, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,archived,session_ref,selected_turn_id,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++
                     "VALUES(?1,6,'rhvzwc',?2,1,'',0,0,1000,1,'rhvzwc',NULL,2,0,0,1793781800,0)", .{ archive.key.slice(), store_testing.Blob{ .bytes = &archive_digest } });
                 try sqlite.exec(raw, "UPDATE session SET archive_seq=1000,next_position=3 WHERE session_ref='rhvzwc'");
@@ -198,7 +197,6 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
         const raw = try openRaw(fresh);
         defer _ = c.sqlite3_close(raw);
         try Extra.seed(raw, &archive, &refused, true);
-        // The seed writes past the Store, so it marks what it issued as the Store's commit would.
         try sqlite.exec(raw, "UPDATE store SET command_seq_mark=max(command_seq_mark,(SELECT max(command_seq) FROM command))");
     }
     var migrated_rows: std.Io.Writer.Allocating = .init(std.testing.allocator);

@@ -1048,7 +1048,6 @@ def consent_boundary_cases(state):
                 generation = capture.generation
                 os.write(master, b"\x1b[200~")
                 fixture.wait_for(lambda: unread_input(slave) == 0, "terminal reads paste opener")
-                # An unchanged frame can be silent. Resize while the paste is open to observe a real redraw.
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 82, 0, 0))
                 caller.send_signal(signal.SIGWINCH)
                 interim = human.keyed_frame(master, b"", lambda screen, x, y:

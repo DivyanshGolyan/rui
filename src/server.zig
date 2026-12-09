@@ -53,6 +53,7 @@ const line_intake = @import("line_intake.zig");
 const line_wire = @import("line_wire.zig");
 const signal_stack = @import("signal_stack.zig");
 const intake_transitions = @import("intake_transitions.zig");
+const intake_wait = @import("intake_wait.zig");
 const test_poll = @import("test_poll");
 const ExecutionSlot = server_execution.ExecutionSlot;
 const executionMain = server_execution.executionMain;
@@ -632,7 +633,7 @@ const Intake = struct {
                     continue;
                 }
                 if (exchange.state != .ready) continue;
-                if (exchange.route) |route| if (route.atomicOnly()) continue;
+                if (Route.atomicOnly(exchange.route)) continue;
                 if (next == null) next = exchange;
             }
             if (next) |exchange| {
@@ -669,7 +670,7 @@ const Intake = struct {
             self.honorStop(listener, listener_open, endpoint);
             const now: i128 = nowNs(self.facts.io);
             const plan = try self.fillPolls(listener, listener_open.*, accept_retry_at, now);
-            const wait_ms: c_int = @intCast(@divFloor(@max(plan.wake_at - now, 0) + std.time.ns_per_ms - 1, std.time.ns_per_ms));
+            const wait_ms: c_int = intake_wait.Wait.millis(plan.wake_at, now);
             const count = std.c.poll(self.polls.items.ptr, @intCast(self.polls.items.len), wait_ms);
             if (count < 0 and std.posix.errno(count) != .INTR) return error.IntakePollFailed;
             self.lines.service(self.polls.items[plan.lines_base..plan.lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
@@ -677,9 +678,16 @@ const Intake = struct {
             self.retireExchanges();
             self.lines.reap(nowNs(self.facts.io) / std.time.ns_per_ms);
             if (self.lines.takeCloses()) self.lifecycle.wakeDispatch();
-            if (!listener_open.* and self.exchanges.items.len == 0 and self.lines.count == 0) return failure orelse error.EffectAwareShutdown;
-            if (!listener_open.* or self.polls.items[0].revents == 0) continue;
-            try self.acceptBurst(listener, &accept_retry_at, &failure);
+            switch (intake_wait.Wait.after(.{
+                .listener_open = listener_open.*,
+                .listener_ready = self.polls.items[0].revents != 0,
+                .exchanges = self.exchanges.items.len,
+                .lines = self.lines.count,
+            })) {
+                .finish => return failure orelse error.EffectAwareShutdown,
+                .accept => try self.acceptBurst(listener, &accept_retry_at, &failure),
+                .again => {},
+            }
         }
     }
 
@@ -700,10 +708,10 @@ const Intake = struct {
 
     fn fillPolls(self: *Intake, listener: *std.Io.net.Server, listener_open: bool, accept_retry_at: i128, now: i128) !PollPlan {
         self.polls.clearRetainingCapacity();
-        try self.polls.append(self.facts.allocator, .{ .fd = if (listener_open and now >= accept_retry_at) listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 });
+        const start = intake_wait.Wait.start(now, listener_open, accept_retry_at);
+        try self.polls.append(self.facts.allocator, .{ .fd = if (start.listen) listener.socket.handle else -1, .events = std.posix.POLL.IN, .revents = 0 });
         try self.polls.append(self.facts.allocator, .{ .fd = self.wake[0], .events = std.posix.POLL.IN, .revents = 0 });
-        var wake_at: i128 = now + std.time.ns_per_s;
-        if (listener_open and now < accept_retry_at) wake_at = @min(wake_at, accept_retry_at);
+        var wake_at: i128 = start.wake_at;
         for (self.exchanges.items) |exchange| try self.polls.append(self.facts.allocator, pollFor(exchange, now, &wake_at));
         const lines_base = self.polls.items.len;
         try self.lines.appendPolls(self.facts.allocator, &self.polls, nowNs(self.facts.io) / std.time.ns_per_ms);
@@ -714,55 +722,31 @@ const Intake = struct {
     }
 
     fn pollFor(exchange: *Exchange, now: i128, wake_at: *i128) std.posix.pollfd {
-        var fd: std.posix.fd_t = -1;
-        var events: i16 = std.posix.POLL.IN;
-        switch (exchange.state) {
-            .header, .body => {
-                if (now >= exchange.deadline) {
-                    exchange.fail(error.TransferInactive);
-                    wake_at.* = now;
-                } else {
-                    fd = exchange.fd;
-                    wake_at.* = @min(wake_at.*, exchange.deadline);
-                }
-            },
-            .ready => if (exchange.route.?.atomicOnly()) {
+        const wait: intake_wait.Wait = .of(.{
+            .state = exchange.state,
+            .at = now,
+            .deadline = exchange.deadline,
+            .atomic_only = Route.atomicOnly(exchange.route),
+            .reply = if (exchange.state != .reply) null else if (exchange.reply) |reply| reply.next(now) else null,
+        });
+        wake_at.* = @min(wake_at.*, wait.wake_at);
+        switch (wait.act) {
+            .idle => {},
+            .read => return .{ .fd = exchange.fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .write => return .{ .fd = exchange.fd, .events = std.posix.POLL.OUT, .revents = 0 },
+            .expire => exchange.fail(error.TransferInactive),
+            .prepare => {
                 exchange.apply(.prepare);
                 exchange.prepare() catch |err| exchange.fail(err);
-                wake_at.* = now;
             },
-            .reply => {
-                if (exchange.reply) |reply| {
-                    switch (reply.next(now)) {
-                        .retire => {
-                            exchange.apply(.reply_done);
-                            wake_at.* = now;
-                        },
-                        .fill => exchange.handOver(.fill),
-                        .write => |deadline| {
-                            fd = exchange.fd;
-                            events = std.posix.POLL.OUT;
-                            wake_at.* = @min(wake_at.*, deadline);
-                        },
-                        .wait => |until| wake_at.* = @min(wake_at.*, until),
-                    }
-                } else {
-                    exchange.apply(.reply_done);
-                    wake_at.* = now;
-                }
-            },
-            .working, .retired, .closed => {},
+            .reply_done => exchange.apply(.reply_done),
+            .fill => exchange.handOver(.fill),
         }
-        return .{ .fd = fd, .events = events, .revents = 0 };
+        return .{ .fd = -1, .events = std.posix.POLL.IN, .revents = 0 };
     }
 
     fn cleanupWake(self: *Intake, now: i128, wake_at: *i128) void {
-        for (self.exchanges.items) |exchange| {
-            if (exchange.state == .working) continue;
-            if (exchange.cleanup_retry_at > now) {
-                wake_at.* = @min(wake_at.*, exchange.cleanup_retry_at);
-            } else if (exchange.state == .closed) wake_at.* = now;
-        }
+        for (self.exchanges.items) |exchange| wake_at.* = @min(wake_at.*, intake_wait.Wait.cleanup(exchange.state, exchange.cleanup_retry_at, now));
         if (self.lines.deadline()) |at| wake_at.* = @min(wake_at.*, @as(i128, @intCast(at)) * std.time.ns_per_ms);
     }
 
@@ -1567,8 +1551,9 @@ const Route = enum {
         return if (self == .host_info) .discovery else .ordinary;
     }
 
-    fn atomicOnly(self: Route) bool {
-        return self == .host_info or self == .host_stop or self == .host_pause or self == .tools_reload;
+    fn atomicOnly(route: ?Route) bool {
+        const known = route orelse return false;
+        return known == .host_info or known == .host_stop or known == .host_pause or known == .tools_reload;
     }
 
     fn kind(self: Route) protocol.Kind {
@@ -1957,7 +1942,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
 
-    const pairs = [_][2]c_int{ try linePair(), try linePair(), try linePair(), try linePair(), try linePair() };
+    const pairs = [_][2]c_int{ try linePair(), try linePair(), try linePair(), try linePair(), try linePair(), try linePair() };
     defer for (pairs) |pair| {
         _ = std.c.close(pair[1]);
     };
@@ -1997,12 +1982,12 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
         try std.testing.expect(std.mem.indexOf(u8, changed, third.slice()) == null);
         try std.testing.expect(std.mem.indexOf(u8, changed, fourth.slice()) == null);
 
-        try sendRequest(pairs[3][1], &request, line_test_instance, watch_all);
-        try intake.accept(pairs[3][0]);
+        try sendRequest(pairs[4][1], &request, line_test_instance, watch_all);
+        try intake.accept(pairs[4][0]);
         const late = intake.exchanges.items[intake.exchanges.items.len - 1];
         late.read() catch |err| late.fail(err);
         try passLines(&intake, 0);
-        const late_open = drainPeer(pairs[3][1], &sink);
+        const late_open = drainPeer(pairs[4][1], &sink);
         try std.testing.expect(std.mem.startsWith(u8, late_open, "HTTP/1.1 101"));
         try std.testing.expect(std.mem.indexOf(u8, late_open, "{\"type\":\"changed\"") == null);
 
@@ -2010,7 +1995,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     };
 
     try LineDispatchWait.run(&host, &execution_state, &intake);
-    for ([_]c_int{ pairs[0][1], pairs[3][1] }) |peer| {
+    for ([_]c_int{ pairs[0][1], pairs[4][1] }) |peer| {
         const settled = drainPeer(peer, &sink);
         try std.testing.expect(std.mem.indexOf(u8, settled, "{\"type\":\"changed\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, settled, second.slice()) == null);
@@ -2026,24 +2011,32 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     try passLines(&intake, 0);
     try std.testing.expectEqual(walks, intake.lines.captures);
 
-    _ = host.lifecycle.advance(.stopping);
-    try sendRequest(pairs[1][1], &request, line_test_instance, "");
+    try sendRequest(pairs[1][1], &request, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "");
     try intake.accept(pairs[1][0]);
+    const mismatch = intake.exchanges.items[intake.exchanges.items.len - 1];
+    mismatch.read() catch |err| mismatch.fail(err);
+    try finishReply(mismatch);
+    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[1][1], &sink), "HTTP/1.1 409"));
+    try std.testing.expectEqual(@as(usize, 2), intake.lines.count);
+
+    _ = host.lifecycle.advance(.stopping);
+    try sendRequest(pairs[2][1], &request, line_test_instance, "");
+    try intake.accept(pairs[2][0]);
     const stopping = intake.exchanges.items[intake.exchanges.items.len - 1];
     stopping.read() catch |err| stopping.fail(err);
     try finishReply(stopping);
-    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[1][1], &sink), "HTTP/1.1 503"));
+    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[2][1], &sink), "HTTP/1.1 503"));
     try passLines(&intake, 0);
     try std.testing.expect(std.mem.indexOf(u8, drainPeer(pairs[0][1], &sink), "{\"type\":\"failed\",\"code\":\"host_stopping\"}") != null);
     try std.testing.expectEqual(@as(usize, 0), intake.lines.count);
 
     host_parts.attachWithWake(&host, &lease, wake[1]);
-    try sendRequest(pairs[4][1], &request, line_test_instance, watch_all);
-    try intake.accept(pairs[4][0]);
+    try sendRequest(pairs[5][1], &request, line_test_instance, watch_all);
+    try intake.accept(pairs[5][0]);
     const watching_failure = intake.exchanges.items[intake.exchanges.items.len - 1];
     watching_failure.read() catch |err| watching_failure.fail(err);
     try passLines(&intake, 0);
-    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[4][1], &sink), "HTTP/1.1 101"));
+    try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[5][1], &sink), "HTTP/1.1 101"));
     const pending = pending: {
         const deferral = storage.queue().deferOnThisThread();
         defer deferral.end();
@@ -2060,15 +2053,15 @@ test "a line upgrades on the Host, takes its leftover watch, hears settled chang
     try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&wake_poll, wake_poll.len, 0));
     try std.testing.expect(wake_poll[0].revents & std.posix.POLL.IN != 0);
     try passLines(&intake, 0);
-    const failed = drainPeer(pairs[4][1], &sink);
+    const failed = drainPeer(pairs[5][1], &sink);
     try std.testing.expect(std.mem.indexOf(u8, failed, "{\"type\":\"failed\",\"code\":\"store_failed\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, failed, pending.slice()) == null);
-    try sendRequest(pairs[2][1], &request, line_test_instance, "");
-    try intake.accept(pairs[2][0]);
+    try sendRequest(pairs[3][1], &request, line_test_instance, "");
+    try intake.accept(pairs[3][0]);
     const fenced = intake.exchanges.items[intake.exchanges.items.len - 1];
     fenced.read() catch |err| fenced.fail(err);
     try finishReply(fenced);
-    const refused = drainPeer(pairs[2][1], &sink);
+    const refused = drainPeer(pairs[3][1], &sink);
     try std.testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 500"));
     try std.testing.expect(std.mem.indexOf(u8, refused, "canonical_store_failure") != null);
 }

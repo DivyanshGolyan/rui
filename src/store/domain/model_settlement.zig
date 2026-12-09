@@ -1538,8 +1538,7 @@ const Settlement = struct {
             }
             if (record.tag != .item) continue;
             defer region_start = reader.offset;
-            if (record.ordinal != s.imported_items) return error.CorruptOutputMetadata;
-            if (index == batch.digest_count) return error.CorruptOutputMetadata;
+            try BatchOrder.item(record.ordinal, s.imported_items, index, batch.digest_count);
             if (batch.duplicate(index)) return error.InvalidProviderEnvelope;
             var progress: ItemProgress = .{ .offset = region_start };
             const neutral = try s.importItem(a, batch, record, region_start, reader.offset, &progress, oversized.cut) orelse {
@@ -1691,9 +1690,7 @@ const Settlement = struct {
             const record = try reader.next() orelse break;
             const fields = try shape.accept(record) orelse continue;
             while (s.call_item != null and s.call_item.?.ordinal < record.ordinal) s.call_item = try s.call_items.nextItem();
-            const owner = s.call_item orelse return error.CorruptOutputMetadata;
-            if (owner.ordinal != record.ordinal or owner.kind != .function_call) return error.CorruptOutputMetadata;
-            if (index == batch.digest_count) return error.CorruptOutputMetadata;
+            try BatchOrder.call(s.call_item, record.ordinal, index, batch.digest_count);
             try s.importCall(a, batch, index, fields);
             index += 1;
             s.imported_calls += 1;
@@ -1709,8 +1706,8 @@ const Settlement = struct {
         const arguments_content_id = try s.importDecoded(a, batch, record);
         if (batch.duplicate(index)) return error.InvalidProviderEnvelope;
         const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
-        const rejection_code = tool_defs.classifyCall(&call_facts);
-        const rejection_content_id: ?u64 = if (rejection_code) |code| id: {
+        const settled = tool_defs.CallSettlement.of(&call_facts, s.settling.permission_mode, s.first_item_position + record.ordinal);
+        const rejection_content_id: ?u64 = if (settled.rejection()) |code| id: {
             var buffer: [192]u8 = undefined;
             const text = try rejectionText(s.io, s.output, code, &call_facts, name, &buffer);
             if (s.faults.output_import) return error.InjectedContentImportFailure;
@@ -1722,10 +1719,10 @@ const Settlement = struct {
             }
             break :id row.id;
         } else null;
-        try s.recordCall(a, &fields, .{ name_content_id, call_id_content_id, arguments_content_id }, &call_facts, rejection_code, rejection_content_id);
+        try s.recordCall(a, &fields, .{ name_content_id, call_id_content_id, arguments_content_id }, &call_facts, settled, rejection_content_id);
     }
 
-    noinline fn recordCall(s: *Settlement, a: anytype, fields: *const [3]OutputMetadataRecord, content_ids: [3]u64, call_facts: *const tool_defs.CallFacts, rejection_code: ?tool_proposal.Rejection, rejection_content_id: ?u64) !void {
+    noinline fn recordCall(s: *Settlement, a: anytype, fields: *const [3]OutputMetadataRecord, content_ids: [3]u64, call_facts: *const tool_defs.CallFacts, settled: tool_defs.CallSettlement, rejection_content_id: ?u64) !void {
         const record = fields[2];
         const name_content_id, const call_id_content_id, const arguments_content_id = content_ids;
         var field_metadata: FieldCertificate.Bytes = undefined;
@@ -1741,18 +1738,16 @@ const Settlement = struct {
             .name_content_id = name_content_id,
             .call_id_content_id = call_id_content_id,
             .arguments_content_id = arguments_content_id,
-            .rejection_code = rejection_code,
+            .rejection_code = settled.rejection(),
             .rejection_content_id = rejection_content_id,
-            .acceptance_position = if (rejection_code != null) try s.positions.take(1) else null,
-            .action_kind = if (rejection_code == null) 1 else null,
+            .acceptance_position = if (settled.rejection() != null) try s.positions.take(1) else null,
+            .action_kind = if (settled.accepted() != null) 1 else null,
             .label = label,
             .subject = subject,
             .field_metadata = field_metadata,
             .session = s.session,
         });
-        if (rejection_code != null) return;
-        const tool = &call_facts.tool.?;
-        const authorized = !tool.runner().asksFirst() or s.settling.permission_mode;
+        const action = settled.accepted() orelse return;
         const action_id = try a.identity(.action_id);
         a.write(insert_action, .{
             .action_id = action_id,
@@ -1760,12 +1755,23 @@ const Settlement = struct {
             .call_ordinal = s.imported_calls,
             .session = s.session,
             .revision = s.settling.revision.get(),
-            .authorized = authorized,
-            .timeout_ms = if (call_facts.bashArguments()) |arguments| arguments.timeout_ms else null,
-            .approval_position = if (authorized) null else s.first_item_position + record.ordinal,
+            .authorized = action.authorized,
+            .timeout_ms = action.timeout_ms,
+            .approval_position = action.approval_position,
         });
-        if (tool.owner == .app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, tool.name, authorized);
-        if (!authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
+        if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call_facts.tool.?.name, action.authorized);
+        if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
+    }
+};
+
+const BatchOrder = struct {
+    fn item(ordinal: u64, imported: u64, index: u8, collected: u8) error{CorruptOutputMetadata}!void {
+        if (ordinal != imported or index == collected) return error.CorruptOutputMetadata;
+    }
+
+    fn call(owner: ?OutputMetadataRecord, ordinal: u64, index: u8, collected: u8) error{CorruptOutputMetadata}!void {
+        const item_record = owner orelse return error.CorruptOutputMetadata;
+        if (item_record.ordinal != ordinal or item_record.kind != .function_call or index == collected) return error.CorruptOutputMetadata;
     }
 };
 
@@ -2034,6 +2040,38 @@ test "a call's name and call id, in either order, close with arguments of the sa
             },
         };
         if (case.steps.len == 0 or case.steps[case.steps.len - 1].outcome != .corrupt) try std.testing.expectEqual(case.whole, shape.whole());
+    }
+}
+
+test "a written record is the next one its batch collected: an item in ordinal order, a call under its own function call item" {
+    const R = OutputMetadataRecord;
+    const item_cases = [_]struct { ordinal: u64, imported: u64, index: u8, collected: u8, ok: bool }{
+        .{ .ordinal = 0, .imported = 0, .index = 0, .collected = 1, .ok = true },
+        .{ .ordinal = 4, .imported = 4, .index = 2, .collected = 3, .ok = true },
+        .{ .ordinal = 4, .imported = 4, .index = 2, .collected = 2, .ok = false },
+        .{ .ordinal = 0, .imported = 0, .index = 0, .collected = 0, .ok = false },
+        .{ .ordinal = 5, .imported = 4, .index = 0, .collected = 3, .ok = false },
+        .{ .ordinal = 3, .imported = 4, .index = 0, .collected = 3, .ok = false },
+        .{ .ordinal = 5, .imported = 4, .index = 3, .collected = 3, .ok = false },
+    };
+    for (item_cases) |case| {
+        const judged = BatchOrder.item(case.ordinal, case.imported, case.index, case.collected);
+        if (case.ok) try judged else try std.testing.expectError(error.CorruptOutputMetadata, judged);
+    }
+    const call_item: R = .{ .tag = .item, .kind = .function_call, .ordinal = 2, .start = 0, .length = 0 };
+    const message: R = .{ .tag = .item, .kind = .message, .ordinal = 2, .start = 0, .length = 0 };
+    const call_cases = [_]struct { owner: ?R, ordinal: u64, index: u8, collected: u8, ok: bool }{
+        .{ .owner = call_item, .ordinal = 2, .index = 0, .collected = 1, .ok = true },
+        .{ .owner = call_item, .ordinal = 2, .index = 15, .collected = 16, .ok = true },
+        .{ .owner = call_item, .ordinal = 2, .index = 1, .collected = 1, .ok = false },
+        .{ .owner = null, .ordinal = 2, .index = 0, .collected = 1, .ok = false },
+        .{ .owner = call_item, .ordinal = 3, .index = 0, .collected = 1, .ok = false },
+        .{ .owner = call_item, .ordinal = 1, .index = 0, .collected = 1, .ok = false },
+        .{ .owner = message, .ordinal = 2, .index = 0, .collected = 1, .ok = false },
+    };
+    for (call_cases) |case| {
+        const judged = BatchOrder.call(case.owner, case.ordinal, case.index, case.collected);
+        if (case.ok) try judged else try std.testing.expectError(error.CorruptOutputMetadata, judged);
     }
 }
 
