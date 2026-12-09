@@ -51,3 +51,26 @@ Simple means unbraided, as in Rich Hickey's "Simple Made Easy": independent conc
 Quantify relevant memory multipliers; distinguish estimates from measurements.
 Prefer simplicity, explainability and memory efficiency over implementation speed.
 Keep unrelated cleanup separate; exclude personal style, speculative extensibility and gate-enforced formatting.
+
+## Comments
+
+The code is the documentation. Say it with a name, a type, a test or a lint, not a comment.
+`tests/ci/comments.py` refuses every comment except these.
+
+1. **Directive.** A line a tool reads: a shebang on line 1; `// zig fmt: off` and `on`; `# noqa:` naming only style codes; `# shellcheck disable=` naming only style codes; `//go:build`, `//go:embed`, `//go:generate`; `// prettier-ignore`; `// @ts-expect-error` in a `clients/ts/test/*.test.ts` type test; a `# v1.2.3` tag after a pinned `uses:` in a workflow.
+2. **npm API doc.** A `/** */` comment directly above an exported declaration in `clients/ts/src`, or above a member of one.
+3. **Docstring that code needs.** A Python module docstring in a file that reads `__doc__`, and a docstring that is the only statement of its body.
+4. **Constraint note.** A fact about something outside Rui that Rui cannot change and the code below must obey: an operating system, a protocol, a vendor service, a dependency, the Zig compiler or standard library. Its first line starts with the subject, then an optional qualifier (version, section, issue), then a colon and the fact. It is at most 4 lines.
+
+   ```
+   // Darwin: shutdown returns ENOTCONN after the peer has closed.
+   // RFC 9113 §8.2.1: field names are lowercase, and nghttp2 enforces it.
+   // MySQL 8.4.13 (#3264): the hash join returns wrong rows here; block_nested_loop=off avoids it.
+   ```
+
+   The subject comes from `SUBJECTS` in `tests/ci/comment_rule.py`, or is `RFC <number>`. A bare issue number or URL is not a subject, and a bare issue link does not pass alone. A new subject is a change to that list in its own PR.
+
+A surprise in Rui's own code is not a constraint: rename, extract or retype until it is obvious, or pin it with a test.
+Generated files are out of scope. A comment marker inside a string literal is data.
+
+`tests/ci/comments.allow` lists the comments that predate this rule. It only shrinks: delete the comment or give it form 4, then run `python3 tests/ci/comments.py --update-allow`.

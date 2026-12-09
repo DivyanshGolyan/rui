@@ -327,26 +327,50 @@ B = ("src/b.zig", "bbbbbbbbbbbb")
 RENAMED = ("src/b.zig", "aaaaaaaaaaaa")
 
 
-class SettleTable(unittest.TestCase):
-    rows = (
-        ({}, {}, None, []),
-        ({A: 1}, {A: 1}, None, []),
-        ({A: 1}, {}, None, ["src/a.zig aaaaaaaaaaaa is unlisted"]),
-        ({}, {A: 1}, None, ["src/a.zig aaaaaaaaaaaa is stale"]),
-        ({A: 2}, {A: 1}, None, ["src/a.zig aaaaaaaaaaaa is unlisted"]),
-        ({A: 1}, {A: 2}, None, ["src/a.zig aaaaaaaaaaaa is stale"]),
-        ({A: 2}, {}, None, ["src/a.zig aaaaaaaaaaaa is unlisted", "src/a.zig aaaaaaaaaaaa is unlisted"]),
-        ({A: 1}, {}, {"src/b.zig"}, []),
-        ({}, {A: 1}, {"src/b.zig"}, []),
-        ({B: 1}, {A: 1}, None, ["src/a.zig aaaaaaaaaaaa is stale", "src/b.zig bbbbbbbbbbbb is unlisted"]),
-        ({A: 1, B: 1}, {A: 1, B: 1}, {"src/a.zig"}, []),
-        ({B: 1}, {}, {"src/a.zig", "src/b.zig"}, ["src/b.zig bbbbbbbbbbbb is unlisted"]),
+PA = "src/a.zig"
+PB = "src/b.zig"
+PC = "src/c.zig"
+X = "Linux: one"
+Y = "macOS: two"
+
+
+def judged(found, allowed, paths):
+    found_rows = [(path, note(text), rule.Verdict(False, "untagged")) for path, text in found]
+    allowance = Counter((path, rule.key(note(text))) for path, text in allowed)
+    judgment = rule.judge(found_rows, allowance, paths)
+    texts = {rule.key(note(text)): text for text in (X, Y)}
+    return (
+        [(item.path, item.comment.prose[0]) for item in judgment.unlisted],
+        [(item.path, item.comment.prose[0], item.listed) for item in judgment.moved],
+        [(item.path, texts[item.key]) for item in judgment.stale],
     )
 
-    def test_settle(self):
-        for found, allowed, paths, expected in self.rows:
+
+class JudgeTable(unittest.TestCase):
+    rows = (
+        ((), (), None, [], [], []),
+        (((PA, X),), ((PA, X),), None, [], [], []),
+        (((PA, X),), (), None, [(PA, X)], [], []),
+        (((PA, X), (PA, X)), ((PA, X),), None, [(PA, X)], [], []),
+        ((), ((PA, X),), None, [], [], [(PA, X)]),
+        (((PA, X),), ((PA, X), (PA, X)), None, [], [], [(PA, X)]),
+        (((PB, X),), ((PA, X),), None, [], [(PB, X, PA)], []),
+        (((PB, X), (PC, X)), ((PA, X),), None, [(PC, X)], [(PB, X, PA)], []),
+        (((PA, X), (PB, X)), ((PA, X),), None, [(PB, X)], [], []),
+        (((PB, X),), ((PA, X), (PA, X)), None, [], [(PB, X, PA)], [(PA, X)]),
+        (((PC, X),), ((PA, X), (PB, X)), None, [], [(PC, X, PA)], [(PB, X)]),
+        (((PB, Y),), ((PA, X),), None, [(PB, Y)], [], [(PA, X)]),
+        (((PA, X),), (), {PB}, [], [], []),
+        ((), ((PA, X),), {PB}, [], [], []),
+        ((), ((PA, X),), {PA}, [], [], [(PA, X)]),
+        (((PB, X),), ((PA, X),), {PB}, [(PB, X)], [], []),
+        (((PB, X),), ((PA, X),), {PA, PB}, [], [(PB, X, PA)], []),
+    )
+
+    def test_judge(self):
+        for found, allowed, paths, unlisted, moved, stale in self.rows:
             with self.subTest(found=found, allowed=allowed, paths=paths):
-                self.assertEqual(rule.settle(Counter(found), Counter(allowed), paths), expected)
+                self.assertEqual(judged(found, allowed, paths), (unlisted, moved, stale))
 
 
 class GrowthTable(unittest.TestCase):
