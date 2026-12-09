@@ -81,8 +81,8 @@ shallow-module store/domain/content
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
-shell-decision HostLifecycle.activate 44
-shell-decision HostLifecycle.checkDraftConnection 32
+shell-decision HostLifecycle.activate 41
+shell-decision HostLifecycle.checkDraftConnection 23
 shell-decision HostLifecycle.observe 17
 shell-decision InputCapture.Cursor.next 20
 shell-decision InputCapture.finishPart 14
@@ -192,7 +192,7 @@ shell-decision output_decode.interpret 14
 shell-decision platform.StoreLease.observe 12
 shell-decision platform.missingStoreDestination 24
 shell-decision preferences.saveWithSync 31
-shell-decision process_capture.helperWithClock 29
+shell-decision process_capture.helperWithClock 25
 shell-decision provider.Reactor.initWithProxy 11
 shell-decision provider.Reactor.nextCompletion 11
 shell-decision provider.Reactor.observe 20
@@ -239,7 +239,7 @@ shell-decision session_reads.reveal 11
 shell-decision session_reads.scanAt 34
 shell-decision session_reads.scanWorker 20
 shell-decision session_skills.eachReference 25
-shell-decision session_view.renderWith 43
+shell-decision session_view.renderWith 39
 shell-decision skills.discoverWithScratch 18
 shell-decision store/Store.Entry.release 12
 shell-decision store/Store.Store.admitModelAttemptHeld 18

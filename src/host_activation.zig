@@ -221,6 +221,24 @@ pub const Facts = struct {
     proof: ?Outcome = null,
 };
 
+pub fn environmentParses(environment: []const []const u8) bool {
+    for (environment) |entry| if (std.mem.indexOfScalar(u8, entry, '=') == null) return false;
+    return true;
+}
+
+test "a Host's environment parses only when every entry names a value" {
+    const Row = struct { environment: []const []const u8, parses: bool };
+    for ([_]Row{
+        .{ .environment = &.{}, .parses = true },
+        .{ .environment = &.{"HOME=/home/a"}, .parses = true },
+        .{ .environment = &.{ "EMPTY=", "=value", "A=b=c" }, .parses = true },
+        .{ .environment = &.{"HOME"}, .parses = false },
+        .{ .environment = &.{""}, .parses = false },
+        .{ .environment = &.{ "HOME=/home/a", "BROKEN" }, .parses = false },
+        .{ .environment = &.{ "BROKEN", "HOME=/home/a" }, .parses = false },
+    }) |row| try std.testing.expectEqual(row.parses, environmentParses(row.environment));
+}
+
 pub const Run = struct {
     succeeded: bool,
     refusal: ?start_report.Failure = null,

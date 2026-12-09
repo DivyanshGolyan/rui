@@ -14,6 +14,7 @@ const secret_value = @import("secret_value.zig");
 const start_report = @import("start_report.zig");
 const product_defaults = @import("product_defaults.zig");
 const activation = @import("host_activation.zig");
+const draft_scope = @import("draft_check_scope.zig");
 
 pub const Stage = activation.Stage;
 pub const Progress = struct {
@@ -221,18 +222,15 @@ const DraftCheckContext = union(enum) {
 };
 
 fn proveDraftCheckContext(init: std.process.Init, dir: []const u8, env_name: ?[]const u8, cancel: *const client.Cancellation) !DraftCheckContext {
-    if (!std.fs.path.isAbsolute(dir) or platform.resolveClientSelection(dir) != .directory) return error.UnsupportedConnectionCheckScope;
-    const inherited_home = inherited("HOME") orelse return error.UnsupportedConnectionCheckScope;
-    if (!std.fs.path.isAbsolute(inherited_home)) return error.UnsupportedConnectionCheckScope;
-    var variables = init.environ_map.iterator();
-    while (variables.next()) |entry| {
-        const name = entry.key_ptr.*;
-        if (std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_")) return error.UnsupportedConnectionCheckScope;
-    }
-    if (!try sameInherited(init, "HOME", init.environ_map.get("HOME"))) return error.UnsupportedConnectionCheckScope;
-    if (env_name) |name| {
-        if (!try sameInherited(init, name, init.environ_map.get(name))) return error.UnsupportedConnectionCheckScope;
-    }
+    const credential: ?[:0]const u8 = if (env_name) |name| try init.gpa.dupeSentinel(u8, name, 0) else null;
+    defer if (credential) |name| init.gpa.free(name);
+    if (!draft_scope.clientSupported(.{
+        .dir = dir,
+        .directory = platform.resolveClientSelection(dir) == .directory,
+        .names = init.environ_map.array_hash_map.keys(),
+        .home = .{ .inherited = inherited("HOME"), .given = init.environ_map.get("HOME") },
+        .credential = if (credential) |name| .{ .inherited = inherited(name), .given = init.environ_map.get(name) } else null,
+    })) return error.UnsupportedConnectionCheckScope;
     switch (client.hostStatus(init.io, dir)) {
         .unavailable => return .absent,
         .ready => {},
@@ -253,50 +251,26 @@ fn proveDraftCheckContext(init: std.process.Init, dir: []const u8, env_name: ?[]
     };
     defer sources.deinit(init.gpa);
     const request = sources.request;
-    if (request.settings_file != null or request.assignments.len != 0) return error.UnsupportedConnectionCheckScope;
+    if (!draft_scope.plainLaunch(request.settings_file, request.assignments)) return error.UnsupportedConnectionCheckScope;
     var directory_buffer: [protocol.max_store_bytes]u8 = undefined;
     const canonical = platform.canonicalStoreDestination(init.io, request.dir, &directory_buffer) catch return error.UnsupportedConnectionCheckScope;
     if (!std.mem.eql(u8, canonical, observed.directory())) return error.UnsupportedConnectionCheckScope;
-    for (@import("transport_environment").all ++ [_][:0]const u8{ "HOME", "TMPDIR" }) |name| {
-        if (!try sameInherited(init, name, try launchValue(snapshot.environment, name))) return error.UnsupportedConnectionCheckScope;
-    }
-    if (env_name) |name| {
-        if (!try sameInherited(init, name, try launchValue(snapshot.environment, name))) return error.UnsupportedConnectionCheckScope;
-    }
+    const launch_names = @import("transport_environment").all ++ [_][:0]const u8{ "HOME", "TMPDIR" };
+    var named: [launch_names.len + 1]draft_scope.Named = undefined;
+    for (launch_names, named[0..launch_names.len]) |name, *value| value.* = .{ .name = name, .inherited = inherited(name) };
+    const compared = if (credential) |name| compared: {
+        named[launch_names.len] = .{ .name = name, .inherited = inherited(name) };
+        break :compared named[0..];
+    } else named[0..launch_names.len];
+    if (!try draft_scope.launchedAlike(snapshot.environment, compared)) return error.UnsupportedConnectionCheckScope;
     const selected: DraftCheckContext = .{ .running = .{ .host = observed, .started = snapshot.started } };
     if (!selected.stillSelected(init, dir)) return error.ConnectionCheckScopeChanged;
     try process.check(cancel);
     return selected;
 }
 
-fn sameInherited(init: std.process.Init, name: []const u8, expected: ?[]const u8) !bool {
-    const terminated = try init.gpa.dupeSentinel(u8, name, 0);
-    defer init.gpa.free(terminated);
-    const value = inherited(terminated) orelse return expected == null;
-    return expected != null and std.mem.eql(u8, value, expected.?);
-}
-
 fn inherited(name: [:0]const u8) ?[]const u8 {
     return std.mem.span(std.c.getenv(name) orelse return null);
-}
-
-fn launchValue(environment: []const []const u8, name: []const u8) error{UnsupportedConnectionCheckScope}!?[]const u8 {
-    var found: ?[]const u8 = null;
-    for (environment) |entry| {
-        const separator = std.mem.indexOfScalar(u8, entry, '=') orelse return error.UnsupportedConnectionCheckScope;
-        if (!std.mem.eql(u8, entry[0..separator], name)) continue;
-        if (found != null) return error.UnsupportedConnectionCheckScope;
-        found = entry[separator + 1 ..];
-    }
-    return found;
-}
-
-test "Draft connection scope treats absent, empty and ambiguous environment values distinctly" {
-    const environment = &.{ "KEY_SUFFIX=synthetic", "EMPTY=", "KEY=synthetic" };
-    try std.testing.expectEqual(@as(?[]const u8, null), try launchValue(environment, "OTHER"));
-    try std.testing.expectEqualStrings("", (try launchValue(environment, "EMPTY")).?);
-    try std.testing.expectEqualStrings("synthetic", (try launchValue(environment, "KEY")).?);
-    try std.testing.expectError(error.UnsupportedConnectionCheckScope, launchValue(&.{ "KEY=one", "KEY=two" }, "KEY"));
 }
 
 fn refused(cause: *[]const u8, err: anyerror) bool {
@@ -318,7 +292,7 @@ fn restartableEnvironment(environment: []const []const u8) bool {
         const equals = std.mem.indexOfScalar(u8, entry, '=') orelse return false;
         const name = entry[0..equals];
         const value = entry[equals + 1 ..];
-        if (std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_")) return false;
+        if (draft_scope.loaderVariable(name)) return false;
         for ([_][]const u8{ "HOME", "TMPDIR", "SSL_CERT_FILE" } ++ credential_location.variables) |path_name| {
             if (std.mem.eql(u8, name, path_name) and value.len != 0 and !std.fs.path.isAbsolute(value)) return false;
         }
@@ -541,7 +515,7 @@ const ActivationDriver = struct {
                 facts.same_executable = std.mem.eql(u8, self.executable, plan.snapshot.executable);
             },
             .confirm_current => facts.current = if (client.observeHostForUpgrade(self.private, self.init.io, plan.sources.request.dir, null)) |value|
-                (if (!value.isSameHost(plan.observed) or (identity.generation(value.pid) catch 0) != plan.snapshot.started)
+                (if (confirmation(plan.observed, value, identity.generation(value.pid), plan.snapshot.started) != null)
                     .changed
                 else
                     .{ .same = .{ .running = .{ .instance = value.facts.instance, .pid = value.pid }, .settings = value.facts.settings_digest } })
@@ -604,9 +578,7 @@ pub fn activate(init: std.process.Init, allocator: std.mem.Allocator, observatio
             .unsupported => |reason| .{ .unsupported = reason },
             .managed => |*plan| .{ .managed = .{
                 .order = plan.version.order(version),
-                .environment_parses = for (plan.snapshot.environment) |entry| {
-                    if (std.mem.indexOfScalar(u8, entry, '=') == null) break false;
-                } else true,
+                .environment_parses = activation.environmentParses(plan.snapshot.environment),
             } },
         },
         .census = census,

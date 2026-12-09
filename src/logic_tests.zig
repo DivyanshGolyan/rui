@@ -165,6 +165,7 @@ const cores = .{
     .{ "descriptor_capacity.zig", @import("descriptor_capacity.zig") },
     .{ "display_text.zig", @import("display_text.zig") },
     .{ "download_policy.zig", @import("download_policy.zig") },
+    .{ "draft_check_scope.zig", @import("draft_check_scope.zig") },
     .{ "draft_layout.zig", @import("draft_layout.zig") },
     .{ "draft_loan.zig", @import("draft_loan.zig") },
     .{ "draft_recall.zig", @import("draft_recall.zig") },
