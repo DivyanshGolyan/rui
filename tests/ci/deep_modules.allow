@@ -203,7 +203,6 @@ shell-decision read_transcript.run 18
 shell-decision server.Intake.Exchange.read 27
 shell-decision server.Intake.serviceWorkers 21
 shell-decision server.serve 99
-shell-decision server_execution.NativeTurn.admitModel 16
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
 shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
 shell-decision server_execution.NativeTurn.reconcileControls 21
@@ -216,10 +215,10 @@ shell-decision server_execution.runMessageAgent 11
 shell-decision server_execution.runStartAgent 15
 shell-decision server_execution.serviceOneCompletion 22
 shell-decision server_execution.startListings 15
-shell-decision server_github_pr_watch.Worker.run 28
+shell-decision server_github_pr_watch.Worker.run 23
 shell-decision server_host.Probes.renderSqliteDiagnosticTrace 33
 shell-decision server_import.Importer.landAssistant 16
-shell-decision server_mcp.Calls.admit 20
+shell-decision server_mcp.Calls.admit 19
 shell-decision server_mcp.Calls.service 14
 shell-decision server_mcp_relist.Relist.service 19
 shell-decision server_mcp_relist.Relist.startup 14

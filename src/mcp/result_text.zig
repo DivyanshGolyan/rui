@@ -2,6 +2,7 @@ const std = @import("std");
 const reply = @import("reply.zig");
 const document = @import("../codecs/json_document.zig");
 const result_parts = @import("result_parts.zig");
+const auth_machine = @import("auth_machine.zig");
 
 pub const excerpt_bytes = 10_000;
 pub const max_answer_bytes = 4 * 1024 * 1024;
@@ -155,6 +156,45 @@ fn renderText(out: *std.Io.Writer, ended: Ended) !Code {
     };
     var sink: Sink = .{ .out = out };
     return render(&sink, ended);
+}
+
+pub const NotRun = union(enum) {
+    unavailable,
+    renewing,
+    sign_in: auth_machine.Reason,
+
+    pub fn text(self: NotRun, allocator: std.mem.Allocator, server: []const u8) std.mem.Allocator.Error![]const u8 {
+        return switch (self) {
+            .unavailable => std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{server}),
+            .renewing => std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} is renewing its sign-in; try again shortly (mcp_sign_in_renewing).", .{server}),
+            .sign_in => |reason| std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} needs a new sign-in: {s}. The person signs in again with rui mcp sign-in {s} (mcp_sign_in_required).", .{ server, why(reason), server }),
+        };
+    }
+
+    fn why(reason: auth_machine.Reason) []const u8 {
+        return switch (reason) {
+            .none, .refused => "it refused the saved sign-in",
+            .expired => "the saved sign-in expired",
+            .more_scope => "it needs more access than the saved sign-in grants",
+        };
+    }
+};
+
+test "an MCP call that is not run names its server, why, and the code for each reason" {
+    const Row = struct { not_run: NotRun, text: []const u8 };
+    const rows = [_]Row{
+        .{ .not_run = .unavailable, .text = "Failed, not run: MCP server docs is not available (mcp_server_unavailable)." },
+        .{ .not_run = .renewing, .text = "Failed, not run: MCP server docs is renewing its sign-in; try again shortly (mcp_sign_in_renewing)." },
+        .{ .not_run = .{ .sign_in = .none }, .text = "Failed, not run: MCP server docs needs a new sign-in: it refused the saved sign-in. The person signs in again with rui mcp sign-in docs (mcp_sign_in_required)." },
+        .{ .not_run = .{ .sign_in = .refused }, .text = "Failed, not run: MCP server docs needs a new sign-in: it refused the saved sign-in. The person signs in again with rui mcp sign-in docs (mcp_sign_in_required)." },
+        .{ .not_run = .{ .sign_in = .expired }, .text = "Failed, not run: MCP server docs needs a new sign-in: the saved sign-in expired. The person signs in again with rui mcp sign-in docs (mcp_sign_in_required)." },
+        .{ .not_run = .{ .sign_in = .more_scope }, .text = "Failed, not run: MCP server docs needs a new sign-in: it needs more access than the saved sign-in grants. The person signs in again with rui mcp sign-in docs (mcp_sign_in_required)." },
+    };
+    for (rows) |row| {
+        const written = try row.not_run.text(std.testing.allocator, "docs");
+        defer std.testing.allocator.free(written);
+        try std.testing.expectEqualStrings(row.text, written);
+    }
 }
 
 test "result_text classification covers every ending and certainty boundary" {
