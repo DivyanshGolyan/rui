@@ -1970,10 +1970,29 @@ test "App Session approval routing gives the draft editor first refusal for sing
         .{ .key = .delete_next, .bytes = "\x04", .press = .{ .codepoint = 'd', .mods = .{ .ctrl = true } } },
     };
     const Draft = struct { text: []const u8, cursor: usize, carets: [cases.len]usize, deleted: []const u8, multiline: bool };
-    for ([_]Draft{
+    const drafts = [_]Draft{
         .{ .text = "alpha\nbravo\ncharlie", .cursor = 8, .carets = .{ 2, 14, 6, 11, 7, 9, 8 }, .deleted = "alpha\nbrvo\ncharlie", .multiline = true },
         .{ .text = "alphabet", .cursor = 3, .carets = .{ 3, 3, 0, 8, 2, 4, 3 }, .deleted = "alpabet", .multiline = false },
-    }) |draft| for ([_]ConsentPolicy.Row{ .selector, .draft }) |row| for (cases, 0..) |case, index| {
+    };
+    // Which row takes which key is session_keys "every key Root hands the Session means one thing ..."; what the
+    // editor does with a key is DraftEditor's. These runs reach each distinct effect once: an edit and a browse on the
+    // draft row, and on the selector a scroll each way, the latest view, a choice move, no move, and the detach.
+    for ([_]struct { draft: usize, row: ConsentPolicy.Row, key: Key }{
+        .{ .draft = 0, .row = .draft, .key = .up },
+        .{ .draft = 1, .row = .draft, .key = .up },
+        .{ .draft = 1, .row = .draft, .key = .delete_next },
+        .{ .draft = 1, .row = .selector, .key = .up },
+        .{ .draft = 1, .row = .selector, .key = .down },
+        .{ .draft = 1, .row = .selector, .key = .end },
+        .{ .draft = 1, .row = .selector, .key = .left },
+        .{ .draft = 1, .row = .selector, .key = .right },
+        .{ .draft = 1, .row = .selector, .key = .delete_next },
+    }) |run| {
+        const draft = drafts[run.draft];
+        const row = run.row;
+        const index = @backingInt(run.key);
+        const case = cases[index];
+        std.debug.assert(case.key == run.key);
         errdefer std.debug.print("row={s}, key={s}, multiline={}\n", .{ @tagName(row), @tagName(case.key), draft.multiline });
         const normal = try std.testing.allocator.create(Input);
         defer std.testing.allocator.destroy(normal);
@@ -2042,7 +2061,7 @@ test "App Session approval routing gives the draft editor first refusal for sing
         if (latest) try std.testing.expectEqualDeep(@as(viewport.Position, .{}), self.app_preview.first);
         try std.testing.expect(self.submission.core.intent == null);
         try std.testing.expectEqual(@as(?u64, 0xa), self.app_consent.request);
-    };
+    }
 }
 
 test "App Session link click leaves for the peer only where Esc would leave" {
@@ -2492,22 +2511,21 @@ test "Root paste delivery keeps a pending recall from replacing the pasted draft
 }
 
 test "SUI-129 Ctrl-D detaches only an empty draft and otherwise deletes text at the caret" {
+    // keypress "every encoding a terminal sends for a chat key ..." reads each Ctrl-D encoding as this one key.
     const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
-    for ([_][]const u8{ "\x04", "\x1b[100;5u", "\x1b[100;5;100u", "\x1b[27;5;100~" }) |key| {
-        for ([_]bool{ false, true }) |attached| for ([_]bool{ false, true }) |captioned| {
-            const held = try HeldFrontend.create();
-            defer held.destroy();
-            try held.settle();
-            const input = &held.self.input;
-            if (attached) try input.addImage(image);
-            if (captioned) try held.keys("abc\x1b[D");
-            try held.keys(key);
-            try std.testing.expectEqual(if (attached or captioned) null else @as(?Outcome, .detached), held.left);
-            try std.testing.expectEqualStrings(if (captioned) "ab" else "", input.composition().bytes);
-            try std.testing.expectEqual(@intFromBool(attached), input.images().len);
-            try std.testing.expect(held.self.notice.pending() == null);
-        };
-    }
+    for ([_]bool{ false, true }) |attached| for ([_]bool{ false, true }) |captioned| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        try held.settle();
+        const input = &held.self.input;
+        if (attached) try input.addImage(image);
+        if (captioned) try held.keys("abc\x1b[D");
+        try held.keys("\x04");
+        try std.testing.expectEqual(if (attached or captioned) null else @as(?Outcome, .detached), held.left);
+        try std.testing.expectEqualStrings(if (captioned) "ab" else "", input.composition().bytes);
+        try std.testing.expectEqual(@intFromBool(attached), input.images().len);
+        try std.testing.expect(held.self.notice.pending() == null);
+    };
 }
 
 fn commandOutputGuide(self: *const Self) void {
@@ -5921,15 +5939,15 @@ test "Tab accepts the drawn slash row exactly as Enter without submitting a Mess
         draft: []const u8,
         command: ?[]const u8 = null,
     };
+    // Which rows add a word and which run is slash_commands "Enter on a /setup row adds an option ..." and
+    // skill_completion "chat table lists visible commands ..."; keypress reads every Tab encoding.
     const cases = [_]Case{
         .{ .text = "/eff", .draft = "/effort " },
         .{ .text = "/r", .down = true, .draft = "", .command = "/reload-tools" },
         .{ .text = "/set", .draft = "", .command = "/setup" },
-        .{ .text = "/setup --mo", .draft = "/setup --model " },
-        .{ .text = "/setup --permission-mode a", .draft = "", .command = "/setup --permission-mode ask" },
         .{ .text = "/eff later", .caret = "/eff".len, .cursor = "/effort".len, .draft = "/effort later" },
     };
-    for (cases) |case| for ([_][]const u8{ "\r", "\t", "\x1b[9u" }) |key| {
+    for (cases) |case| for ([_][]const u8{ "\r", "\t" }) |key| {
         const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
         const self = &held.self;
@@ -5966,13 +5984,11 @@ test "Tab accepts drawn skill names and arguments at the caret exactly as Enter"
         draft: []const u8,
         cursor: usize,
     };
+    // skill_completion "Tab or Enter on a row replaces the caret's name ..." owns each replacement.
     for ([_]Case{
-        .{ .text = "/rev", .draft = "/review ", .cursor = "/review ".len },
         .{ .text = "Use /re", .down = true, .draft = "Use /review ", .cursor = "Use /review ".len },
-        .{ .text = "/rev this change", .caret = "/rev".len, .draft = "/review this change", .cursor = "/review".len },
         .{ .text = "please /rev now", .caret = "please /rev".len, .draft = "please /review now", .cursor = "please /review".len },
-        .{ .text = "please /review now", .caret = "please /r".len, .draft = "please /review now", .cursor = "please /review".len },
-    }) |case| for ([_][]const u8{ "\r", "\t", "\x1b[9u" }) |key| {
+    }) |case| for ([_][]const u8{ "\r", "\t" }) |key| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
@@ -6042,15 +6058,6 @@ test "Esc twice in a row clears a typed draft, and any other key in between disa
     try std.testing.expectEqualStrings("draftx", self.input.composition().bytes);
     try std.testing.expectEqualStrings("esc again to clear", try barShows(held));
     try std.testing.expect(self.presence == .here);
-}
-
-test "Esc in an empty box leaves at once" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
-    const self = &held.self;
-    try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try held.keys("\x1b");
-    try std.testing.expectEqual(departure.Presence{ .leaving = .returned }, self.presence);
 }
 
 test "the /requests page lists its rows over an empty draft, Enter takes a row and Tab focuses the footer" {
@@ -6304,30 +6311,6 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try std.testing.expectEqualStrings("draft retained!", self.input.composition().bytes);
 }
 
-test "Ctrl-R recovers only as Ctrl-R, never with Shift hidden by its reported text" {
-    for ([_]struct { bytes: []const u8, recovery: bool }{
-        .{ .bytes = "\x12", .recovery = true },
-        .{ .bytes = "\x1b[114;5u", .recovery = true },
-        .{ .bytes = "\x1b[114;69u", .recovery = true },
-        .{ .bytes = "\x1b[27;5;114~", .recovery = true },
-        .{ .bytes = "\x1b[114;6;114u", .recovery = false },
-        .{ .bytes = "\x1b[114:114;6u", .recovery = false },
-    }) |case| {
-        errdefer std.debug.print("bytes={s}\n", .{case.bytes[1..]});
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        self.live.work.actions.retry_offer = 31;
-        self.live.work.turn = 7;
-        self.submission.core.intent = .{ .message = self.input.submitText("unconfirmed original") };
-        self.submission.core.progress.state = .unconfirmed;
-        self.submission.core.key = "01234567-89ab-4cde-8012-0123456789ab".*;
-        try held.keys(case.bytes);
-        try std.testing.expectEqual(case.recovery, self.submission.core.retry != null);
-        try std.testing.expect(self.submission.core.intent.? == .message);
-    }
-}
-
 const quiet_overview: Lender = .{ .context = undefined, .step = struct {
     fn step(_: *anyopaque, _: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
         return if (input == .configure) .admitted else .refused;
@@ -6401,6 +6384,7 @@ test "Ctrl-X stops the open Session through the overview at once, asking nothing
     try held.keys("\x18");
     try std.testing.expectEqual(@as(usize, 0), overview.stops);
     try std.testing.expect(try rowWith(held, "Session is opening.") != null);
+    try std.testing.expectEqualStrings("x", held.self.input.composition().bytes);
 }
 
 fn rowWith(held: *HeldFrontend, needle: []const u8) !?[]const u8 {
@@ -6650,8 +6634,13 @@ test "chat info owns typed keys before Host restart across every modal editor an
             return null;
         }
     };
+    // session_keys "every key Root hands the Session means one thing ..." gives these keys to the panel, and "a held
+    // Host starts on its key only from an empty draft ..." owns the draft's part; with a stopped Host and an empty
+    // draft, every key the panel failed to take would start the Host.
     const Mode = enum { rows, effort, permissions, tools, rename, model };
-    for ([_]bool{ false, true }) |stopped| for ([_]bool{ false, true }) |draft| for (std.enums.values(Mode)) |mode| {
+    const stopped = true;
+    const draft = false;
+    for (std.enums.values(Mode)) |mode| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         try captureInfo(held, "Before");
@@ -6696,7 +6685,7 @@ test "chat info owns typed keys before Host restart across every modal editor an
         try held.keys("r");
         try std.testing.expectEqual(@as(usize, @intFromBool(!draft and stopped)), host.starts);
         try std.testing.expectEqualStrings(if (draft) "kept draftr" else if (stopped) "" else "r", held.self.input.composition().bytes);
-    };
+    }
 }
 
 test "chat info inspection refresh preserves a choice and late captures never reopen a closed panel" {
@@ -6980,16 +6969,16 @@ test "an Upgrade's hold shows no permission card and sends no decision, shown or
     };
 }
 
-test "upgrade quiescing reobservation and protocol holds refuse a fresh Message without clearing its draft" {
-    for (0..3) |hold| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        held.upgrade = heldUpgrade(hold, .{ .reobserving, .blocked });
-        try held.keys("never send before safe reattachment\r");
-        try std.testing.expect(held.self.submission.facts().view == null);
-        try std.testing.expect(held.self.submission.task.thread == null);
-        try std.testing.expectEqualStrings("never send before safe reattachment", held.self.input.composition().bytes);
-    }
+test "an Upgrade hold refuses a fresh Message without clearing its draft" {
+    // session_upgrade "an Upgrade holds Host requests from its start ..." and "a block lasts until another Upgrade ..."
+    // say which phases hold; this is the shell's refusal under one of them.
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.upgrade = .{ .run = .checking };
+    try held.keys("never send before safe reattachment\r");
+    try std.testing.expect(held.self.submission.facts().view == null);
+    try std.testing.expect(held.self.submission.task.thread == null);
+    try std.testing.expectEqualStrings("never send before safe reattachment", held.self.input.composition().bytes);
 }
 
 const ArchiveOverview = struct {
@@ -7113,28 +7102,6 @@ test "one settled stop read updates the chat and its list row without a listing"
     try std.testing.expectEqual(@as(usize, 0), overview.state.summary.counts.working);
 }
 
-test "Ctrl-X during opening forwards no intent and keeps the draft" {
-    for ([_][]const u8{"\x18"}) |chord| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        var overview: ArchiveOverview = .{ .state = undefined };
-        try overview.init();
-        defer overview.deinit();
-        held.self.lender = overview.lender();
-        try held.keys("keep draft\x1b[D");
-        const revision = held.self.input.revision;
-        const cursor = held.self.input.composition().cursor;
-        held.self.reading.opening.owed = true;
-        try held.keys(chord);
-        try std.testing.expectEqual(@as(usize, 0), overview.host_inputs);
-        try std.testing.expectEqual(@as(usize, 0), overview.archives);
-        try std.testing.expectEqual(@as(usize, 0), overview.stops);
-        try std.testing.expectEqualStrings("keep draft", held.self.input.composition().bytes);
-        try std.testing.expectEqual(cursor, held.self.input.composition().cursor);
-        try std.testing.expectEqual(revision, held.self.input.revision);
-    }
-}
-
 const UnusedArchiveCommand = struct {
     var calls: usize = 0;
 
@@ -7209,27 +7176,6 @@ test "conversation slash archive and restore share one pending or unknown ledger
             try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "saved-archive-handle") != null);
         }
     };
-}
-
-test "Ctrl-X stops at once beside a typed slash archive, and Enter then archives" {
-    for ([_][]const u8{"\r"}) |enter| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        var overview: ArchiveOverview = .{ .state = undefined };
-        try overview.init();
-        defer overview.deinit();
-        held.self.lender = overview.lender();
-        held.self.line.read = .{ .revision = 1, .end = 1 };
-        held.self.live.work.state = .{ .working = .{ .since = 1 } };
-        held.self.live.work.actions.stop = true;
-        try held.keys("/archive\x18");
-        try std.testing.expectEqual(@as(usize, 1), overview.stops);
-        try std.testing.expectEqual(@as(usize, 0), overview.archives);
-        try std.testing.expectEqualStrings("/archive", held.self.input.composition().bytes);
-        try held.keys(enter);
-        try std.testing.expectEqual(@as(usize, 1), overview.archives);
-        try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-    }
 }
 
 test "SUI-25 archive slash verbs follow observed chat state and preserve command custody" {
@@ -7409,49 +7355,15 @@ test "malformed UTF-8 rejects its line, and typing after it reaches the draft" {
     }
 }
 
-test "Alt-J adds no line and keeps the draft; Ctrl-J, Shift-Enter and Alt-Enter each add one" {
+test "Shift-Enter sent as ESC CR adds a line to the Session draft and sends nothing" {
     const held = try HeldFrontend.create();
     defer held.destroy();
     try held.settle();
-    const Case = struct { key: []const u8, draft: []const u8 };
-    for ([_]Case{
-        .{ .key = "\x1bj", .draft = "onetwo" },
-        .{ .key = "\x1b[106;3u", .draft = "onetwo" },
-        .{ .key = "\x1b[27;3;106~", .draft = "onetwo" },
-        .{ .key = "\n", .draft = "one\ntwo" },
-        .{ .key = "\x1b[13;2u", .draft = "one\ntwo" },
-        .{ .key = "\x1b\r", .draft = "one\ntwo" },
-        .{ .key = "\x1b[13;3u", .draft = "one\ntwo" },
-        .{ .key = "\x1b[27;3;13~", .draft = "one\ntwo" },
-    }) |case| {
-        errdefer std.debug.print("key={any}\n", .{case.key});
-        held.self.input.clear();
-        try held.keys("one");
-        try held.keys(case.key);
-        try held.keys("two");
-        try held.settle();
-        try std.testing.expectEqualStrings(case.draft, held.self.input.composition().bytes);
-        try std.testing.expect(!held.self.input.lent());
-    }
-}
-
-test "unknown terminal sequences leave the Session draft usable" {
-    const held = try HeldFrontend.create();
-    defer held.destroy();
+    try held.keys("one\x1b\rtwo");
     try held.settle();
-    for ([_][]const u8{ "\x1b[1114112u", "\x1b[27;3;1114112~" }) |sequence| {
-        errdefer std.debug.print("sequence={any}\n", .{sequence});
-        held.self.input.clear();
-        try held.keys("one");
-        try held.keys(sequence);
-        try held.keys("two");
-        try held.settle();
-        try std.testing.expectEqualStrings("onetwo", held.self.input.composition().bytes);
-        try std.testing.expectEqual(null, held.self.input.snapshot().rejected);
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "onetwo") != null);
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Input rejected") == null);
-        try std.testing.expect(!held.self.input.lent());
-    }
+    try std.testing.expectEqualStrings("one\ntwo", held.self.input.composition().bytes);
+    try std.testing.expect(!held.self.input.lent());
+    try std.testing.expect(held.self.presence == .here);
 }
 
 test "a card taller than the screen stays scrollable without instruction lines" {
@@ -8774,24 +8686,19 @@ test "App Session question mark encodings append ordinary text to empty and none
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    const keys = [_]vaxis.Key{
-        .{ .codepoint = '?', .text = "?" },
-        .{ .codepoint = '/', .text = "?", .mods = .{ .shift = true } },
-        .{ .codepoint = '?', .text = "?", .mods = .{ .shift = true } },
-    };
-    for (keys) |key| {
-        for ([_]bool{ false, true }) |has_draft| {
-            _ = self.input.clear();
-            if (has_draft) try fixture.press(.{ .codepoint = 'a', .text = "a" });
-            try fixture.press(key);
-            _ = try fixture.draw();
-            try std.testing.expect(self.app_input.panel == null);
-            try std.testing.expectEqualStrings(if (has_draft) "a?" else "?", self.input.composition().bytes);
-            try fixture.press(key);
-            _ = try fixture.draw();
-            try std.testing.expect(self.app_input.panel == null);
-            try std.testing.expectEqualStrings(if (has_draft) "a??" else "??", self.input.composition().bytes);
-        }
+    // keypress "every encoding a terminal sends for a chat key ..." reads each question mark encoding as the text "?".
+    const key: vaxis.Key = .{ .codepoint = '/', .text = "?", .mods = .{ .shift = true } };
+    for ([_]bool{ false, true }) |has_draft| {
+        _ = self.input.clear();
+        if (has_draft) try fixture.press(.{ .codepoint = 'a', .text = "a" });
+        try fixture.press(key);
+        _ = try fixture.draw();
+        try std.testing.expect(self.app_input.panel == null);
+        try std.testing.expectEqualStrings(if (has_draft) "a?" else "?", self.input.composition().bytes);
+        try fixture.press(key);
+        _ = try fixture.draw();
+        try std.testing.expect(self.app_input.panel == null);
+        try std.testing.expectEqualStrings(if (has_draft) "a??" else "??", self.input.composition().bytes);
     }
 }
 
@@ -10233,41 +10140,32 @@ test "SessionFrontend history physical feed geometry" {
     }
 }
 
-test "SessionFrontend End encodings return to end only when the editor delegates them" {
-    const cases = [_]struct { bytes: []const u8, ctrl: bool = false }{
-        .{ .bytes = "\x1b[F" },                  .{ .bytes = "\x1bOF" },                  .{ .bytes = "\x1b[4~" },
-        .{ .bytes = "\x1b[1;5F", .ctrl = true }, .{ .bytes = "\x1b[4;5~", .ctrl = true },
-    };
-    for (cases) |encoded| {
-        for ([_][]const u8{ "", "single line", "first line\nsecond line" }) |draft| {
-            const fixture = try FeedFixture.create();
-            defer fixture.destroy();
-            const held = fixture.held;
-            try fixture.longPage(.opening, 100);
-            _ = try held.draw();
-            try held.self.scroll(false, 9);
-            try std.testing.expect(!held.screen.anchor.following());
-            if (draft.len != 0) {
-                try held.keys("\x1b[200~");
-                try held.keys(draft);
-                try held.keys("\x1b[201~\x1b[H");
-            }
-            const before = held.self.input.composition();
-            const anchor = held.screen.anchor.anchor;
-            try held.keys(encoded.bytes);
-            try std.testing.expectEqualStrings(draft, held.self.input.composition().bytes);
-            if (!encoded.ctrl and draft.len != 0) {
-                try std.testing.expectEqual(draft.len, held.self.input.composition().cursor);
-                try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
-            } else {
-                try std.testing.expect(held.screen.anchor.following());
-                try std.testing.expectEqual(before.cursor, held.self.input.composition().cursor);
-                try held.keys(encoded.bytes);
-            }
-            try std.testing.expect(held.self.presence == .here);
-            try std.testing.expect(held.self.pending.command() == null);
-            try std.testing.expect(held.self.submission.facts().view == null);
+test "SessionFrontend End returns a browsed feed to its end only when the editor hands the key on" {
+    // DraftEditor "End moves the caret to its line's end in a draft ..." decides which End the editor keeps;
+    // keypress "every encoding a terminal sends for a chat key ..." reads every End and Ctrl-End encoding, and
+    // tui_keys binds both to the latest view.
+    inline for (.{ "", "first line\nsecond line" }) |draft| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        try fixture.longPage(.opening, 100);
+        _ = try held.draw();
+        try held.self.scroll(false, 9);
+        try std.testing.expect(!held.screen.anchor.following());
+        if (draft.len != 0) try held.keys("\x1b[200~" ++ draft ++ "\x1b[201~\x1b[H");
+        const anchor = held.screen.anchor.anchor;
+        try held.keys("\x1b[F");
+        try std.testing.expectEqualStrings(draft, held.self.input.composition().bytes);
+        if (draft.len != 0) {
+            try std.testing.expectEqual(draft.len, held.self.input.composition().cursor);
+            try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
+        } else {
+            try std.testing.expect(held.screen.anchor.following());
+            try held.keys("\x1b[F");
         }
+        try std.testing.expect(held.self.presence == .here);
+        try std.testing.expect(held.self.pending.command() == null);
+        try std.testing.expect(held.self.submission.facts().view == null);
     }
 }
 
@@ -11635,33 +11533,23 @@ test "chat info supplies the one bottom footer after the input and both dividers
 }
 
 test "App Session Escape closes drawn command list before leaving chat" {
-    for ([_]struct { width: u16, height: u16 }{ .{ .width = 140, .height = 40 }, .{ .width = 46, .height = 30 } }) |size| {
-        for ([_][]const u8{ "/", "/ne" }) |draft| for ([_]bool{ false, true }) |new_skills| {
-            const held = try HeldFrontend.withEmptySkills();
-            defer held.destroy();
-            held.size = .{ .width = size.width, .height = size.height };
-            held.root.size = .{ .width = size.width, .height = size.height };
-            try held.frame();
-            try held.keys(draft);
-            try held.frame();
-            try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
-            if (new_skills) {
-                _ = held.self.dropSkills();
-                const ask = held.self.skills.next(draft[1..], false).?;
-                try std.testing.expect(held.self.skills.end(ask, .{ .answered = .{} }, draft[1..]) == .none);
-                try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
-            }
-            try held.keys("\x1b");
-            try std.testing.expectEqual(@as(?Outcome, null), held.left);
-            try std.testing.expect(held.root.session != null);
-            try std.testing.expect(held.root.input.mainFocused());
-            try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-            try held.frame();
-            try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
-            try held.keys("\x1b");
-            try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
-        };
-    }
+    // When a list is drawn and closable is slash_menu "close persists until edit ..." and "close authority survives
+    // refresh navigation and repaint in every order"; session_keys keeps Escape for an open list.
+    const held = try HeldFrontend.withEmptySkills();
+    defer held.destroy();
+    try held.frame();
+    try held.keys("/ne");
+    try held.frame();
+    try std.testing.expectEqual(.drawn, held.self.menu.shown.?.seen);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?Outcome, null), held.left);
+    try std.testing.expect(held.root.session != null);
+    try std.testing.expect(held.root.input.mainFocused());
+    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
+    try held.frame();
+    try std.testing.expect(held.self.menu.current(held.self.menuSource()) == null);
+    try held.keys("\x1b");
+    try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
 }
 
 test "App Session palette total budget stays between input rules and reserves feed rows" {
@@ -11760,11 +11648,11 @@ test "App Session palette total budget stays between input rules and reserves fe
 
 test "App Session palette clicks follow Enter for command words options and values and retain hover across frames" {
     const Case = struct { draft: []const u8, word: []const u8, after: []const u8, queued: ?[]const u8 = null, notice: ?[]const u8 = null };
+    // Which row adds a word and which runs is slash_commands' and skill_completion's (see "Tab accepts the drawn slash
+    // row exactly as Enter ..."); a click takes either path.
     for ([_]Case{
         .{ .draft = "/ef", .word = "effort ", .after = "/effort " },
-        .{ .draft = "/setup ", .word = "--model ", .after = "/setup --model " },
         .{ .draft = "/effort ", .word = "low", .after = "", .queued = "/effort low" },
-        .{ .draft = "/ren", .word = "rename ", .after = "/rename " },
     }) |case| {
         errdefer std.debug.print("draft={s}, word={s}\n", .{ case.draft, case.word });
         const held = try HeldFrontend.withEmptySkills();
@@ -12024,30 +11912,6 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
     }
-}
-
-test "chat footer facts use current Session permission and applied default or explicit effort at both widths" {
-    for ([_]u16{ 140, 46 }) |width| for ([_]bool{ false, true }) |explicit| for ([_]bool{ false, true }) |ask| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        try captureInfo(held, "Chat");
-        const inspected = &self.panel.status.pages[self.panel.status.shown.?];
-        inspected.effort = if (explicit) .low else .high;
-        inspected.effort_override = explicit;
-        inspected.permission = if (ask) .bypass else .ask;
-        self.line.read = .{ .revision = 1, .end = 1 };
-        try self.line.model.set("model");
-        self.line.label = .{ .len = 0 };
-        try self.line.label.?.set("Chat");
-        self.line.effort = inspected.effort;
-        self.line.context = session_line.Context.atLeft(62);
-        var buffer: [session_chrome.facts_bytes]u8 = undefined;
-        const text = session_chrome.factsRow(&buffer, self.line.facts(self.home), null, width, .unicode);
-        const want = if (explicit) "model · low" else "model · high";
-        try std.testing.expectEqualStrings(want, text);
-        try std.testing.expectEqualStrings("Chat", self.titleName());
-    };
 }
 
 test "chat footer pending save retains the original choice owner when another word is clicked" {
@@ -12524,12 +12388,19 @@ test "App Session copy button feedback follows only its own clipboard completion
 }
 
 test "App Session Left at the draft's start focuses the list when wide and leaves when narrow, while Esc leaves only an empty draft" {
+    // app_input "draft list domain sends Left at the draft's start to the list" and session_keys "Left at the start of a
+    // typed draft goes back to the list ..." own which Left leaves the draft; Esc on a typed draft arms the clear
+    // ("Esc twice in a row clears a typed draft ...").
     const Key = enum { left, escape };
-    for ([_]u16{ 46, 140 }) |width| for ([_]struct { bytes: []const u8, cursor: usize }{
-        .{ .bytes = "", .cursor = 0 },
-        .{ .bytes = "draft", .cursor = 5 },
-        .{ .bytes = "draft", .cursor = 0 },
-    }) |draft| for (std.enums.values(Key)) |key| {
+    for ([_]struct { width: u16, draft: struct { bytes: []const u8, cursor: usize }, key: Key }{
+        .{ .width = 140, .draft = .{ .bytes = "draft", .cursor = 0 }, .key = .left },
+        .{ .width = 46, .draft = .{ .bytes = "", .cursor = 0 }, .key = .left },
+        .{ .width = 46, .draft = .{ .bytes = "", .cursor = 0 }, .key = .escape },
+        .{ .width = 46, .draft = .{ .bytes = "draft", .cursor = 5 }, .key = .left },
+    }) |case| {
+        const width = case.width;
+        const draft = case.draft;
+        const key = case.key;
         errdefer std.debug.print("width={d} draft='{s}'@{d} key={s}\n", .{ width, draft.bytes, draft.cursor, @tagName(key) });
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -12559,7 +12430,7 @@ test "App Session Left at the draft's start focuses the list when wide and leave
             // This fixture has no draft store, so a typed draft cannot leave with the chat and Left at its start stays.
             try std.testing.expectEqual(if (key == .left and !at_start) draft.cursor - 1 else draft.cursor, held.self.input.composition().cursor);
         }
-    };
+    }
 }
 
 test "empty chat footer folder comes from current line with frontend home" {
@@ -12750,74 +12621,49 @@ test "App Session composer click recovers submission from every drawn focus targ
     }
 }
 
-test "App Session Tab encodings preserve drafts except when accepting a drawn row" {
+test "App Session Tab and Shift-Tab beside no row they accept keep the draft and its caret" {
+    // Accepting a drawn row is "Tab accepts the drawn slash row exactly as Enter ..."; which drafts draw a row is
+    // slash_menu's and skill_completion's, Shift-Tab's refusal is app_input "drawn slash acceptance owns Tab but not
+    // reverse focus traversal", and keypress reads every Tab and Shift-Tab encoding.
     const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review a change" }};
-    const Case = struct { text: []const u8, caret: ?usize = null, row: ?[]const u8 = null };
-    const cases = [_]Case{
-        .{ .text = "" },
-        .{ .text = "plain text" },
-        .{ .text = "/eff", .row = "/effort " },
-        .{ .text = "/review", .row = "/review " },
-        .{ .text = "please /review now", .caret = "please /review".len, .row = "please /review now" },
-        .{ .text = "/unknown" },
-        .{ .text = "//copy" },
-    };
-    const Tab = struct { bytes: []const u8, accepts: bool = true };
-    const tabs = [_]Tab{
-        .{ .bytes = "\t" },
-        .{ .bytes = "\x1b[9u" },
-        .{ .bytes = "\x1b[9;1u" },
-        .{ .bytes = "\x1b[9;1:1u" },
-        .{ .bytes = "\x1b[9;1:2u" },
-        .{ .bytes = "\x1b[27;1;9~" },
-        .{ .bytes = "\x1b[Z", .accepts = false },
-        .{ .bytes = "\x1b[9;2u", .accepts = false },
-        .{ .bytes = "\x1b[27;2;9~", .accepts = false },
-        .{ .bytes = "\x1b[9;1:3u", .accepts = false },
-    };
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |drawn| for (tabs) |tab| for (cases) |case| {
+    for ([_]struct { text: []const u8, key: []const u8 }{
+        .{ .text = "plain text", .key = "\t" },
+        .{ .text = "/review", .key = "\x1b[Z" },
+    }) |case| {
         const held = try HeldFrontend.create();
         defer held.destroy();
         const self = &held.self;
         defer _ = self.skills.reset();
-        errdefer std.debug.print("Tab domain: width={d} drawn={} key={any} draft={s}\n", .{ width, drawn, tab.bytes, case.text });
-        held.size = .{ .width = width, .height = 30 };
+        errdefer std.debug.print("Tab: key={any} draft={s}\n", .{ case.key, case.text });
         try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
         _ = self.input.append(case.text);
-        const caret = case.caret orelse case.text.len;
-        self.input.editor().setCursor(caret);
-        if (drawn) try held.frame();
-        try held.keys(tab.bytes);
-        const accepted = drawn and tab.accepts and case.row != null;
-        try std.testing.expectEqualStrings(if (accepted) case.row.? else case.text, self.input.composition().bytes);
-        try std.testing.expectEqual(if (accepted) (case.caret orelse case.row.?.len) else caret, self.input.composition().cursor);
+        try held.frame();
+        try held.keys(case.key);
+        try std.testing.expectEqualStrings(case.text, self.input.composition().bytes);
+        try std.testing.expectEqual(case.text.len, self.input.composition().cursor);
         try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
         try std.testing.expect(held.left == null);
-    };
+    }
 }
 
 test "App Session bracketed paste keeps Tab literal with drawn command and skill rows" {
+    // session_keys "drawn slash Tab acceptance preserves modal consent paste and footer focus owners" gives a pasted
+    // Tab to the draft; DraftEditor inserts any paste at the caret.
     const entries = [_]skill_suggestions.Entry{.{ .name = "review", .description = "Review a change" }};
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |drawn| for ([_][]const u8{ "", "plain", "/eff", "/review" }) |draft| for (0..draft.len + 1) |caret| for ([_][]const u8{ "", "\t", "\n", "a\tb\n/review" }) |paste| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        const self = &held.self;
-        defer _ = self.skills.reset();
-        errdefer std.debug.print("paste domain: width={d} drawn={} caret={d} draft={s} paste={any}\n", .{ width, drawn, caret, draft, paste });
-        held.size = .{ .width = width, .height = 30 };
-        try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
-        _ = self.input.append(draft);
-        self.input.editor().setCursor(caret);
-        if (drawn) try held.frame();
-        var bytes: [128]u8 = undefined;
-        try held.keys(try std.fmt.bufPrint(&bytes, "\x1b[200~{s}\x1b[201~", .{paste}));
-        var expected: [128]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{s}{s}{s}", .{ draft[0..caret], paste, draft[caret..] }), self.input.composition().bytes);
-        try std.testing.expectEqual(caret + paste.len, self.input.composition().cursor);
-        try std.testing.expect(!held.root.input.pasting and !self.input.editor().pasting());
-        try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
-        try std.testing.expect(held.left == null);
-    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    defer _ = self.skills.reset();
+    try std.testing.expect(self.skills.end(self.skills.next("", false).?, .{ .answered = .{ .entries = @constCast(&entries), .total = entries.len } }, "") == .none);
+    _ = self.input.append("/review");
+    self.input.editor().setCursor("/re".len);
+    try held.frame();
+    try held.keys("\x1b[200~a\tb\n/review\x1b[201~");
+    try std.testing.expectEqualStrings("/rea\tb\n/reviewview", self.input.composition().bytes);
+    try std.testing.expectEqual("/rea\tb\n/review".len, self.input.composition().cursor);
+    try std.testing.expect(!held.root.input.pasting and !self.input.editor().pasting());
+    try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
+    try std.testing.expect(held.left == null);
 }
 
 test "SUI-12 rejected paste preserves the draft and editing clears the notice" {

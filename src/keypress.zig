@@ -223,3 +223,70 @@ test "Tab names are central while the draft retains its Tab edit" {
     try std.testing.expectEqual(Press{ .edit = .tab }, classify(tab));
     try std.testing.expect(named(.{ .codepoint = vaxis.Key.tab, .mods = .{ .ctrl = true } }) == null);
 }
+
+test "every encoding a terminal sends for a chat key reads as that one key, and Shift or a release never does" {
+    const Events = @import("testing/app_events.zig").Events;
+    // null: the bytes make no key press at all (a Kitty release event).
+    const Case = struct { bytes: []const u8, press: ?Press };
+    const ctrl_d: Press = .{ .key = .ctrl_d };
+    const ctrl_r: Press = .{ .key = .ctrl_r };
+    const end: Press = .{ .key = .end };
+    const ctrl_end: Press = .{ .key = .ctrl_end };
+    const tab: Press = .{ .edit = .tab };
+    const shift_tab: Press = .{ .key = .shift_tab };
+    const newline: Press = .{ .edit = .newline };
+    const question: Press = .{ .text = "?" };
+    for ([_]Case{
+        .{ .bytes = "\x04", .press = ctrl_d },
+        .{ .bytes = "\x1b[100;5u", .press = ctrl_d },
+        .{ .bytes = "\x1b[100;5;100u", .press = ctrl_d },
+        .{ .bytes = "\x1b[27;5;100~", .press = ctrl_d },
+        .{ .bytes = "\x12", .press = ctrl_r },
+        .{ .bytes = "\x1b[114;5u", .press = ctrl_r },
+        .{ .bytes = "\x1b[114;69u", .press = ctrl_r },
+        .{ .bytes = "\x1b[27;5;114~", .press = ctrl_r },
+        .{ .bytes = "\x1b[114;6;114u", .press = .chord },
+        .{ .bytes = "\x1b[114:114;6u", .press = .chord },
+        .{ .bytes = "\x1b[F", .press = end },
+        .{ .bytes = "\x1bOF", .press = end },
+        .{ .bytes = "\x1b[4~", .press = end },
+        .{ .bytes = "\x1b[1;5F", .press = ctrl_end },
+        .{ .bytes = "\x1b[4;5~", .press = ctrl_end },
+        .{ .bytes = "\t", .press = tab },
+        .{ .bytes = "\x1b[9u", .press = tab },
+        .{ .bytes = "\x1b[9;1u", .press = tab },
+        .{ .bytes = "\x1b[9;1:1u", .press = tab },
+        .{ .bytes = "\x1b[9;1:2u", .press = tab },
+        .{ .bytes = "\x1b[27;1;9~", .press = tab },
+        .{ .bytes = "\x1b[Z", .press = shift_tab },
+        .{ .bytes = "\x1b[9;2u", .press = shift_tab },
+        .{ .bytes = "\x1b[27;2;9~", .press = shift_tab },
+        .{ .bytes = "\x1b[9;1:3u", .press = null },
+        .{ .bytes = "\n", .press = newline },
+        .{ .bytes = "\x1b[13;2u", .press = newline },
+        .{ .bytes = "\x1b\r", .press = newline },
+        .{ .bytes = "\x1b[13;3u", .press = newline },
+        .{ .bytes = "\x1b[27;3;13~", .press = newline },
+        .{ .bytes = "\x1bj", .press = .chord },
+        .{ .bytes = "\x1b[106;3u", .press = .chord },
+        .{ .bytes = "\x1b[27;3;106~", .press = .chord },
+        .{ .bytes = "?", .press = question },
+        .{ .bytes = "\x1b[47;2;63u", .press = question },
+        .{ .bytes = "\x1b[63;2;63u", .press = question },
+    }) |case| {
+        errdefer std.debug.print("bytes={any}\n", .{case.bytes});
+        var events: Events = .init(case.bytes);
+        const event = events.next().?;
+        try std.testing.expect(events.next() == null);
+        const expected = case.press orelse {
+            try std.testing.expect(event == .key_release);
+            continue;
+        };
+        try std.testing.expect(event == .key_press);
+        const actual = classify(event.key_press);
+        if (expected == .text) {
+            try std.testing.expect(actual == .text);
+            try std.testing.expectEqualStrings(expected.text, actual.text);
+        } else try std.testing.expectEqual(expected, actual);
+    }
+}
