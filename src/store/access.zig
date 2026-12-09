@@ -36,6 +36,10 @@ pub const Positions = struct {
         self.change(.forget);
     }
 
+    pub fn check(self: *Positions) void {
+        self.change(.check);
+    }
+
     fn change(self: *Positions, next: session_head.Claim.Change) void {
         self.claim = self.claim.after(next);
     }
@@ -43,9 +47,10 @@ pub const Positions = struct {
     fn sessionWrite(self: *Positions) ?advance.Args {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
+        std.debug.assert(write != .derive);
         if (self.taken == 0 and write == .keep) return null;
         const expected = self.head.next_position.get();
-        var args: advance.Args = .{ .session = self.head, .expected = expected, .next = expected + self.taken, .head = null, .writes_head = write != .keep };
+        var args: advance.Args = .{ .session = self.head, .expected = expected, .next = expected + self.taken, .head = null, .writes_head = write == .set };
         if (write == .set) {
             self.encoded = session_head.encoding.encode(write.set);
             args.head = .{ .bytes = self.encoded.slice() };
@@ -470,8 +475,8 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
 
         pub fn commitFollowed(a: *Self, follow: anytype) Error!void {
             comptime std.debug.assert(transacts or mode == .single);
-            if (@import("builtin").is_test) a.store.testing_content_work.rounds += 1;
-            if (mode == .single and a.failure == null and a.queued != 1)
+            if (comptime @import("builtin").is_test) a.store.testing_content_work.rounds += 1;
+            if (comptime mode == .single) if (a.failure == null and a.queued != 1)
                 @panic("a single Access commits exactly one write");
             if (!a.transactional()) {
                 a.pass();
@@ -518,14 +523,15 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             if (a.failure) |err| return err;
+            try a.deriveHeads();
             for (a.claims[0..a.claimed]) |*claim| if (claim.sessionWrite()) |args| {
                 _ = a.queueStatement(advance, &args, runWrite(advance), .{ .none = {} });
             };
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
-            if (mode != .single and a.obligation_count != 0) {
+            if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();
-            }
-            if (mode != .single) {
+            };
+            if (comptime mode != .single) {
                 const values = a.store.identities();
                 if (values.taken.count() != 0) {
                     var marks: store_core.IdentityMarks.Args = undefined;
@@ -615,6 +621,23 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             comptime std.debug.assert(!reads_only and mode != .single);
             a.pass();
             if (a.failure) |err| return err;
+        }
+
+        noinline fn deriveHeads(a: *Self) Error!void {
+            if (comptime reads_only or mode == .single) return;
+            var claims: [max_claims]session_head.Claim = undefined;
+            for (a.claims[0..a.claimed], claims[0..a.claimed]) |*held, *claim| claim.* = held.claim;
+            var places: [max_claims]usize = undefined;
+            const count = session_head.Claim.unfolded(claims[0..a.claimed], &places);
+            var ids: [max_claims]change_ring.Id = undefined;
+            for (places[0..count], ids[0..count]) |at, *id| id.* = a.claims[at].head.ref;
+            if (count == 0) return;
+            var derived: session_facts.Derived = undefined;
+            derived.queue(a, ids[0..count]);
+            try a.stepQueued();
+            var heads: [max_claims]session_head.Head = undefined;
+            try derived.found(heads[0..count]);
+            for (places[0..count], heads[0..count]) |at, head| a.claims[at].change(.{ .derived = head });
         }
 
         noinline fn reconcileObligations(a: *Self) Error!void {

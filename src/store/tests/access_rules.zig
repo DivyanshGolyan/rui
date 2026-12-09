@@ -63,6 +63,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../domain/content_parts.zig"),
         @embedFile("../domain/public_parts.zig"),
         @embedFile("../domain/find_tools.zig"),
+        @embedFile("../domain/head_derivation.zig"),
         @embedFile("../domain/historical.zig"),
         @embedFile("../domain/history_floor.zig"),
         @embedFile("../domain/model_admission.zig"),
@@ -110,6 +111,9 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../queue.zig"),
         @embedFile("../syncer.zig"),
         @embedFile("../round_order.zig"),
+        @embedFile("../row_value.zig"),
+        @embedFile("../schema_catalog.zig"),
+        @embedFile("../sqlite_cell.zig"),
         @embedFile("../write_batch.zig"),
         @embedFile("../transition.zig"),
     };
