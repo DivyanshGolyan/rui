@@ -471,11 +471,28 @@ test "client cores hold no allocator" {
 }
 
 fn importedByShell(comptime path: []const u8) bool {
-    inline for (shells) |shell| {
-        if (std.mem.indexOf(u8, @embedFile(shell[0]), "@import(\"" ++ path ++ "\")") != null) return true;
+    inline for (shell_paths) |shell| {
+        if (std.mem.indexOf(u8, @embedFile(shell), "@import(\"" ++ path ++ "\")") != null) return true;
     }
     return false;
 }
+
+/// The `shells` names, read from this file's text: naming the tuple itself would compile the shells,
+/// whose modules this portable build does not wire.
+const shell_paths = blk: {
+    @setEvalBranchQuota(1_000_000);
+    const source = @embedFile("logic_tests.zig");
+    const start = std.mem.indexOf(u8, source, "const shells = .{").?;
+    var rest: []const u8 = source[start .. start + std.mem.indexOf(u8, source[start..], "\n};").?];
+    var names: []const []const u8 = &.{};
+    while (std.mem.indexOf(u8, rest, ".{ \"")) |at| {
+        rest = rest[at + 4 ..];
+        const close = std.mem.indexOfScalar(u8, rest, '"').?;
+        names = names ++ .{rest[0..close]};
+        rest = rest[close..];
+    }
+    break :blk names;
+};
 
 fn publicAllocator(comptime module: type) ?[]const u8 {
     @setEvalBranchQuota(1_000_000);
@@ -770,24 +787,21 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
         var initial_ns: [runs]u64 = undefined;
         var listing_ns: [runs]u64 = undefined;
         var render_ns: [runs]u64 = undefined;
-        var merge_allocations: usize = 0;
         var render_allocations: usize = 0;
         for (0..runs) |run| {
             var list: GroupedList = .{};
             var counting: CountingAllocator = .{ .child = std.heap.smp_allocator };
             var state: overview_view.State = undefined;
-            try state.init(counting.allocator(), .{ .home = "/home/d" });
-            defer state.deinit();
+            state.init(try .create(std.heap.smp_allocator), .{ .home = "/home/d" });
+            defer state.storage.destroy(std.heap.smp_allocator);
             try overview_view.testPolling(&state, now_s * 1000, .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 });
             benchmarkRows(rows, now_s, 0);
             initial_ns[run] = try listAll(&state, rows, 1);
             _ = try overview_view.step(&state, .{ .tick = (now_s + 1) * 1000 });
             benchmarkRows(rows, now_s, run + 1);
-            counting.count = 0;
             const listing_start = nanosecondsNow();
             merge_ns[run] = try listAll(&state, rows, 2);
             listing_ns[run] = nanosecondsNow() - listing_start;
-            merge_allocations = @max(merge_allocations, counting.count);
             try std.testing.expectEqual(@min(@as(usize, total), overview_view.max_rows), state.rows.items.len);
 
             _ = try overview_view.step(&state, .{ .layout = .{ .size = .{ .width = 200, .height = 60 } } });
@@ -816,7 +830,7 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
         std.mem.sortUnstable(u64, &merge_ns, {}, std.sort.asc(u64));
         std.mem.sortUnstable(u64, &listing_ns, {}, std.sort.asc(u64));
         std.mem.sortUnstable(u64, &render_ns, {}, std.sort.asc(u64));
-        std.debug.print("overview benchmark, {d} rows: merging step {d}us median ({d}-{d}); whole listing {d}us median ({d}-{d}), {d} allocations; frame rows 200x60 {d}us median ({d}-{d}), {d} allocations\n", .{
+        std.debug.print("overview benchmark, {d} rows: merging step {d}us median ({d}-{d}); whole listing {d}us median ({d}-{d}); frame rows 200x60 {d}us median ({d}-{d}), {d} allocations\n", .{
             total,
             merge_ns[runs / 2] / 1000,
             merge_ns[0] / 1000,
@@ -824,13 +838,11 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             listing_ns[runs / 2] / 1000,
             listing_ns[0] / 1000,
             listing_ns[runs - 1] / 1000,
-            merge_allocations,
             render_ns[runs / 2] / 1000,
             render_ns[0] / 1000,
             render_ns[runs - 1] / 1000,
             render_allocations,
         });
-        try std.testing.expect(merge_allocations <= total);
         try std.testing.expect(render_allocations <= total);
     }
 }
