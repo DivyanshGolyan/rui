@@ -28,7 +28,11 @@ IDLE_SECONDS = 5
 # One agent's loop holds one Session's work at a time, so group commit (#3550) keeps no group open: each Access commits
 # with its writes and the dispatch survey rides that COMMIT, as before groups. Groups hold only while the loop has
 # another Session's work in custody, which this lane never has.
+# A later operation's statements, and how many of them make MySQL derive an answer (`derived`), are exact budgets that
+# only fall: the MySQL plan's end state is about 17 plain statements per model call and no derived ones.
 BUDGET = {
+    "statements": 145,
+    "derived_statements": 64,
     "first_commits": 4,
     "first_write_round_trips": 11,
     "commits": 3,
@@ -36,7 +40,7 @@ BUDGET = {
     "round_trips": 24,
     "idle_round_trips": 0,
 }
-EXACT = ("first_commits", "first_write_round_trips", "commits", "write_round_trips", "idle_round_trips")
+EXACT = ("statements", "derived_statements", "first_commits", "first_write_round_trips", "commits", "write_round_trips", "idle_round_trips")
 
 
 class Relay:
@@ -99,6 +103,35 @@ class Relay:
             client_writer.close()
 
         await asyncio.gather(upstream(), downstream(), return_exceptions=True)
+
+
+def statements(text):
+    """Splits one message into statements at semicolons outside quoted literals (NO_BACKSLASH_ESCAPES: '' escapes)."""
+    parts, start, quoted = [], 0, None
+    for index, char in enumerate(text):
+        if quoted:
+            if char == quoted:
+                quoted = None
+        elif char in "'`\"":
+            quoted = char
+        elif char == ";":
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
+def derived(statement):
+    """Whether a statement asks MySQL to work out an answer, outside the four loop shapes: a point or range SELECT, a
+    literal INSERT, an UPDATE by key. MySQL plans these by the statement, and they cost 0.5-5 ms where a plain one
+    costs 0.1-0.3 ms."""
+    words = " ".join(statement.upper().split())
+    for head in ("START TRANSACTION", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE SAVEPOINT", "SET ", "DO "):
+        if words.startswith(head):
+            return False
+    if words.startswith("INSERT") and " SELECT " in words:
+        return True
+    return words.startswith("WITH ") or any(mark in words for mark in ("(SELECT ", "( SELECT ", " GROUP BY ", "EXISTS", " UNION "))
 
 
 def shape(queries):
@@ -225,13 +258,15 @@ def measure(rui, admin, socket, password, label):
             host_process.wait_for(completed, f"operation {index} to finish", timeout=60, interval=0.05)
             queries = relay.since(start)
             commits, write_round_trips = shape(queries)
-            per_operation.append({"round_trips": len(queries), "commits": commits, "write_round_trips": write_round_trips})
-        for name in ("round_trips", "commits", "write_round_trips"):
+            parts = [part for query in queries for part in statements(query)]
+            per_operation.append({"round_trips": len(queries), "commits": commits, "write_round_trips": write_round_trips,
+                                  "statements": len(parts), "derived_statements": sum(map(derived, parts))})
+        for name in ("round_trips", "commits", "write_round_trips", "statements", "derived_statements"):
             print(f"{label}: {name} per operation {[operation[name] for operation in per_operation]}")
         first, later = per_operation[0], per_operation[1:]
         measured["first_commits"] = first["commits"]
         measured["first_write_round_trips"] = first["write_round_trips"]
-        for name in ("commits", "write_round_trips"):
+        for name in ("commits", "write_round_trips", "statements", "derived_statements"):
             values = {operation[name] for operation in later}
             assert len(values) == 1, f"later operations differ in {name}: {sorted(values)}"
             measured[name] = values.pop()
