@@ -153,6 +153,47 @@ test "a catch that only names the failure as its own fact decides nothing; a fal
     }
 }
 
+test "a comptime if, a while (true) and a handler that passes errors on or names one fact decide nothing; near misses still count" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const head = "const std = @import(\"std\");\n" ++
+        "const builtin = @import(\"builtin\");\n" ++
+        "pub fn go() void {}\n" ++
+        "fn get(io: std.Io) !u8 {\n    _ = io;\n    return 1;\n}\n" ++
+        "fn other() void {}\n";
+    // Each shape after ten ifs: a free one keeps the function at the limit, a counted one passes it.
+    const Case = struct { shape: []const u8, counts: bool };
+    const cases = [_]Case{
+        .{ .shape = "if (comptime builtin.os.tag == .linux) other() else other();", .counts = false },
+        .{ .shape = "if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) other();", .counts = false },
+        .{ .shape = "while (true) { break; }", .counts = false },
+        .{ .shape = "const a = if (get(io)) |v| v else |_| .unreadable;\n    _ = a;", .counts = false },
+        .{ .shape = "const a = if (get(io)) |v| v else |err| .unreadable;\n    _ = a;", .counts = false },
+        .{ .shape = "const a = if (get(io)) |v| v else |err| if (err == error.OutOfMemory) return err else .unreadable;\n    _ = a;", .counts = false },
+        .{ .shape = "const a = get(io) catch |err| if (err == error.OutOfMemory or err == error.Canceled) return err else .unreadable;\n    _ = a;", .counts = false },
+        .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => return err,\n        else => .unreadable,\n    };\n    _ = a;", .counts = false },
+        .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => .unreadable,\n        else => .unreadable,\n    };\n    _ = a;", .counts = false },
+        // A runtime condition, a loop that tests, and a runtime if inside a comptime one.
+        .{ .shape = "if (n == 0) other();", .counts = true },
+        .{ .shape = "while (n == 0) { break; }", .counts = true },
+        .{ .shape = "if (comptime builtin.os.tag == .linux) { if (n == 0) other(); }", .counts = true },
+        // Fallback values, a call, two different facts, another error returned, a condition that asks more.
+        .{ .shape = "const a = if (get(io)) |v| v else |err| false;\n    _ = .{ a, err };", .counts = true },
+        .{ .shape = "const a = if (get(io)) |v| v else |err| if (err == error.OutOfMemory) return err else null;\n    _ = a;", .counts = true },
+        .{ .shape = "const a = get(io) catch |err| if (err == error.Canceled) .cancelled else .unavailable;\n    _ = a;", .counts = true },
+        .{ .shape = "const a = get(io) catch |err| if (err == error.OutOfMemory) return error.Failed else .unreadable;\n    _ = a;", .counts = true },
+        .{ .shape = "const a = get(io) catch |err| if (n == 0) return err else .unreadable;\n    _ = a;", .counts = true },
+        .{ .shape = "const a = get(io) catch |err| switch (err) {\n        error.OutOfMemory => return err,\n        else => blk: {\n            other();\n            break :blk .unreadable;\n        },\n    };\n    _ = a;", .counts = true },
+        .{ .shape = "const a = get(io) catch |err| if (err == error.OutOfMemory) return err;\n    _ = a;", .counts = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("shape: {s}\n", .{case.shape});
+        const source = try std.fmt.allocPrint(arena.allocator(), "{s}pub fn shaped(io: std.Io, n: u8) !u8 {{\n{s}\n    {s}\n    return 0;\n}}\n", .{ head, ten, case.shape });
+        const want: []const []const u8 = if (case.counts) &.{"shell.shaped"} else &.{};
+        try expectKeys(arena.allocator(), want, source);
+    }
+}
+
 test "a function only test code runs is not flagged" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
