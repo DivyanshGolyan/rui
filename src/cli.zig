@@ -3527,11 +3527,38 @@ fn stopAllSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void
         }
         if (!traversal.advance(&page)) break;
     }
-    if (asked == 0) stderr.diagnostic("rui: no Session in this Store has work to stop.\n", .{});
-    if (failed != 0) {
-        stderr.diagnostic("rui: {d} of {d} stops failed.\n", .{ failed, asked });
-        return error.CallerFailure;
+    switch (StopAllEnd.of(asked, failed)) {
+        .none_to_stop => stderr.diagnostic("rui: no Session in this Store has work to stop.\n", .{}),
+        .stopped => {},
+        .some_failed => {
+            stderr.diagnostic("rui: {d} of {d} stops failed.\n", .{ failed, asked });
+            return error.CallerFailure;
+        },
     }
+}
+
+/// How `rui session stop --all` ends once every page is walked: nothing had work to stop, every stop was
+/// asked for, or some failed (which fails the caller).
+const StopAllEnd = enum {
+    none_to_stop,
+    stopped,
+    some_failed,
+
+    fn of(asked: usize, failed: usize) StopAllEnd {
+        if (failed != 0) return .some_failed;
+        return if (asked == 0) .none_to_stop else .stopped;
+    }
+};
+
+test "stopping every Session ends by how many stops were asked and failed" {
+    const Row = struct { asked: usize, failed: usize, want: StopAllEnd };
+    for ([_]Row{
+        .{ .asked = 0, .failed = 0, .want = .none_to_stop },
+        .{ .asked = 1, .failed = 0, .want = .stopped },
+        .{ .asked = 5, .failed = 0, .want = .stopped },
+        .{ .asked = 1, .failed = 1, .want = .some_failed },
+        .{ .asked = 5, .failed = 2, .want = .some_failed },
+    }) |row| try std.testing.expectEqual(row.want, StopAllEnd.of(row.asked, row.failed));
 }
 
 fn interruptModel(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
@@ -3560,12 +3587,50 @@ fn sendCapturedMutation(sender: client.Requests, captured: *client.CapturedRecor
     try writeMutationReply(io, reply, presentation, replay);
 }
 
+/// Where an Action's tool process publishes to: the address, Store and sender handle the Host gave it.
+const PublishTarget = struct {
+    address: []const u8,
+    store: []const u8,
+    handle: []const u8,
+
+    fn of(address: ?[]const u8, store: ?[]const u8, handle: ?[]const u8) error{InvalidRuiAddress}!PublishTarget {
+        const target: PublishTarget = .{
+            .address = address orelse return error.InvalidRuiAddress,
+            .store = store orelse return error.InvalidRuiAddress,
+            .handle = handle orelse return error.InvalidRuiAddress,
+        };
+        if (target.handle.len != 32) return error.InvalidRuiAddress;
+        return target;
+    }
+};
+
+test "an action publishes only with the address, Store and a whole sender handle the Host gave it" {
+    const handle = "0123456789abcdef0123456789abcdef";
+    const Row = struct { address: ?[]const u8, store: ?[]const u8, handle: ?[]const u8, ok: bool };
+    for ([_]Row{
+        .{ .address = "a", .store = "s", .handle = handle, .ok = true },
+        .{ .address = null, .store = "s", .handle = handle, .ok = false },
+        .{ .address = "a", .store = null, .handle = handle, .ok = false },
+        .{ .address = "a", .store = "s", .handle = null, .ok = false },
+        .{ .address = "a", .store = "s", .handle = handle[1..], .ok = false },
+        .{ .address = "a", .store = "s", .handle = handle ++ "0", .ok = false },
+        .{ .address = "a", .store = "s", .handle = "", .ok = false },
+    }) |row| {
+        const got = PublishTarget.of(row.address, row.store, row.handle);
+        if (row.ok) {
+            const target = try got;
+            try std.testing.expectEqualStrings(row.address.?, target.address);
+            try std.testing.expectEqualStrings(row.store.?, target.store);
+            try std.testing.expectEqualStrings(row.handle.?, target.handle);
+        } else try std.testing.expectError(error.InvalidRuiAddress, got);
+    }
+}
+
 fn publishAction(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
-    const address = init.environ_map.get("RUI_ADDRESS") orelse return error.InvalidRuiAddress;
-    const store = init.environ_map.get("RUI_STORE") orelse return error.InvalidRuiAddress;
-    const handle = init.environ_map.get("RUI_SENDER_HANDLE") orelse return error.InvalidRuiAddress;
-    if (handle.len != 32) return error.InvalidRuiAddress;
-    try client.validatePeer(store, address);
+    const target = try PublishTarget.of(init.environ_map.get("RUI_ADDRESS"), init.environ_map.get("RUI_STORE"), init.environ_map.get("RUI_SENDER_HANDLE"));
+    const store = target.store;
+    const handle = target.handle;
+    try client.validatePeer(store, target.address);
     var bytes: [protocol.max_action_value_bytes + 1]u8 = undefined;
     var len: usize = 0;
     while (len < bytes.len) {
