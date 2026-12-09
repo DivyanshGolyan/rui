@@ -1739,14 +1739,24 @@ const PartText = struct {
     /// command printed.
     const Shape = enum { stored, arguments, printed };
 
+    /// Reads the text once in its shape, holding it when short; only text that shows as stored reads again.
     fn read(self: *PartText, reads: client.SessionReads, display: *const value_reads.Display, side: tool_fold.Side) !void {
+        var measure: Measure = .{};
         const shaped = switch (side) {
-            .input => try flatLength(reads, display, self.heading),
-            .output => try printedLength(reads, display),
+            .input => try flatLength(reads, display, self.heading, &measure),
+            .output => shaped: {
+                try printedLength(reads, display, &measure);
+                break :shaped true;
+            },
         };
-        self.shape = if (shaped == null) .stored else if (side == .input) .arguments else .printed;
-        self.length = shaped orelse display.length;
-        if (self.length <= collapse_bytes) try self.pass(reads, display, &self.small);
+        self.shape = if (!shaped) .stored else if (side == .input) .arguments else .printed;
+        if (!shaped) {
+            self.length = display.length;
+            if (self.length <= collapse_bytes) try self.pass(reads, display, &self.small);
+            return;
+        }
+        self.length = measure.count;
+        if (self.length <= collapse_bytes) self.small = measure.small;
     }
 
     fn long(self: *const PartText) bool {
@@ -1777,19 +1787,28 @@ const PartText = struct {
     }
 };
 
-/// How long a tool's output is once a Bash result shows only what the command printed.
-fn printedLength(reads: client.SessionReads, display: *const value_reads.Display) !?usize {
-    var count: tool_input.Count = .{};
-    var lines: bash_display.Lines(*tool_input.Count) = .{ .sink = &count };
+/// A shaped text's length, and its bytes while it is short enough to show whole.
+const Measure = struct {
+    count: usize = 0,
+    small: SmallPart = .{},
+
+    pub fn feed(self: *Measure, bytes: []const u8) !void {
+        if (self.count + bytes.len <= collapse_bytes) try self.small.feed(bytes);
+        self.count += bytes.len;
+    }
+};
+
+/// Measures a tool's output as it shows once a Bash result shows only what the command printed.
+fn printedLength(reads: client.SessionReads, display: *const value_reads.Display, measure: *Measure) !void {
+    var lines: bash_display.Lines(*Measure) = .{ .sink = measure };
     try stream(reads, display, &lines);
     try lines.finish();
-    return count.bytes;
 }
 
-/// How long a tool input is once shown as `key: value` lines, or null when it is not a JSON object and shows as sent.
-fn flatLength(reads: client.SessionReads, display: *const value_reads.Display, heading: []const u8) !?usize {
+/// Measures a tool input as `key: value` lines; false when it is not a JSON object and shows as sent.
+fn flatLength(reads: client.SessionReads, display: *const value_reads.Display, heading: []const u8, measure: *Measure) !bool {
     const Probe = struct {
-        lines: tool_input.Lines(*tool_input.Count),
+        lines: tool_input.Lines(*Measure),
         refused: bool = false,
 
         pub fn feed(self: *@This(), bytes: []const u8) !void {
@@ -1799,12 +1818,11 @@ fn flatLength(reads: client.SessionReads, display: *const value_reads.Display, h
             };
         }
     };
-    var count: tool_input.Count = .{};
-    var probe: Probe = .{ .lines = .{ .sink = &count, .heading = heading } };
+    var probe: Probe = .{ .lines = .{ .sink = measure, .heading = heading } };
     try stream(reads, display, &probe);
-    if (probe.refused) return null;
-    probe.lines.finish() catch return null;
-    return count.bytes;
+    if (probe.refused) return false;
+    probe.lines.finish() catch return false;
+    return true;
 }
 
 /// The plain words of a tool row's heading; none when the line links a chat, since a description never reads so.

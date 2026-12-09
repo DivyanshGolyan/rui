@@ -288,8 +288,8 @@ fn space(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
 }
 
-/// Counts the bytes `Lines` writes, to size the shown text before it is drawn.
-pub const Count = struct {
+/// Counts the bytes `Lines` writes.
+const Count = struct {
     bytes: usize = 0,
 
     pub fn feed(self: *Count, bytes: []const u8) !void {
