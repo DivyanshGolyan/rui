@@ -43,6 +43,19 @@ pub const Survey = struct {
     }
 };
 
+pub const Text = union(enum) {
+    given: []const u8,
+    file: struct { path: []const u8, require_text: bool },
+
+    pub fn of(given: ?[]const u8, path: []const u8) error{ContentTooLarge}!Text {
+        if (given) |value| {
+            if (value.len > protocol.max_sqlite_content_bytes) return error.ContentTooLarge;
+            return .{ .given = value };
+        }
+        return .{ .file = .{ .path = path, .require_text = std.mem.eql(u8, path, "-") } };
+    }
+};
+
 test "the operands say which text they carry, name standard input at most once, and fit the part cap" {
     const Case = struct { operands: []const Operand, want: error{ TooManyInputParts, DuplicateStdin }!Survey };
     const too_many: [max_parts + 1]Operand = @splat(.{ .text = "x" });
@@ -91,4 +104,38 @@ test "a text-only message must hold text that fits; one with an image may be any
     try std.testing.expectError(error.ContentTooLarge, text.check(protocol.max_sqlite_content_bytes + 1));
     try image.check(0);
     try image.check(protocol.max_sqlite_content_bytes + 1);
+}
+
+test "given message text must fit; text read from standard input must not be empty, and a named file may be" {
+    const byte: u8 = 'x';
+    const unread: [*]const u8 = @ptrCast(&byte);
+    const at_most = unread[0..protocol.max_sqlite_content_bytes];
+    const too_long = unread[0 .. protocol.max_sqlite_content_bytes + 1];
+    const Case = struct { given: ?[]const u8, path: []const u8, want: error{ContentTooLarge}!Text };
+    const cases = [_]Case{
+        .{ .given = "", .path = "", .want = .{ .given = "" } },
+        .{ .given = "hi", .path = "-", .want = .{ .given = "hi" } },
+        .{ .given = at_most, .path = "notes.md", .want = .{ .given = at_most } },
+        .{ .given = too_long, .path = "", .want = error.ContentTooLarge },
+        .{ .given = null, .path = "-", .want = .{ .file = .{ .path = "-", .require_text = true } } },
+        .{ .given = null, .path = "notes.md", .want = .{ .file = .{ .path = "notes.md", .require_text = false } } },
+        .{ .given = null, .path = "./-", .want = .{ .file = .{ .path = "./-", .require_text = false } } },
+        .{ .given = null, .path = "", .want = .{ .file = .{ .path = "", .require_text = false } } },
+    };
+    for (cases) |case| {
+        if (case.want) |want| {
+            const got = try Text.of(case.given, case.path);
+            try std.testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+            switch (want) {
+                .given => |text| {
+                    try std.testing.expectEqual(text.ptr, got.given.ptr);
+                    try std.testing.expectEqual(text.len, got.given.len);
+                },
+                .file => |file| {
+                    try std.testing.expectEqualStrings(file.path, got.file.path);
+                    try std.testing.expectEqual(file.require_text, got.file.require_text);
+                },
+            }
+        } else |err| try std.testing.expectError(err, Text.of(case.given, case.path));
+    }
 }

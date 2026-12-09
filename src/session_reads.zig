@@ -35,6 +35,8 @@ const feed_reads = @import("feed_reads.zig");
 const feed_window = @import("feed_window.zig");
 const Key = feed_window.Key;
 const FeedPolicy = feed_reads.Policy(Key);
+const feed_scan = @import("feed_scan.zig");
+const FeedScan = feed_scan.Scan(Key);
 
 const values = @import("session_read_values.zig");
 pub const RenderedRow = values.RenderedRow;
@@ -482,38 +484,34 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     var offset: u64 = 0;
     var stopped: ?Key = null;
     for (0..page.facts.count) |index| {
-        const item = page.facts.items[if (page.facts.direction == .backward) page.facts.count - index - 1 else index];
+        const item = page.facts.items[feed_scan.readingIndex(page.facts.direction, page.facts.count, index)];
         const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
         if (job.result.low == null) job.result.low = key;
         job.result.high = key;
         var row = try scanItem(job, task, reads, holds_queue, &item, offset, toggled) orelse continue;
-        if (startsAtLast(plan, row)) {
+        if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
         }
         offset = row.offset + row.length;
-        if (placeRow(&job.result, plan, key, row, &stopped)) break;
+        const placement = FeedScan.place(plan, key, row.pieces, row.length);
+        placeRow(&job.result, key, row, placement, &stopped);
+        if (placement.ends_page) break;
     }
     job.result.output_length = offset;
     closePage(&job.result, plan, &page, stopped);
 }
 
-fn startsAtLast(plan: FeedPolicy.Page, row: RenderedRow) bool {
-    return row.pieces > 1 and plan.direction == .backward;
-}
-
-fn placeRow(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, key: Key, row: RenderedRow, stopped: *?Key) bool {
-    const pieced = row.pieces > 1;
-    if (pieced and plan.direction == .backward) {
+fn placeRow(result: *@FieldType(Job, "result"), key: Key, row: RenderedRow, placement: FeedScan.Placement, stopped: *?Key) void {
+    if (placement.restarts) {
         result.row_count = 0;
         result.new_rows = 0;
         result.low = row.key;
     }
     result.rows[result.row_count] = row;
     result.row_count += 1;
-    if (row.length != 0 and FeedPolicy.isNew(plan, key)) result.new_rows += 1;
-    if (pieced) stopped.* = key;
-    return pieced and plan.direction == .forward;
+    if (placement.new_row) result.new_rows += 1;
+    if (placement.stops) stopped.* = key;
 }
 
 pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
@@ -548,8 +546,9 @@ fn renderExact(job: *Job, task: *Task, key: Key) !void {
 }
 
 fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *const protocol_reply.ActivityPage, stopped: ?Key) void {
-    result.at_start = plan.direction == .backward and !page.facts.more and stopped == null;
-    result.at_end = (plan.direction == .backward or !page.facts.more) and !(plan.direction == .forward and stopped != null);
+    const edges = FeedScan.edges(plan, page.facts.more, stopped != null);
+    result.at_start = edges.at_start;
+    result.at_end = edges.at_end;
     if (result.at_end) result.high = if (page.facts.end == 0) null else .{ .position = page.facts.end, .ordinal = std.math.maxInt(u64) };
     if (plan.kinds == .all) {
         result.cursor = if (plan.direction == .backward)
@@ -597,11 +596,10 @@ fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *
 }
 
 fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
-    if (!shownItem(item)) return null;
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
+    if (!FeedScan.considers(shownItem(item), toggled, key)) return null;
     var row = rowOf(item.*, key, offset, job.env.session);
     const pending = row.provisional;
-    if (toggled != null and toggled.?.key.order(key) != .eq) return null;
     const fold = foldOf(job.request, toggled, key);
     var capture: RowCapture = .{
         .task = task,
@@ -619,8 +617,7 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
     try capture.finish();
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
-    row.message_key = shownKey(row.message_key, row.length, pending);
-    if (row.length == 0 and !row.provisional) return null;
+    if (!feed_scan.keeps(row.length, row.provisional)) return null;
     if (job.request.tiles) collectItemImages(job, task, reads, item, fold != .closed, &row);
     return row;
 }
@@ -658,10 +655,6 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
             else => false,
         },
     };
-}
-
-fn shownKey(key: ?[36]u8, length: u64, pending: bool) ?[36]u8 {
-    return if (length == 0 and !pending) null else key;
 }
 
 fn pieceRoom(job: *const Job, key: Key, fold: View.Fold, pending: bool) ?RowCapture.Pieced {
