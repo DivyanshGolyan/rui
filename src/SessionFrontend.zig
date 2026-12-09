@@ -4266,6 +4266,44 @@ test "Activity reveal of a call lands on its tool row: pinned, selected and open
     try std.testing.expect(asked.open);
 }
 
+test "a landed reveal selects its row and opens only a closed tool row or a long sent message" {
+    const summary = "preview\n" ++ View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n";
+    const long: View.Collapsed = .{ .position = 30, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(7) } }, .row = true };
+    const short: View.Collapsed = .{ .position = 40, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(8) } }, .row = false };
+    const Case = struct { landed: ?u64, open_before: bool = false, asked: ?reads.Target };
+    const cases = [_]Case{
+        .{ .landed = 10, .asked = .{ .tool = .{ .key = .{ .position = 10 }, .open = true } } },
+        .{ .landed = 10, .open_before = true, .asked = null },
+        // A long sent message opens in place through the tool open set, as its row.
+        .{ .landed = 30, .asked = .{ .tool = .{ .key = .{ .position = 30 }, .open = true } } },
+        .{ .landed = 40, .asked = null },
+        .{ .landed = 50, .asked = null },
+        .{ .landed = null, .asked = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("landed {any} open {any}\n", .{ case.landed, case.open_before });
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        try fixture.page(.opening, &.{
+            .{ .key = 10, .text = tool_fold.heading_marker ++ "✓ List files\n" },
+            .{ .key = 30, .text = summary, .target = long },
+            .{ .key = 40, .text = summary, .target = short },
+            .{ .key = 50, .text = "plain answer\n" },
+        }, true, true);
+        if (case.open_before) held.screen.feed.tools.setOpen(.{ .position = 10 }, true);
+        const before = held.self.app_content.selectedSpot();
+        held.self.landOn(if (case.landed) |at| .{ .position = at } else null);
+        if (case.landed) |at| {
+            try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = at } }, held.self.app_content.selectedSpot().?);
+        } else try std.testing.expectEqualDeep(before, held.self.app_content.selectedSpot());
+        if (case.asked) |asked| {
+            try std.testing.expect(held.self.asks.queued == .ready);
+            try std.testing.expectEqualDeep(asked, held.self.asks.queued.ready.target);
+        } else try std.testing.expect(held.self.asks.queued == .none);
+    }
+}
+
 test "Activity reveal retains the exact folded row while surrounding rows exceed the window" {
     const held = try HeldFrontend.create();
     defer held.destroy();
