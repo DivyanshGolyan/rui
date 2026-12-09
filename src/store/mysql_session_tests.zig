@@ -24,7 +24,7 @@ pub fn open(connection: *Connection) !?void {
     _ = try expectOks(connection, "DROP DATABASE IF EXISTS " ++ database ++ ";CREATE DATABASE " ++ database ++ ";USE " ++ database ++
         ";CREATE TABLE value_check (id BIGINT PRIMARY KEY, text_value LONGTEXT NULL, bytes_value LONGBLOB NULL," ++
         " count_value BIGINT NULL, flag_value TINYINT NULL, tag_value VARCHAR(16) NULL, digest_value VARBINARY(32) NULL," ++
-        " session_ref VARCHAR(6) NULL, workspace_key BIGINT NULL, next_position BIGINT NULL, at_value BIGINT NULL," ++
+        " session_ref VARCHAR(6) NULL, workspace_key BIGINT NULL, next_position BIGINT NULL, head BLOB NULL, at_value BIGINT NULL," ++
         " served_value VARCHAR(16) NULL, label_value VARCHAR(64) NULL)");
     return {};
 }
@@ -89,7 +89,7 @@ pub const Tag = enum { open, closed_for_good };
 const insert_all = rendered("INSERT INTO value_check(id,text_value,bytes_value,count_value,flag_value,tag_value,digest_value," ++
     "session_ref,workspace_key,next_position,at_value,served_value,label_value) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,@now,?11,?12)");
 const select_all = rendered("SELECT id,text_value,bytes_value,count_value,flag_value,tag_value,digest_value," ++
-    "session_ref,workspace_key,next_position,at_value,@served(served_value),label_value FROM value_check WHERE id=?1");
+    "session_ref,workspace_key,next_position,head,at_value,@served(served_value),label_value FROM value_check WHERE id=?1");
 
 pub const Present = struct {
     id: rsql.Positive,
