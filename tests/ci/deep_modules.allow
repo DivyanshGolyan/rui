@@ -200,7 +200,6 @@ shell-decision provider.Reactor.initWithProxy
 shell-decision provider.Reactor.observe
 shell-decision providers.Headers.initDevice
 shell-decision read_transcript.full
-shell-decision server.Intake.Exchange.read
 shell-decision server.Intake.serviceWorkers
 shell-decision server.serve
 shell-decision server.serveOpened
