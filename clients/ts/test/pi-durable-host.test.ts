@@ -65,9 +65,8 @@ const HISTORY: Readonly<Record<number, string[][]>> = {
 	2: [["user", "hello"], ["assistant", "hi"]],
 };
 
-/** What conversation 1 leaves behind: its compaction head has no Store door yet, and its own two
- * entry kinds say nothing the hub can carry. */
-const SKIPPED_1 = { head: 1, customKind: 1, displayOnly: 1 };
+/** What conversation 1 leaves behind: its own two entry kinds say nothing the hub can carry. */
+const SKIPPED_1 = { customKind: 1, displayOnly: 1 };
 
 function tempRoot(t: TestContext): string {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-pi-durable-")));
@@ -115,7 +114,7 @@ test("PID-10 importAll reads a pi-durable storage through its Storage methods an
 
 		assert.deepEqual(run.failed, []);
 		assert.deepEqual(run.conversations.map(({ conversationId, sealed, sent, landed }) => ({ conversationId, sealed, sent, landed })), [
-			{ conversationId: 1, sealed: true, sent: 5, landed: 5 },
+			{ conversationId: 1, sealed: true, sent: 6, landed: 6 },
 			{ conversationId: 2, sealed: true, sent: 2, landed: 2 },
 		]);
 		// Conversation 1's second answer came from another dialect, so the Host left its reasoning out.
@@ -155,8 +154,8 @@ test("PID-11 a run the storage stopped mid-conversation resumes in the same Sess
 
 		assert.deepEqual(resumed.failed, []);
 		assert.deepEqual(resumed.conversations.map(({ conversationId, sealed, sent, landed }) => ({ conversationId, sealed, sent, landed })), [
-			// Conversation 1 kept the two items the stopped run landed and sent the three missing.
-			{ conversationId: 1, sealed: true, sent: 3, landed: 5 },
+			// Conversation 1 kept the two items the stopped run landed and sent the four missing.
+			{ conversationId: 1, sealed: true, sent: 4, landed: 6 },
 			// Conversation 2 was already sealed, so the resume sent it nothing.
 			{ conversationId: 2, sealed: true, sent: 0, landed: 2 },
 		]);
