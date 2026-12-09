@@ -582,6 +582,20 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
 }
 
+pub fn writeHeadForTesting(storage: *Store, session: []const u8, bytes: []const u8) !void {
+    const sql = "UPDATE session SET head=?1 WHERE session_ref=?2";
+    const args = .{ Blob{ .bytes = bytes }, session };
+    if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
+}
+
+pub fn headForTesting(storage: *Store, arena: std.mem.Allocator, session: []const u8) !?[]const u8 {
+    const table = try tableRows(storage, arena, "session");
+    const ref_at = columnIndex(table.names, "session_ref");
+    const head_at = columnIndex(table.names, "head");
+    for (table.rows) |row| if (std.mem.eql(u8, row[ref_at].?, session)) return row[head_at];
+    return error.TestUnexpectedResult;
+}
+
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
     const edits = &storage.identities().hand_edits;
@@ -601,7 +615,7 @@ fn rederiveHeads(storage: *Store) !void {
     var stored: std.ArrayList(?[]const u8) = .empty;
     for (sessions.rows) |row| {
         const ref = row[ref_at].?;
-        const open_head = if (row[head_at]) |head| head.len > session_head.encoding.idle_bytes.len else true;
+        const open_head = if (row[head_at]) |head| !std.mem.eql(u8, head, &session_head.encoding.idle_bytes) else true;
         const open_turn = for (turns.rows) |turn| {
             if (turn[outcome_at] == null and std.mem.eql(u8, turn[turn_ref_at].?, ref)) break true;
         } else false;
@@ -617,9 +631,7 @@ fn rederiveHeads(storage: *Store) !void {
         for (ids.items[start..stop], heads[0 .. stop - start], stored.items[start..stop]) |*id, head, was| {
             const bytes = session_head.encoding.encode(head orelse return error.CorruptStore);
             if (was) |old| if (std.mem.eql(u8, old, bytes.slice())) continue;
-            const sql = "UPDATE session SET head=?1 WHERE session_ref=?2";
-            const args = .{ Blob{ .bytes = bytes.slice() }, @as([]const u8, id) };
-            if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
+            try writeHeadForTesting(storage, id, bytes.slice());
         }
     }
 }

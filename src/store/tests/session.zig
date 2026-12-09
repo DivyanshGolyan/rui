@@ -190,3 +190,24 @@ test "existing Store rejects a different canonical identity" {
         }
     }.run);
 }
+
+test "opening derives again a stored head that is neither idle nor decodable" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const session = try store_testing.configureTestSession(&storage, "damaged-head");
+            const idle = &@import("../../session_head.zig").encoding.idle_bytes;
+            for ([_][]const u8{ &.{ 0x02, 0x00 }, &.{ 0x01, 0x05 }, idle }) |stored| {
+                try store_testing.writeHeadForTesting(&storage, session.slice(), stored);
+                try @import("../opening.zig").deriveHeads(&storage);
+                try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena_state.allocator(), session.slice())).?);
+            }
+        }
+    }.run);
+}
