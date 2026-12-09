@@ -536,6 +536,12 @@ fn focusChanged(raw: *anyopaque) void {
     _ = self.cancelSelections(.selection);
     _ = self.footer.update(.drop);
     self.notice.update(.dismiss);
+    self.feedEntered();
+}
+
+/// Keys that just reached the feed land on its newest item.
+fn feedEntered(self: *Self) void {
+    if (self.app_hooks.root.input().mainField() == .feed and self.app_content.selectedItem() == null) self.feedKey(.next);
 }
 
 fn modalFocus(raw: *anyopaque) bool {
@@ -552,6 +558,7 @@ fn acceptsTab(raw: *anyopaque) bool {
 fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input.zig").Target).len]Root.Candidate) Root.Projection {
     const self: *Self = @ptrCast(@alignCast(raw));
     const candidates = [_]Root.Candidate{
+        .{ .target = .feed, .widget = self.app_content.widget() },
         .{ .target = .input, .widget = self.app_input.composer.widget() },
         .{ .target = .back, .widget = self.chrome.focusWidget(.back).?, .activate = @import("Chip.zig").activate },
         .{ .target = .connection, .widget = self.chrome.focusWidget(.connection).?, .activate = @import("Chip.zig").activate },
@@ -1245,6 +1252,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     }
     switch (take) {
         .tile_enter, .tile => unreachable,
+        .feed => |key| self.feedKey(key),
         .quote_ended => {
             ctx.consumeEvent();
             return;
@@ -1264,7 +1272,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             ctx.consumeEvent();
             return;
         },
-        .taken => {},
+        .taken => self.feedEntered(),
         .close_choice => try self.closeStandaloneChoice(ctx),
         .panel => {
             self.app_info.present(self.infoProps(self.nowMs()));
@@ -1737,6 +1745,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .tail = chrome.activityWidget(),
         .retry = if (self.canSubmitRetry()) self.live.work.retry() else null,
         .colour = self.screen.colour,
+        .keys = self.app_hooks.root.input().mainField() == .feed,
     });
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
@@ -3698,6 +3707,28 @@ fn expand(self: *Self) !?[session_id.bytes]u8 {
     };
     self.openCollapsed(target);
     return null;
+}
+
+/// A key on the feed's items: move to the item before or after the one the keys are on (the newest when none is),
+/// or open or close that item in place.
+fn feedKey(self: *Self, key: session_keys.FeedKey) void {
+    const window = &self.screen.feed;
+    const current = if (self.app_content.selectedItem()) |at| if (window.indexOf(at) != null) at else null else null;
+    switch (key) {
+        .previous, .next => {
+            const step: feed_window.Window.ItemStep = if (current == null) .newest else if (key == .previous) .previous else .next;
+            self.app_content.select(window.item(current, step) orelse return);
+        },
+        .toggle, .open, .close => {
+            const item = window.itemAct(current orelse return) orelse return;
+            if ((key == .open and item.open) or (key == .close and !item.open)) return;
+            switch (item.act) {
+                .group => |at| self.toggleGroup(at),
+                .tool => |at| self.toggleTool(at),
+                .message => |target| self.openCollapsed(target),
+            }
+        },
+    }
 }
 
 fn foldOpen(self: *Self, hit: feed_window.FoldHit) void {

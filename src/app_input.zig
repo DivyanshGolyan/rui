@@ -20,8 +20,9 @@ pub const Layer = union(enum) {
     }
 };
 
-pub const Target = enum { list, settings_row, input, back, connection, model, effort, info, latest, details, needs, tools, stop };
-pub const Field = enum { input, model, effort };
+pub const Target = enum { list, settings_row, feed, input, back, connection, model, effort, info, latest, details, needs, tools, stop };
+/// Where the chat's keys go: the feed's items, the chat box, or a footer choice.
+pub const Field = enum { feed, input, model, effort };
 pub const FooterField = enum { connection, model, effort };
 pub const FooterFocus = Field;
 pub const FooterInput = union(enum) { enter, escape, text, click: ?FooterField, other };
@@ -35,7 +36,7 @@ pub fn footerInput(focus: FooterFocus, has_effort: bool, input: FooterInput) Foo
     return switch (input) {
         .click => |field| .{ .focus = .input, .open_choice = field, .forward = field == null },
         .enter => switch (focus) {
-            .input => .{ .focus = .input, .forward = true },
+            .feed, .input => .{ .focus = focus, .forward = true },
             .model => .{ .focus = .input, .open_choice = .model },
             .effort => .{ .focus = .input, .open_choice = if (has_effort) .effort else null },
         },
@@ -343,8 +344,8 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
             return .{ .footer = decision };
         },
         .footer_tab => |interaction| {
-            const order = [_]Target{ .input, .model, .effort };
-            const target = tabNext(order[0..if (interaction.has_effort) @as(usize, 3) else 2], currentFocus(state.*), interaction.reverse).?;
+            const order = [_]Target{ .feed, .input, .model, .effort };
+            const target = tabNext(order[0..if (interaction.has_effort) @as(usize, 4) else 3], currentFocus(state.*), interaction.reverse).?;
             const focus = focusFor(target, .{});
             state.area = focus.area;
             return focus.effects;
@@ -507,6 +508,7 @@ pub fn currentFocus(state: State) Target {
         .settings_row => .settings_row,
         .button => |target| target,
         .main => switch (state.field) {
+            .feed => .feed,
             .input => .input,
             .model => .model,
             .effort => .effort,
@@ -528,8 +530,9 @@ fn focusFor(target: Target, base: Effects) Focused {
             effects.focus = .list;
             return .{ .area = .settings_row, .effects = effects };
         },
-        .input, .model, .effort => {
+        .feed, .input, .model, .effort => {
             effects.field = switch (target) {
+                .feed => .feed,
                 .input => .input,
                 .model => .model,
                 .effort => .effort,
