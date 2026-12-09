@@ -72,6 +72,7 @@ test {
     _ = @import("DocumentView.zig");
     _ = @import("FeedView.zig");
     _ = @import("Root.zig");
+    _ = @import("focus_place.zig");
     _ = @import("root_focus_owner_tests.zig");
     _ = @import("root_clipboard_tests.zig");
     _ = @import("Chip.zig");
