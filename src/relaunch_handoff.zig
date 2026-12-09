@@ -288,8 +288,11 @@ test "a handoff path is accepted only as a valid name directly inside HOME's han
         const got = handoffName(row.home, row.path);
         if (row.want) |want| try std.testing.expectEqualStrings(want, try got) else try std.testing.expectError(error.InvalidHandoffPath, got);
     }
-    const long: [std.Io.Dir.max_path_bytes]u8 = @splat('a');
-    try std.testing.expectError(error.InvalidHandoffPath, handoffName(&long, "/a/.rui-relaunch/" ++ name));
+    // The expected directory is joined into a fixed buffer: the longest HOME still fits, one byte more is refused.
+    const longest: [std.Io.Dir.max_path_bytes]u8 = @splat('a');
+    try std.testing.expectEqualStrings(name, try handoffName(&longest, &longest ++ "/.rui-relaunch/" ++ name));
+    const too_long: [std.Io.Dir.max_path_bytes + 1]u8 = @splat('a');
+    try std.testing.expectError(error.InvalidHandoffPath, handoffName(&too_long, &too_long ++ "/.rui-relaunch/" ++ name));
 }
 
 fn validName(name: []const u8) bool {
