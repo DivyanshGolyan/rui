@@ -2942,6 +2942,8 @@ fn batchClosed(context: *anyopaque) bool {
 
 fn startBatch(context: *anyopaque) void {
     const self: *Store = @ptrCast(@alignCast(context));
+    // A group's transaction is already open, so this drain joins it rather than starting a batch.
+    if (write_batch.startDecision(batchState(self)) == .continue_open) return;
     var executor: BatchExecutor = .{ .store = self };
     write_batch.executeStart(&executor, batchState(self)) catch unreachable;
 }
@@ -2949,11 +2951,15 @@ fn startBatch(context: *anyopaque) void {
 fn finishBatch(context: *anyopaque) bool {
     const self: *Store = @ptrCast(@alignCast(context));
     std.debug.assert(!self.savepoint);
-    const plan = write_batch.finish(batchState(self));
+    // No group outlives its drain yet: the facts `write_batch.holds` weighs are the engine's group
+    // byte count and the loop's pass boundary, and until those arrive every open batch commits here.
+    const plan = write_batch.finish(batchState(self), false);
     defer {
-        self.identities().taken = .empty;
-        self.identities().second = 0;
-        self.identities().admitted_len = 0;
+        if (plan.result != .hold) {
+            self.identities().taken = .empty;
+            self.identities().second = 0;
+            self.identities().admitted_len = 0;
+        }
         if (self.release_bulk_memory) {
             self.release_bulk_memory = false;
             self.engine.releaseUnusedMemory(model_facts_domain.save_statements);

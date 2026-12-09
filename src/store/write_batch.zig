@@ -15,8 +15,9 @@ pub fn apply(phase: *Phase, savepoint: *bool, state: State) void {
     phase.* = state.phase;
     savepoint.* = state.savepoint;
 }
-pub const StartDecision = enum { start, assertion };
+pub const StartDecision = enum { start, continue_open, assertion };
 pub fn startDecision(s: State) StartDecision {
+    if (s.phase == .open and !s.savepoint) return .continue_open;
     return if (s.phase == .none and !s.savepoint) .start else .assertion;
 }
 pub fn start(s: State) Step {
@@ -104,24 +105,24 @@ pub fn rollback(s: State, in_transaction: bool) Rollback {
         .reset_second = true,
     };
 }
-pub const Finish = enum { nothing, commit, rollback_failed };
+pub const Finish = enum { nothing, commit, hold, rollback_failed };
 pub const FinishPlan = struct { before: State, result: Finish, then: State, failed: State };
 pub const FinishDecision = union(enum) { result: FinishPlan, unreachable_phase };
 pub fn finishReset(s: State) State {
     return .{ .phase = .none, .savepoint = s.savepoint };
 }
-pub fn finishDecision(s: State) FinishDecision {
+pub fn finishDecision(s: State, hold: bool) FinishDecision {
     const result: Finish = switch (s.phase) {
         .ready, .saved => .nothing,
-        .open => .commit,
+        .open => if (hold) .hold else .commit,
         .lost => .rollback_failed,
         .none, .first => return .unreachable_phase,
     };
-    const after = finishReset(s);
+    const after = if (result == .hold) s else finishReset(s);
     return .{ .result = .{ .before = s, .result = result, .then = after, .failed = after } };
 }
-pub fn finish(s: State) FinishPlan {
-    return switch (finishDecision(s)) {
+pub fn finish(s: State, hold: bool) FinishPlan {
+    return switch (finishDecision(s, hold)) {
         .result => |result| result,
         .unreachable_phase => unreachable,
     };
@@ -168,9 +169,13 @@ pub fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRoll
 }
 pub fn executeFinish(host: anytype, plan: FinishPlan) bool {
     host.apply(plan.before);
+    // A held group keeps its open transaction, and with it the identities it took, its transaction
+    // second and the commits it has not announced: they belong to the group, not to this drain.
+    if (plan.result == .hold) return true;
     defer host.apply(finishReset(host.currentState()));
     switch (plan.result) {
         .nothing => {},
+        .hold => unreachable,
         .commit => host.finishCommit() catch |err| {
             host.finishFailure(err);
             return false;
@@ -191,6 +196,32 @@ pub fn admits(s: State) bool {
 }
 pub fn commitsWithWrites(s: State, engine_armed: bool, write_waiting: bool) bool {
     return engine_armed and s.phase == .first and !write_waiting;
+}
+/// What the Store knows when a drain ends and the batch's transaction could stay open for the next
+/// one. A group that holds commits later: at a durability ticket, at an outside thread's settle, or
+/// at the end of the pass that opened it.
+pub const Holding = struct {
+    /// The engine spreads one transaction over several messages, so a group can outlive a drain.
+    batches: bool,
+    /// A job in this drain did not defer, so its caller is waiting to hear that its writes landed.
+    observed: bool,
+    /// Another thread's write is queued, and it would wait for the group's COMMIT to be answered.
+    foreign_waiting: bool,
+    fenced: bool,
+    /// The statement bytes this transaction has sent so far.
+    bytes: u64,
+    /// Commits this batch has not announced yet; the Store holds them for one drain at a time.
+    announcements: u8,
+};
+/// A group keeps MySQL's undo and row locks for everything it holds, and a lost group COMMIT
+/// discards all of it, so a group is bounded by the bytes it has sent: one wire batch's worth.
+pub const group_bytes_cap: u64 = 4 * 1024 * 1024;
+/// Whether the batch's transaction may outlive the drain that is ending. Only an open batch holds:
+/// a lone write committed with its own message, and a lost one must never write again.
+pub fn holds(s: State, h: Holding) bool {
+    if (s.phase != .open or s.savepoint) return false;
+    if (!h.batches or h.fenced or h.observed or h.foreign_waiting) return false;
+    return h.announcements == 0 and h.bytes < group_bytes_cap;
 }
 pub fn defersAnnouncement(s: State) bool {
     return s.phase != .none;
@@ -312,6 +343,7 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
     };
     const admitted = [_]Pattern{
         .{ .phases = 1, .sp = false, .event = .start, .after = .ready_keep },
+        .{ .phases = 8, .sp = false, .event = .start },
         .{ .phases = 1, .event = .begin, .failures = 59, .controls = .{ .begin, null } },
         .{ .phases = 1, .event = .begin, .failures = 4, .outcome = .failed, .controls = .{ .begin, null } },
         .{ .phases = 2, .event = .begin, .failures = 59, .controls = .{ .begin, null }, .after = .first_keep },
@@ -352,8 +384,8 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
     };
     const Excluded = struct { pattern: Pattern, function: []const u8 };
     const excluded = [_]Excluded{
-        .{ .pattern = .{ .phases = 62, .event = .start }, .function = "startBatch" },
-        .{ .pattern = .{ .phases = 1, .sp = true, .event = .start }, .function = "startBatch" },
+        .{ .pattern = .{ .phases = 54, .event = .start }, .function = "startBatch" },
+        .{ .pattern = .{ .phases = 9, .sp = true, .event = .start }, .function = "startBatch" },
         .{ .pattern = .{ .phases = 52, .event = .begin }, .function = "begin" },
         .{ .pattern = .{ .phases = 8, .sp = true, .event = .begin }, .function = "begin" },
         .{ .pattern = .{ .phases = 50, .event = .commit }, .function = "commit" },
@@ -404,6 +436,8 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
         switch (event) {
             .start => switch (startDecision(row.state)) {
                 .assertion => got.outcome = .excluded,
+                // An open batch is a group this drain joins, so starting it changes nothing.
+                .continue_open => {},
                 .start => executeStart(&host, row.state) catch {
                     got.outcome = .failed;
                 },
@@ -426,7 +460,7 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
             .finish => {
                 if (row.state.savepoint) {
                     got.outcome = .excluded;
-                } else switch (finishDecision(row.state)) {
+                } else switch (finishDecision(row.state, false)) {
                     .unreachable_phase => got.outcome = .excluded,
                     .result => |plan| if (!executeFinish(&host, plan)) {
                         got.outcome = .failed;
@@ -557,7 +591,7 @@ test "SH-93 multi-write control traces" {
                 }
                 const final_phase = state.phase;
                 var finish_host: TestHost = .{ .state = state };
-                _ = executeFinish(&finish_host, finish(state));
+                _ = executeFinish(&finish_host, finish(state, false));
                 for (finish_host.controls[0..finish_host.control_count]) |control| {
                     actual[actual_len] = control;
                     actual_len += 1;
@@ -603,7 +637,7 @@ test "SH-93 executor effect order" {
             .begin => try executeBegin(&host, row.state),
             .commit => try executeCommit(&host, row.state),
             .rollback => executeRollback(&host, row.state, false) catch {},
-            .finish => _ = executeFinish(&host, finish(row.state)),
+            .finish => _ = executeFinish(&host, finish(row.state, false)),
         }
         var events: [16]TestEvent = undefined;
         for (host.events[0..host.event_count], 0..) |event, i| events[i] = event.?;
@@ -613,10 +647,10 @@ test "SH-93 executor effect order" {
 
 test "SH-93 executor probe reset and finish effects" {
     var callback_host: TestHost = .{ .state = .{ .phase = .open }, .announce_changes_to = .{ .phase = .first, .savepoint = true } };
-    try std.testing.expect(executeFinish(&callback_host, finish(callback_host.state)));
+    try std.testing.expect(executeFinish(&callback_host, finish(callback_host.state, false)));
     try std.testing.expectEqualDeep(State{ .savepoint = true }, callback_host.state);
     var failure_host: TestHost = .{ .state = .{ .phase = .open }, .failure = .control1, .failure_changes_to = .{ .phase = .first, .savepoint = true } };
-    try std.testing.expect(!executeFinish(&failure_host, finish(failure_host.state)));
+    try std.testing.expect(!executeFinish(&failure_host, finish(failure_host.state, false)));
     try std.testing.expectEqualDeep(State{ .savepoint = true }, failure_host.state);
     var begin_host: TestHost = .{ .state = .{ .phase = .ready } };
     try executeBegin(&begin_host, begin_host.state);
@@ -647,11 +681,11 @@ test "SH-93 executor probe reset and finish effects" {
     try std.testing.expectEqual(@as(usize, 0), failed.resets);
     try std.testing.expect(!failed.reload_called);
     var done: TestHost = .{ .state = .{ .phase = .open } };
-    try std.testing.expect(executeFinish(&done, finish(done.state)));
+    try std.testing.expect(executeFinish(&done, finish(done.state, false)));
     try std.testing.expectEqual(@as(usize, 1), done.announcements);
     try std.testing.expectEqualDeep(State{}, done.state);
     var commit_failed: TestHost = .{ .state = .{ .phase = .open }, .failure = .control1 };
-    try std.testing.expect(!executeFinish(&commit_failed, finish(commit_failed.state)));
+    try std.testing.expect(!executeFinish(&commit_failed, finish(commit_failed.state, false)));
     try std.testing.expectEqual(@as(usize, 1), commit_failed.finish_failures);
     try std.testing.expectEqual(@as(usize, 0), commit_failed.announcements);
     try std.testing.expectEqualDeep(State{}, commit_failed.state);
@@ -723,7 +757,7 @@ test "SH-93 plan outputs and probe decisions" {
             },
             .unreachable_phase => try std.testing.expect(phase == .ready or phase == .saved or phase == .lost),
         }
-        switch (finishDecision(s)) {
+        switch (finishDecision(s, false)) {
             .result => |plan| {
                 const result: Finish = switch (phase) {
                     .ready, .saved => .nothing,
@@ -736,9 +770,11 @@ test "SH-93 plan outputs and probe decisions" {
             },
             .unreachable_phase => try std.testing.expect(phase == .none or phase == .first),
         }
-        if (startDecision(s) == .start) {
-            try std.testing.expectEqualDeep(Step{ .before = s, .control = null, .then = .{ .phase = .ready, .savepoint = sp }, .failed = s }, start(s));
-        } else try std.testing.expect(phase != .none or sp);
+        switch (startDecision(s)) {
+            .start => try std.testing.expectEqualDeep(Step{ .before = s, .control = null, .then = .{ .phase = .ready, .savepoint = sp }, .failed = s }, start(s)),
+            .continue_open => try std.testing.expect(phase == .open and !sp),
+            .assertion => try std.testing.expect(sp or (phase != .none and phase != .open)),
+        }
     };
 }
 
@@ -760,4 +796,47 @@ test "SH-94 a lone write commits with its message and a batch announces after it
             try std.testing.expectEqual(case.commits_armed and armed and !waiting, commitsWithWrites(s, armed, waiting));
         };
     }
+}
+
+test "SH-199 a group holds its transaction past its drain only while nothing waits on the commit" {
+    const byte_counts = [_]u64{ 0, 1, group_bytes_cap - 1, group_bytes_cap, group_bytes_cap + 1 };
+    for (std.meta.tags(Phase)) |phase| for ([_]bool{ false, true }) |sp| for ([_]bool{ false, true }) |batches|
+        for ([_]bool{ false, true }) |observed| for ([_]bool{ false, true }) |foreign| for ([_]bool{ false, true }) |fenced|
+            for (byte_counts) |bytes| for ([_]u8{ 0, 1, 64 }) |announcements| {
+                const s: State = .{ .phase = phase, .savepoint = sp };
+                const h: Holding = .{ .batches = batches, .observed = observed, .foreign_waiting = foreign, .fenced = fenced, .bytes = bytes, .announcements = announcements };
+                const expected = phase == .open and !sp and batches and !observed and !foreign and !fenced and
+                    announcements == 0 and bytes < group_bytes_cap;
+                std.testing.expectEqual(expected, holds(s, h)) catch |err| {
+                    std.debug.print("SH-199 phase={any} savepoint={} holding={any}\n", .{ phase, sp, h });
+                    return err;
+                };
+            };
+}
+
+test "SH-199 a held batch commits nothing, announces nothing and stays open" {
+    for (std.meta.tags(Phase)) |phase| for ([_]bool{ false, true }) |sp| for ([_]bool{ false, true }) |hold| {
+        const s: State = .{ .phase = phase, .savepoint = sp };
+        switch (finishDecision(s, hold)) {
+            .unreachable_phase => try std.testing.expect(phase == .none or phase == .first),
+            .result => |plan| {
+                const result: Finish = switch (phase) {
+                    .ready, .saved => .nothing,
+                    .open => if (hold) .hold else .commit,
+                    .lost => .rollback_failed,
+                    .none, .first => unreachable,
+                };
+                const after: State = if (result == .hold) s else .{ .phase = .none, .savepoint = sp };
+                try std.testing.expectEqualDeep(FinishPlan{ .before = s, .result = result, .then = after, .failed = after }, plan);
+                var host: TestHost = .{ .state = s };
+                try std.testing.expectEqual(result != .rollback_failed, executeFinish(&host, plan));
+                if (result != .hold) continue;
+                try std.testing.expectEqualDeep(s, host.state);
+                try std.testing.expectEqual(@as(usize, 0), host.control_count);
+                try std.testing.expectEqual(@as(usize, 0), host.announcements);
+                try std.testing.expectEqual(@as(usize, 1), host.event_count);
+                try std.testing.expectEqual(TestEvent.apply, host.events[0].?);
+            },
+        }
+    };
 }
