@@ -3234,7 +3234,7 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     settings.* = .{};
     defer settings.deinit();
     var reach_failure: start_report.Failure = .init(.settings_invalid, "settings: could not be read");
-    if (!readyToLaunch(init, typed, ops, settings, &reach_failure, result)) return;
+    if (preflight(init, typed, ops, settings, &reach_failure, result) == .settled) return;
     var wiping: secret_value.WipingAllocator = .{ .backing = std.heap.c_allocator };
     var anchoring: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer anchoring.deinit();
@@ -3255,28 +3255,76 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     launchChild(init, request, ops, progress, result, &paths, frame_bytes, &pending) catch |err| return launchFailure(result, .setup, err, paths.selector());
 }
 
-fn readyToLaunch(init: std.process.Init, typed: Spawn, ops: Ops, settings: *hs.Settings, reach_failure: *start_report.Failure, result: *HostLaunchResult) bool {
+const Preflight = enum { launch, settled };
+
+fn preflight(init: std.process.Init, typed: Spawn, ops: Ops, settings: *hs.Settings, reach_failure: *start_report.Failure, result: *HostLaunchResult) Preflight {
     const io = init.io;
     if (typed.frozen) |bytes| {
         _ = decodeStart(init, bytes, typed.dir, settings, reach_failure) catch |err| {
             launchFailure(result, .child_refused, err, null);
             setRefusal(init, result, reach_failure.*, typed.dir);
-            return false;
+            return .settled;
         };
     }
     const selection = platform.resolveClientSelection(typed.dir);
     var resolved = selectedPaths(io, typed, settings, selection) catch {
         launchFailure(result, .store_access, error.StoreAccessFailed, null);
-        return false;
+        return .settled;
     };
-    const status: @import("protocol_reply.zig").HostStatus = if (resolved) |*paths| ops.observe(ops.context, io, paths, null) else .unavailable;
-    switch (status) {
+    const status: HostStatus = if (resolved) |*paths| ops.observe(ops.context, io, paths, null) else .unavailable;
+    switch (launchDecision(status, selection)) {
+        .launch => return .launch,
         .ready => |ready| launchReady(result, ready, &resolved.?, true),
-        .incompatible => launchFailure(result, .incompatible, error.IncompatibleHost, null),
-        .access_failure => launchFailure(result, .store_access, error.StoreAccessFailed, null),
-        .unavailable, .owned_unavailable => return selection != .mysql or mysqlUnavailable(result),
+        .failure => |failure| launchFailure(result, failure.kind, failure.err, null),
     }
-    return false;
+    return .settled;
+}
+
+const HostStatus = @import("protocol_reply.zig").HostStatus;
+
+const LaunchDecision = union(enum) {
+    launch,
+    ready: @import("protocol_reply.zig").HostInfoFacts,
+    failure: struct { kind: HostLaunchResult.Cause.Kind, err: anyerror },
+};
+
+fn launchDecision(status: HostStatus, selection: std.meta.Tag(platform.ClientSelection)) LaunchDecision {
+    return switch (status) {
+        .ready => |ready| .{ .ready = ready },
+        .incompatible => .{ .failure = .{ .kind = .incompatible, .err = error.IncompatibleHost } },
+        .access_failure => .{ .failure = .{ .kind = .store_access, .err = error.StoreAccessFailed } },
+        .unavailable, .owned_unavailable => switch (selection) {
+            .directory => .launch,
+            .mysql => .{ .failure = .{ .kind = .mysql_unavailable, .err = error.MysqlHostUnavailable } },
+        },
+    };
+}
+
+test "a launcher starts a Host only when none answers for a directory Store" {
+    const ready: HostStatus = .{ .ready = .{ .store = .{}, .instance = undefined, .active_capacity = 1, .started_at = 0, .custody_occupied = 0, .paused = false, .capabilities = undefined } };
+    const store_access: LaunchDecision = .{ .failure = .{ .kind = .store_access, .err = error.StoreAccessFailed } };
+    const incompatible: LaunchDecision = .{ .failure = .{ .kind = .incompatible, .err = error.IncompatibleHost } };
+    const mysql_unavailable: LaunchDecision = .{ .failure = .{ .kind = .mysql_unavailable, .err = error.MysqlHostUnavailable } };
+    const Case = struct { status: HostStatus, selection: std.meta.Tag(platform.ClientSelection), want: LaunchDecision };
+    for ([_]Case{
+        .{ .status = ready, .selection = .directory, .want = .{ .ready = ready.ready } },
+        .{ .status = ready, .selection = .mysql, .want = .{ .ready = ready.ready } },
+        .{ .status = .unavailable, .selection = .directory, .want = .launch },
+        .{ .status = .owned_unavailable, .selection = .directory, .want = .launch },
+        .{ .status = .unavailable, .selection = .mysql, .want = mysql_unavailable },
+        .{ .status = .owned_unavailable, .selection = .mysql, .want = mysql_unavailable },
+        .{ .status = .incompatible, .selection = .directory, .want = incompatible },
+        .{ .status = .incompatible, .selection = .mysql, .want = incompatible },
+        .{ .status = .access_failure, .selection = .directory, .want = store_access },
+        .{ .status = .access_failure, .selection = .mysql, .want = store_access },
+    }) |case| {
+        const decision = launchDecision(case.status, case.selection);
+        try std.testing.expectEqual(std.meta.activeTag(case.want), std.meta.activeTag(decision));
+        if (case.want == .failure) {
+            try std.testing.expectEqual(case.want.failure.kind, decision.failure.kind);
+            try std.testing.expectEqual(case.want.failure.err, decision.failure.err);
+        }
+    }
 }
 
 fn selectedPaths(io: std.Io, typed: Spawn, settings: *hs.Settings, selection: platform.ClientSelection) !?platform.Paths {
@@ -3286,11 +3334,6 @@ fn selectedPaths(io: std.Io, typed: Spawn, settings: *hs.Settings, selection: pl
     };
     if (typed.frozen) |bytes| resolved.host_directory.set((settings_handoff.inspect(bytes) catch unreachable).directory) catch unreachable;
     return resolved;
-}
-
-fn mysqlUnavailable(result: *HostLaunchResult) bool {
-    launchFailure(result, .mysql_unavailable, error.MysqlHostUnavailable, null);
-    return false;
 }
 
 fn admitStart(init: std.process.Init, arena: std.mem.Allocator, cwd: *Cwd, typed: Spawn, settings: *hs.Settings, reach_failure: *start_report.Failure, frozen: *?settings_handoff.Owned, pending: *?checkpoint.Pending) !Spawn {

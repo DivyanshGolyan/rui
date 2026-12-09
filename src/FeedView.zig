@@ -95,7 +95,6 @@ pub const Handler = struct {
     } = null,
 };
 pub const Opened = struct { digest: [32]u8, at: usize, count: usize };
-pub const Openable = union(enum) { message: View.Collapsed, session: [6]u8, tool: resident.Key, fold: resident.FoldHit };
 const Cell = text_drag.Cell;
 const Spot = struct { start: resident.Point, end: resident.Point };
 const QuoteFrame = struct {
@@ -299,36 +298,6 @@ pub fn messageAt(self: *const Self, point: resident.Point) ?View.Collapsed {
 
 pub fn toolAt(self: *const Self, point: resident.Point) ?resident.Key {
     return self.window.toolAt(point);
-}
-
-pub fn openable(self: *Self, gpa: std.mem.Allocator) !?Openable {
-    if (self.drawn.width == 0 or self.drawn.height == 0) return null;
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const cells = try scratch.allocator().alloc(vaxis.Cell, self.drawn.width);
-    const positions = try scratch.allocator().alloc(?viewport.Position, self.drawn.height);
-    var rows = self.laidRows();
-    for (positions) |*position| position.* = rows.next() orelse null;
-    var row: u16 = self.drawn.height;
-    while (row > 0) {
-        row -= 1;
-        const position = positions[row] orelse continue;
-        if (self.foldHit(position)) |hit| return .{ .fold = hit };
-        if (self.window.document.toolHeading(position.offset)) return .{ .tool = self.window.pointAt(position.offset).?.key };
-        try self.window.paintRow(cells, position, self.presentation(), scratch.allocator());
-        var column: usize = cells.len;
-        while (column > 0) {
-            column -= 1;
-            const offset = self.window.document.cellOffset(cells[column]) orelse continue;
-            if (self.window.document.sessionAt(offset)) |peer| {
-                if (peer.len == 6) return .{ .session = peer[0..6].* };
-            }
-            const mark = self.window.document.collapsed(offset, offset + cells[column].char.grapheme.len).last orelse continue;
-            const target = self.window.messageAt(self.window.pointAt(mark) orelse continue) orelse return null;
-            return .{ .message = target };
-        }
-    }
-    return null;
 }
 
 fn resolved(self: *const Self, spot: Spot) ?text_drag.Spot {
@@ -1137,7 +1106,7 @@ test "FeedView selection endpoints survive prepends and edits but not eviction" 
     try std.testing.expect(!view.dragging());
 }
 
-test "FeedView multiple collapsed targets and lowest visible peer use keyed byte positions" {
+test "FeedView collapsed targets use keyed byte positions, and a row naming a peer opens its message, else that chat" {
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
     var prepared: viewport.Sized(1024, true) = .{};
@@ -1145,7 +1114,7 @@ test "FeedView multiple collapsed targets and lowest visible peer use keyed byte
     try prepared.prepare();
     const first_mark = prepared.collapsed(0, prepared.text().len).last.?;
     const first = std.mem.indexOf(u8, prepared.text(), "┄").?;
-    const a: View.Collapsed = .{ .position = 11, .ordinal = 0, .content = .{ .text = .{ .length = 0, .digest = @splat(0) } }, .row = true };
+    const a: View.Collapsed = .{ .position = 11, .ordinal = 0, .content = .{ .text = .{ .length = 0, .digest = @splat(0) } } };
     var b = a;
     b.position = 12;
     try window.append(&.{.{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&prepared), .messages = &.{ .{ .offset = first, .target = a }, .{ .offset = first_mark, .target = b } } }});
@@ -1154,7 +1123,6 @@ test "FeedView multiple collapsed targets and lowest visible peer use keyed byte
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     _ = try testFrame(&view, arena.allocator(), 30, 4);
-    try std.testing.expectEqual(@as(u64, 12), (try view.openable(arena.allocator())).?.message.position);
     try std.testing.expectEqual(@as(u64, 11), view.messageAt(.{ .key = .{ .position = 20 }, .offset = first }).?.position);
     try std.testing.expect(view.messageAt(.{ .key = .{ .position = 20 }, .offset = 0 }) == null);
     window.trim(1, 0);
@@ -1166,8 +1134,10 @@ test "FeedView multiple collapsed targets and lowest visible peer use keyed byte
     try prepared.prepare();
     window.trim(1, 0);
     try window.append(&.{.{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&prepared), .messages = &.{.{ .offset = first, .target = a }} }});
-    _ = try testFrame(&view, arena.allocator(), 30, 4);
-    try std.testing.expectEqualStrings("k7m2qx", &(try view.openable(arena.allocator())).?.session);
+    try std.testing.expectEqual(@as(u64, 11), window.itemAct(.{ .position = 30 }).?.act.message.position);
+    window.trim(1, 0);
+    try window.append(&.{.{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&prepared) }});
+    try std.testing.expectEqualStrings("k7m2qx", &window.itemAct(.{ .position = 30 }).?.act.session);
 }
 
 test "a drawn retry offer appears only on its Turn ending at every width" {
@@ -1445,29 +1415,26 @@ test "FeedView retry click accepts left and legacy no-button release only" {
     }
 }
 
-test "FeedView terminal aggregate blocks Ctrl-O and clicks without opening earlier Messages" {
+test "FeedView terminal aggregate blocks clicks without opening earlier Messages" {
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
     var prepared: viewport.Sized(1024, true) = .{};
     try prepared.append(View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ 4 more summaries" ++ View.Mark.reset ++ "\n");
     try prepared.prepare();
     const aggregate = prepared.collapsed(0, prepared.length).last.?;
-    const target: View.Collapsed = .{ .position = 44, .ordinal = 3, .content = .{ .text = .{ .length = 10, .digest = @splat(2) } }, .row = false };
+    const target: View.Collapsed = .{ .position = 44, .ordinal = 3, .content = .{ .text = .{ .length = 10, .digest = @splat(2) } } };
     try window.append(&.{.{ .key = .{ .position = 50 }, .text = resident.Text.fromDocument(&prepared), .messages = &.{.{ .offset = 0, .target = target }} }});
     var anchor: Feed = .{};
     var view: Self = .{ .window = window, .anchor = &anchor };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     _ = try testFrame(&view, arena.allocator(), 30, 2);
-    try std.testing.expect((try view.openable(arena.allocator())) == null);
     try std.testing.expect(view.messageAt(.{ .key = .{ .position = 50 }, .offset = aggregate }) == null);
     try std.testing.expectEqualDeep(target, view.messageAt(.{ .key = .{ .position = 50 }, .offset = 0 }).?);
     _ = try testFrame(&view, arena.allocator(), 30, 1);
-    try std.testing.expect((try view.openable(arena.allocator())) == null);
     window.trim(1, 0);
     try window.append(&.{.{ .key = .{ .position = 50 }, .text = resident.Text.fromDocument(&prepared), .messages = &.{.{ .offset = 0, .target = target }} }});
     _ = try testFrame(&view, arena.allocator(), 30, 2);
-    try std.testing.expect((try view.openable(arena.allocator())) == null);
     try std.testing.expect(view.messageAt(.{ .key = .{ .position = 50 }, .offset = aggregate }) == null);
 }
 
@@ -1746,7 +1713,7 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
     }
 }
 
-test "FeedView steps fold: a header click or Ctrl-O opens the group and a step click reports that step" {
+test "FeedView steps fold: a header click opens the group and a step click reports that step" {
     const Actions = struct {
         hits: usize = 0,
         last: ?resident.FoldHit = null,
@@ -1788,7 +1755,6 @@ test "FeedView steps fold: a header click or Ctrl-O opens the group and a step c
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
     _ = try testFrame(&view, arena.allocator(), 40, 3);
-    try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, (try view.openable(arena.allocator())).?.fold);
 
     try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .release);
@@ -1802,14 +1768,13 @@ test "FeedView steps fold: a header click or Ctrl-O opens the group and a step c
     try std.testing.expectEqual(@as(usize, 2), actions.hits);
     try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 20 } }, actions.last.?);
 
-    try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 40 } }, (try view.openable(arena.allocator())).?.fold);
     try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .release);
     try std.testing.expectEqual(@as(usize, 2), actions.hits);
 
     try window.toggleGroup(.{ .position = 20 });
     _ = try testFrame(&view, arena.allocator(), 40, 3);
-    try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, (try view.openable(arena.allocator())).?.fold);
+    try std.testing.expect(!window.groupOpen(.{ .position = 20 }));
 }
 
 test "FeedView step rows copy, quote and highlight the heading text they show" {
@@ -1989,7 +1954,7 @@ fn feedHoverWitness(comptime kind: enum { peer, summary }) !void {
     var prepared: viewport.Sized(1024, true) = .{};
     try prepared.append(View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ 4 more summaries" ++ View.Mark.reset ++ "\nplain " ++ Text.link_open ++ Text.session_link ++ "k7m2qx" ++ Text.link_end ++ "Review this plan" ++ Text.link_close ++ " end\n");
     try prepared.prepare();
-    const message: View.Collapsed = .{ .position = 44, .ordinal = 3, .content = .{ .text = .{ .length = 10, .digest = @splat(2) } }, .row = false };
+    const message: View.Collapsed = .{ .position = 44, .ordinal = 3, .content = .{ .text = .{ .length = 10, .digest = @splat(2) } } };
     try window.append(&.{.{ .key = .{ .position = 50 }, .text = resident.Text.fromDocument(&prepared), .messages = &.{.{ .offset = 0, .target = message }} }});
     var anchor: Feed = .{};
     var actions: Actions = .{};

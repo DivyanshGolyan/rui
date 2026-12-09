@@ -153,7 +153,6 @@ pub const Collapsed = struct {
     position: u64,
     ordinal: u64,
     content: content_value.Value,
-    row: bool,
     part: ?tool_fold.Side = null,
 
     pub fn at(self: Collapsed) value_reads.At {
@@ -218,7 +217,7 @@ pub fn UserBody(comptime Sink: type) type {
             return self.finishTarget(null);
         }
 
-        pub fn finishMessage(self: *Self, target: Collapsed) anyerror!bool {
+        pub fn finishMessage(self: *Self, target: ?Collapsed) anyerror!bool {
             return self.finishTarget(target);
         }
 
@@ -381,7 +380,7 @@ test "a long user Message opened in place shows all of its lines and ends in the
         }
     };
     const text = "1\n2\n3\n4\n5\n6";
-    const target: Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = text.len, .digest = @splat(1) } }, .row = true };
+    const target: Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = text.len, .digest = @splat(1) } } };
     for ([_]bool{ false, true }) |opened| {
         var sink: Sink = .{};
         var body: UserBody(*Sink) = undefined;
@@ -1268,11 +1267,25 @@ fn labelRow(sink: anytype, label: MessageLabel, colour: bool) !void {
     try print(sink, "{s}{s}{s}\n", .{ Style.quiet.code(colour), label.text, Style.normal.code(colour) });
 }
 
-pub fn message(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, sink: anytype, colour: bool) !void {
-    return messageWith(client.SessionReads.selected(requests, store, session), scratch, item, value, labels, tiles, false, sink, colour);
-}
+const Shown = enum {
+    collapsed,
+    in_place,
+    whole,
 
-fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, opened_in_place: bool, sink: anytype, colour: bool) !void {
+    fn of(fold: Fold) Shown {
+        return if (fold == .open) .in_place else .collapsed;
+    }
+
+    fn opened(self: Shown) bool {
+        return self != .collapsed;
+    }
+
+    fn mark(self: Shown, target: Collapsed) ?Collapsed {
+        return if (self == .whole) null else target;
+    }
+};
+
+fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, shown_as: Shown, sink: anytype, colour: bool) !void {
     if (!visibleMessage(value)) return;
     if (messageLabel(value.state, labels)) |label| try labelRow(sink, label, colour);
     switch (value.origin) {
@@ -1288,12 +1301,12 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
     try userPrefix(sink, value.admitted_at);
     switch (value.content) {
         .value => |shown| {
-            const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = shown, .row = item.value == .user };
+            const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = shown };
             const opened = display orelse unreachable;
             var body: UserBody(@TypeOf(sink)) = undefined;
-            try body.init(sink, opened.length, opened_in_place);
+            try body.init(sink, opened.length, shown_as.opened());
             try stream(reads, &opened, &body);
-            if (try body.finishMessage(block)) {
+            if (try body.finishMessage(shown_as.mark(block))) {
                 try sink.feed("\n");
             } else try Text.writeBody(sink, "\n");
         },
@@ -1715,7 +1728,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     try text.read(reads, &display, side);
     if (text.shape == .arguments and text.length == 0) return;
     const long = text.long();
-    const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .row = false, .part = side };
+    const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .part = side };
     try partLabel(sink, side, if (long) .{ .target = target, .whole = whole } else null);
     if (display.tiled) try sink.feed(Text.tiles_on);
     var body: UserBody(*PartLines(@TypeOf(sink))) = undefined;
@@ -1993,10 +2006,10 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             _ = held;
             return row;
         },
-        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, fold == .open, sink, colour),
+        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, colour),
         .user => |value| {
             if (value.origin != .person) return row;
-            try messageWith(reads, scratch, item, value, .none, tiles, fold == .open, sink, colour);
+            try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, colour);
         },
         .assistant => |assistant| switch (assistant.content) {
             .value => |value| {
@@ -2059,7 +2072,7 @@ fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protoc
             value.state = .excluded;
             if (wrote) try sink.feed("\n");
             wrote = true;
-            try messageWith(reads, scratch, item, value, .lasting(false), false, false, sink, colour);
+            try messageWith(reads, scratch, item, value, .lasting(false), false, .whole, sink, colour);
             if (@hasDecl(std.meta.Child(@TypeOf(sink)), "excludedMessage")) sink.excludedMessage(value.key.slice());
         }
         cursor = page.continuation() orelse return wrote;

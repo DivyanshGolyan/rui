@@ -24,6 +24,7 @@ pub const Storage = struct {
     arena: []u8,
     answer: []u8,
     request: []u8,
+    token: []u8,
 };
 
 pub const Error = Request.Error || post.Error || error{
@@ -57,16 +58,13 @@ left_out: usize,
 ttl_ms: ?u64,
 
 pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Client, storage: Storage) !void {
-    var own = storage;
     const current: @FieldType(Listing, "current") = switch (source) {
         .http => |server| http: {
             const token = server.bearer_token;
-            if (token.len > own.request.len) return error.NoRoom;
-            const keep = own.request.len - token.len;
-            @memcpy(own.request[keep..], token);
+            if (token.len > storage.token.len) return error.NoRoom;
+            @memcpy(storage.token[0..token.len], token);
             var kept = server;
-            kept.bearer_token = own.request[keep..];
-            own.request = own.request[0..keep];
+            kept.bearer_token = storage.token[0..token.len];
             break :http .{ .http = .{ .server = kept } };
         },
         .stdio => |connection| .{ .stdio = .{ .connection = connection } },
@@ -74,7 +72,7 @@ pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Clie
     self.* = .{
         .client = client,
         .label = label,
-        .storage = own,
+        .storage = storage,
         .current = current,
         .page_open = false,
         .pages = 0,
@@ -250,9 +248,10 @@ const TestRoom = struct {
     arena: [2048]u8 = undefined,
     answer: [1024]u8 = undefined,
     request: [1024]u8 = undefined,
+    token: [64]u8 = undefined,
 
     fn storage(self: *TestRoom) Storage {
-        return .{ .entries = &self.entries, .arena = &self.arena, .answer = &self.answer, .request = &self.request };
+        return .{ .entries = &self.entries, .arena = &self.arena, .answer = &self.answer, .request = &self.request, .token = &self.token };
     }
 };
 

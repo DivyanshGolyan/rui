@@ -201,8 +201,10 @@ def prove_case(root, name):
             with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), "--", session],
                                   env={**os.environ, "HOME": str(home)}) as (entered, master):
                 human.read_terminal(master, "continued", composer=True)
-                os.write(master, b"\x0f")
-                screen = human.read_terminal(master, "[image 1: PNG 1x1, 0.1 KB]", composer=True)
+                # Shift+Tab puts the keys on the newest feed row, the answer; Up moves to the tool row and Enter opens it.
+                os.write(master, b"\x1b[Z\x1b[A\r")
+                # The keys stay on the feed, so the composer holds no cursor to wait for.
+                screen = human.read_terminal(master, "[image 1: PNG 1x1, 0.1 KB]")
                 assert "continued" in screen, screen
                 human.terminal_step(master, "\x03", "Your chats keep working while you are away.")
                 assert entered.wait(timeout=5) == 0
