@@ -14,7 +14,7 @@ Run `$V frames FULLSHA --only settings,settings-field-hover,mouse-settings,setti
 
 Frame states: `settings`, `settings-field-hover`, `mouse-settings`, `settings-key-hides-hover`, `keys`, `settings-connections`, `settings-connections-signed-in`, `settings-connections-check`, `settings-connections-move`, `settings-connections-restart`, `settings-connections-editor`, `settings-connections-saved`, `settings-connections-edit`, `settings-connections-remove`, `settings-connections-removed`, `panels-settings`
 
-For named custom endpoints, capture `settings-connections-editor,settings-connections-saved,settings-connections-edit,settings-connections-remove,settings-connections-removed` at 140×40 and 46×30. The fixture keeps the original Host running through save, edit and removal.
+For named custom endpoints, capture `settings-connections-editor,settings-connections-editor-choices,settings-connections-saved,settings-connections-edit,settings-connections-remove,settings-connections-removed` at 140×40 and 46×30. The fixture keeps the original Host running through save, edit and removal.
 
 Hovering Notifications must leave the selection unchanged; no unit test covers this yet. Keys frames check both sizes: aligned pairs at 140 columns, one column at 46. Model captures belong to [Model choice](./model-choice.md).
 
