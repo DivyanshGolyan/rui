@@ -94,7 +94,6 @@ shell-decision Installation.extract
 shell-decision Installation.publishWithCleanup
 shell-decision ModelLists.publishGeneration
 shell-decision Overview.appEvent
-shell-decision Overview.appKey
 shell-decision Overview.appSessionLeft
 shell-decision Overview.deliver
 shell-decision Overview.drawHostNotice
