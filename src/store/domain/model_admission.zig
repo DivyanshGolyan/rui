@@ -1490,18 +1490,19 @@ pub const AdmitModel = struct {
                     selection.selected = prepared.selection.selected;
                     selection.skills = prepared.selection.skills;
                     prepared.read.total.apply(&compaction, facts.provider, facts.model.slice());
-                    if (turn_policy.compactingBytes(compaction)) |adjusted_limit| {
-                        weighed = .{ .parts = .{
+                    switch (turn_policy.Prepared.of(turn_policy.compactingBytes(compaction))) {
+                        .compact => purpose = .compaction,
+                        .parts => |limit| weighed = .{ .parts = .{
                             .session = facts.session,
                             .covered = coverage.covered,
                             .frontier = coverage.frontier,
                             .results = coverage.results,
-                            .limit = @min(adjusted_limit, std.math.maxInt(i64)),
+                            .limit = limit,
                             .manifest_bytes = prepared.read.total.manifest_bytes,
                             .text_bytes = prepared.read.total.text_bytes,
                             .cutoff = selection.cutoff.get(),
-                        } };
-                    } else purpose = .compaction;
+                        } },
+                    }
                 },
                 .candidate => |limit| {
                     prepared.capture(t.input.kind, selection, facts, coverage);
