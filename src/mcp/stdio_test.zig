@@ -567,6 +567,7 @@ test "MCP stdio Listing settles complete pages across EOF and rejects incomplete
             .arena = &arena,
             .answer = &.{},
             .request = &.{},
+            .token = &.{},
         });
         defer listing.deinit(0);
         if (case.eof_first) {
