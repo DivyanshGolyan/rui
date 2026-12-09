@@ -285,22 +285,23 @@ test "Host facts offer Restore only for a settings refusal with an applied docum
 }
 
 test "the Host line shows paused through an upgrade, then starting, then what the last read saw" {
-    const Case = struct { observation: Observation, shown: HostFacts.Shown };
+    // `held`: whether the Host cannot serve requests. A Host that paused admission still serves.
+    const Case = struct { observation: Observation, shown: HostFacts.Shown, held: bool };
     const cases = [_]Case{
-        .{ .observation = .unread, .shown = .ready },
-        .{ .observation = ready_host, .shown = .ready },
-        .{ .observation = .{ .ready = .{ .facts = ready_host.ready.facts, .paused = true } }, .shown = .paused },
-        .{ .observation = .{ .stopped = .asked }, .shown = .stopped },
-        .{ .observation = .unavailable, .shown = .paused },
-        .{ .observation = .incompatible, .shown = .incompatible },
-        .{ .observation = .unreadable, .shown = .unreadable },
+        .{ .observation = .unread, .shown = .ready, .held = false },
+        .{ .observation = ready_host, .shown = .ready, .held = false },
+        .{ .observation = .{ .ready = .{ .facts = ready_host.ready.facts, .paused = true } }, .shown = .paused, .held = false },
+        .{ .observation = .{ .stopped = .asked }, .shown = .stopped, .held = true },
+        .{ .observation = .unavailable, .shown = .paused, .held = true },
+        .{ .observation = .incompatible, .shown = .incompatible, .held = true },
+        .{ .observation = .unreadable, .shown = .unreadable, .held = true },
     };
     for (cases) |case| {
         const facts: HostFacts = .{ .observation = case.observation };
         try std.testing.expectEqual(case.shown, facts.shown(false, false));
         try std.testing.expectEqual(HostFacts.Shown.starting, facts.shown(false, true));
         try std.testing.expectEqual(HostFacts.Shown.paused, facts.shown(true, true));
-        try std.testing.expectEqual(case.observation.held(), facts.held());
+        try std.testing.expectEqual(case.held, facts.held());
         var read = facts;
         read.apply(.{ .read = case.observation });
         try std.testing.expect(!read.startChanged(facts));

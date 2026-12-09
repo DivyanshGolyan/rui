@@ -13240,3 +13240,111 @@ test "scrolling the mouse to the end of the held chats pages too" {
     _ = try step(&state, .{ .viewport = .{ .first = lines - 10, .end = lines } });
     try std.testing.expect(state.band == .below);
 }
+
+test "a later Turn's finish the open chat read first is still a done record when the next listing shows it" {
+    const ref = "k7m2qx".*;
+    var state = try opened(&.{session(&ref, .{ .finished = ago(0) }, .{ .label = "Lane", .turn = 1 })});
+    defer testRelease(&state);
+    var records: [8]StatusRecord = undefined;
+    // A finish the first listing already shows is old news: no record.
+    try expectRecords(&.{}, sentRecords(&state, &records));
+    // The chat is open, and its conversation reads Turn 2's finish before any listing does: no record yet.
+    _ = try step(&state, .{ .conversation = ref });
+    _ = sentRecords(&state, &records);
+    _ = try step(&state, .{ .observed = .{ .reference = ref, .read_version = testToken(2), .work = fixtureWork(.{ .state = .{ .finished = ago(0) }, .turn = 2, .operation = 2 }), .opening = false } });
+    try expectRecords(&.{}, sentRecords(&state, &records));
+    // The next listing shows that finish: it is a done record.
+    _ = try refresh(&state, .changed, testToken(3), &.{session(&ref, .{ .finished = ago(0) }, .{ .label = "Lane", .turn = 2 })});
+    try expectRecords(&.{.{ .reference = ref, .name = "Lane", .status = .done }}, sentRecords(&state, &records));
+}
+
+test "a stop asked for but not yet answered says on departure that the chat was not stopped" {
+    const ref = "k7m2qx".*;
+    var state = try opened(&.{session(&ref, .{ .working = ago(10) }, .{})});
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = ref };
+    try expectEffects(&.{.{ .stop = ref }}, try press(&state, .stop));
+    var departure: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer departure.deinit();
+    try writeDeparture(&state, null, &departure.writer);
+    try std.testing.expectEqualStrings("rui: k7m2qx was not stopped.\n", departure.written());
+}
+
+test "a click on the list's needs-you edge opens the next chat that needs the person" {
+    var state = try opened(&.{
+        session("a1b2c3", .{ .idle = ago(10) }, .{ .label = "Rests" }),
+        session("w4w4w4", .{ .approval = ago(20) }, .{ .label = "Waits", .turn = 1, .first_action = 3 }),
+    });
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = "a1b2c3".* };
+    const effects = try step(&state, .{ .clicked = .{ .target = .next_question } });
+    try expectSelected(&state, "w4w4w4");
+    try std.testing.expect(hasEffect(effects, .open));
+    for (effects.slice()) |effect| if (effect == .open) try std.testing.expectEqualStrings("w4w4w4", &effect.open);
+}
+
+test "Settings and Sign-in may save defaults only while the overview is here and no Upgrade holds it" {
+    const unchanged: upgrade_status.Run = .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } };
+    const Case = struct { left: bool = false, upgrade: session_upgrade.Upgrade = .{}, admits: bool };
+    for ([_]Case{
+        .{ .admits = true },
+        .{ .left = true, .admits = false },
+        .{ .upgrade = .{ .run = .checking }, .admits = false },
+        .{ .upgrade = .{ .run = .cancelling }, .admits = false },
+        .{ .upgrade = .{ .run = unchanged }, .admits = true },
+        .{ .upgrade = .{ .run = unchanged, .after = .reobserving }, .admits = false },
+        .{ .upgrade = .{ .after = .blocked }, .admits = false },
+    }, 0..) |case, row| {
+        errdefer std.debug.print("row {d}\n", .{row});
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        state.upgrade = case.upgrade;
+        if (case.left) _ = try step(&state, .leave);
+        try std.testing.expectEqual(case.admits, admitsDefaultsEdit(&state));
+    }
+}
+
+test "SUI-138 Archived membership follows whichever Host read is newer, the window's or the walk's" {
+    const archived_row = struct {
+        fn of(ref: *const [6]u8, seq: u64) Listed {
+            return session(ref, .{ .stopped = .{ .since = test_now_s - 60, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = seq });
+        }
+    }.of;
+    // The window read after the walk's page saw the chat active: the chat stays archived.
+    {
+        const target = "b4n8wd".*;
+        var state = try opened(&.{session(&target, .{ .approval = ago(1800) }, .{ .turn = 7, .first_action = 42 })});
+        defer testRelease(&state);
+        try std.testing.expect(hasEffect(try tickPast(&state, state.now_ms + list_interval_ms), .list));
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{session(&target, .{ .approval = ago(1800) }, .{ .read_version = testToken(10), .turn = 7, .first_action = 42 })}, .answer = null } } });
+        var effects: Effects = .{};
+        try changeArchiveView(&state, .archived, &effects);
+        const read = effects.slice()[0].read_archived;
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(11), .rows = &.{archived_row(&target, 42)}, .first = 42, .last = 42, .more_above = false, .more_below = false } } });
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = testToken(10) } } } });
+        const row = state.find(target).?;
+        try std.testing.expectEqual(ArchiveState.archived, row.archive_state);
+        try std.testing.expectEqual(@as(?u64, 42), row.archive_seq);
+        try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
+    }
+    // The walk read the chat restored after the window saw it archived: the chat is active again.
+    {
+        const target = "z00000".*;
+        const other = "x00000".*;
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        try std.testing.expect(hasEffect(try tickPast(&state, state.now_ms + list_interval_ms), .list));
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{session("a00000", .{ .idle = ago(1) }, .{ .read_version = testToken(10) })}, .answer = null } } });
+        var effects: Effects = .{};
+        try changeArchiveView(&state, .archived, &effects);
+        const read = effects.slice()[0].read_archived;
+        _ = try step(&state, .{ .archived = .{ .read = read, .page = .{ .since = testToken(10), .rows = &.{ archived_row(&target, 42), archived_row(&other, 41) }, .first = 42, .last = 41, .more_above = false, .more_below = false } } });
+        try std.testing.expectEqual(@as(usize, 2), state.order.items.len);
+        _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{session(&target, .{ .idle = ago(1) }, .{ .read_version = testToken(11) })}, .answer = .{ .delta = .changed, .since = testToken(10) } } } });
+        try std.testing.expectEqual(ArchiveState.active, state.find(target).?.archive_state);
+        try std.testing.expectEqual(@as(?u64, null), state.find(target).?.archive_seq);
+        try std.testing.expectEqual(ArchiveState.archived, state.find(other).?.archive_state);
+        try std.testing.expectEqual(@as(?u64, 41), state.find(other).?.archive_seq);
+        try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
+    }
+}
