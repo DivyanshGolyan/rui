@@ -11,7 +11,6 @@ pub const Facts = struct {
     upgrade_takes_escape: bool = false,
     draft: Draft = .message,
     settled: bool = false,
-    message_view: bool = false,
 };
 
 pub const Plan = union(enum) {
@@ -22,15 +21,15 @@ pub const Plan = union(enum) {
     back: Back,
 };
 
-pub const Back = struct { leave: bool, to: enum { feed, latest } };
+pub const Back = struct { leave: bool };
 
 pub fn plan(action: Action, facts: Facts) Plan {
     return switch (action) {
-        .recover, .expand => if (facts.upgrade != .active) .{ .refused = session_upgrade.refusal(facts.upgrade) } else .run,
-        .latest => .{ .back = .{ .leave = false, .to = .latest } },
+        .recover => if (facts.upgrade != .active) .{ .refused = session_upgrade.refusal(facts.upgrade) } else .run,
+        .latest => .{ .back = .{ .leave = false } },
         .close => if (facts.upgrade_takes_escape) .cancel_upgrade else .{ .close_menu = .{
             .clears = facts.draft != .message,
-            .back = .{ .leave = facts.settled, .to = if (facts.message_view) .feed else .latest },
+            .back = .{ .leave = facts.settled },
         } },
         else => .run,
     };
@@ -41,21 +40,16 @@ test "an Upgrade hold refuses only the actions that read the chat, and Escape go
     const Case = struct { action: Action, facts: Facts, expected: Expected };
     const cases = [_]Case{
         .{ .action = .recover, .facts = .{}, .expected = .run },
-        .{ .action = .expand, .facts = .{}, .expected = .run },
         .{ .action = .recover, .facts = .{ .upgrade = .quiescing }, .expected = .refused },
-        .{ .action = .expand, .facts = .{ .upgrade = .blocked }, .expected = .refused },
-        .{ .action = .expand, .facts = .{ .upgrade = .reobserving }, .expected = .refused },
         .{ .action = .stop, .facts = .{ .upgrade = .blocked }, .expected = .run },
         .{ .action = .archive, .facts = .{ .upgrade = .quiescing }, .expected = .run },
         .{ .action = .next, .facts = .{ .upgrade = .blocked, .upgrade_takes_escape = true }, .expected = .run },
-        .{ .action = .latest, .facts = .{ .upgrade_takes_escape = true, .settled = true, .message_view = true }, .expected = .{ .back = .{ .leave = false, .to = .latest } } },
+        .{ .action = .latest, .facts = .{ .upgrade_takes_escape = true, .settled = true }, .expected = .{ .back = .{ .leave = false } } },
         .{ .action = .close, .facts = .{ .upgrade = .quiescing, .upgrade_takes_escape = true, .settled = true }, .expected = .cancel_upgrade },
-        .{ .action = .close, .facts = .{}, .expected = .{ .close_menu = .{ .clears = false, .back = .{ .leave = false, .to = .latest } } } },
-        .{ .action = .close, .facts = .{ .draft = .word }, .expected = .{ .close_menu = .{ .clears = true, .back = .{ .leave = false, .to = .latest } } } },
-        .{ .action = .close, .facts = .{ .draft = .command }, .expected = .{ .close_menu = .{ .clears = true, .back = .{ .leave = false, .to = .latest } } } },
-        .{ .action = .close, .facts = .{ .settled = true }, .expected = .{ .close_menu = .{ .clears = false, .back = .{ .leave = true, .to = .latest } } } },
-        .{ .action = .close, .facts = .{ .message_view = true }, .expected = .{ .close_menu = .{ .clears = false, .back = .{ .leave = false, .to = .feed } } } },
-        .{ .action = .close, .facts = .{ .upgrade = .blocked, .settled = true, .message_view = true }, .expected = .{ .close_menu = .{ .clears = false, .back = .{ .leave = true, .to = .feed } } } },
+        .{ .action = .close, .facts = .{}, .expected = .{ .close_menu = .{ .clears = false, .back = .{ .leave = false } } } },
+        .{ .action = .close, .facts = .{ .draft = .word }, .expected = .{ .close_menu = .{ .clears = true, .back = .{ .leave = false } } } },
+        .{ .action = .close, .facts = .{ .draft = .command }, .expected = .{ .close_menu = .{ .clears = true, .back = .{ .leave = false } } } },
+        .{ .action = .close, .facts = .{ .settled = true }, .expected = .{ .close_menu = .{ .clears = false, .back = .{ .leave = true } } } },
     };
     for (cases) |case| {
         errdefer std.debug.print("case {any}\n", .{case});

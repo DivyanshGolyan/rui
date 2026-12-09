@@ -2176,7 +2176,7 @@ def main(selected="all"):
             app_settings = keyed_frame(master, gesture, lambda screen, x, y: "Notifications" in screen and "Version" in screen)
             assert any("Sign-in" in row and "ChatGPT" in row for row in app_settings.splitlines()), app_settings
             keys = keyed_frame(master, b"\x1b[B" * 6 + b"\r", lambda screen, x, y: "ctrl+n   new chat" in screen)
-            for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       earlier/later message', '⇧↑↓      scroll', 'ctrl+o   tool output', 'ctrl+n   new chat', 'ctrl+r   retry', '/        skills', 'ctrl+c   leave'):
+            for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       earlier/later message', '⇧↑↓      scroll', 'ctrl+n   new chat', 'ctrl+r   retry', '/        skills', 'ctrl+c   leave'):
                 assert expected in keys, (expected, keys)
             for key, meaning in (('tab', 'next focus'), ('⇧tab', 'previous focus'),
                                  ('←→', 'open chat · info actions'), ('alt+←→', 'fold / expand tree')):

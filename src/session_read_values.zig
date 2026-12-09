@@ -85,6 +85,5 @@ pub const Files = struct {
 };
 
 pub const Target = union(enum) {
-    message: View.Collapsed,
     tool: struct { key: Key, open: bool, parts: @import("tool_fold.zig").Parts = .{} },
 };

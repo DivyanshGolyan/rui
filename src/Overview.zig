@@ -612,15 +612,15 @@ pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
 }
 
 pub fn acceptSearchPage(self: *Self, asked: overview_search.Work, page: overview_search.Page) bool {
-    return self.search.step(.{ .page = .{ .work = asked, .page = page } }).accepted;
+    return self.search.step(.{ .answered = .{ .work = asked, .answer = .{ .ready = page } } }).accepted;
 }
 
 pub fn retrySearch(self: *Self) void {
     _ = self.search.step(.retry);
 }
 
-pub fn failSearch(self: *Self, asked: overview_search.Work, status: overview_search.Status) bool {
-    return self.search.step(.{ .failure = .{ .work = asked, .status = status, .at_ms = self.realMs() } }).accepted;
+pub fn failSearch(self: *Self, asked: overview_search.Work) bool {
+    return self.search.step(.{ .answered = .{ .work = asked, .answer = .failed, .at_ms = self.realMs() } }).accepted;
 }
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -674,31 +674,10 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     const busy = if (self.search_worker) |*worker| worker.task.thread != null else false;
     const decision = self.search.step(.{ .poll = .{ .busy = busy, .upgrading = upgrading, .at_ms = self.realMs() } });
     if (decision.cancel) if (self.search_worker) |*worker| worker.cancel();
-    if (upgrading) {
-        if (self.search_worker) |*worker| if (worker.take()) |finished| {
-            _ = finished.outcome catch |err| {
-                if (err == error.CanonicalStoreFailure) return err;
-                _ = self.search.step(.interrupted);
-                return;
-            };
-            _ = self.search.step(.interrupted);
-        };
-        return;
-    }
     if (self.search_worker) |*worker| if (worker.take()) |finished| {
-        if (finished.outcome) |answer| {
-            const accepted = switch (answer) {
-                .ready => |page| self.acceptSearchPage(finished.work, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
-                .building => self.failSearch(finished.work, .building),
-                .unsupported => self.failSearch(finished.work, .unsupported),
-                .restart => self.search.step(.{ .restart = finished.work }).accepted,
-            };
-            if (accepted) ctx.redraw = true;
-        } else |err| {
-            if (err == error.CanonicalStoreFailure) return err;
-            if (self.failSearch(finished.work, .failed)) ctx.redraw = true;
-        }
+        if (self.search.step(.{ .answered = .{ .work = finished.work, .answer = try finished.answer(), .at_ms = self.realMs(), .upgrading = upgrading } }).accepted) ctx.redraw = true;
     };
+    if (upgrading) return;
     const ready = if (decision.work) |request| request else self.search.step(.{ .poll = .{
         .busy = if (self.search_worker) |*worker| worker.task.thread != null else false,
         .upgrading = false,
@@ -707,14 +686,14 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     if (ready) |pending| {
         if (self.search_worker == null) {
             const file = self.hooks.scratch(self.init) catch {
-                _ = self.failSearch(pending, .failed);
+                _ = self.failSearch(pending);
                 ctx.redraw = true;
                 return;
             };
             self.search_worker = .{ .io = self.init.io, .store = self.options.store, .file = file };
         }
         self.search_worker.?.start(pending) catch {
-            _ = self.failSearch(pending, .failed);
+            _ = self.failSearch(pending);
             ctx.redraw = true;
         };
     }
@@ -1771,19 +1750,16 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             overview.queue(.{ .connection_detail = request });
         }
-        fn editConnection(raw: *anyopaque, name: ConnectionName, change: ConnectionChange) !void {
+        fn editConnection(raw: *anyopaque, request: *connection_editor.Request) !void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             const receipt = try overview.connection_failures.reserve(overview.init.gpa);
-            errdefer overview.connection_failures.release(receipt);
-            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
-            overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change), .receipt = receipt } });
+            overview.queue(.{ .connection_edit = .{ .request = request, .kind = std.meta.activeTag(request.change.?), .receipt = receipt } });
         }
-        fn checkDraftConnection(raw: *anyopaque, ticket: u64, name: ConnectionName, change: ConnectionChange) !void {
+        fn checkDraftConnection(raw: *anyopaque, ticket: u64, request: *connection_editor.Request) !void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
-            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
-            overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = captured } });
+            overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = request } });
         }
         fn cancelDraftConnectionCheck(raw: *anyopaque, ticket: u64) void {
             const overview = owner(raw);
@@ -5251,8 +5227,8 @@ test "Draft Test checks on the command queue cancel by ticket and free what they
         }
     };
     const base = overview.commands.queued().len;
-    try check.submit(backend.context, 1, name, .{ .remove = @splat(0) });
-    try check.submit(backend.context, 2, name, .{ .remove = @splat(0) });
+    try check.submit(backend.context, 1, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
+    try check.submit(backend.context, 2, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
     try std.testing.expectEqual(base + 2, overview.commands.queued().len);
     check.cancel(backend.context, 1);
     try std.testing.expectEqual(@as(usize, 0), Held.count(overview, 1));
@@ -6429,7 +6405,7 @@ test "Connections keeps staged key cleanup instructions after a failed save on s
         const overview = rig.overview;
         const backend = overview.settingsBackend();
         const name = ConnectionName.parse("edge").?;
-        try backend.edit_connections.?.submit(backend.context, name, .{ .remove = @splat(0) });
+        try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
         overview.job = overview.commands.next(false).?;
         if (leaving) _ = try overview.event(.leave);
         overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
@@ -6458,7 +6434,7 @@ test "Connections keeps a cleanup receipt for each of three saves that failed af
     defer rig.close();
     const overview = rig.overview;
     const backend = overview.settingsBackend();
-    for ([_][]const u8{ "edge", "core", "spare" }) |name| try backend.edit_connections.?.submit(backend.context, ConnectionName.parse(name).?, .{ .remove = @splat(0) });
+    for ([_][]const u8{ "edge", "core", "spare" }) |name| try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, ConnectionName.parse(name).?, .{ .remove = @splat(0) }));
     for ([_][]const u8{ "/store/first key", "/store/second key", "/store/third key" }) |key_file| {
         overview.job.deinit(overview.init.gpa);
         overview.job = overview.commands.next(false).?;
@@ -7766,7 +7742,6 @@ const key_encodings = std.enums.EnumArray(keymap.Key, []const []const u8).init(.
     .ctrl_c = &.{ "\x03", "\x1b[99;5u", "\x1b[27;5;99~" },
     .ctrl_d = &.{ "\x04", "\x1b[100;5u", "\x1b[27;5;100~" },
     .ctrl_n = &.{ "\x0e", "\x1b[110;5u", "\x1b[27;5;110~" },
-    .ctrl_o = &.{ "\x0f", "\x1b[111;5u", "\x1b[27;5;111~" },
     .ctrl_r = &.{ "\x12", "\x1b[114;5u", "\x1b[27;5;114~" },
     .ctrl_s = &.{ "\x13", "\x1b[115;5u", "\x1b[27;5;115~" },
     .ctrl_x = &.{ "\x18", "\x1b[120;5u", "\x1b[27;5;120~" },

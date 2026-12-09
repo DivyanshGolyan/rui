@@ -8,6 +8,7 @@ const rsql = @import("../rsql.zig");
 const store_schema = @import("../schema.zig");
 const sqlite = @import("../sqlite.zig");
 const api = @import("../../session_search.zig");
+const search_cursor = @import("../../session_search_cursor.zig");
 const pages = @import("../../os/pages.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const store_core = @import("../Store.zig");
@@ -454,7 +455,9 @@ pub fn searchCorpus(self: *Sqlite, source: anytype, comptime visit: anytype, req
 }
 
 const Corpus = struct {
-    const stride: i64 = 1 << 24;
+    const stride = search_cursor.stride;
+    const wordByte = search_cursor.wordByte;
+    const CursorState = search_cursor.Cursor;
     const scan_limit = 128;
     const batch_limit = 32;
     const byte_budget = 256 * 1024;
@@ -478,66 +481,6 @@ const Corpus = struct {
         try sqlite.bindI64(stmt, 3, @as(i64, @backingInt(kind)) + 1);
         try sqlite.expectDone(stmt);
     }
-
-    const Terms = struct {
-        words: [api.max_terms][]const u8 = undefined,
-        count: usize = 0,
-
-        fn parse(input: []const u8) !Terms {
-            var terms: Terms = .{};
-            var end: usize = 0;
-            while (end < input.len) {
-                if (!wordByte(input[end])) {
-                    end += 1;
-                    continue;
-                }
-                const start = end;
-                while (end < input.len and wordByte(input[end])) end += 1;
-                if (terms.count == terms.words.len) return error.InvalidQuery;
-                terms.words[terms.count] = input[start..end];
-                terms.count += 1;
-            }
-            if (terms.count == 0) return error.InvalidQuery;
-            return terms;
-        }
-    };
-
-    fn wordByte(byte: u8) bool {
-        return std.ascii.isAlphanumeric(byte) or byte >= 128;
-    }
-
-    const CursorState = struct {
-        start: api.Start,
-        before: i64,
-        labels_before: i64,
-        generation: Bounded(32),
-
-        fn decode(token: []const u8, state: *CursorState) !void {
-            const Decoder = std.base64.url_safe_no_pad.Decoder;
-            var buffer: [api.max_cursor_bytes]u8 = undefined;
-            const length = Decoder.calcSizeForSlice(token) catch return error.InvalidCursor;
-            Decoder.decode(buffer[0..length], token) catch return error.InvalidCursor;
-            var fields = std.mem.splitScalar(u8, buffer[0..length], ':');
-            const generation = fields.next() orelse return error.InvalidCursor;
-            if (generation.len != 32) return error.InvalidCursor;
-            state.generation.set(generation) catch return error.InvalidCursor;
-            state.before = std.fmt.parseInt(i64, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
-            if (state.before < 1 or state.before > std.math.maxInt(i64) / stride) return error.InvalidCursor;
-            state.labels_before = std.fmt.parseInt(i64, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
-            if (state.labels_before < 0) return error.InvalidCursor;
-            const kinds = std.fmt.parseInt(@FieldType(@FieldType(api.Kinds, "bits"), "mask"), fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
-            const archive = std.meta.stringToEnum(api.Archive, fields.next() orelse return error.InvalidCursor) orelse return error.InvalidCursor;
-            const limit = std.fmt.parseInt(u8, fields.next() orelse return error.InvalidCursor, 10) catch return error.InvalidCursor;
-            state.start = .{ .query = .{}, .kinds = .{ .bits = .{ .mask = kinds } }, .archive = archive, .limit = limit };
-            state.start.query.set(fields.rest()) catch return error.InvalidCursor;
-        }
-
-        fn encode(state: *const CursorState, out: *api.Cursor) !void {
-            var buffer: [384]u8 = undefined;
-            const raw = try std.fmt.bufPrint(&buffer, "{s}:{d}:{d}:{d}:{s}:{d}:{s}", .{ state.generation.slice(), state.before, state.labels_before, state.start.kinds.bits.mask, @tagName(state.start.archive), state.start.limit, state.start.query.slice() });
-            out.len = std.base64.url_safe_no_pad.Encoder.encode(&out.bytes, raw).len;
-        }
-    };
 
     const Checkpoint = struct {
         generation: Bounded(32),
@@ -576,35 +519,18 @@ const Corpus = struct {
         const db = self.database;
         const current = try checkpoint(self);
         var cursor: CursorState = undefined;
-        switch (request.*) {
-            .start => |*start| {
-                cursor.start = start.*;
-                cursor.generation = current.generation;
+        const ready = switch (try search_cursor.open(request, .{ .generation = current.generation, .indexed = current.indexed, .initial = current.initial, .latest = current.latest }, &cursor)) {
+            .restart => return out.reset(.restart),
+            .building => {
+                out.reset(.building);
+                out.catching_up = true;
+                return;
             },
-            .continue_from => |*token| {
-                try CursorState.decode(token.slice(), &cursor);
-                if (!cursor.generation.eql(current.generation.slice())) {
-                    out.reset(.restart);
-                    return;
-                }
-                if (cursor.before > current.indexed + 1) return error.InvalidCursor;
-            },
-        }
-        const malformed = if (request.* == .start) error.InvalidQuery else error.InvalidCursor;
-        const terms = Terms.parse(cursor.start.query.slice()) catch return malformed;
-        if (cursor.start.limit == 0 or cursor.start.limit > api.max_hits or cursor.start.kinds.count() == 0) return malformed;
-        if (current.indexed < current.initial) {
-            out.reset(.building);
-            out.catching_up = true;
-            return;
-        }
+            .ready => |ready| ready,
+        };
         out.reset(.ready);
-        out.catching_up = current.indexed < current.latest;
-        if (request.* == .start) {
-            cursor.before = current.indexed + 1;
-            cursor.labels_before = if (cursor.start.kinds.contains(.label)) std.math.maxInt(i64) else 0;
-        }
-        const words = terms.words[0..terms.count];
+        out.catching_up = ready.catching_up;
+        const words = ready.terms.slice();
         if (cursor.labels_before != 0) try labelled(db, words, &cursor, out);
         if (cursor.labels_before != 0) {
             out.next = .{};
