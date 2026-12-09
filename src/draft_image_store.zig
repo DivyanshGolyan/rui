@@ -7,6 +7,24 @@ pub const owner_hex_len = 16;
 pub const digest_hex_len = 2 * @sizeOf(Digest);
 const temp_suffix = ".tmp";
 
+fn claimFreshDirectory(io: std.Io, parent: std.Io.Dir) !?struct { dir: std.Io.Dir, owner: [owner_hex_len]u8 } {
+    var random: [owner_hex_len / 2]u8 = undefined;
+    try std.Io.randomSecure(io, &random);
+    const owner = std.fmt.bytesToHex(random, .lower);
+    try parent.createDir(io, &owner, .fromMode(0o700));
+    const dir = parent.openDir(io, &owner, .{ .follow_symlinks = false, .iterate = true }) catch return null;
+    if (!(tryLock(dir) catch false) or !namesDirectory(io, parent, &owner, dir)) {
+        dir.close(io);
+        return null;
+    }
+    errdefer dir.close(io);
+    try validateDirectory(io, dir);
+    removeSiblings(io, parent, &owner);
+    return .{ .dir = dir, .owner = owner };
+}
+
+const claim_attempts = 3;
+
 pub const Store = struct {
     parent: std.Io.Dir,
     dir: std.Io.Dir,
@@ -15,20 +33,10 @@ pub const Store = struct {
     pub fn open(io: std.Io, home: []const u8) !Store {
         const parent = try openParent(io, home, true);
         errdefer parent.close(io);
-        for (0..3) |_| {
-            var random: [owner_hex_len / 2]u8 = undefined;
-            try std.Io.randomSecure(io, &random);
-            const owner = std.fmt.bytesToHex(random, .lower);
-            try parent.createDir(io, &owner, .fromMode(0o700));
-            const dir = parent.openDir(io, &owner, .{ .follow_symlinks = false, .iterate = true }) catch continue;
-            if (!(tryLock(dir) catch false) or !namesDirectory(io, parent, &owner, dir)) {
-                dir.close(io);
-                continue;
+        for (0..claim_attempts) |_| {
+            if (try claimFreshDirectory(io, parent)) |claimed| {
+                return .{ .parent = parent, .dir = claimed.dir, .owner = claimed.owner };
             }
-            errdefer dir.close(io);
-            try validateDirectory(io, dir);
-            removeSiblings(io, parent, &owner);
-            return .{ .parent = parent, .dir = dir, .owner = owner };
         }
         return error.StoreBusy;
     }

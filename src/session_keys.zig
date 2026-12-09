@@ -335,13 +335,13 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
 
 pub fn rowKey(input: Input) ActionConsent.RowKey {
     if (input.finishes_paste) return .paste_finish;
-    if (input.pasted) return if (input.key == .paste_end) .other else .paste;
+    if (input.pasted) return if (input.key == .paste_end) .other else .paste_open;
     if (input.bound()) |action| return if (action == .close) .escape else .screen;
     return switch (input.key) {
         .enter => .enter,
         .intent => |intent| if (intent == .left or intent == .right) .arrows else .other,
         .text, .host_start => .printable,
-        .paste_start => .paste,
+        .paste_start => .paste_open,
         .backspace, .delete, .other, .paste_end, .paste_image => .other,
     };
 }

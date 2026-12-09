@@ -570,9 +570,19 @@ pub const IdBytes = struct {
     buffer: ?[]u8,
     used: usize = 0,
 
+    pub const Mark = struct { used: usize };
+
     pub fn fits(self: *const IdBytes, len: usize) bool {
         const buffer = self.buffer orelse return len == 0;
         return self.used <= buffer.len and len <= buffer.len - self.used;
+    }
+
+    pub fn mark(self: *const IdBytes) Mark {
+        return .{ .used = self.used };
+    }
+
+    pub fn rewind(self: *IdBytes, to: Mark) void {
+        self.used = to.used;
     }
 
     pub fn copy(self: *IdBytes, value: anytype) error{IdBytesFull}!@TypeOf(value) {
