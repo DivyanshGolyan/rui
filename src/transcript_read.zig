@@ -111,7 +111,8 @@ pub const Window = struct {
                 self.left -= length;
                 return .{ .piece = .{ .index = self.index, .start = start, .length = length } };
             }
-            const separated = self.cursor == end and self.index + 1 < self.lengths.len;
+            // Bytes left at a piece's end are its newline: the last piece ends the entry and the window with it.
+            const separated = self.cursor == end;
             self.index += 1;
             self.origin = end + 1;
             if (separated) {
@@ -195,6 +196,7 @@ test "a transcript window is text that starts and ends on whole UTF-8 characters
         .{ .window = "\x98\x80b", .text = error.InvalidOffset },
         .{ .window = "\xa9", .text = error.InvalidOffset },
         .{ .window = "\xf0\x9f\x98", .text = error.InvalidEntryText },
+        .{ .window = "\xff", .text = error.InvalidEntryText },
         .{ .window = "\xff\xfe\xfd\xfc", .text = error.InvalidEntryText },
     };
     for (cases) |case| {
