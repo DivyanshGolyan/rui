@@ -166,12 +166,14 @@ const Backend = struct {
             response.deinit(allocator);
             return copy;
         }
-        if (response.status == 200 and endpoint != .identity) {
-            if (parse.reflects(secret.bytes, &.{ response.body, response.etag, response.link })) {
+        switch (parse.keep(endpoint != .identity, response.status, parse.reflects(secret.bytes, &.{ response.body, response.etag, response.link }))) {
+            .pass => {},
+            .store => try self.cache.put(allocator, self.login, endpoint, scope, &response),
+            .forget => {
                 var uncached = response;
                 uncached.etag = null;
                 try self.cache.put(allocator, self.login, endpoint, scope, &uncached);
-            } else try self.cache.put(allocator, self.login, endpoint, scope, &response);
+            },
         }
         return response;
     }

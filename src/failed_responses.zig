@@ -43,13 +43,7 @@ pub const Source = struct {
     transfer: Transfer,
 };
 
-pub const Failure = struct {
-    binding: attempt.AttemptBinding,
-    code: []const u8,
-    diagnostic: ?[]const u8 = null,
-    http_status: ?u16 = null,
-    request_id: []const u8 = "",
-};
+pub const Failure = record_format.Failure;
 
 pub const Status = record_format.Status;
 
@@ -147,18 +141,19 @@ pub fn retain(io: std.Io, dir: std.Io.Dir, limits: Limits, source: Source, failu
     const body = nameFor(&body_name, sequence, failure.binding, .body);
     var digest: [32]u8 = undefined;
     const omission: ?anyerror = if (copyBody(io, dir, sequence, failure.binding, source.file, kept, &digest, &scratch.window)) null else |err| err;
-    const status: Status = .of(omission == null, source.transfer, kept, source.length);
-    var writer: std.Io.Writer = .fixed(&scratch.encoded);
-    encodeMetadata(&writer, .{
+    const metadata: record_format.Metadata = .{
         .failure = failure,
-        .source = source,
-        .status = status,
-        .kept = if (omission == null) kept else 0,
-        .digest = if (omission == null) &digest else null,
-        .body = if (omission == null) body else null,
+        .transfer = source.transfer,
+        .length = source.length,
+        .kept = kept,
+        .digest = &digest,
+        .body = body,
         .omission = omission,
         .time_ns = std.Io.Clock.Timestamp.now(io, .real).raw.nanoseconds,
-    }) catch unreachable;
+    };
+    const status = metadata.status();
+    var writer: std.Io.Writer = .fixed(&scratch.encoded);
+    metadata.encode(&writer) catch unreachable;
     writeRecordFile(io, dir, sequence, failure.binding, .metadata, writer.buffered()) catch |err| {
         if (omission == null) dir.deleteFile(io, body) catch {};
         return err;
@@ -258,48 +253,6 @@ fn writeRecordFile(io: std.Io, dir: std.Io.Dir, sequence: u64, binding: attempt.
     };
 }
 
-const Metadata = struct {
-    failure: Failure,
-    source: Source,
-    status: Status,
-    kept: u64,
-    digest: ?*const [32]u8,
-    body: ?[]const u8,
-    omission: ?anyerror,
-    time_ns: i96,
-};
-
-fn encodeMetadata(writer: *std.Io.Writer, metadata: Metadata) !void {
-    const failure = metadata.failure;
-    try writer.print("{{\"operation\":\"{d}\",\"attempt\":\"{d}\",\"turn\":\"{d}\",\"code\":", .{
-        failure.binding.operation_id, failure.binding.attempt_ordinal, failure.binding.turn_id,
-    });
-    try std.json.Stringify.value(failure.code, .{}, writer);
-    try writer.writeAll(",\"diagnostic\":");
-    try std.json.Stringify.value(failure.diagnostic, .{}, writer);
-    try writer.writeAll(",\"http_status\":");
-    try std.json.Stringify.value(failure.http_status, .{}, writer);
-    try writer.writeAll(",\"request_id\":");
-    const request_id: ?[]const u8 = if (failure.request_id.len != 0 and std.unicode.utf8ValidateSlice(failure.request_id))
-        failure.request_id
-    else
-        null;
-    try std.json.Stringify.value(request_id, .{}, writer);
-    try writer.print(",\"status\":\"{t}\",\"transfer\":\"{t}\",\"captured_bytes\":\"{d}\",\"retained_bytes\":\"{d}\",\"truncated\":{},\"retained_sha256\":", .{
-        metadata.status,
-        metadata.source.transfer,
-        metadata.source.length,
-        metadata.kept,
-        metadata.omission == null and metadata.kept < metadata.source.length,
-    });
-    if (metadata.digest) |digest| try writer.print("\"{x}\"", .{digest}) else try writer.writeAll("null");
-    try writer.writeAll(",\"body\":");
-    try std.json.Stringify.value(metadata.body, .{}, writer);
-    try writer.writeAll(",\"omitted_reason\":");
-    try std.json.Stringify.value(if (metadata.omission) |err| @errorName(err) else null, .{}, writer);
-    try writer.print(",\"time_ns\":\"{d}\"}}\n", .{metadata.time_ns});
-}
-
 const testing = std.testing;
 
 fn testCapture(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !std.Io.File {
@@ -382,7 +335,6 @@ test "failed response records keep exact bytes, signal partial and omitted captu
     try testing.expectEqualStrings("11", object.get("turn").?.string);
     try testing.expectEqualStrings(diagnostic, object.get("diagnostic").?.string);
     try testing.expectEqual(@as(i64, 200), object.get("http_status").?.integer);
-    try testing.expect(object.get("request_id").? == .null);
     try testing.expectEqualStrings("complete", object.get("status").?.string);
     try testing.expectEqualStrings("1024", object.get("captured_bytes").?.string);
     try testing.expectEqualStrings("1024", object.get("retained_bytes").?.string);

@@ -29,6 +29,61 @@ pub const Status = enum {
     }
 };
 
+pub const Failure = struct {
+    binding: attempt.AttemptBinding,
+    code: []const u8,
+    diagnostic: ?[]const u8 = null,
+    http_status: ?u16 = null,
+    request_id: []const u8 = "",
+};
+
+pub const Metadata = struct {
+    failure: Failure,
+    transfer: Transfer,
+    length: u64,
+    kept: u64,
+    digest: *const [32]u8,
+    body: []const u8,
+    omission: ?anyerror,
+    time_ns: i96,
+
+    pub fn status(self: Metadata) Status {
+        return .of(self.omission == null, self.transfer, self.kept, self.length);
+    }
+
+    pub fn encode(self: Metadata, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const copied = self.omission == null;
+        const failure = self.failure;
+        try writer.print("{{\"operation\":\"{d}\",\"attempt\":\"{d}\",\"turn\":\"{d}\",\"code\":", .{
+            failure.binding.operation_id, failure.binding.attempt_ordinal, failure.binding.turn_id,
+        });
+        try std.json.Stringify.value(failure.code, .{}, writer);
+        try writer.writeAll(",\"diagnostic\":");
+        try std.json.Stringify.value(failure.diagnostic, .{}, writer);
+        try writer.writeAll(",\"http_status\":");
+        try std.json.Stringify.value(failure.http_status, .{}, writer);
+        try writer.writeAll(",\"request_id\":");
+        const request_id: ?[]const u8 = if (failure.request_id.len != 0 and std.unicode.utf8ValidateSlice(failure.request_id))
+            failure.request_id
+        else
+            null;
+        try std.json.Stringify.value(request_id, .{}, writer);
+        try writer.print(",\"status\":\"{t}\",\"transfer\":\"{t}\",\"captured_bytes\":\"{d}\",\"retained_bytes\":\"{d}\",\"truncated\":{},\"retained_sha256\":", .{
+            self.status(),
+            self.transfer,
+            self.length,
+            if (copied) self.kept else 0,
+            copied and self.kept < self.length,
+        });
+        if (copied) try writer.print("\"{x}\"", .{self.digest}) else try writer.writeAll("null");
+        try writer.writeAll(",\"body\":");
+        try std.json.Stringify.value(if (copied) self.body else null, .{}, writer);
+        try writer.writeAll(",\"omitted_reason\":");
+        try std.json.Stringify.value(if (self.omission) |err| @errorName(err) else null, .{}, writer);
+        try writer.print(",\"time_ns\":\"{d}\"}}\n", .{self.time_ns});
+    }
+};
+
 const naming = @import("failed_response_name.zig");
 pub const Part = naming.Part;
 pub const NameBuffer = naming.NameBuffer;
@@ -225,5 +280,29 @@ test "a record's metadata vouches for its own body only with its attempt, a capp
                 try std.testing.expectEqual(@as(u8, 0xab), body.?.digest[0]);
             } else try std.testing.expectEqual(null, body);
         } else |err| try std.testing.expectError(err, got);
+    }
+}
+
+test "metadata vouches for a body only when it was copied, and names a request id only when it is UTF-8" {
+    const digest: [32]u8 = @splat(0xab);
+    const hex = "abababababababababababababababababababababababababababababababab";
+    const binding: attempt.AttemptBinding = .{ .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
+    const head = "{\"operation\":\"22\",\"attempt\":\"3\",\"turn\":\"11\",\"code\":\"c\",";
+    const Row = struct { failure: Failure = .{ .binding = binding, .code = "c" }, transfer: Transfer = .complete, length: u64 = 10, kept: u64 = 10, omission: ?anyerror = null, status: Status, want: []const u8 };
+    for ([_]Row{
+        .{ .status = .complete, .want = head ++ "\"diagnostic\":null,\"http_status\":null,\"request_id\":null,\"status\":\"complete\",\"transfer\":\"complete\",\"captured_bytes\":\"10\",\"retained_bytes\":\"10\",\"truncated\":false,\"retained_sha256\":\"" ++ hex ++ "\",\"body\":\"b\",\"omitted_reason\":null,\"time_ns\":\"7\"}\n" },
+        .{ .kept = 4, .status = .partial, .want = head ++ "\"diagnostic\":null,\"http_status\":null,\"request_id\":null,\"status\":\"partial\",\"transfer\":\"complete\",\"captured_bytes\":\"10\",\"retained_bytes\":\"4\",\"truncated\":true,\"retained_sha256\":\"" ++ hex ++ "\",\"body\":\"b\",\"omitted_reason\":null,\"time_ns\":\"7\"}\n" },
+        .{ .transfer = .interrupted, .status = .partial, .want = head ++ "\"diagnostic\":null,\"http_status\":null,\"request_id\":null,\"status\":\"partial\",\"transfer\":\"interrupted\",\"captured_bytes\":\"10\",\"retained_bytes\":\"10\",\"truncated\":false,\"retained_sha256\":\"" ++ hex ++ "\",\"body\":\"b\",\"omitted_reason\":null,\"time_ns\":\"7\"}\n" },
+        .{ .kept = 4, .omission = error.ShortResponseCaptureRead, .status = .omitted, .want = head ++ "\"diagnostic\":null,\"http_status\":null,\"request_id\":null,\"status\":\"omitted\",\"transfer\":\"complete\",\"captured_bytes\":\"10\",\"retained_bytes\":\"0\",\"truncated\":false,\"retained_sha256\":null,\"body\":null,\"omitted_reason\":\"ShortResponseCaptureRead\",\"time_ns\":\"7\"}\n" },
+        .{ .transfer = .capture_failed, .omission = error.AccessDenied, .status = .omitted, .want = head ++ "\"diagnostic\":null,\"http_status\":null,\"request_id\":null,\"status\":\"omitted\",\"transfer\":\"capture_failed\",\"captured_bytes\":\"10\",\"retained_bytes\":\"0\",\"truncated\":false,\"retained_sha256\":null,\"body\":null,\"omitted_reason\":\"AccessDenied\",\"time_ns\":\"7\"}\n" },
+        .{ .failure = .{ .binding = binding, .code = "c", .diagnostic = "{\"stage\":\"x\"}", .http_status = 502, .request_id = "req-1" }, .status = .complete, .want = head ++ "\"diagnostic\":\"{\\\"stage\\\":\\\"x\\\"}\",\"http_status\":502,\"request_id\":\"req-1\",\"status\":\"complete\",\"transfer\":\"complete\",\"captured_bytes\":\"10\",\"retained_bytes\":\"10\",\"truncated\":false,\"retained_sha256\":\"" ++ hex ++ "\",\"body\":\"b\",\"omitted_reason\":null,\"time_ns\":\"7\"}\n" },
+        .{ .failure = .{ .binding = binding, .code = "c", .request_id = "request-\xff" }, .status = .complete, .want = head ++ "\"diagnostic\":null,\"http_status\":null,\"request_id\":null,\"status\":\"complete\",\"transfer\":\"complete\",\"captured_bytes\":\"10\",\"retained_bytes\":\"10\",\"truncated\":false,\"retained_sha256\":\"" ++ hex ++ "\",\"body\":\"b\",\"omitted_reason\":null,\"time_ns\":\"7\"}\n" },
+    }) |row| {
+        const metadata: Metadata = .{ .failure = row.failure, .transfer = row.transfer, .length = row.length, .kept = row.kept, .digest = &digest, .body = "b", .omission = row.omission, .time_ns = 7 };
+        try std.testing.expectEqual(row.status, metadata.status());
+        var buffer: [1024]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try metadata.encode(&writer);
+        try std.testing.expectEqualStrings(row.want, writer.buffered());
     }
 }
