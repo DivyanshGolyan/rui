@@ -150,7 +150,7 @@ shell-decision draft_image_store.Store.open 11
 shell-decision failed_responses.exportRecord 38
 shell-decision failed_responses.retain 35
 shell-decision github_observation_fetch.Fixture.get 13
-shell-decision github_observation_fetch.fetchInternal 89
+shell-decision github_observation_fetch.fetchInternal 82
 shell-decision github_transport.send 13
 shell-decision history_memo.Table.begin 15
 shell-decision host_coordinator.restart 12
@@ -207,7 +207,7 @@ shell-decision read_transcript.outline 17
 shell-decision read_transcript.run 42
 shell-decision server.Intake.Exchange.read 37
 shell-decision server.Intake.serviceWorkers 21
-shell-decision server.serve 111
+shell-decision server.serve 109
 shell-decision server_execution.NativeTurn.admitModel 16
 shell-decision server_execution.NativeTurn.advanceLiveBash 26
 shell-decision server_execution.NativeTurn.noteLifecycleOpportunity 12
