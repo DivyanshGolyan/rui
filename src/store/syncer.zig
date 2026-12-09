@@ -36,7 +36,6 @@ pub const Syncer = struct {
         requested_generation: u64 = 0,
         failed: bool = false,
         stopping: bool = false,
-        /// Tickets in (after, through] were given up (`giveUpAsked`).
         given_up: struct { after: Ticket = 0, through: Ticket = 0 } = .{},
     };
 
@@ -99,8 +98,6 @@ pub const Syncer = struct {
         shared.given_up = .{ .after = self.done.raw, .through = shared.requested };
     }
 
-    /// Where `ticket` stands. A given-up ticket stays given up even once a later ticket lands and
-    /// `durable` would answer true for it.
     pub fn state(self: *Syncer, ticket: Ticket) State {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
@@ -137,8 +134,6 @@ pub const Syncer = struct {
         self.wal = -1;
     }
 
-    /// The newest ticket when it already covers `generation` at `version` (null: the version
-    /// last asked for); null when a new ticket is needed.
     fn covered(self: *Syncer, version: ?u32, generation: u64) ?Ticket {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
