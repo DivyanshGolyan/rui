@@ -350,6 +350,13 @@ pub const SavedConnections = struct {
         return self.entries[0..self.len];
     }
 
+    /// Whether the Host would add a new connection under `name`: no saved connection has it, it was never removed, and it
+    /// is not a built-in provider (planNamedConnection's `.add` rule).
+    pub fn admitsNew(self: *const SavedConnections, name: served_connection.Name) bool {
+        for (self.slice()) |entry| if (entry.name.eql(name)) return false;
+        return !self.isRetired(name) and std.meta.stringToEnum(protocol.Provider, name.slice()) == null;
+    }
+
     pub fn isRetired(self: *const SavedConnections, name: served_connection.Name) bool {
         for (self.retired[0..self.retired_len]) |reserved| {
             if (reserved.eql(name)) return true;
@@ -685,7 +692,7 @@ pub fn prepareDraftConnection(init: std.process.Init, scratch: std.mem.Allocator
         .settled => |settled| switch (settled) {
             .unchanged => "",
             .conflict => return error.ConnectionSuperseded,
-            .reserved => return invalid(failure, "connections", "that route ID is reserved"),
+            .reserved => return invalid(failure, "connections", "that connection name is reserved"),
             else => unreachable,
         },
         .write => |write| written: {

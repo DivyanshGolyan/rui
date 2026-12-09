@@ -20,6 +20,8 @@ pub const Backend = struct {
     /// A successful return transfers custody to the worker. The form clears its credential input then.
     submit: *const fn (*anyopaque, connection.Name, host.ConnectionChange) anyerror!void,
     cancel: *const fn (*anyopaque) void,
+    /// Whether a new connection may be saved under `name`: no saved, removed or built-in connection has it.
+    free: *const fn (*anyopaque, connection.Name) bool,
     check: ?struct {
         submit: *const fn (*anyopaque, connection.Name, host.ConnectionChange) anyerror!void,
         cancel: *const fn (*anyopaque) void,
@@ -38,12 +40,10 @@ look: Look,
 panel: Panel = .{},
 fields: [std.enums.values(Field).len]Panel.Field = undefined,
 action_words: [3][]const u8 = undefined,
-id_bank: [connection.max_name_bytes]u8 = undefined,
 label_bank: [connection.max_label_bytes]u8 = undefined,
 url_bank: [endpoint_bytes]u8 = undefined,
 // Descriptor text is bounded by the Host's whole entry. Pasted keys are validated by the save owner.
 source_bank: [connection.max_document_bytes]u8 = undefined,
-id: Editor = undefined,
 label: Editor = undefined,
 url: Editor = undefined,
 source: Editor = undefined,
@@ -55,7 +55,6 @@ pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend
     const self = try gpa.create(Self);
     errdefer self.destroy(gpa);
     self.* = .{ .form = .opened(screen), .backend = backend, .look = look };
-    self.id = .initLocked(&self.id_bank, .pastes_only);
     self.label = .initLocked(&self.label_bank, .pastes_only);
     self.url = .initLocked(&self.url_bank, .pastes_only);
     self.wipeSource();
@@ -107,7 +106,6 @@ fn wipeSource(self: *Self) void {
 fn editor(self: *Self, field: Field) ?*Editor {
     if (self.form.submitted or self.form.screen == .remove) return null;
     return switch (field) {
-        .id => if (self.form.screen == .add) &self.id else null,
         .label => &self.label,
         .url => &self.url,
         .authentication => null,
@@ -229,7 +227,7 @@ const Action = enum { save, check };
 
 fn perform(self: *Self, action: Action) !void {
     if (action == .check and self.form.check == .pending) return;
-    if (self.form.screen != .remove) for ([_]Field{ .id, .label, .url, .source }) |field| {
+    if (self.form.screen != .remove) for ([_]Field{ .label, .url, .source }) |field| {
         const input = self.editor(field) orelse continue;
         if (input.rejected != null) {
             self.panel.select(@backingInt(field));
@@ -237,9 +235,9 @@ fn perform(self: *Self, action: Action) !void {
             return;
         }
     };
-    const name = if (self.form.screen.target()) |target| target.name else connection.Name.parse(self.id.text()) orelse {
-        self.panel.select(@backingInt(Field.id));
-        self.issue = "Use 1–16 lowercase letters, digits or hyphens, starting with a letter.";
+    const name = if (self.form.screen.target()) |target| target.name else connection.Name.fromLabel(self.labelValue(), self.backend, freeName) orelse {
+        self.panel.select(@backingInt(Field.label));
+        self.issue = "Give the connection a name with a letter from a to z.";
         return;
     };
     const text = self.source.text();
@@ -306,6 +304,10 @@ fn view(ctx: vxfw.DrawContext, input: *const Editor, masked: bool, focused: bool
     return .{ .text = mask, .caret = caret };
 }
 
+fn freeName(backend: Backend, name: connection.Name) bool {
+    return backend.free(backend.context, name);
+}
+
 fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!?[]const u8 {
     const path = switch (self.form.screen) {
         .add => connection.Family.responses.defaultPath(),
@@ -334,11 +336,9 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const width = Panel.valueWidth(ctx.max.size().width);
-    const target = self.form.screen.target();
     const removing = self.form.screen == .remove;
     const source_label = self.form.authentication.sourceLabel();
     self.fields = .{
-        .{ .label = "Route ID", .value = if (target) |saved| saved.name.slice() else "", .selectable = self.form.screen == .add },
         .{ .label = "Name", .value = self.labelValue(), .selectable = !removing },
         .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
         .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = !removing },
@@ -400,7 +400,7 @@ const TestDriver = struct {
 
     fn init(screen: form_core.Screen, fixture: *TestBackend) !TestDriver {
         return .{
-            .editor = try create(std.testing.allocator, screen, .{ .context = fixture, .submit = TestBackend.submit, .cancel = TestBackend.cancel }, .{}),
+            .editor = try create(std.testing.allocator, screen, .{ .context = fixture, .submit = TestBackend.submit, .cancel = TestBackend.cancel, .free = TestBackend.free }, .{}),
             .arena = .init(std.testing.allocator),
         };
     }
@@ -468,6 +468,8 @@ const TestDriver = struct {
 const TestBackend = struct {
     want_name: []const u8 = "edge-1",
     want: host.ConnectionChange,
+    /// Names a new connection may not take.
+    taken: []const []const u8 = &.{},
     submitted: usize = 0,
     cancelled: usize = 0,
     checks: usize = 0,
@@ -496,6 +498,12 @@ const TestBackend = struct {
         const self: *TestBackend = @ptrCast(@alignCast(raw));
         self.cancelled += 1;
     }
+
+    fn free(raw: *anyopaque, name: connection.Name) bool {
+        const self: *TestBackend = @ptrCast(@alignCast(raw));
+        for (self.taken) |taken| if (std.mem.eql(u8, taken, name.slice())) return false;
+        return true;
+    }
 };
 
 fn testTarget() !form_core.Target {
@@ -512,12 +520,10 @@ test "Connection editor adds each Host credential mode from a visible form" {
     };
     for (cases) |case| {
         const url = if (case.credential == .keyless) "http://localhost:8700/v1" else "https://gateway.example/v1";
-        var fixture: TestBackend = .{ .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = case.credential } } };
+        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = case.credential } } };
         var drive = try TestDriver.init(.add, &fixture);
         defer drive.deinit();
         _ = try drive.frame(46, 30);
-        try drive.paste("edge-1");
-        try drive.key(vaxis.Key.tab);
         try drive.paste("Gateway");
         try drive.key(vaxis.Key.enter);
         try drive.paste(url);
@@ -547,7 +553,6 @@ test "Connection editor previews the default or preserved request path while the
     var add = try TestDriver.init(.add, &fixture);
     defer add.deinit();
     _ = try add.frame(46, 30);
-    try add.key(vaxis.Key.tab);
     try add.key(vaxis.Key.tab);
     try add.paste("http://localhost:8700/v1/");
     try std.testing.expect(try add.previewDraws(46, "http://localhost:8700/v1/responses"));
@@ -698,4 +703,29 @@ test "Connection draft Test uses the Save candidate and cancels when the draft c
     try std.testing.expectEqualStrings("Model list available.", drive.editor.form.check.finished);
     try drive.row("Save changes");
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+}
+
+test "Connection editor saves a new connection under a free name made from its Name, and asks for a letter" {
+    const Case = struct { label: []const u8, taken: []const []const u8 = &.{}, want: ?[]const u8 };
+    for ([_]Case{
+        .{ .label = "My Gateway", .want = "my-gateway" },
+        .{ .label = "My Gateway", .taken = &.{"my-gateway"}, .want = "my-gateway-2" },
+        .{ .label = "OpenAI", .taken = &.{"openai"}, .want = "openai-2" },
+        .{ .label = "42", .want = null },
+    }) |case| {
+        var fixture: TestBackend = .{ .want_name = case.want orelse "", .taken = case.taken, .want = .{ .add = .{ .label = case.label, .base_url = "http://localhost:8700/v1", .credential = .keyless } } };
+        var drive = try TestDriver.init(.add, &fixture);
+        defer drive.deinit();
+        const first = try drive.frame(46, 30);
+        try std.testing.expectEqual(@as(?u16, first.cursor.?.row), drive.editor.panel.fieldRow(@backingInt(Field.label)));
+        try drive.paste(case.label);
+        try drive.key(vaxis.Key.tab);
+        try drive.paste("http://localhost:8700/v1");
+        try drive.row("Save connection");
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.want != null)), fixture.submitted);
+        if (case.want == null) {
+            try std.testing.expectEqualStrings("Give the connection a name with a letter from a to z.", drive.editor.issue.?);
+            try std.testing.expectEqual(@as(usize, @backingInt(Field.label)), drive.editor.panel.selectedIndex());
+        }
+    }
 }
