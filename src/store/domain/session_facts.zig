@@ -82,6 +82,42 @@ pub const session_facts = rsql.Read(.{
     .cardinality = .each,
 });
 
+pub const session_heads = rsql.Read(.{
+    .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
+        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
+        "owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref) " ++
+        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued,s.head " ++
+        "FROM session s LEFT JOIN owed ON owed.child_ref=s.session_ref LEFT JOIN queued ON queued.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
+    .Args = Named,
+    .Row = HeadRow,
+    .cardinality = .each,
+});
+
+pub const HeadRow = struct {
+    session_ref: Ref,
+    provider: connection.Name,
+    importing: bool,
+    owed: bool,
+    queued: ?rsql.Positive,
+    head: ?rsql.Blob(session_head.encoding.max_bytes),
+
+    pub fn stored(row: *const HeadRow) ?session_head.Head {
+        const bytes = if (row.head) |*bytes| bytes else return null;
+        return session_head.encoding.decode(bytes.slice());
+    }
+
+    pub fn session(row: *const HeadRow, head: session_head.Head) readiness_rule.Session {
+        return .{
+            .provider = null,
+            .importing = row.importing,
+            .owed = row.owed,
+            .queued = key(row.queued),
+            .turn = if (head.turn) |turn| turn.facts else null,
+        };
+    }
+};
+
 pub const SessionRow = struct {
     session_ref: Ref,
     provider: connection.Name,
@@ -141,6 +177,27 @@ pub fn headOf(row: *const SessionRow) session_head.Head {
         .facts = turn,
     } };
 }
+
+pub const Derived = struct {
+    ids: []const change_ring.Id,
+    heads: [batch]?session_head.Head = @splat(null),
+
+    pub fn found(derived: *const Derived, heads: []session_head.Head) error{CorruptStore}!void {
+        for (heads, derived.heads[0..heads.len]) |*head, read| head.* = read orelse return error.CorruptStore;
+    }
+
+    pub fn queue(derived: *Derived, reader: anytype, sessions: []const change_ring.Id) void {
+        derived.* = .{ .ids = sessions };
+        reader.readEach(session_facts, named(sessions), batch, derived);
+    }
+
+    pub fn visit(derived: *Derived, row: *const SessionRow) bool {
+        for (derived.ids, 0..) |*id, at| if (std.mem.eql(u8, id, row.session_ref.slice())) {
+            derived.heads[at] = headOf(row);
+        };
+        return true;
+    }
+};
 
 const oracle_facts = rsql.Read(.{
     .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ session_facts.sql["WITH ".len..],
@@ -211,20 +268,24 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
 pub const Picked = struct {
     provider: connection.Name = undefined,
     facts: ?admission_rule.Facts = null,
+    damaged: bool = false,
 
     pub fn queue(picked: *Picked, reader: anytype, session: *const change_ring.Id) void {
         picked.* = .{};
-        reader.readEach(session_facts, named(@as(*const [1]change_ring.Id, session)), 1, picked);
+        reader.readEach(session_heads, named(@as(*const [1]change_ring.Id, session)), 1, picked);
     }
 
-    pub fn visit(picked: *Picked, row: *const SessionRow) bool {
-        const session = sessionOf(row);
+    pub fn visit(picked: *Picked, row: *const HeadRow) bool {
         picked.provider = row.provider;
-        picked.facts = .{ .importing = session.importing, .owed = session.owed, .turn = if (session.turn) |state| .{
-            .id = row.turn_id.?.get(),
-            .first_admission = row.first_admission_id.?.get(),
-            .input_cutoff = row.input_cutoff.?.get(),
-            .state = state,
+        const head = row.stored() orelse {
+            picked.damaged = true;
+            return false;
+        };
+        picked.facts = .{ .importing = row.importing, .owed = row.owed, .turn = if (head.turn) |turn| .{
+            .id = turn.id,
+            .first_admission = turn.first_admission,
+            .input_cutoff = turn.input_cutoff,
+            .state = turn.facts,
         } else null };
         return false;
     }
@@ -254,7 +315,8 @@ pub const PickedReads = struct {
         return true;
     }
 
-    pub fn chosen(reads: *const PickedReads, kind: admission_rule.Kind, gate: connection_pause.Gate) ?admission_rule.Selection {
+    pub fn chosen(reads: *const PickedReads, kind: admission_rule.Kind, gate: connection_pause.Gate) error{CorruptStore}!?admission_rule.Selection {
+        if (reads.facts.damaged) return error.CorruptStore;
         return admission_rule.select(kind, .{
             .admitted = gate.admits(reads.facts.provider.slice()),
             .facts = reads.facts.facts orelse return null,
