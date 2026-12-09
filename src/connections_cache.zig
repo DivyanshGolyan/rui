@@ -4,7 +4,6 @@
 //! the person made.
 const std = @import("std");
 const connection = @import("connection.zig");
-const keymap = @import("keymap.zig");
 const connection_projection = @import("connection_settings_rows.zig");
 const host_settings = @import("host_start.zig");
 const protocol = @import("protocol.zig");
@@ -22,25 +21,33 @@ pub const Fetched = struct {
     changed: bool = false,
 };
 
-/// A connection action the toolbar under the Connections reference offers.
-pub const Action = enum {
+/// A button on the Connections reference: Add connection and Restart Host on the page's top row, the rest on a row under
+/// the selected connection. Its place in this enum is its place in Tab order.
+pub const Button = enum {
     add,
+    restart,
     edit,
     remove,
+    check,
+    up,
+    down,
 
-    pub fn label(self: Action) []const u8 {
-        return switch (self) {
-            .add => comptime std.fmt.comptimePrint("{u} Add connection", .{keymap.letter(.add)}),
-            .edit => comptime std.fmt.comptimePrint("{u} Edit", .{keymap.letter(.edit)}),
-            .remove => comptime std.fmt.comptimePrint("{u} Remove", .{keymap.letter(.remove)}),
-        };
+    pub const page = [_]Button{ .add, .restart };
+    pub const per_connection = [_]Button{ .edit, .remove, .check, .up, .down };
+
+    pub fn bit(self: Button) u8 {
+        return @as(u8, 1) << @backingInt(self);
     }
 
-    pub fn shortcut(self: Action) u21 {
+    pub fn label(self: Button) []const u8 {
         return switch (self) {
-            .add => keymap.letter(.add),
-            .edit => keymap.letter(.edit),
-            .remove => keymap.letter(.remove),
+            .add => "Add connection",
+            .restart => "Restart Host",
+            .edit => "Edit",
+            .remove => "Remove",
+            .check => "Check",
+            .up => "Move up",
+            .down => "Move down",
         };
     }
 };
@@ -51,6 +58,6 @@ pub const Drawn = struct {
     saved: [connection_projection.max_rows]?host_settings.SavedConnection = @splat(null),
     notes: [connection.max_served]Note = @splat(.{}),
     restart: RestartView = .idle,
-    /// The toolbar's actions, in drawn order, so a click or shortcut names the action it hit.
-    actions: []const Action = &.{},
+    /// Bit N set when button N (`Button` order) acts now, as last drawn, so Tab skips the idle ones.
+    live: u8 = 0,
 };

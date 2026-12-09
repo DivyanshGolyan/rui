@@ -94,6 +94,8 @@ pub const Props = struct {
     idle_actions: u8 = 0,
     /// An opened value list floats over the rows below its field, in a box of its own, instead of pushing them down.
     overlay_choices: bool = false,
+    /// Whether the keyboard is on this panel; when it is elsewhere no action shows the keyboard's underline.
+    keyboard: bool = true,
     /// Rows the panel keeps however few it draws, so a list that floats over them later fits without the panel growing.
     reserve_rows: u16 = 0,
     /// A quiet line between the fields and the actions, kept even when empty, so the actions never move.
@@ -428,7 +430,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const row = self.visible(self.rowOf(self.props.fields.len + at)) orelse continue;
             if (self.props.stacked_actions) col = @min(3, size.width);
             const start = col;
-            const selected = self.cursor.choice == null and self.props.custom_choice == null and self.cursor.selected == self.props.fields.len + at;
+            const selected = self.props.keyboard and self.cursor.choice == null and self.props.custom_choice == null and self.cursor.selected == self.props.fields.len + at;
             const displayed = try displayText(ctx.arena, action, self.props.unicode);
             if (self.actionIdle(at)) {
                 col = paint(ctx, surface, displayed, col, row, quietOn(self.props.style.quiet, self.props.style.ground));
@@ -1100,6 +1102,22 @@ pub const KeyList = struct {
     hover: Hover = .{},
     total_rows: usize = 0,
     viewport_height: usize = 0,
+    /// A row of buttons the list draws over one of its own (empty) rows: the selected entry's actions.
+    buttons: ?Buttons = null,
+    /// Where each button was last drawn, so a click names the button it hit.
+    button_rects: []const Hover.Rect = &.{},
+
+    pub const Buttons = struct {
+        /// The field the buttons sit on; its label and value stay empty.
+        row: usize,
+        labels: []const []const u8,
+        /// Bit N set when button N does nothing now: drawn in quiet ink, never pressed.
+        idle: u8 = 0,
+        /// The button Tab moved the keyboard onto, underlined as every control's keyboard cursor is.
+        focused: ?usize = null,
+        userdata: *anyopaque,
+        pressed: *const fn (*anyopaque, usize) void,
+    };
 
     pub const Picked = struct {
         selected: usize = 0,
@@ -1123,6 +1141,7 @@ pub const KeyList = struct {
         self.strong = next.strong;
         self.single_column = next.single_column;
         self.blocks = next.blocks;
+        self.buttons = next.buttons;
         self.picked = picked;
     }
 
@@ -1147,6 +1166,12 @@ pub const KeyList = struct {
             },
             .mouse => |mouse| {
                 if (mouse.button != .left or mouse.type != .press) return;
+                if (self.buttons) |buttons| for (self.button_rects, 0..) |rect, at| {
+                    if (!rect.contains(mouse.col, mouse.row)) continue;
+                    if (at >= 8 or buttons.idle & (@as(u8, 1) << @intCast(at)) == 0) buttons.pressed(buttons.userdata, at);
+                    ctx.consumeAndRedraw();
+                    return;
+                };
                 for (self.hover.targets, 0..) |rect, at| {
                     if (!rect.contains(mouse.col, mouse.row)) continue;
                     self.apply(.{ .press = at });
@@ -1214,10 +1239,16 @@ pub const KeyList = struct {
             const right: usize = if (field.right) |text| 2 + ctx.stringWidth(text) else 0;
             natural = @max(natural, margin + key + gap + ctx.stringWidth(field.value) + right);
         };
+        if (self.buttons) |buttons| {
+            var row_width: usize = 3;
+            for (buttons.labels, 0..) |label, at| row_width += ctx.stringWidth(label) + if (at == 0) @as(usize, 0) else 5;
+            natural = @max(natural, row_width + 1);
+        }
         const size: vxfw.Size = .{ .width = @intCast(@min(available.width, @max(natural, ctx.min.width))), .height = @intCast(@min(available.height, @max(self.total_rows, ctx.min.height))) };
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
         @memset(surface.buffer, .{ .style = self.style.ground });
         self.viewport_height = size.height;
+        self.button_rects = &.{};
         const at = key_list_step.settle(self.shape(), self.position());
         self.row_offset = at.row_offset;
         const targets = try ctx.arena.alloc(Hover.Rect, self.blocks.len);
@@ -1247,8 +1278,30 @@ pub const KeyList = struct {
             const gap: usize = if (self.single_column and field.label.len == 0) 0 else key_gap;
             const value: u16 = @intCast(@min(start + margin + own_key + gap, value_limit));
             _ = paintTo(ctx, surface, field.value, value, row, tinted(self.style.ground, tint), value_limit);
+            if (self.buttons) |buttons| if (buttons.row == index) try self.drawButtons(ctx, surface, buttons, row, tinted(self.style.ground, tint));
         }
         return surface;
+    }
+
+    /// The buttons start where a block's own lines do (two cells in from the name) and keep five cells apart, as a
+    /// Panel's actions do. A button that acts takes the pointer's tint and the keyboard's underline (lit.control).
+    fn drawButtons(self: *KeyList, ctx: vxfw.DrawContext, surface: vxfw.Surface, buttons: Buttons, row: u16, base: vaxis.Style) std.mem.Allocator.Error!void {
+        const rects = try ctx.arena.alloc(Hover.Rect, buttons.labels.len);
+        var col: u16 = @min(3, surface.size.width);
+        for (buttons.labels, rects, 0..) |label, *rect, at| {
+            const width: u16 = @intCast(@min(ctx.stringWidth(label), surface.size.width - col));
+            rect.* = .{ .row = row, .col = col, .width = width };
+            const idle = at < 8 and buttons.idle & (@as(u8, 1) << @intCast(at)) != 0;
+            const drawn = if (idle) quietOn(self.style.quiet, base) else drawn: {
+                const control = lit.control(.{ .cursor = buttons.focused == at, .hovered = self.hover.contains(rect.*) });
+                var look_ = if (control.tint == .hover) tinted(base, self.style.hover) else base;
+                if (control.underline) look_.ul_style = .single;
+                break :drawn look_;
+            };
+            col = paintTo(ctx, surface, label, col, row, drawn, surface.size.width);
+            col = @intCast(@min(@as(u32, col) + 5, surface.size.width));
+        }
+        self.button_rects = rects;
     }
 };
 
@@ -1935,4 +1988,42 @@ test "Panel floating list covers the rows below without moving them, keeps the p
     try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 0, .col = 3 } });
     try std.testing.expect(!panel.choosing());
     try std.testing.expectEqual(@as(?usize, null), fixture.picked);
+}
+
+test "KeyList buttons sit on their row, a click presses a live one and never an idle one, and the focused one is underlined" {
+    const Presses = struct {
+        last: ?usize = null,
+        fn pressed(raw: *anyopaque, at: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last = at;
+        }
+    };
+    var presses: Presses = .{};
+    var fields: [48]Field = undefined;
+    var blocks: [16]Block = undefined;
+    const rows = testBlockFields(&fields, &blocks, 2);
+    // The first block's status row holds the buttons for this test; a parent keeps that row empty.
+    fields[1] = .{ .label = "", .value = "" };
+    const labels: []const []const u8 = &.{ "Edit", "Remove", "Check" };
+    for ([_]u8{ 0b000, 0b010, 0b111 }) |idle| for ([_]?usize{ null, 0, 2 }) |focused| {
+        var list: KeyList = .{ .fields = fields[0..rows], .blocks = blocks[0..2], .style = .{ .quiet = .{ .fg = .{ .index = 8 } } }, .buttons = .{ .row = 1, .labels = labels, .idle = idle, .focused = focused, .userdata = &presses, .pressed = Presses.pressed } };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        const surface = try list.widget().draw(testContext(&arena, 20));
+        try std.testing.expectEqual(labels.len, list.button_rects.len);
+        for (labels, list.button_rects, 0..) |label, rect, at| {
+            try std.testing.expectEqual(@as(i17, 1), rect.row);
+            try std.testing.expectEqualStrings(label[0..1], surface.readCell(@intCast(rect.col), 1).char.grapheme);
+            const is_idle = idle & (@as(u8, 1) << @intCast(at)) != 0;
+            const cell = surface.readCell(@intCast(rect.col), 1).style;
+            if (is_idle) try std.testing.expectEqual(list.style.quiet.fg, cell.fg);
+            try std.testing.expectEqual(!is_idle and focused == at, cell.ul_style == .single);
+            presses.last = null;
+            try list.widget().handleEvent(&events, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 1, .col = @intCast(rect.col) } });
+            try std.testing.expectEqual(if (is_idle) null else @as(?usize, at), presses.last);
+            // A click on a button never moves the selection.
+            try std.testing.expectEqual(@as(usize, 0), list.picked.selected);
+        }
+    };
 }
