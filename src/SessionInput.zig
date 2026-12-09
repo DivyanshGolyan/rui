@@ -179,11 +179,10 @@ pub fn restore(self: *Self, draft: Snapshot) void {
 
 pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void {
     std.debug.assert(draft.bytes.len <= capacity and draft.cursor <= draft.bytes.len);
-    self.restoreStash();
-    self.clear();
+    self.discardDraft();
     self.attachments[self.drafts.bank()] = attachments;
-    const current = &self.editors[self.drafts.bank()];
-    current.restore(draft.bytes, draft.cursor, draft.rejected);
+    self.editors[self.drafts.bank()].restore(draft.bytes, draft.cursor, draft.rejected);
+    self.changed();
     _ = self.recall.update(.{ .shows = draft.anchor });
 }
 
@@ -610,6 +609,34 @@ test "a recalled Message is the draft until an edit, never a caret move" {
     try std.testing.expectEqual(.command, std.meta.activeTag(input.typed("\r")));
     input.clear();
     try std.testing.expect(input.recall.shown == null);
+}
+
+test "a restore replaces the whole draft: a held stash, an owed step and a read in flight all go" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "newest", 0);
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    for ([_]bool{ false, true }) |shown| {
+        var input: Self = undefined;
+        input.init();
+        _ = input.typed("abc");
+        input.press(true);
+        if (shown) {
+            try std.testing.expectEqual(Landing{ .show = newest }, input.land(input.nextStep().?, newest));
+            try input.fill(io, file, newest);
+            input.press(true);
+        }
+        const step = input.nextStep().?;
+        input.restore(.{ .bytes = "kept", .cursor = 2 });
+        try std.testing.expect(!input.stashed() and !input.recalled() and !input.browsing());
+        try std.testing.expectEqual(@as(?Step, null), input.nextStep());
+        try std.testing.expectEqual(Landing.stale, input.land(step, newest));
+        try std.testing.expectEqualStrings("kept", input.composition().bytes);
+        try std.testing.expectEqual(@as(usize, 2), input.composition().cursor);
+    }
 }
 
 test "a typed draft is stashed when browsing starts, and Down past the newest message brings it back with its caret" {

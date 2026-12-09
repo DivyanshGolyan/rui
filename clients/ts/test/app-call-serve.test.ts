@@ -1,23 +1,34 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { appTool, recordDigest, serveAppTools, type AppTool, type ServeLink } from "../src/app-tools.ts";
 import type { Line, LineHandler } from "../src/line.ts";
+import type { AppToolSpec } from "../src/sessions.ts";
 
-const alpha = appTool({
-	name: "alpha",
-	description: "Alpha runs the first app tool.",
-	inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
-	replay: "safe",
-	restartLimit: 2,
-	waitMs: 5000,
-	run: (input) => `alpha got ${(input as { text: string }).text}`,
-});
-const beta = appTool({ name: "beta", description: "Beta has the default policy.", inputSchema: { type: "object" }, run: () => "beta" });
+type WireRecord = { name: string; description: string; input_schema: Record<string, unknown>; replay?: "safe" | "unsafe"; restart_limit?: number; wait_ms?: number };
+const fixture = JSON.parse(readFileSync(new URL("../../../src/testing/fixtures/app-tool-record-digests.json", import.meta.url), "utf8")) as {
+	declaration: WireRecord[];
+	digests: Record<string, string>;
+};
+const declared = (name: string): AppToolSpec => {
+	const record = fixture.declaration.find((entry) => entry.name === name)!;
+	return {
+		name: record.name,
+		description: record.description,
+		inputSchema: record.input_schema,
+		...(record.replay === undefined ? {} : { replay: record.replay }),
+		...(record.restart_limit === undefined ? {} : { restartLimit: record.restart_limit }),
+		...(record.wait_ms === undefined ? {} : { waitMs: record.wait_ms }),
+	};
+};
+
+const alpha = appTool({ ...declared("alpha"), run: (input) => `alpha got ${(input as { text: string }).text}` });
+const beta = appTool({ ...declared("beta"), run: () => "beta" });
 
 test("an app computes the record digests the Host stores for its declaration", () => {
-	assert.equal(recordDigest(alpha), "bff456b1588283b5bcb3927319c37287dbdd91f8067e7342efed86ba95ed0c9c");
-	assert.equal(recordDigest(beta), "d6550c8e402c0f48a42b97754d157d9b67fac73cd30e9a0730d9612654d0b178");
+	for (const record of fixture.declaration) assert.equal(recordDigest(declared(record.name)), fixture.digests[record.name]);
+	assert.equal(fixture.declaration.length, Object.keys(fixture.digests).length);
 	assert.notEqual(recordDigest({ ...beta, waitMs: 60_000 }), recordDigest(beta));
 	assert.equal(recordDigest({ ...beta, restartLimit: 5 }), recordDigest(beta));
 });
