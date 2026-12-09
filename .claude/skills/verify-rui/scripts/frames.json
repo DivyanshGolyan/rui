@@ -5194,7 +5194,7 @@
     },
     {
       "name": "settings-connections",
-      "note": "Settings Connections reference: each served connection, its sign-in and usage rows; the fixture's endpoint route has no readable usage so it reads no usage limits to show",
+      "note": "Settings Connections reference: each served connection, its sign-in and usage rows; the fixture's endpoint route has no readable usage so it reads no usage seen yet",
       "open": "overview",
       "steps": [
         {
@@ -5234,12 +5234,12 @@
           ]
         },
         {
-          "wait": "no usage limits to show"
+          "wait": "no usage seen yet"
         }
       ],
       "expect": [
         "codex",
-        "no usage limits to show"
+        "no usage seen yet"
       ],
       "absent": [
         "Browsing",
@@ -5401,7 +5401,7 @@
           ]
         },
         {
-          "wait": "no usage limits to show"
+          "wait": "no usage seen yet"
         },
         {
           "text": "c"
@@ -5464,7 +5464,7 @@
           ]
         },
         {
-          "wait": "no usage limits to show"
+          "wait": "no usage seen yet"
         },
         {
           "text": "d"
@@ -5527,7 +5527,7 @@
           ]
         },
         {
-          "wait": "no usage limits to show"
+          "wait": "no usage seen yet"
         },
         {
           "text": "r"
