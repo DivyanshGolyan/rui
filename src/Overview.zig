@@ -504,22 +504,23 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .tick => {
             try self.pumpLine(ctx);
             try self.pumpSearch(ctx);
-            if (self.state.pointerOver() and (!self.root.listVisible() or !self.root.input.onMain())) {
+            if (self.state.pointerLeft(self.root.listVisible(), self.root.input.onMain())) {
                 self.app_sessions.forgetPosition();
                 try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = false } }));
                 ctx.redraw = true;
             }
             if (self.signInIsFirstRun()) return;
-            if (self.search.presentation() == null) try self.appNext(ctx, try self.event(.{ .list_settled = .{
-                .focused = self.root.input.listFocused() and self.root.input.onMain(),
-                .click_clock_ms = if (self.root.input.inPaste()) null else self.animationMs(),
+            try self.appNext(ctx, try self.event(.{ .list_settled = .{
+                .focused = self.root.input.listFocused(),
+                .on_main = self.root.input.onMain(),
+                .searching = self.search.presentation() != null,
+                .pasting = self.root.input.inPaste(),
+                .click_clock_ms = self.animationMs(),
             } }));
             while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames.count()) {
                 self.disposeSession(self.retired.orderedRemove(0).left);
             }
-            const revision = self.state.revision();
-            const host_state = self.hostState();
-            const host_before = self.host;
+            const before = self.tickSeen();
             if (self.root.session != null) {
                 if (self.state.upgrading()) try self.appUpgrade(ctx) else {
                     _ = try service(self);
@@ -552,7 +553,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 _ = try self.event(.presentation_presented);
                 ctx.redraw = true;
             }
-            if (self.state.revision() != revision or self.hostState() != host_state or self.host.startChanged(host_before) or self.wantsFrame()) ctx.redraw = true;
+            if (host_facts.Changed.of(before, self.tickSeen()) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.needsYou())) |text| try ctx.setTitle(text);
         },
@@ -612,15 +613,15 @@ pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
 }
 
 pub fn acceptSearchPage(self: *Self, asked: overview_search.Work, page: overview_search.Page) bool {
-    return self.search.step(.{ .page = .{ .work = asked, .page = page } }).accepted;
+    return self.search.step(.{ .answered = .{ .work = asked, .answer = .{ .ready = page } } }).accepted;
 }
 
 pub fn retrySearch(self: *Self) void {
     _ = self.search.step(.retry);
 }
 
-pub fn failSearch(self: *Self, asked: overview_search.Work, status: overview_search.Status) bool {
-    return self.search.step(.{ .failure = .{ .work = asked, .status = status, .at_ms = self.realMs() } }).accepted;
+pub fn failSearch(self: *Self, asked: overview_search.Work) bool {
+    return self.search.step(.{ .answered = .{ .work = asked, .answer = .failed, .at_ms = self.realMs() } }).accepted;
 }
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -674,31 +675,10 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     const busy = if (self.search_worker) |*worker| worker.task.thread != null else false;
     const decision = self.search.step(.{ .poll = .{ .busy = busy, .upgrading = upgrading, .at_ms = self.realMs() } });
     if (decision.cancel) if (self.search_worker) |*worker| worker.cancel();
-    if (upgrading) {
-        if (self.search_worker) |*worker| if (worker.take()) |finished| {
-            _ = finished.outcome catch |err| {
-                if (err == error.CanonicalStoreFailure) return err;
-                _ = self.search.step(.interrupted);
-                return;
-            };
-            _ = self.search.step(.interrupted);
-        };
-        return;
-    }
     if (self.search_worker) |*worker| if (worker.take()) |finished| {
-        if (finished.outcome) |answer| {
-            const accepted = switch (answer) {
-                .ready => |page| self.acceptSearchPage(finished.work, .{ .rows = page.rows[0..page.count], .next = page.next, .catching_up = page.catching_up }),
-                .building => self.failSearch(finished.work, .building),
-                .unsupported => self.failSearch(finished.work, .unsupported),
-                .restart => self.search.step(.{ .restart = finished.work }).accepted,
-            };
-            if (accepted) ctx.redraw = true;
-        } else |err| {
-            if (err == error.CanonicalStoreFailure) return err;
-            if (self.failSearch(finished.work, .failed)) ctx.redraw = true;
-        }
+        if (self.search.step(.{ .answered = .{ .work = finished.work, .answer = try finished.answer(), .at_ms = self.realMs(), .upgrading = upgrading } }).accepted) ctx.redraw = true;
     };
+    if (upgrading) return;
     const ready = if (decision.work) |request| request else self.search.step(.{ .poll = .{
         .busy = if (self.search_worker) |*worker| worker.task.thread != null else false,
         .upgrading = false,
@@ -707,14 +687,14 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     if (ready) |pending| {
         if (self.search_worker == null) {
             const file = self.hooks.scratch(self.init) catch {
-                _ = self.failSearch(pending, .failed);
+                _ = self.failSearch(pending);
                 ctx.redraw = true;
                 return;
             };
             self.search_worker = .{ .io = self.init.io, .store = self.options.store, .file = file };
         }
         self.search_worker.?.start(pending) catch {
-            _ = self.failSearch(pending, .failed);
+            _ = self.failSearch(pending);
             ctx.redraw = true;
         };
     }
@@ -1771,19 +1751,16 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             overview.queue(.{ .connection_detail = request });
         }
-        fn editConnection(raw: *anyopaque, name: ConnectionName, change: ConnectionChange) !void {
+        fn editConnection(raw: *anyopaque, request: *connection_editor.Request) !void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
             const receipt = try overview.connection_failures.reserve(overview.init.gpa);
-            errdefer overview.connection_failures.release(receipt);
-            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
-            overview.queue(.{ .connection_edit = .{ .request = captured, .kind = std.meta.activeTag(change), .receipt = receipt } });
+            overview.queue(.{ .connection_edit = .{ .request = request, .kind = std.meta.activeTag(request.change.?), .receipt = receipt } });
         }
-        fn checkDraftConnection(raw: *anyopaque, ticket: u64, name: ConnectionName, change: ConnectionChange) !void {
+        fn checkDraftConnection(raw: *anyopaque, ticket: u64, request: *connection_editor.Request) !void {
             const overview = owner(raw);
             if (overview.state.hasLeft() or overview.commands.full()) return error.ConnectionSettingsBusy;
-            const captured = try connection_editor.Request.capture(overview.init.gpa, name, change);
-            overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = captured } });
+            overview.queue(.{ .connection_check = .{ .ticket = ticket, .request = request } });
         }
         fn cancelDraftConnectionCheck(raw: *anyopaque, ticket: u64) void {
             const overview = owner(raw);
@@ -2167,12 +2144,12 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             }
         },
         .defaults => |change| {
-            const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
-            const next = if (written) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
+            const save = view.DefaultsWrite.of(outcome, self.state.hasLeft());
+            const next = if (save.saved) try self.event(.{ .defaults_saved = self.savedDefault(change.edit) }) else null;
             std.debug.assert(next == null);
-            const ended = try self.event(.{ .defaults_written = if (outcome) |_| true else |_| false });
+            const ended = try self.event(.{ .defaults_written = save.written });
             std.debug.assert(ended == null);
-            outcome catch |err| if (self.state.hasLeft()) return err;
+            if (save.departure) |err| return err;
         },
     }
     return null;
@@ -2428,6 +2405,10 @@ fn hostLine(state: HostState) struct { mark: marks.Mark, words: []const u8 } {
 
 fn hostState(self: *const Self) HostState {
     return self.host.shown(self.state.upgrading(), self.hostStarting());
+}
+
+fn tickSeen(self: *const Self) host_facts.Changed {
+    return self.host.seen(self.state.revision(), self.state.upgrading(), self.hostStarting());
 }
 
 fn hostHeld(raw: *anyopaque) bool {
@@ -5242,8 +5223,8 @@ test "Draft Test checks on the command queue cancel by ticket and free what they
         }
     };
     const base = overview.commands.queued().len;
-    try check.submit(backend.context, 1, name, .{ .remove = @splat(0) });
-    try check.submit(backend.context, 2, name, .{ .remove = @splat(0) });
+    try check.submit(backend.context, 1, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
+    try check.submit(backend.context, 2, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
     try std.testing.expectEqual(base + 2, overview.commands.queued().len);
     check.cancel(backend.context, 1);
     try std.testing.expectEqual(@as(usize, 0), Held.count(overview, 1));
@@ -6420,7 +6401,7 @@ test "Connections keeps staged key cleanup instructions after a failed save on s
         const overview = rig.overview;
         const backend = overview.settingsBackend();
         const name = ConnectionName.parse("edge").?;
-        try backend.edit_connections.?.submit(backend.context, name, .{ .remove = @splat(0) });
+        try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, name, .{ .remove = @splat(0) }));
         overview.job = overview.commands.next(false).?;
         if (leaving) _ = try overview.event(.leave);
         overview.answer = .{ .connection_edit = .{ .saved = null, .result = .{ .answered = .{ .failed = .{
@@ -6449,7 +6430,7 @@ test "Connections keeps a cleanup receipt for each of three saves that failed af
     defer rig.close();
     const overview = rig.overview;
     const backend = overview.settingsBackend();
-    for ([_][]const u8{ "edge", "core", "spare" }) |name| try backend.edit_connections.?.submit(backend.context, ConnectionName.parse(name).?, .{ .remove = @splat(0) });
+    for ([_][]const u8{ "edge", "core", "spare" }) |name| try backend.edit_connections.?.submit(backend.context, try connection_editor.Request.capture(overview.init.gpa, ConnectionName.parse(name).?, .{ .remove = @splat(0) }));
     for ([_][]const u8{ "/store/first key", "/store/second key", "/store/third key" }) |key_file| {
         overview.job.deinit(overview.init.gpa);
         overview.job = overview.commands.next(false).?;

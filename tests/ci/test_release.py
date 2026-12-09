@@ -476,7 +476,7 @@ exit "$TEST_CODE"
                         "digest_darwin_arm64='@SHA256_DARWIN_ARM64@'\n"
                         "digest_linux_x86_64='@SHA256_LINUX_X86_64@'\n"
                         "digest_linux_arm64='@SHA256_LINUX_ARM64@'\n@PUBLISH@\n"
-                        'rui_publish "$HOME/.local" "$release" 40\n')
+                        'rui_publish "$HOME/.local" "$release"\n')
             publisher = ('rui_publish() {\n'
                          '    ln -s "$2/bin/rui" "$1/bin/rui.next" && mv -f "$1/bin/rui.next" "$1/bin/rui"\n'
                          '}\n')

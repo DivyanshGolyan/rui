@@ -331,10 +331,13 @@ const PartSink = struct {
 };
 
 /// What this door answers for a fault of its parts capture: the capture owns which of its faults
-/// refuse the caller's own input, and under what name (`InputCapture.inputRefusal`). Any other
+/// refuse the caller's own input, and under what name (`InputCapture.fault`). Any other
 /// fault keeps its own name.
 fn partRefusal(err: anyerror) anyerror {
-    return @import("InputCapture.zig").inputRefusal(err) orelse err;
+    return switch (@import("InputCapture.zig").fault(err)) {
+        .caller => |refused| refused,
+        .host => err,
+    };
 }
 
 fn anonymousPartFile(options: ParseOptions, ordinal: u8) !std.Io.File {

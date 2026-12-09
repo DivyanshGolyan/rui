@@ -4,6 +4,7 @@ const connection_names = @import("connection_names.zig");
 const model_refusals = @import("model_refusals.zig");
 const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
+const Guarded = @import("guarded.zig").Guarded;
 const Self = @This();
 
 pub const Window = protocol.UsageWindow;
@@ -14,9 +15,12 @@ fn any(reading: Reading) bool {
 }
 
 io: std.Io,
-mutex: std.Io.Mutex = .init,
-latest: connection_names.NameArray(Kept) = .{},
-refusals: model_refusals = .{},
+state: Guarded(State) = .init(.{}),
+
+const State = struct {
+    latest: connection_names.NameArray(Kept) = .{},
+    refusals: model_refusals = .{},
+};
 
 const Kept = struct { reading: ?Reading = null, seen: i64 = 0, epoch: u64, account: provider.AccountEmail = .{}, observed: bool = false };
 
@@ -46,65 +50,65 @@ fn windowOf(window: provider.AllowanceWindow) ?Window {
 }
 
 pub fn begin(self: *Self, name: connection.Name, epoch: u64) void {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    if (self.latest.find(name)) |kept| if (kept.epoch == epoch) return;
-    self.latest.set(name, .{ .epoch = epoch }) catch {};
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    if (state.latest.find(name)) |kept| if (kept.epoch == epoch) return;
+    state.latest.set(name, .{ .epoch = epoch }) catch {};
 }
 
 pub fn nameAccount(self: *Self, name: connection.Name, epoch: u64, account: []const u8) void {
     const email = provider.AccountEmail.of(account);
     if (email.slice() == null) return;
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    var kept: Kept = self.latest.get(name) orelse .{ .epoch = epoch };
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    var kept: Kept = state.latest.get(name) orelse .{ .epoch = epoch };
     if (kept.epoch != epoch) return;
     kept.account = email;
-    self.latest.set(name, kept) catch {};
+    state.latest.set(name, kept) catch {};
 }
 
 pub fn record(self: *Self, observation: provider.AllowanceObservation) void {
     const reading = readingOf(observation);
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    var kept: Kept = self.latest.get(observation.provider) orelse if (any(reading)) Kept{ .epoch = observation.epoch } else return;
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    var kept: Kept = state.latest.get(observation.provider) orelse if (any(reading)) Kept{ .epoch = observation.epoch } else return;
     if (kept.epoch != observation.epoch) return;
     kept.observed = true;
     if (any(reading) and (kept.reading == null or kept.seen <= observation.seen)) {
         kept.reading = reading;
         kept.seen = observation.seen;
     }
-    self.latest.set(observation.provider, kept) catch {};
+    state.latest.set(observation.provider, kept) catch {};
 }
 
 pub fn fact(self: *Self, name: connection.Name) Fact {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    const kept = self.latest.get(name) orelse return .{};
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    const kept = state.latest.get(name) orelse return .{};
     return .{ .reading = kept.reading, .account = if (kept.observed) kept.account.email else .{} };
 }
 
 pub fn refuseModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    const kept = self.latest.find(name) orelse return;
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    const kept = state.latest.find(name) orelse return;
     if (kept.epoch != epoch) return;
-    self.refusals.observe(name, model, epoch);
+    state.refusals.observe(name, model, epoch);
 }
 
 pub fn succeedModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    const kept = self.latest.find(name) orelse return;
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    const kept = state.latest.find(name) orelse return;
     if (kept.epoch != epoch) return;
-    self.refusals.succeed(name, model, epoch);
+    state.refusals.succeed(name, model, epoch);
 }
 
 pub fn modelRefused(self: *Self, name: connection.Name, model: []const u8) bool {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    const kept = self.latest.get(name) orelse return false;
-    return self.refusals.refused(name, model, kept.epoch);
+    const state = self.state.lock(self.io);
+    defer self.state.unlock(self.io);
+    const kept = state.latest.get(name) orelse return false;
+    return state.refusals.refused(name, model, kept.epoch);
 }
 
 fn observed(name: []const u8, at: i64, seen: i64, primary: provider.AllowanceWindow, secondary: provider.AllowanceWindow) provider.AllowanceObservation {

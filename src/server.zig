@@ -1247,7 +1247,7 @@ fn serveOpened(
         .bash_path = bash_path,
         .bash_timeout_ms = bash_timeout_ms,
         .background_after_ms = settings.execution.background_after_ms.value,
-        .catalog_url = if (settings.models.catalog_url) |*url| url.slice() else null,
+        .catalog_url = if (settings.models.catalog_url) |*url| .{ .url = url.slice() } else .default,
         .failed_response_store = lease.store_dir,
         .limits = limits,
         .providers = served,
@@ -1885,7 +1885,7 @@ const LineDispatchWait = struct {
         host.lifecycle.io = .{ .userdata = base_io.userdata, .vtable = &vtable };
         defer host.lifecycle.io = lifecycle_io;
         var settings = server_execution.testing_parts.settingsOf(host);
-        settings.catalog_url = "";
+        settings.catalog_url = .off;
         executionMain(server_execution.testing_parts.sharedOf(host), settings, state);
         return wait.service_result;
     }

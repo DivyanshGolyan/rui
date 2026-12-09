@@ -180,6 +180,7 @@ const cores = .{
     .{ "feed_drag.zig", @import("feed_drag.zig") },
     .{ "feed_reads.zig", @import("feed_reads.zig") },
     .{ "feed_tools.zig", @import("feed_tools.zig") },
+    .{ "file_excerpt.zig", @import("file_excerpt.zig") },
     .{ "find_tools_words.zig", @import("find_tools_words.zig") },
     .{ "first_line.zig", @import("first_line.zig") },
     .{ "github_discussion.zig", @import("github_discussion.zig") },
@@ -278,6 +279,7 @@ const cores = .{
     .{ "obligation_rule.zig", @import("obligation_rule.zig") },
     .{ "outcome_code.zig", @import("outcome_code.zig") },
     .{ "output_item.zig", @import("output_item.zig") },
+    .{ "output_record.zig", @import("output_record.zig") },
     .{ "overview_search.zig", @import("overview_search.zig") },
     .{ "overview_style.zig", @import("overview_style.zig") },
     .{ "overview_view.zig", @import("overview_view.zig") },
@@ -330,6 +332,7 @@ const cores = .{
     .{ "session_pin.zig", @import("session_pin.zig") },
     .{ "session_reading.zig", @import("session_reading.zig") },
     .{ "session_search.zig", @import("session_search.zig") },
+    .{ "session_search_cursor.zig", @import("session_search_cursor.zig") },
     .{ "session_settings.zig", @import("session_settings.zig") },
     .{ "session_upgrade.zig", @import("session_upgrade.zig") },
     .{ "session_work.zig", @import("session_work.zig") },
@@ -347,6 +350,7 @@ const cores = .{
     .{ "slash_menu.zig", @import("slash_menu.zig") },
     .{ "slash_route.zig", @import("slash_route.zig") },
     .{ "source_kind.zig", @import("source_kind.zig") },
+    .{ "sse_staging.zig", @import("sse_staging.zig") },
     .{ "start_report.zig", @import("start_report.zig") },
     .{ "status_page.zig", @import("status_page.zig") },
     .{ "store/command_replay.zig", @import("store/command_replay.zig") },
@@ -420,6 +424,8 @@ test {
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");
     _ = @import("slot_table.zig");
+    _ = @import("guarded.zig");
+    _ = @import("index_list.zig");
     _ = @import("history_memo.zig");
     _ = @import("named_scratch.zig");
     _ = @import("prefix_seal.zig");

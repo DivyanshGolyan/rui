@@ -319,11 +319,17 @@ pub const Shared = struct {
     open_lines: ?*const @import("line_intake.zig").OpenLines = null,
 };
 
+pub const CatalogUrl = union(enum) {
+    default,
+    off,
+    url: []const u8,
+};
+
 pub const Settings = struct {
     bash_path: []const u8 = server_host.default_bash_path,
     bash_timeout_ms: u64 = server_host.default_bash_timeout_ms,
     background_after_ms: u64 = @import("host_settings.zig").default_background_after_ms,
-    catalog_url: ?[]const u8 = null,
+    catalog_url: CatalogUrl = .default,
     failed_response_store: ?std.Io.Dir = null,
     limits: Limits = .{},
     providers: *const providers.Providers = &providers.none,
@@ -963,8 +969,11 @@ fn withCallRegions(run: *Run, workspace: *Workspace) void {
         if (kind != .catalog) if (url) |owned| run.shared.allocator.free(owned);
     };
     resolveListingUrls(run, &listing_urls);
-    const catalog_url = run.settings.catalog_url orelse "https://models.dev/api.json";
-    listing_urls.set(.catalog, catalog_url);
+    listing_urls.set(.catalog, switch (run.settings.catalog_url) {
+        .default => "https://models.dev/api.json",
+        .off => null,
+        .url => |url| url,
+    });
     for (listing_urls.values, &workspace.listings.values) |url, *work| work.url = url;
     withReactor(run, workspace, budget, listing_urls);
 }
@@ -3436,7 +3445,10 @@ fn completeTransfer(
     switch (decision) {
         .interpret_output => return interpretTransfer(run, workspace, slot, routed, read.http_status.?),
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
-        .fail => |failure| if (failTransfer(run, workspace, slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer)) return,
+        .fail => |failure| switch (failTransfer(run, workspace, slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer)) {
+            .moved_on => return,
+            .retire => {},
+        },
     }
     active.transfer.deinit();
     retireAnsweredResponse(&answered_response);
@@ -3490,7 +3502,7 @@ fn failTransfer(
     diagnostic: ?[]const u8,
     answered_response: *?provider.SealedResponse,
     code_buffer: *[96]u8,
-) bool {
+) TransferEnd {
     const active = &slot.provider;
     const owner = active.owner;
     const code = transferFailureCode(active.rejection, failure, code_buffer);
@@ -3520,8 +3532,10 @@ fn failTransfer(
     else
         .{ .uncorrelated = code };
     settleFailure(run, owner.token, owner.binding, record, disposition);
-    return false;
+    return .retire;
 }
+
+const TransferEnd = enum { retire, moved_on };
 
 fn settleAnswered(
     run: *Run,
@@ -3532,26 +3546,26 @@ fn settleAnswered(
     diagnostic: ?[]const u8,
     disposition: store_module.ModelFailureClass,
     answered_response: *?provider.SealedResponse,
-) bool {
+) TransferEnd {
     const active = &slot.provider;
     const owner = active.owner;
     const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
-    if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, active.rejection.refresh_once, answered_response)) return true;
+    if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, active.rejection.refresh_once, answered_response)) return .moved_on;
     const report = workspace.provider_failure.report;
     const record: store_module.ModelFailure = if (plan.rejected)
         answered.rejection(code, diagnostic.?, report)
     else
         .{ .correlated = .{ .code = code, .request_id = answered.request_id, .report = report } };
     if (beginOverflowFailure(run, owner, record, disposition, &answered_response.*.?)) |pending| {
-        if (!pending) return false;
+        if (!pending) return .retire;
         const response = answered_response.*.?;
         answered_response.* = null;
         active.transfer.deinit();
         moveSlot(run, slot, .model_failure_preparing, .{ .owner = owner, .response = response });
-        return true;
+        return .moved_on;
     }
     settleFailure(run, owner.token, owner.binding, record, disposition);
-    return false;
+    return .retire;
 }
 
 fn unansweredReport(connection_name: ?[]const u8, words: []const u8) failure_report.Report {
