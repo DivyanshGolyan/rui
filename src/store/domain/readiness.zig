@@ -328,10 +328,10 @@ pub const Ready = struct {
             .entries => |entries| entries,
         };
         var sessions: Collector = .{ .room = &ready.reading.sessions, .actions = &ready.reading.actions };
-        while (newer.next()) |visit| if (!sessions.add(&visit.session, .unknown)) return null;
+        while (newer.next()) |visit| if (!sessions.add(&visit.session, visit.actions, .older)) return null;
         if (touched) |commit| {
             if (commit.everything) return null;
-            for (commit.entries[0..commit.count]) |*entry| if (!sessions.add(&entry.session, entry.actions)) return null;
+            for (commit.entries[0..commit.count]) |*entry| if (!sessions.add(&entry.session, entry.actions, .newest)) return null;
         }
         return sessions.room[0..sessions.len];
     }
@@ -341,9 +341,11 @@ pub const Ready = struct {
         actions: []change_ring.Actions,
         len: usize = 0,
 
-        fn add(self: *Collector, id: *const change_ring.Id, actions: change_ring.Actions) bool {
+        const Age = enum { older, newest };
+
+        fn add(self: *Collector, id: *const change_ring.Id, actions: change_ring.Actions, age: Age) bool {
             for (self.room[0..self.len], self.actions[0..self.len]) |*kept, *known| if (std.mem.eql(u8, kept, id)) {
-                known.* = actions;
+                if (age == .newest) known.* = actions;
                 return true;
             };
             if (self.len == self.room.len) return false;
@@ -671,7 +673,13 @@ test "a batch reads Actions unless every Session's newest head shows none open" 
     var earlier: change_ring.Touched = .{};
     earlier.add(.{ .session = "000001".*, .workspace = 1 });
     earlier.add(.{ .session = "000002".*, .workspace = 1 });
+    earlier.add(.{ .session = "000004".*, .workspace = 1 });
+    earlier.know(&"000004".*, true);
     ring.record(1, &earlier);
+    var later: change_ring.Touched = .{};
+    later.add(.{ .session = "000004".*, .workspace = 1 });
+    later.know(&"000004".*, false);
+    ring.record(2, &later);
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = "000001".*, .workspace = 1 });
     touched.add(.{ .session = "000003".*, .workspace = 1 });
@@ -679,12 +687,13 @@ test "a batch reads Actions unless every Session's newest head shows none open" 
     touched.know(&"000003".*, false);
     var ready: Ready = .{ .through = 0 };
     const sessions = ready.scope(&ring, &touched).?;
-    try std.testing.expectEqual(@as(usize, 3), sessions.len);
+    try std.testing.expectEqual(@as(usize, 4), sessions.len);
     const known = ready.reading.actions[0..sessions.len];
     const expected = [_]struct { id: change_ring.Id, actions: change_ring.Actions }{
         .{ .id = "000001".*, .actions = .none },
         .{ .id = "000002".*, .actions = .unknown },
         .{ .id = "000003".*, .actions = .none },
+        .{ .id = "000004".*, .actions = .none },
     };
     for (expected) |session| for (sessions, known) |*id, actions| if (std.mem.eql(u8, id, &session.id)) {
         try std.testing.expectEqual(session.actions, actions);

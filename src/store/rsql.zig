@@ -274,6 +274,11 @@ pub const HeadsRead = struct {
     }
 
     pub const Found = struct { state: ?session_head.Head };
+
+    pub fn tell(heads: ?*const HeadsRead, touched: *change_ring.Touched) void {
+        const read = heads orelse return;
+        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.know(ref, session_head.openActions(state));
+    }
 };
 
 pub const Cardinality = union(enum) {
@@ -4348,4 +4353,20 @@ test "the heads a write reads keep the newest Sessions, each once" {
     try std.testing.expectEqual(@as(?HeadsRead.Found, null), heads.find(&ids[1]));
     try std.testing.expectEqual(@as(?HeadsRead.Found, .{ .state = null }), heads.find(&ids[2]));
     try std.testing.expectEqual(@as(?HeadsRead.Found, .{ .state = .idle }), heads.find(&ids[ids.len - 1]));
+}
+
+test "heads read in an Access tell the touched Sessions whether they hold open Actions" {
+    var heads: HeadsRead = .{};
+    heads.record(&"000001".*, .{ .open_actions = 2 });
+    heads.record(&"000002".*, .idle);
+    heads.record(&"000003".*, null);
+    heads.record(&"000004".*, .idle);
+    var touched: change_ring.Touched = .{};
+    for ([_]change_ring.Id{ "000001".*, "000002".*, "000003".* }) |id| touched.add(.{ .session = id, .workspace = 1 });
+    HeadsRead.tell(&heads, &touched);
+    HeadsRead.tell(null, &touched);
+    try std.testing.expectEqual(change_ring.Actions.some, touched.actionsOf(&"000001".*));
+    try std.testing.expectEqual(change_ring.Actions.none, touched.actionsOf(&"000002".*));
+    try std.testing.expectEqual(change_ring.Actions.unknown, touched.actionsOf(&"000003".*));
+    try std.testing.expectEqual(@as(u8, 3), touched.count);
 }

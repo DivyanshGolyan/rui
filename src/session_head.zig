@@ -114,6 +114,10 @@ pub fn transition(head: Head, event: Event) Head {
     return next;
 }
 
+pub fn openActions(head: ?Head) ?bool {
+    return if (head) |known| known.open_actions != 0 else null;
+}
+
 fn currentOf(head: *Head, operation: u64) ?*readiness_rule.Current {
     const turn = if (head.turn) |*turn| turn else return null;
     if (turn.facts.operation != operation) return null;
