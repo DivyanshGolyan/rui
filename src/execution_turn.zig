@@ -286,7 +286,16 @@ fn keyIs(kept: ?RetryKey, key: RetryKey) bool {
     return if (kept) |previous| std.meta.eql(previous, key) else false;
 }
 
+/// One pass of the execution loop. A pass first redoes what a lost Store connection took, and
+/// ends by closing the pass's group, so the launches it parked start at the next pass.
 pub fn run(state: *State, context: anytype) Outcome {
+    if (context.redoPending() and !context.redoLostPass()) return .terminate;
+    const outcome = pass(state, context);
+    if (!context.closePass()) return .terminate;
+    return outcome;
+}
+
+fn pass(state: *State, context: anytype) Outcome {
     var made_progress = serviceLifecycle(state, context);
     if (context.advanceModelAdmission()) made_progress = true;
     const now = context.now();
@@ -334,6 +343,11 @@ fn timestamp(ns: i96) std.Io.Clock.Timestamp {
 const SlotFacts = struct { free: usize, bash_open: bool, model_open: bool };
 
 const Recording = struct {
+    redo_pending: bool = false,
+    redo_fence: bool = false,
+    close_fence: bool = false,
+    redos: usize = 0,
+    closes: usize = 0,
     now_ns: i96 = 0,
     auto_advance: i96 = 1,
     hint: bool = false,
@@ -488,6 +502,21 @@ const Recording = struct {
 
     fn dispatchFenced(self: *const Recording) bool {
         return self.fenced;
+    }
+
+    fn redoPending(self: *const Recording) bool {
+        return self.redo_pending;
+    }
+
+    fn redoLostPass(self: *Recording) bool {
+        self.redos += 1;
+        self.redo_pending = false;
+        return !self.redo_fence;
+    }
+
+    fn closePass(self: *Recording) bool {
+        self.closes += 1;
+        return !self.close_fence;
     }
 
     fn appCallWaits(self: *const Recording) u64 {
@@ -712,6 +741,28 @@ fn idle() Recording {
         .bash_prep_open = false,
         .model_prep_open = true,
     };
+}
+
+test "a pass redoes a lost connection's work first, closes its group last, and stops when either fences" {
+    const Case = struct { redo: bool, redo_fence: bool, close_fence: bool, redos: usize, outcome: std.meta.Tag(Outcome), lifecycle: bool };
+    const cases = [_]Case{
+        .{ .redo = false, .redo_fence = false, .close_fence = false, .redos = 0, .outcome = .wait, .lifecycle = true },
+        .{ .redo = true, .redo_fence = false, .close_fence = false, .redos = 1, .outcome = .wait, .lifecycle = true },
+        .{ .redo = true, .redo_fence = true, .close_fence = false, .redos = 1, .outcome = .terminate, .lifecycle = false },
+        .{ .redo = false, .redo_fence = false, .close_fence = true, .redos = 0, .outcome = .terminate, .lifecycle = true },
+    };
+    for (cases) |case| {
+        var context = idle();
+        context.redo_pending = case.redo;
+        context.redo_fence = case.redo_fence;
+        context.close_fence = case.close_fence;
+        var state: State = .{};
+        try std.testing.expectEqual(case.outcome, std.meta.activeTag(run(&state, &context)));
+        try std.testing.expectEqual(case.redos, context.redos);
+        // A pass that could not redo builds nothing and leaves no group to close.
+        try std.testing.expectEqual(case.lifecycle, context.lifecycle_count != 0);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.lifecycle)), context.closes);
+    }
 }
 
 test "one production turn removes at most one provider completion" {
