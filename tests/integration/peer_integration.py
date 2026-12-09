@@ -388,7 +388,6 @@ def main():
             disposals.append(lambda: stop_process(foreign_host))
         if endpoint is not None:
             disposals.append(endpoint.defaults_restored.set)
-            disposals.append(endpoint.stop_release.set)
             disposals.extend((endpoint.shutdown, endpoint.server_close))
         if state is not None:
             disposals.append(lambda: shutil.rmtree(state))
